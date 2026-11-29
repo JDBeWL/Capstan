@@ -441,13 +441,14 @@ fn merge_tracks(loaded: Vec<Track>, pending: Vec<Track>) -> Playlist {
 
 #[cfg(test)]
 mod tests {
-    // 不写 `use super::*`，`crate::platform::*` 带的 gpui `test` 宏会遮蔽内置 `#[test]`。
+    // 不写 `use super::*`，`crate::platform::*` 带的 gpui `test` 宏会遮蔽内置 `#[test]`，
+    // 这里把该宏改名为 `ui_test`，两种测试才能并存。
     use std::path::{Path, PathBuf};
 
     use capstan_core::{Track, TrackId};
 
     use super::merge_tracks;
-    use crate::platform::AppContext as _;
+    use crate::platform::{AppContext as _, TestAppContext, test as ui_test};
 
     fn track(name: &str, title: &str) -> Track {
         let path = PathBuf::from(format!("/music/{name}.flac"));
@@ -489,8 +490,8 @@ mod tests {
     }
 
     /// 漫游必须把队列换回整库，并顺手打开智能混排、发出 `Play` 与 `SmartMixRequested`。
-    #[gpui::test]
-    fn personal_fm_uses_the_whole_library_and_turns_on_smart_mix(cx: &mut gpui::TestAppContext) {
+    #[ui_test]
+    fn personal_fm_uses_the_whole_library_and_turns_on_smart_mix(cx: &mut TestAppContext) {
         use std::cell::RefCell;
         use std::rc::Rc;
 
@@ -545,8 +546,8 @@ mod tests {
         drop(subscription);
     }
 
-    #[gpui::test]
-    fn personal_fm_honours_the_seed_hint(cx: &mut gpui::TestAppContext) {
+    #[ui_test]
+    fn personal_fm_honours_the_seed_hint(cx: &mut TestAppContext) {
         use super::LibraryEntity;
 
         let tracks = fm_library(6);
@@ -562,8 +563,8 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn next_personal_fm_advances_the_queue(cx: &mut gpui::TestAppContext) {
+    #[ui_test]
+    fn next_personal_fm_advances_the_queue(cx: &mut TestAppContext) {
         use super::LibraryEntity;
 
         let tracks = fm_library(6);
@@ -580,8 +581,8 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn playing_from_a_list_leaves_personal_fm(cx: &mut gpui::TestAppContext) {
+    #[ui_test]
+    fn playing_from_a_list_leaves_personal_fm(cx: &mut TestAppContext) {
         use super::LibraryEntity;
 
         let tracks = fm_library(4);
@@ -602,8 +603,8 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn play_daily_mix_queues_exactly_todays_list(cx: &mut gpui::TestAppContext) {
+    #[ui_test]
+    fn play_daily_mix_queues_exactly_todays_list(cx: &mut TestAppContext) {
         use super::LibraryEntity;
 
         let tracks = fm_library(30);
@@ -624,8 +625,8 @@ mod tests {
     }
 
     /// 听歌会推进数据代次，但不该让当天的推荐重排。这里只改内存里的播放史，绕开落盘。
-    #[gpui::test]
-    fn daily_mix_survives_new_listening_history_within_the_day(cx: &mut gpui::TestAppContext) {
+    #[ui_test]
+    fn daily_mix_survives_new_listening_history_within_the_day(cx: &mut TestAppContext) {
         use super::LibraryEntity;
 
         let tracks = fm_library(40);
