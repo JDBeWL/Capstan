@@ -47,8 +47,13 @@ pub(super) fn batch_bar(bar: BatchBar) -> impl IntoElement {
         .mb(px(theme::GAP_SM))
         .px(px(theme::GAP_MD))
         .py(px(theme::GAP_XS))
-        .rounded(px(theme::RADIUS_CARD))
+        .rounded(px(theme::radius_card()))
         .bg(theme::surface())
+        .when(theme::is_shittim(), |el| {
+            el.border_1()
+                .border_color(theme::border_strong())
+                .shadow(theme::card_shadow())
+        })
         .child(
             div()
                 .text_size(px(theme::FONT_BODY))

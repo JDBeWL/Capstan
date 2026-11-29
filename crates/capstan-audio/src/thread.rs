@@ -602,6 +602,7 @@ impl AudioThread {
             backend.is_mixing(),
         );
         self.snapshot.set_mixing(mixing);
+        self.snapshot.set_mix_progress(backend.mix_progress());
 
         for notice in notices {
             match notice {

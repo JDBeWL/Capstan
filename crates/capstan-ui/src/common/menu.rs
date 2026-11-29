@@ -54,7 +54,11 @@ impl IntoElement for MenuTrigger {
     fn into_element(self) -> Self::Element {
         let mut element = self.element;
         if self.open {
-            element = element.bg(theme::elevated()).text_color(theme::text());
+            if theme::is_shittim() {
+                element = element.opacity(0.85);
+            } else {
+                element = element.bg(theme::elevated()).text_color(theme::text());
+            }
         }
         element.into_element()
     }

@@ -100,10 +100,15 @@ impl Render for DragGhost {
             .gap(px(theme::GAP_SM))
             .px(px(theme::GAP_MD))
             .py(px(theme::GAP_XS))
-            .rounded(px(theme::RADIUS_MD))
+            .rounded(px(theme::radius_md()))
             .bg(theme::panel())
             .border_1()
-            .border_color(theme::border())
+            .border_color(if theme::is_shittim() {
+                theme::border_strong()
+            } else {
+                theme::border()
+            })
+            .when(theme::is_shittim(), |el| el.shadow(theme::card_shadow()))
             .text_size(px(theme::FONT_TRACK))
             .text_color(theme::text())
             .child(icon(Glyph::Grip, 12., theme::text_muted()))

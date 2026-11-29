@@ -8,7 +8,7 @@ use crate::entities::Scope;
 use crate::platform::*;
 
 pub use layout::{
-    Breakpoint, CARD_MAX_W, CARD_MIN_W, Density, MAX_GRID_COLUMNS, MEDIUM_MIN, STACKED_BOTTOM_MIN,
+    Breakpoint, CARD_MAX_W, CARD_MIN_W, COMPACT_BOTTOM_MIN, Density, MAX_GRID_COLUMNS, MEDIUM_MIN,
     SidebarState, WIDE_MIN,
 };
 pub use nav::{NavSection, enter_scope, enter_scope_from_here, go_to};
@@ -129,17 +129,13 @@ impl ShellEntity {
         }
     }
 
-    /// 启动时应用落盘偏好，只在这一次生效。运行中回读它，手动收起就变成「关不掉」。
-    /// 断点仍压过偏好，窄窗口不得强制展开。
+    /// 启动时应用落盘偏好，只在这一次生效。断点仍压过偏好，窄窗口不得强制展开。
     pub fn apply_settings(&mut self, settings: &crate::settings::Settings, cx: &mut Context<Self>) {
         self.set_density(settings.density, cx);
         self.set_nav(settings.default_view, cx);
 
-        if self.breakpoint.right_panel_expanded() {
+        if self.breakpoint != Breakpoint::Narrow {
             self.right_panel = settings.default_panel;
-        }
-        if let Some(sidebar) = settings.default_sidebar {
-            self.sidebar_override = Some(sidebar);
         }
 
         self.recompute_grid_columns();

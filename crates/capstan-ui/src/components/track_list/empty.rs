@@ -7,6 +7,8 @@ use crate::theme;
 
 /// 三种空状态共用的外框。
 fn empty_frame() -> Div {
+    let shittim = theme::is_shittim();
+    let dark = theme::mode().is_dark();
     div()
         .relative()
         .mt(px(theme::GAP_XL * 2.0))
@@ -17,11 +19,20 @@ fn empty_frame() -> Div {
         .items_start()
         .gap(px(theme::GAP_MD))
         .p(px(theme::GAP_XL))
-        .border_1()
-        .border_color(theme::border())
-        .child(crate::common::ornament::hatch_fill(
-            theme::text().opacity(0.05),
-        ))
+        .when(!shittim, |el| {
+            el.border_1()
+                .border_color(theme::border())
+                .child(crate::common::ornament::hatch_fill(
+                    theme::text().opacity(0.05),
+                ))
+        })
+        .when(shittim, |el| {
+            el.child(crate::common::shittim_assets::slice9(
+                crate::common::shittim_assets::AssetId::DialogBg,
+                crate::common::shittim_assets::BakeMode::SurfaceAdaptive { dark },
+                0.45,
+            ))
+        })
         .child(crate::common::section::eyebrow("Empty"))
 }
 
@@ -42,11 +53,11 @@ fn empty_hint(text: impl Into<SharedString>) -> impl IntoElement {
 }
 
 /// 首屏加载中。窗口已经出来，曲库还在后台读盘与核对文件。
-pub(super) fn loading_library() -> impl IntoElement {
+pub(super) fn loading_library(reduce: bool) -> impl IntoElement {
     empty_frame()
         .child(empty_title("正在读取曲库…"))
         .child(empty_hint("窗口先显示，曲目会在后台核对完成后出现。"))
-        .child(crate::common::anim::unknown_progress())
+        .child(crate::common::anim::unknown_progress_with_motion(reduce))
 }
 
 /// 空状态，曲库本来就是空的。

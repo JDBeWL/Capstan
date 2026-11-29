@@ -1,15 +1,14 @@
-//! 顶部栏，兼任自绘的窗口标题栏，含导航、居中搜索、设置入口与窗口控件。
-//! 左右两组各取 `flex_1` 且均不设 `min_w_0`；一侧定宽会使搜索框偏离正中，塌缩为 0 则会把关闭键挤出窗口。
+//! 顶部栏，兼任自绘的窗口标题栏，含前进后退、居中主导航、搜索、设置与窗口控件。
 //! 拖拽热区一律作为可点击元素的兄弟节点。命中测试取首个命中条目，包裹按钮会让点击变成拖动窗口；
 //! 确需包裹时，被包裹者必须自行调用 `.occlude()` 拦截命中测试。
 
 use crate::components::search_box::SearchBox;
 use crate::components::window_controls;
-use crate::entities::LibraryEntity;
+use crate::entities::{LibraryEntity, Scope};
 use crate::icon::{Glyph, icon_inherit};
 use crate::platform::*;
 use crate::root::{NavDirection, nav_click, toggle_settings};
-use crate::shell::{NavSection, ShellEntity, SidebarState};
+use crate::shell::{NavSection, ShellEntity};
 use crate::theme;
 
 pub struct TopBar {
@@ -36,24 +35,50 @@ impl TopBar {
 
 impl Render for TopBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (can_back, can_forward) = {
+        let (can_back, can_forward, nav, width) = {
             let shell = self.shell.read(cx);
-            (shell.can_go_back(), shell.can_go_forward())
+            (
+                shell.can_go_back(),
+                shell.can_go_forward(),
+                shell.nav_section(),
+                shell.width(),
+            )
         };
-        // 侧栏折叠进图标态与隐藏态后，侧栏内那颗开关就不画了；这颗常驻是唯一的展开入口。
-        let sidebar_expanded = self.shell.read(cx).sidebar() == SidebarState::Expanded;
-        let settings_active = self.shell.read(cx).nav_section() == NavSection::Settings;
-        let side = side_min();
+        let in_collection_scope = matches!(
+            self.library.read(cx).scope(),
+            Scope::Favorites | Scope::Collection(_)
+        );
+        let settings_active = nav == NavSection::Settings;
+        let search_active = nav == NavSection::Search;
+        let show_search_box = width >= SEARCH_BOX_MIN_W;
+        let side = if width >= SYMMETRIC_CENTER_MIN_W {
+            side_min()
+        } else {
+            LEFT_MIN
+        };
+
+        let shittim = theme::is_shittim();
+        // 窄窗口下页签不再居中：居中会被左右两组固定控件夹住，右侧的搜索与窗口控件
+        // 几乎没有余量。左对齐后，中间整段都能用来拖窗口。
+        let compact_nav = width < COMPACT_NAV_MIN_W;
+
+        let home_active = nav == NavSection::Home;
+        let catalog_active = nav.in_library() && !in_collection_scope;
+        let library_active = nav == NavSection::Library || in_collection_scope;
 
         div()
             .flex_none()
+            .relative()
             .h(px(theme::TOP_BAR_H))
             .flex()
             .items_center()
-            .bg(theme::chrome())
-            .border_b_1()
-            .border_color(theme::border())
-            // 左组余量是拖拽区，与右组同为 `flex_1` 才让搜索框居中。
+            .bg(theme::topbar_bg())
+            .when(theme::is_endfield(), |bar| {
+                bar.border_b_1().border_color(theme::border())
+            })
+            .when(shittim, |bar| {
+                bar.border_b_1().border_color(theme::border_soft())
+            })
             .child(
                 div()
                     .flex_1()
@@ -62,27 +87,7 @@ impl Render for TopBar {
                     .flex()
                     .items_center()
                     .gap(px(theme::GAP_SM))
-                    .pl(px(theme::GAP_LG))
-                    .child(nav_button(
-                        "top-sidebar",
-                        if sidebar_expanded {
-                            Glyph::PanelLeft
-                        } else {
-                            Glyph::PanelLeftOpen
-                        },
-                        if sidebar_expanded {
-                            "折叠侧栏"
-                        } else {
-                            "展开侧栏"
-                        },
-                        Some(Box::new({
-                            let shell = self.shell.clone();
-                            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                                shell.update(cx, ShellEntity::toggle_sidebar);
-                            }
-                        }) as NavClick),
-                    ))
-                    // 后退与前进两颗常驻可见（禁用只让图标变淡），按钮出现与消失会使搜索框横向跳动。
+                    .pl(px(theme::GAP_XL))
                     .child(nav_button(
                         "top-back",
                         Glyph::ArrowLeft,
@@ -107,33 +112,31 @@ impl Render for TopBar {
                             )) as NavClick
                         }),
                     ))
+                    .when(compact_nav, |row| {
+                        row.child(nav_tabs(
+                            width,
+                            home_active,
+                            catalog_active,
+                            library_active,
+                            &self.shell,
+                            &self.library,
+                        ))
+                    })
                     .child(drag_area()),
             )
-            // 中组。搜索框左右余量各是一条拖拽区；搜索框定宽 280，窗口拉宽后两侧空出上百像素，
-            // 空白处看似标题栏却无法拖动窗口。两条拖拽区都是搜索框的兄弟节点，不能包住它。
-            // 搜索框保持 `w_full` + `max_w`，窄窗口下两条拖拽区自然收成 0 宽。
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .px(px(theme::GAP_MD))
-                    .child(drag_area())
-                    // 样式镜像 SearchBox 根节点。顶栏随进度泵每帧重绘，搜索框内的 Input
-                    // 不应随之重排文本；聚焦、输入与悬停都会 notify 自身使缓存失效。
-                    .child(
-                        self.search.clone().cached(
-                            StyleRefinement::default()
-                                .w_full()
-                                .max_w(px(theme::SEARCH_W))
-                                .h(px(theme::SEARCH_H)),
-                        ),
-                    )
-                    .child(drag_area()),
-            )
+            .child(if compact_nav {
+                // 页签已经并入左组，这一格只留零宽占位，保持左右两栏的分配不变。
+                div().flex_none().into_any_element()
+            } else {
+                nav_tabs(
+                    width,
+                    home_active,
+                    catalog_active,
+                    library_active,
+                    &self.shell,
+                    &self.library,
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -144,6 +147,28 @@ impl Render for TopBar {
                     .gap(px(theme::GAP_SM))
                     .pr(px(theme::GAP_LG))
                     .child(drag_area())
+                    .child(if show_search_box {
+                        let box_w = if width >= SYMMETRIC_CENTER_MIN_W {
+                            theme::SEARCH_W
+                        } else {
+                            164.0
+                        };
+                        self.search
+                            .clone()
+                            .cached(
+                                StyleRefinement::default()
+                                    .w(px(box_w))
+                                    .h(px(theme::SEARCH_H)),
+                            )
+                            .into_any_element()
+                    } else {
+                        search_icon_button(
+                            self.shell.clone(),
+                            self.library.clone(),
+                            self.search.clone(),
+                            search_active,
+                        )
+                    })
                     .child(settings_button(
                         self.shell.clone(),
                         self.library.clone(),
@@ -152,6 +177,140 @@ impl Render for TopBar {
                     .child(window_controls::window_controls(window)),
             )
     }
+}
+
+/// 三个主导航页签。宽窗口居中、窄窗口并入左组，两处共用同一份定义。
+fn nav_tabs(
+    width: f32,
+    home_active: bool,
+    catalog_active: bool,
+    library_active: bool,
+    shell: &Entity<ShellEntity>,
+    library: &Entity<LibraryEntity>,
+) -> AnyElement {
+    let compact = width < COMPACT_NAV_MIN_W;
+    div()
+        .flex_none()
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        // 收起成左组之后左右都有余量，页签之间可以松一点。
+        .gap(px(if compact { 8.0 } else { 12.0 }))
+        .child(top_tab(
+            "top-tab-home",
+            "首页",
+            home_active,
+            compact,
+            NavSection::Home,
+            shell,
+            library,
+        ))
+        .child(top_tab(
+            "top-tab-catalog",
+            "曲库",
+            catalog_active,
+            compact,
+            NavSection::Tracks,
+            shell,
+            library,
+        ))
+        .child(top_tab(
+            "top-tab-library",
+            "音乐库",
+            library_active,
+            compact,
+            NavSection::Library,
+            shell,
+            library,
+        ))
+        .into_any_element()
+}
+
+fn top_tab(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    compact: bool,
+    target: NavSection,
+    shell: &Entity<ShellEntity>,
+    library: &Entity<LibraryEntity>,
+) -> AnyElement {
+    let shell = shell.clone();
+    let library = library.clone();
+    let fg = if active {
+        theme::active_row_fg()
+    } else {
+        theme::text()
+    };
+    let mut tab = div()
+        .id(id)
+        .flex_none()
+        .px(px(if compact { 10.0 } else { 14.0 }))
+        .py(px(6.0))
+        .rounded(px(theme::radius_sm()))
+        .flex()
+        .items_center()
+        .justify_center()
+        .font(theme::ui_font())
+        .text_size(px(if compact { 15.0 } else { 18.0 }))
+        .font_weight(FontWeight::BOLD)
+        .text_color(fg)
+        .cursor_pointer()
+        .role(Role::Tab)
+        .aria_selected(active)
+        .hover(|style| style.bg(theme::hover()))
+        .on_click(move |_, _, cx| {
+            let current = shell.read(cx).nav_section();
+            let scoped = library.read(cx).scope().is_scoped();
+            if current == target && !scoped {
+                shell.update(cx, ShellEntity::close_lyrics);
+                return;
+            }
+            crate::shell::go_to(target, &shell, &library, cx);
+        })
+        .child(label);
+
+    if active && theme::is_endfield() {
+        tab = tab.border_b_2().border_color(theme::accent());
+    }
+    tab.into_any_element()
+}
+
+fn search_icon_button(
+    shell: Entity<ShellEntity>,
+    library: Entity<LibraryEntity>,
+    search: Entity<SearchBox>,
+    active: bool,
+) -> AnyElement {
+    div()
+        .id("top-search-btn")
+        .flex_none()
+        .size(px(TRIGGER_PX))
+        .rounded(px(theme::radius_sm()))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .role(Role::Button)
+        .aria_label("搜索")
+        .text_color(if active {
+            theme::active_row_fg()
+        } else {
+            theme::text_muted()
+        })
+        .when(active, |button| button.bg(theme::active_row_bg()))
+        .when(!active, |button| {
+            button.hover(|style| style.bg(theme::elevated()).text_color(theme::text()))
+        })
+        .on_click(move |_, window, cx| {
+            crate::shell::go_to(NavSection::Search, &shell, &library, cx);
+            // 窄窗口的输入框在搜索页里，顺手聚焦，点一下图标就能直接打字。
+            search.update(cx, |search, cx| search.focus(window, cx));
+        })
+        .child(icon_inherit(Glyph::Search, 17.))
+        .tooltip(crate::common::tooltip::builder("搜索"))
+        .into_any_element()
 }
 
 /// 拖拽区只登记命中盒，不绑监听器。
@@ -179,6 +338,7 @@ fn nav_button(
         .relative()
         .flex_none()
         .size(px(TOP_NAV_BTN))
+        .rounded(px(theme::radius_sm()))
         .flex()
         .items_center()
         .justify_center()
@@ -213,11 +373,22 @@ fn settings_button(
     library: Entity<LibraryEntity>,
     active: bool,
 ) -> AnyElement {
+    let active_bg = if theme::is_yesplay() {
+        theme::active_row_bg()
+    } else {
+        theme::accent()
+    };
+    let active_text = if theme::is_yesplay() {
+        theme::active_row_fg()
+    } else {
+        theme::text_on_accent()
+    };
     div()
         .id("top-settings")
         .relative()
         .flex_none()
         .size(px(TRIGGER_PX))
+        .rounded(px(theme::radius_sm()))
         .flex()
         .items_center()
         .justify_center()
@@ -225,17 +396,19 @@ fn settings_button(
         .role(Role::Button)
         .aria_label("设置")
         .text_color(if active {
-            theme::text_on_accent()
+            active_text
         } else {
             theme::text_muted()
         })
-        .when(active, |button| button.bg(theme::accent()))
+        .when(active, |button| button.bg(active_bg))
         .child(if active {
             crate::common::ornament::cut_br(theme::CUT_SM, theme::chrome()).into_any_element()
         } else {
             div().into_any_element()
         })
-        .hover(|style| style.bg(theme::elevated()).text_color(theme::text()))
+        .when(!active, |button| {
+            button.hover(|style| style.bg(theme::elevated()).text_color(theme::text()))
+        })
         .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
             toggle_settings(&shell, &library, cx);
         })
@@ -245,57 +418,51 @@ fn settings_button(
 }
 
 const TOP_NAV_BTN: f32 = 32.0;
-/// 设置入口与窗口控件的圆按钮直径。
+/// 设置入口与窗口控件的按钮尺寸。
 const TRIGGER_PX: f32 = 32.0;
-/// 左组的内容宽，三颗导航圆按钮 + 两道间距 + 左内边距。
-const LEFT_MIN: f32 = 3.0 * TOP_NAV_BTN + 2.0 * theme::GAP_SM + theme::GAP_LG;
-/// 窗口控件的内容宽，即最小化、最大化、关闭三颗加两道间距。
+/// 窗口宽度达到此值才在顶栏直接展示完整搜索框。
+/// 顶栏放得下完整搜索框的最小宽度。窄于它时顶栏只留图标，输入框改由搜索页自己画。
+pub(crate) const SEARCH_BOX_MIN_W: f32 = 760.0;
+/// 窄于它就把导航页签并进左侧、不再居中。再窄下去居中的页签会被两侧控件挤住。
+const COMPACT_NAV_MIN_W: f32 = 680.0;
+/// 窗口宽度达到此值时左右两侧按等宽对称留白，居中导航落在窗口正中。
+const SYMMETRIC_CENTER_MIN_W: f32 = 960.0;
+/// 左组的内容宽，两颗导航按钮 + 间距 + 左内边距。
+const LEFT_MIN: f32 = 2.0 * TOP_NAV_BTN + theme::GAP_SM + theme::GAP_XL;
+/// 窗口控件的内容宽，最小化、最大化、关闭三颗加两道间距。
 const WINDOW_CTRLS_W: f32 = 3.0 * TRIGGER_PX + 2.0 * theme::GAP_XS;
-/// 右组的内容宽，设置入口 + 窗口控件 + 与拖拽区之间的两道间距 + 右内边距。
+/// 右组完整宽度（含搜索框 + 设置 + 窗口控件 + 间距 + 右内边距）。
 fn right_min() -> f32 {
-    TRIGGER_PX + WINDOW_CTRLS_W + 2.0 * theme::GAP_SM + theme::GAP_LG
+    theme::SEARCH_W + TRIGGER_PX + WINDOW_CTRLS_W + 2.0 * theme::GAP_SM + theme::GAP_LG
 }
 
-/// 顶栏左右两组各自至少要多宽；两组等宽，中间的搜索框才落在正中。
-/// 右组没有「放不下就收掉一颗」的退路。最小化、最大化、关闭必须永远点得到。
 pub(crate) fn side_min() -> f32 {
     right_min().max(LEFT_MIN)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{LEFT_MIN, right_min, side_min};
+    use super::{
+        LEFT_MIN, SYMMETRIC_CENTER_MIN_W, TRIGGER_PX, WINDOW_CTRLS_W, right_min, side_min,
+    };
     use crate::theme;
 
-    /// `main.rs` 的 `window_min_size` 是 560，它约束的是客户区，也就是 `shell.width()`。
     const CLIENT_MIN: f32 = 560.0;
-    /// 搜索框还能打字的下限。
-    const SEARCH_ROOM_MIN: f32 = 160.0;
-
-    /// 一侧占 `side` 时搜索框还剩多宽。三块都是 `flex_1`（basis 0）→ 先按窗口三等分；
-    /// 三等分不够一侧的内容宽时，两侧各占内容宽，剩下的归中间。
-    fn pill_width(window: f32, side: f32) -> f32 {
-        let side = (window / 3.0).max(side);
-        (window - 2.0 * side - 2.0 * theme::GAP_MD).max(0.0)
-    }
+    const CENTER_TABS_EST_W: f32 = 220.0;
 
     #[test]
     fn 顶栏在最小窗口也放得下() {
-        for width in [CLIENT_MIN, 592.0, 648.0, 860.0, 1180.0, 1920.0] {
-            assert!(
-                pill_width(width, side_min()) >= SEARCH_ROOM_MIN,
-                "{width}px 的窗口只剩 {:.0}px 给搜索框，低于下限 {SEARCH_ROOM_MIN}",
-                pill_width(width, side_min())
-            );
-        }
+        let compact_right = TRIGGER_PX * 2.0 + WINDOW_CTRLS_W + 2.0 * theme::GAP_SM + theme::GAP_LG;
         assert!(
-            pill_width(1920.0, side_min()) >= theme::SEARCH_W,
-            "最大化窗口都放不下定宽搜索框：{}",
-            pill_width(1920.0, side_min())
+            LEFT_MIN + CENTER_TABS_EST_W + compact_right <= CLIENT_MIN,
+            "最小窗口 {CLIENT_MIN}px 下顶栏三组宽度超出上限"
+        );
+        assert!(
+            2.0 * side_min() + CENTER_TABS_EST_W <= SYMMETRIC_CENTER_MIN_W,
+            "对称居中档 {SYMMETRIC_CENTER_MIN_W}px 下留位超出上限"
         );
     }
 
-    /// 留位按更宽的一组。右组一旦比左组窄，三颗导航按钮会被挤压到搜索框一侧。
     #[test]
     fn 留位按的是右组() {
         assert!(

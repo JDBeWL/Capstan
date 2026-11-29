@@ -36,6 +36,7 @@ pub(crate) fn explicit_listing(nav: NavSection) -> Option<Listing> {
     match nav {
         NavSection::Albums => Some(Listing::Albums),
         NavSection::Artists => Some(Listing::Artists),
+        NavSection::Library => Some(Listing::Collections),
         NavSection::Home | NavSection::Tracks | NavSection::Search | NavSection::Settings => None,
     }
 }
@@ -244,6 +245,7 @@ pub(super) fn lib_row(
         .relative()
         .flex_none()
         .h(px(LIB_ROW_H))
+        .rounded(px(theme::radius_sm()))
         // `w_full` + `min_w_0` 缺一不可。`uniform_list` 的行默认按内容定宽，
         // 长标题会把行撑宽且不截断，底色也铺不满整行。
         .w_full()
@@ -255,7 +257,7 @@ pub(super) fn lib_row(
         .px(px(theme::GAP_SM))
         .pl(px(theme::GAP_SM + 6.0 * hover))
         .pr(px(if selected {
-            theme::GAP_SM + theme::CUT_SM
+            theme::GAP_SM + theme::cut_inset(theme::CUT_SM)
         } else {
             theme::GAP_SM
         }))
@@ -276,6 +278,7 @@ pub(super) fn lib_row(
             div()
                 .absolute()
                 .inset_0()
+                .rounded(px(theme::radius_sm()))
                 .bg(if selected {
                     theme::accent_hover()
                 } else {
@@ -437,6 +440,7 @@ fn row_play_button(
         .top(px((LIB_ROW_H - 28.0) / 2.0))
         .right(px(theme::GAP_SM))
         .size(px(28.))
+        .rounded(px(theme::radius_sm()))
         .flex()
         .items_center()
         .justify_center()

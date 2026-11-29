@@ -10,6 +10,8 @@ pub mod menu;
 pub mod ornament;
 pub mod scroll;
 pub mod section;
+pub mod shittim;
+pub mod shittim_assets;
 pub mod toast;
 pub mod tooltip;
 

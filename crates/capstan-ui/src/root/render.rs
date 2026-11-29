@@ -68,10 +68,10 @@ impl Frame {
         let nav = shell.nav_section();
         let can_back = shell.can_go_back();
         // 搜索页不画浮动返回按钮。即使从艺术家里搜进来、作用域还收窄着，这一页也用顶栏和 Esc 退出。
-        let show_back = can_back
-            && nav != NavSection::Search
-            && (view.library.read(cx).scope().is_scoped() || nav == NavSection::Settings);
-        let bottom_bar_h = theme::bottom_bar_height(shell.stacks_bottom_bar());
+        // 设置页同样不画：顶栏已有后退，右上角齿轮本身就是开关，左侧再挂一个方块只会重复。
+        let show_back =
+            can_back && nav != NavSection::Search && view.library.read(cx).scope().is_scoped();
+        let bottom_bar_h = theme::BOTTOM_BAR_H;
         let toast_bottom = bottom_bar_h + theme::GAP_LG;
         let back_hint =
             SharedString::from(back_tooltip(shell.peek_history().map(
@@ -348,18 +348,23 @@ impl RootView {
             .top_0()
             .left_0()
             .size_full();
-        let active_row = self.lyrics.read(cx).active_row().clone();
-        let overlay = div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .child(self.lyrics.clone().cached(layer.clone()))
-            .child(active_row.cached(layer));
-        if self.lyrics_closing && !frame.lyrics_open {
+        let closing = self.lyrics_closing && !frame.lyrics_open;
+        // 退场期间整块重绘、不挂当前句：外层透明度只在每帧绘制时生效，缓存子树
+        // （逐字层还走 canvas）会沿用旧画面，表现为整屏淡出而当前句留在最上层。
+        // 当前句由歌词屏自己静态画回列内，见 `lyrics_body`。
+        let lyrics = if closing {
+            self.lyrics.clone().into_any_element()
+        } else {
+            self.lyrics.clone().cached(layer.clone()).into_any_element()
+        };
+        let mut overlay = div().absolute().top_0().left_0().size_full().child(lyrics);
+        if !closing {
+            overlay = overlay.child(self.lyrics.read(cx).active_row().clone().cached(layer));
+        }
+        if closing {
             overlay
                 .with_animation(
-                    "lyrics-out",
+                    SharedString::from(format!("lyrics-out-{}", self.lyrics_close_seq)),
                     Animation::new(Duration::from_millis(theme::MOTION_OVERLAY_OUT_MS))
                         .with_easing(theme::ease_std()),
                     |el, delta| el.opacity(1.0 - delta),
@@ -409,6 +414,11 @@ impl RootView {
                 .flex_1()
                 .min_h_0()
                 .child(cached_fill(self.album_grid.clone()))
+                .into_any_element(),
+            NavSection::Library => div()
+                .flex_1()
+                .min_h_0()
+                .child(cached_fill(self.library_hub.clone()))
                 .into_any_element(),
             NavSection::Settings => div()
                 .flex_1()
@@ -632,7 +642,9 @@ fn drop_hint() -> impl IntoElement {
         .items_center()
         .justify_center()
         .bg(theme::scrim_heavy())
-        .child(
+        .child({
+            let shittim = theme::is_shittim();
+            let dark = theme::mode().is_dark();
             div()
                 .relative()
                 .flex_none()
@@ -643,19 +655,23 @@ fn drop_hint() -> impl IntoElement {
                 .gap(px(theme::GAP_MD))
                 .w(px(420.))
                 .h(px(240.))
-                .bg(theme::panel())
+                .when(!shittim, |el| el.bg(theme::panel()))
+                .when(shittim, |el| {
+                    el.child(crate::common::shittim_assets::slice9(
+                        crate::common::shittim_assets::AssetId::DialogBg,
+                        crate::common::shittim_assets::BakeMode::SurfaceAdaptive { dark },
+                        0.45,
+                    ))
+                })
                 .child(crate::common::ornament::cut_br(
                     theme::CUT_LG,
                     theme::scrim_heavy(),
                 ))
-                .child(
-                    div()
-                        .absolute()
-                        .size_full()
-                        .child(crate::common::ornament::hatch_fill(
-                            theme::text().opacity(0.04),
-                        )),
-                )
+                .when(!shittim, |el| {
+                    el.child(div().absolute().size_full().child(
+                        crate::common::ornament::hatch_fill(theme::text().opacity(0.04)),
+                    ))
+                })
                 .child(icon(Glyph::Import, 40., theme::text()))
                 .child(
                     div()
@@ -669,8 +685,8 @@ fn drop_hint() -> impl IntoElement {
                         .text_size(px(theme::FONT_CAPTION))
                         .text_color(theme::text_muted())
                         .child("支持 MP3 / FLAC / M4A / WAV / OGG / Opus 等"),
-                ),
-        )
+                )
+        })
         .with_animation(
             DROP_HINT_ANIM,
             Animation::new(DROP_FADE).with_easing(theme::ease_mech()),

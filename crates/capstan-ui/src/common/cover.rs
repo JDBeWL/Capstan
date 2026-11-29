@@ -11,9 +11,13 @@ use crate::icon::{Glyph, icon_inherit};
 use crate::platform::*;
 use crate::theme;
 
-/// 无封面占位的底色。墨色块配反白字，像一张编号标签。不引入第二种强调色。
+/// 无封面占位的底色。Endfield 为墨色块配反白字，Shittim 为学院主色块配反色字。
 pub fn monogram_color(_initial: char) -> Rgba {
-    theme::text()
+    if theme::is_shittim() {
+        theme::accent()
+    } else {
+        theme::text()
+    }
 }
 
 /// 占位方块上画哪个字。跳过开头的空白与标点。《曼波の小曲》取「曼」而不是「《」，

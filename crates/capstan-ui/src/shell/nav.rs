@@ -18,6 +18,8 @@ pub enum NavSection {
     Albums,
     /// 按艺术家分组的封面网格。
     Artists,
+    /// 音乐库聚合页（喜欢的音乐、自建歌单与分类入口）。
+    Library,
     /// 搜索页，一个大输入框加下方结果列表。
     Search,
     /// 设置页，顶栏齿轮与 `Ctrl + ,` 只通向这里。
@@ -25,10 +27,15 @@ pub enum NavSection {
 }
 
 impl NavSection {
-    /// 出现在主区区段切换器里的那三个，不含 `Home` / `Search`。
+    /// 出现在主区区段切换器里的那三个，不含 `Home` / `Library` / `Search`。
     pub const LIBRARY: [NavSection; 3] = [Self::Tracks, Self::Albums, Self::Artists];
-    pub const DEFAULT_VIEWS: [NavSection; 4] =
-        [Self::Home, Self::Tracks, Self::Albums, Self::Artists];
+    pub const DEFAULT_VIEWS: [NavSection; 5] = [
+        Self::Home,
+        Self::Tracks,
+        Self::Albums,
+        Self::Artists,
+        Self::Library,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -36,6 +43,7 @@ impl NavSection {
             Self::Tracks => "曲目",
             Self::Albums => "专辑",
             Self::Artists => "艺术家",
+            Self::Library => "音乐库",
             Self::Search => "搜索",
             Self::Settings => "设置",
         }
@@ -48,6 +56,7 @@ impl NavSection {
             Self::Tracks => crate::icon::Glyph::List,
             Self::Albums => crate::icon::Glyph::Album,
             Self::Artists => crate::icon::Glyph::Artist,
+            Self::Library => crate::icon::Glyph::Music,
             Self::Search => crate::icon::Glyph::Search,
             Self::Settings => crate::icon::Glyph::Settings,
         }
@@ -175,6 +184,7 @@ pub fn enter_scope(
             Scope::Artist(name) => library.enter_artist(name, cx),
             Scope::Collection(id) => library.enter_collection(id, cx),
             Scope::Favorites => library.enter_favorites(cx),
+            Scope::DailyMix => library.enter_daily_mix(cx),
             // 「整个曲库」不是一个可进入的落点。那是退出，走 `exit_scope`。
             Scope::All => {}
         }
@@ -235,6 +245,7 @@ mod tests {
             NavSection::Tracks,
             NavSection::Albums,
             NavSection::Artists,
+            NavSection::Library,
         ] {
             assert!(
                 NavSection::DEFAULT_VIEWS.contains(&section),

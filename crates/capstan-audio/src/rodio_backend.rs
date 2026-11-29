@@ -713,6 +713,12 @@ impl AudioBackend for RodioBackend {
                 .is_some_and(|chain| chain.state.is_mixing())
     }
 
+    fn mix_progress(&self) -> f32 {
+        self.chain
+            .as_ref()
+            .map_or(0.0, |chain| chain.state.mix_progress())
+    }
+
     /// 队列空了（`stop()` 之后、或一首自然播完）时 `player.play()` 只放下暂停标志，
     /// 没有音源可播必须按当前曲目重建链路，否则是「无声的正在播放」。
     fn play(&mut self) -> Result<()> {

@@ -3,14 +3,14 @@
 use std::rc::Rc;
 
 use crate::common::anim;
-use crate::common::button::{ButtonKind, TAB_STOP, text_button_animated};
+use crate::common::button::{ButtonKind, TAB_STOP, text_button, text_button_animated};
 use crate::common::thousands;
 use crate::components::sidebar::Listing;
 use crate::entities::{LibraryEntity, PlaybackEntity, PlaybackEvent, RepeatState};
-use crate::icon::{Glyph, icon};
+use crate::icon::{Glyph, icon, icon_inherit};
 use crate::persist::data_dir;
 use crate::platform::*;
-use crate::settings::{Settings, TrackColumns, WindowRect};
+use crate::settings::{LyricSize, Settings, TrackColumns, WindowRect};
 use crate::shell::{Density, NavSection, PanelTab, ShellEntity, SidebarState};
 use crate::theme;
 use capstan_analysis::{AutoMixPrefs, StylePreference, TransitionLength, TrimLevel};
@@ -85,18 +85,16 @@ impl Render for SettingsPanel {
         let settings = self.settings.read(cx).settings();
 
         // `on_pick` 要求 `'static`，每个闭包各捕获一份句柄克隆，不能共用外层变量。
-        let (for_appearance, for_density, for_view, for_recursive) = (
+        let (for_ui_style, for_appearance, for_density, for_view, for_recursive) = (
             self.settings.clone(),
             self.settings.clone(),
-            self.settings.clone(),
-            self.settings.clone(),
-        );
-        let (for_panel, for_sidebar, for_resume) = (
             self.settings.clone(),
             self.settings.clone(),
             self.settings.clone(),
         );
+        let (for_panel, for_resume) = (self.settings.clone(), self.settings.clone());
         let (for_smooth, for_output) = (self.settings.clone(), self.settings.clone());
+        let for_lyric_size = self.settings.clone();
         let (smooth_player, output_player) = (self.playback.clone(), self.playback.clone());
         let (
             for_mix_enable,
@@ -127,6 +125,15 @@ impl Render for SettingsPanel {
         let shell = self.shell.clone();
         let library = self.library.clone();
 
+        let ui_style: Picker = Rc::new(move |index: usize, cx: &mut App| {
+            let value = match index {
+                1 => theme::UiStyle::Endfield,
+                2 => theme::UiStyle::Shittim,
+                _ => theme::UiStyle::YesPlay,
+            };
+            for_ui_style.update(cx, |this, cx| this.set_ui_style(value, cx));
+        });
+
         let appearance: Picker = Rc::new(move |index: usize, cx: &mut App| {
             let value = if index == 0 {
                 theme::Appearance::Light
@@ -145,6 +152,12 @@ impl Render for SettingsPanel {
             // 既落盘供下次启动，也立即应用于 shell，否则修改后无可见变化。
             for_density.update(cx, |this, cx| this.set_density(value, cx));
             shell.update(cx, |shell, cx| shell.set_density(value, cx));
+        });
+
+        // 歌词字号：只落盘，歌词页自己 observe 设置实体，改完立刻按新基准重排。
+        let lyric_size: Picker = Rc::new(move |index: usize, cx: &mut App| {
+            let value = LyricSize::ALL.get(index).copied().unwrap_or_default();
+            for_lyric_size.update(cx, |this, cx| this.set_lyric_size(value, cx));
         });
 
         let view: Picker = Rc::new(move |index: usize, cx: &mut App| {
@@ -169,15 +182,6 @@ impl Render for SettingsPanel {
                 _ => None,
             };
             for_panel.update(cx, |this, cx| this.set_default_panel(value, cx));
-        });
-
-        let sidebar: Picker = Rc::new(move |index: usize, cx: &mut App| {
-            let value = match index {
-                1 => Some(SidebarState::Expanded),
-                2 => Some(SidebarState::Icons),
-                _ => None,
-            };
-            for_sidebar.update(cx, |this, cx| this.set_default_sidebar(value, cx));
         });
 
         let resume: Picker = Rc::new(move |index: usize, cx: &mut App| {
@@ -272,23 +276,53 @@ impl Render for SettingsPanel {
         });
 
         // `center_width()` 已扣掉侧栏与右面板，一栏够不够宽排并排的快捷键表只看它。
-        // 页面铺满主区，返回按钮始终压在标题那一列上，存在返回键时必须为其留出位置。
-        let (wide, back_inset) = {
-            let shell = self.shell.read(cx);
-            (shell.center_width() >= WIDE_MIN, shell.can_go_back())
+        let wide = self.shell.read(cx).center_width() >= WIDE_MIN;
+
+        let theme_labels = if settings.ui_style == theme::UiStyle::Shittim {
+            ("阿罗娜 · 浅", "普拉娜 · 深")
+        } else {
+            ("浅色", "深色")
         };
 
-        let appearance_section = section("Appearance", "外观").child(choice_row(
-            window,
-            cx,
-            Glyph::Appearance,
-            "主题",
-            &[
-                ("浅色", settings.appearance == theme::Appearance::Light),
-                ("深色", settings.appearance == theme::Appearance::Dark),
-            ],
-            &appearance,
-        ));
+        let mut appearance_section = section("Appearance", "外观")
+            .child(choice_row(
+                window,
+                cx,
+                Glyph::Appearance,
+                "界面风格",
+                &[
+                    ("默认", settings.ui_style == theme::UiStyle::YesPlay),
+                    ("终末地", settings.ui_style == theme::UiStyle::Endfield),
+                    ("蔚蓝档案", settings.ui_style == theme::UiStyle::Shittim),
+                ],
+                &ui_style,
+            ))
+            .child(choice_row(
+                window,
+                cx,
+                Glyph::Appearance,
+                "主题",
+                &[
+                    (
+                        theme_labels.0,
+                        settings.appearance == theme::Appearance::Light,
+                    ),
+                    (
+                        theme_labels.1,
+                        settings.appearance == theme::Appearance::Dark,
+                    ),
+                ],
+                &appearance,
+            ));
+        if settings.ui_style == theme::UiStyle::Shittim {
+            appearance_section = appearance_section.child(block_row(school_picker(
+                settings.shittim_school,
+                settings.appearance,
+                wide,
+                &self.settings,
+                cx,
+            )));
+        }
         let list_section = section("List", "列表").child(choice_row(
             window,
             cx,
@@ -299,6 +333,15 @@ impl Render for SettingsPanel {
                 ("舒适", settings.density == Density::Comfortable),
             ],
             &density,
+        ));
+        // 字号只影响歌词页。整列不再按窗口宽度自动降档，窄窗口靠折行消化。
+        let lyrics_section = section("Lyrics", "歌词").child(choice_row(
+            window,
+            cx,
+            Glyph::Lyrics,
+            "字号",
+            &LyricSize::ALL.map(|size| (size.label(), settings.lyric_size == size)),
+            &lyric_size,
         ));
         let startup_section = section("Startup", "启动")
             .child(choice_row(
@@ -324,24 +367,6 @@ impl Render for SettingsPanel {
                     ("播放队列", settings.default_panel == Some(PanelTab::Queue)),
                 ],
                 &panel,
-            ))
-            .child(choice_row(
-                window,
-                cx,
-                Glyph::PanelLeft,
-                "侧栏",
-                &[
-                    ("跟随宽度", settings.default_sidebar.is_none()),
-                    (
-                        "总是展开",
-                        settings.default_sidebar == Some(SidebarState::Expanded),
-                    ),
-                    (
-                        "只用图标",
-                        settings.default_sidebar == Some(SidebarState::Icons),
-                    ),
-                ],
-                &sidebar,
             ))
             .child(choice_row(
                 window,
@@ -517,6 +542,7 @@ impl Render for SettingsPanel {
             .p(px(theme::PAGE_PAD))
             .child(appearance_section)
             .child(list_section)
+            .child(lyrics_section)
             .child(startup_section)
             .child(audio_section)
             .child(automix_section)
@@ -534,7 +560,13 @@ impl Render for SettingsPanel {
             .w_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .child(div().w_full().max_w(px(CONTENT_MAX_W)).child(body));
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(CONTENT_MAX_W))
+                    .mx_auto()
+                    .child(body),
+            );
 
         div()
             .flex_1()
@@ -544,8 +576,7 @@ impl Render for SettingsPanel {
             .relative()
             .flex()
             .flex_col()
-            // 不铺底色，铺一层不透明会完全覆盖浮在左上角的返回按钮。
-            .child(header(back_inset))
+            .child(header(&self.shell, &self.library))
             .child(scroll_area)
             .child(crate::common::scroll::scrollbar(
                 &self.scroll,
@@ -554,8 +585,7 @@ impl Render for SettingsPanel {
     }
 }
 
-/// 一栏最多铺多宽。界面不会拉得更宽，超出的部分留在右侧。
-const CONTENT_MAX_W: f32 = 760.0;
+const CONTENT_MAX_W: f32 = 860.0;
 /// 一栏宽过这个数才把快捷键表分成三栏并排。
 const WIDE_MIN: f32 = 700.0;
 
@@ -600,40 +630,41 @@ fn block_row(body: impl IntoElement) -> Div {
     row().child(div().w_full().min_w_0().flex().flex_col().child(body))
 }
 
-/// 让位量与浮动返回按钮的位置同源于 `root::BACK_*`，两处不一致按钮就会压住标题。
-fn header(back_inset: bool) -> impl IntoElement {
-    // 返回键占一条 40px 高的顶行。眉标与它同高，大标题落到它下方，并与下面的行共用页边线。
-    let eyebrow_left = if back_inset {
-        crate::root::HEADER_BACK_INSET - theme::PAGE_PAD + theme::GAP_SM
-    } else {
-        0.0
-    };
+/// 页头。左上角不再有浮动返回钮，眉标直接从左边距起排；版本号旁挂一个轻量关闭入口。
+fn header(shell: &Entity<ShellEntity>, library: &Entity<LibraryEntity>) -> impl IntoElement {
+    let nav_shell = shell.clone();
+    let nav_library = library.clone();
+    let close = text_button(
+        "settings-close",
+        "关闭",
+        ButtonKind::Ghost,
+        move |_, _, cx| {
+            // 栈里没有上一步（例如启动即停在设置页）时，退回曲目列表而不是静默无响应。
+            if nav_shell.read(cx).can_go_back() {
+                crate::root::toggle_settings(&nav_shell, &nav_library, cx);
+            } else {
+                nav_shell.update(cx, |shell, cx| shell.set_nav(NavSection::Tracks, cx));
+            }
+        },
+    );
 
     div()
         .flex_none()
         .w_full()
         .max_w(px(CONTENT_MAX_W))
+        .mx_auto()
         .flex()
         .flex_col()
-        .pt(px(if back_inset {
-            crate::root::BACK_INSET_TOP
-        } else {
-            theme::GAP_XL
-        }))
+        .pt(px(theme::GAP_XL))
         .pb(px(theme::GAP_LG))
         .px(px(theme::PAGE_PAD))
-        .child(
-            div()
-                .h(px(if back_inset {
-                    crate::root::BACK_BTN
-                } else {
-                    theme::GAP_LG
-                }))
-                .flex()
-                .items_center()
-                .pl(px(eyebrow_left))
-                .child(crate::common::section::eyebrow("Config / 设置")),
-        )
+        .child(div().h(px(theme::GAP_LG)).flex().items_center().child(
+            crate::common::section::eyebrow(if theme::is_shittim() {
+                "Schale / Config"
+            } else {
+                "Config / 设置"
+            }),
+        ))
         .child(
             div()
                 .w_full()
@@ -642,10 +673,17 @@ fn header(back_inset: bool) -> impl IntoElement {
                 .justify_between()
                 .gap(px(theme::GAP_MD))
                 .child(crate::common::section::page_title("设置"))
-                .child(crate::common::section::field(concat!(
-                    "v",
-                    env!("CARGO_PKG_VERSION")
-                ))),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(theme::GAP_MD))
+                        .child(crate::common::section::field(concat!(
+                            "v",
+                            env!("CARGO_PKG_VERSION")
+                        )))
+                        .child(close),
+                ),
         )
 }
 
@@ -709,7 +747,7 @@ fn segmented(
     on_pick: &Picker,
 ) -> Div {
     let gap = 2.0;
-    let pad = 2.0;
+    let pad = 3.0;
     let active = options.iter().position(|(_, on)| *on).unwrap_or(0);
     // 中文字宽约等于字号；按最长一项定等宽，选项少时也不会忽宽忽窄。
     let max_chars = options
@@ -725,14 +763,20 @@ fn segmented(
         cx,
     );
 
+    let shittim = theme::is_shittim();
+    let radius = theme::radius_controls();
+    let inner_radius = (radius - 2.0).max(0.0);
+
     let mut track = div()
         .relative()
         .flex()
         .gap(px(gap))
         .p(px(pad))
-        // 控件本身是一块浅灰切角座，不再加一圈墨线。行已经有细线了，
-        // 每个控件再套一层边框，页面会重新变成一堆表单。
-        .bg(theme::elevated())
+        .h(px(32.))
+        .rounded(px(radius))
+        .bg(theme::sunken())
+        .border_1()
+        .border_color(theme::border())
         .child(
             div()
                 .absolute()
@@ -740,13 +784,29 @@ fn segmented(
                 .bottom(px(pad))
                 .left(px(pad + slide * (seg_w + gap)))
                 .w(px(seg_w))
-                .bg(theme::control()),
+                .rounded(px(inner_radius))
+                .when(shittim, |el| {
+                    el.bg(theme::raised()).shadow(vec![BoxShadow {
+                        color: rgba(0x0000_0022).into(),
+                        offset: point(px(0.0), px(1.0)),
+                        blur_radius: px(3.0),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    }])
+                })
+                .when(!shittim, |el| el.bg(theme::control())),
         );
+
+    let active_fg = if shittim {
+        theme::accent()
+    } else {
+        theme::text_on_control()
+    };
 
     for (index, (label, active)) in options.iter().enumerate() {
         let label = (*label).to_owned();
         let active = *active;
-        // 字色跟着墨块走。滑到哪一段，哪一段反白；只按逻辑选中切换会有一半时间白字压白底。
+        // 字色跟着滑块走。滑到哪一段，哪一段反白；只按逻辑选中切换会有一半时间字压白底。
         let under = (slide - index as f32).abs() < 0.5;
         let on_pick = Rc::clone(on_pick);
         let a11y = format!("{title}：{label}{}", if active { "（已选中）" } else { "" });
@@ -755,18 +815,22 @@ fn segmented(
             div()
                 .id(SharedString::from(format!("choice-{title}-{index}")))
                 .w(px(seg_w))
+                .h(px(24.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .py(px(5.))
                 .tab_index(TAB_STOP)
                 .focus_visible(theme::focus_ring)
                 .role(Role::Button)
                 .aria_selected(active)
                 .text_size(px(theme::FONT_CAPTION))
-                .font_weight(theme::WEIGHT_BUTTON)
+                .font_weight(if active && shittim {
+                    theme::WEIGHT_TITLE
+                } else {
+                    theme::WEIGHT_BUTTON
+                })
                 .text_color(if under {
-                    theme::text_on_control()
+                    active_fg
                 } else {
                     theme::text_muted()
                 })
@@ -782,6 +846,133 @@ fn segmented(
     }
 
     track
+}
+
+/// 蔚蓝档案风格下的 11 所学院配色选择器。按窗口宽度在两行与三行间折行。
+fn school_picker(
+    current: theme::ShittimSchool,
+    appearance: theme::Appearance,
+    wide: bool,
+    settings: &Entity<SettingsEntity>,
+    cx: &App,
+) -> Div {
+    let _ = cx;
+    let cols = if wide { 6 } else { 4 };
+    let mut grid = div().w_full().flex().flex_col().gap(px(theme::GAP_SM));
+
+    for chunk in theme::ShittimSchool::ALL.chunks(cols) {
+        let mut row = div().w_full().flex().gap(px(theme::GAP_SM));
+        for &school in chunk {
+            let active = school == current;
+            let tokens = school.tokens();
+            let raw_hex = if appearance.is_dark() {
+                tokens.plana_primary
+            } else {
+                tokens.primary
+            };
+            let accent = rgb(raw_hex);
+            let soft = accent.opacity(if appearance.is_dark() { 0.20 } else { 0.12 });
+            let tip = format!(
+                "{} · {} / {}",
+                school.label_zh(),
+                school.label_en(),
+                school.label_ja()
+            );
+            let settings = settings.clone();
+            row = row.child(
+                div()
+                    .id(("school-pick", usize::from(school.as_u8())))
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(34.))
+                    .px(px(theme::GAP_MD))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(theme::radius_controls()))
+                    .border_1()
+                    .border_color(if active { accent } else { theme::border() })
+                    .bg(if active { soft } else { theme::raised() })
+                    .cursor_pointer()
+                    .tab_index(TAB_STOP)
+                    .focus_visible(theme::focus_ring)
+                    .role(Role::Button)
+                    .aria_selected(active)
+                    // 悬停时把边框点亮成该学院自己的颜色，底色极轻地染一点。
+                    .hover(move |style| {
+                        style.border_1().border_color(accent).bg(if active {
+                            soft
+                        } else {
+                            accent.opacity(0.06)
+                        })
+                    })
+                    .tooltip(crate::common::tooltip::builder(tip))
+                    .on_click(move |_, _, cx| {
+                        settings.update(cx, |this, cx| this.set_shittim_school(school, cx));
+                    })
+                    // 左侧色点 + 极淡同色光晕。
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .size(px(14.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .size(px(14.))
+                                    .rounded_full()
+                                    .bg(accent.opacity(0.18)),
+                            )
+                            .child(div().size(px(10.)).rounded_full().bg(accent)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(theme::FONT_CAPTION))
+                            .font_weight(if active {
+                                theme::WEIGHT_TITLE
+                            } else {
+                                theme::WEIGHT_TRACK
+                            })
+                            .text_color(if active { accent } else { theme::text() })
+                            .child(school.label_zh()),
+                    )
+                    .when(active, |el| el.child(icon_inherit(Glyph::Check, 13.))),
+            );
+        }
+        // 末行不足一整行时补空白占位，保证所有学院胶囊等宽对齐。
+        for _ in chunk.len()..cols {
+            row = row.child(div().flex_1().min_w_0());
+        }
+        grid = grid.child(row);
+    }
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(theme::GAP_MD))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(theme::GAP_MD))
+                .child(sub_title("学院配色"))
+                .child(crate::common::section::field(format!(
+                    "{} · {}",
+                    current.label_en(),
+                    current.label_ja()
+                ))),
+        )
+        .child(grid)
 }
 
 /// 一行「名字 + 值」的只读信息（快捷键表、独占格式那类短值）。
@@ -964,11 +1155,22 @@ fn data_section(library: &Entity<LibraryEntity>, cx: &App) -> Div {
         stats = stats.child(stat_cell(label, thousands(count)));
     }
 
+    let shittim = theme::is_shittim();
+    let dark = theme::mode().is_dark();
     let mut content = div()
+        .relative()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(theme::GAP_MD))
+        .when(shittim, |el| {
+            el.p(px(theme::GAP_LG))
+                .child(crate::common::shittim_assets::slice9(
+                    crate::common::shittim_assets::AssetId::DialogPlainBg,
+                    crate::common::shittim_assets::BakeMode::SurfaceAdaptive { dark },
+                    0.45,
+                ))
+        })
         .child(stats);
     if let Some(dir) = data_dir() {
         content = content.child(path_row("数据目录", dir.display().to_string()));
@@ -1183,6 +1385,11 @@ impl SettingsEntity {
         self.settings.clone()
     }
 
+    /// 歌词字号。换档时只取一个枚举，不必为此把整份设置克隆一遍。
+    pub fn lyric_size(&self) -> LyricSize {
+        self.settings.lyric_size
+    }
+
     fn update_and_save(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Settings)) {
         edit(&mut self.settings);
         self.settings.save();
@@ -1191,13 +1398,37 @@ impl SettingsEntity {
 
     pub fn set_appearance(&mut self, appearance: theme::Appearance, cx: &mut Context<Self>) {
         self.update_and_save(cx, |settings| settings.appearance = appearance);
-        // 两套明暗都要立刻生效。本项目 palette + 组件库 ThemeMode，再整窗重画。
-        crate::platform::set_appearance(appearance, cx);
+        self.apply_and_refresh(cx);
+    }
+
+    pub fn set_ui_style(&mut self, style: theme::UiStyle, cx: &mut Context<Self>) {
+        self.update_and_save(cx, |settings| settings.ui_style = style);
+        self.apply_and_refresh(cx);
+    }
+
+    pub fn set_shittim_school(&mut self, school: theme::ShittimSchool, cx: &mut Context<Self>) {
+        self.update_and_save(cx, |settings| settings.shittim_school = school);
+        self.apply_and_refresh(cx);
+    }
+
+    /// 主题任一维度改动后立即同步本应用色板与组件库主题，并触发全窗重绘。
+    fn apply_and_refresh(&self, cx: &mut Context<Self>) {
+        crate::platform::apply_theme(
+            self.settings.ui_style,
+            self.settings.appearance,
+            self.settings.shittim_school,
+            cx,
+        );
         cx.refresh_windows();
     }
 
     pub fn set_density(&mut self, density: Density, cx: &mut Context<Self>) {
         self.update_and_save(cx, |settings| settings.density = density);
+    }
+
+    /// 歌词字号。歌词页 observe 本实体，改完立即按新基准重排，不需要额外的事件。
+    pub fn set_lyric_size(&mut self, size: LyricSize, cx: &mut Context<Self>) {
+        self.update_and_save(cx, |settings| settings.lyric_size = size);
     }
 
     pub fn set_default_view(&mut self, view: NavSection, cx: &mut Context<Self>) {

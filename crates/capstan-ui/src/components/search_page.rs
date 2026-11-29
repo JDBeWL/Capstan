@@ -6,10 +6,11 @@ use std::rc::Rc;
 
 use capstan_core::{AlbumGroup, ArtistGroup, Track, TrackId};
 
+use crate::components::SearchBox;
 use crate::components::detail::{HeroInfo, hero_for};
 use crate::cover::{CoverCache, CoverCacheEvent};
 use crate::entities::{LibraryEntity, Scope, filter};
-use crate::icon::{Glyph, icon};
+use crate::icon::Glyph;
 use crate::platform::*;
 use crate::shell::{NavSection, ShellEntity};
 use crate::theme;
@@ -56,6 +57,8 @@ pub struct SearchPage {
     library: Entity<LibraryEntity>,
     shell: Entity<ShellEntity>,
     covers: Entity<CoverCache>,
+    /// 顶栏放不下输入框时，这一页自己画一份；与顶栏共用同一个实例，查询状态只有一份。
+    search: Entity<SearchBox>,
     /// 搜索结果的缓存；查询词、可见投影或曲库数据没变就不重新匹配全部分组。
     results: Option<SearchCache>,
     _subs: Vec<Subscription>,
@@ -92,6 +95,7 @@ impl SearchPage {
         library: Entity<LibraryEntity>,
         shell: Entity<ShellEntity>,
         covers: Entity<CoverCache>,
+        search: Entity<SearchBox>,
         cx: &mut Context<Self>,
     ) -> Self {
         let observe = cx.observe(&library, |_, _, cx| cx.notify());
@@ -113,6 +117,7 @@ impl SearchPage {
             library,
             shell,
             covers,
+            search,
             results: None,
             _subs: vec![observe, on_cover],
         }
@@ -251,11 +256,14 @@ impl Render for SearchPage {
         let searching = crate::entities::searching(&query);
         let loading = self.library.read(cx).loading();
         let summary = self.summary(cx);
-        // 主区宽度已扣掉侧栏与停靠的面板，这里再扣页面左右内边距。
-        let usable = (self.shell.read(cx).center_width() - theme::PAGE_PAD * 2.0).max(0.0);
+        let usable = (self.shell.read(cx).center_width().min(theme::CONTENT_MAX_W)
+            - theme::PAGE_PAD * 2.0)
+            .max(0.0);
 
-        // 搜索页不画浮动返回按钮。顶栏的后退与 Esc 已经能退回上一处，页头按普通上留白。
         let header_top = theme::GAP_XL;
+        // 顶栏窄到只剩图标时，这一页必须自带输入框，否则搜索页只有标题、没法输入。
+        let inline_search =
+            self.shell.read(cx).width() < crate::components::top_bar::SEARCH_BOX_MIN_W;
 
         let header = div()
             .flex_none()
@@ -267,7 +275,9 @@ impl Render for SearchPage {
             .pt(px(header_top))
             .pb(px(theme::GAP_MD))
             .px(px(theme::PAGE_PAD))
-            .child(crate::common::section::eyebrow("Search / 搜索"))
+            .when(theme::is_endfield(), |el| {
+                el.child(crate::common::section::eyebrow("Search / 搜索"))
+            })
             .child(crate::common::section::page_title("搜索"))
             .child(
                 div()
@@ -280,7 +290,18 @@ impl Render for SearchPage {
                         theme::text_muted()
                     })
                     .child(summary),
-            );
+            )
+            .when(inline_search, |head| {
+                head.child(
+                    div().w_full().pt(px(theme::GAP_XS)).child(
+                        self.search.clone().cached(
+                            StyleRefinement::default()
+                                .w(px(usable))
+                                .h(px(theme::SEARCH_H)),
+                        ),
+                    ),
+                )
+            });
 
         // 搜索结果保留这层页头，与浏览页、详情页共用顶部结构，便于确认仍处于搜索页。
         let mut page = div()
@@ -289,12 +310,14 @@ impl Render for SearchPage {
             .flex()
             .flex_col()
             .w_full()
+            .max_w(px(theme::CONTENT_MAX_W))
+            .mx_auto()
             .child(header);
 
         page = if searching {
             page.child(self.results_body(&query, usable, window, cx))
         } else if loading {
-            page.child(loading_state())
+            page.child(loading_state(cx.reduce_motion()))
         } else {
             page.child(self.recent_searches(window, cx))
                 .child(self.browse_list(usable, cx))
@@ -323,6 +346,8 @@ impl SearchPage {
 
         let library = self.library.clone();
 
+        let endfield = theme::is_endfield();
+
         div()
             .flex_none()
             .flex()
@@ -337,8 +362,9 @@ impl SearchPage {
                     .items_end()
                     .gap(px(theme::GAP_MD))
                     .pb(px(theme::GAP_SM))
-                    .border_b_1()
-                    .border_color(theme::text())
+                    .when(endfield, |head| {
+                        head.border_b_1().border_color(theme::text())
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -346,11 +372,13 @@ impl SearchPage {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(crate::common::section::eyebrow("Recent"))
+                            .when(endfield, |col| {
+                                col.child(crate::common::section::eyebrow("Recent"))
+                            })
                             .child(
                                 div()
                                     .text_size(px(theme::FONT_TITLE))
-                                    .font_weight(theme::WEIGHT_TITLE)
+                                    .font_weight(FontWeight::EXTRA_BOLD)
                                     .text_color(theme::text())
                                     .child("最近搜索"),
                             ),
@@ -402,6 +430,8 @@ impl SearchPage {
             grid = grid.child(col);
         }
 
+        let endfield = theme::is_endfield();
+
         div()
             .flex_none()
             .flex()
@@ -417,13 +447,16 @@ impl SearchPage {
                     .items_start()
                     .gap(px(2.))
                     .pb(px(theme::GAP_SM))
-                    .border_b_1()
-                    .border_color(theme::text())
-                    .child(crate::common::section::eyebrow("Browse"))
+                    .when(endfield, |head| {
+                        head.border_b_1().border_color(theme::text())
+                    })
+                    .when(endfield, |head| {
+                        head.child(crate::common::section::eyebrow("Browse"))
+                    })
                     .child(
                         div()
                             .text_size(px(theme::FONT_TITLE))
-                            .font_weight(theme::WEIGHT_TITLE)
+                            .font_weight(FontWeight::EXTRA_BOLD)
                             .text_color(theme::text())
                             .child("浏览全部"),
                     ),
@@ -438,6 +471,7 @@ impl SearchPage {
         let id = group.representative;
         let library = self.library.clone();
         let shell = self.shell.clone();
+        let endfield = theme::is_endfield();
 
         div()
             .id(("search-browse", index))
@@ -447,8 +481,12 @@ impl SearchPage {
             .items_center()
             .gap(px(theme::GAP_MD))
             .py(px(theme::GAP_SM + 2.))
-            .border_b_1()
-            .border_color(theme::border())
+            .when(endfield, |row| {
+                row.border_b_1().border_color(theme::border())
+            })
+            .when(!endfield, |row| {
+                row.px(px(theme::GAP_SM)).rounded(px(theme::radius_md()))
+            })
             .cursor_pointer()
             .hover(|style| style.bg(theme::hover()))
             .tooltip(crate::common::tooltip::builder(group.title.clone()))
@@ -614,7 +652,7 @@ impl SearchPage {
             &self.covers,
             &self.library,
             ROW_THUMB,
-            theme::RADIUS_MD,
+            theme::radius_md(),
             info.cover_file.as_deref(),
             info.cover_id,
             &info.title,
@@ -643,7 +681,7 @@ impl SearchPage {
             .items_center()
             .gap(px(theme::GAP_SM))
             .p(px(theme::GAP_XS))
-            .rounded(px(theme::RADIUS_MD))
+            .rounded(px(theme::radius_md()))
             .cursor_pointer()
             .hover(|style| style.bg(theme::hover()))
             .tooltip(crate::common::tooltip::builder(tip))
@@ -721,12 +759,17 @@ impl SearchPage {
             &self.library,
             id,
             TOP_COVER,
-            theme::RADIUS_MD,
+            theme::radius_md(),
             false,
             &title,
             cx,
         );
         let library = self.library.clone();
+
+        let play_badge = super::play_badge_visual(38.)
+            .absolute()
+            .right(px(theme::GAP_SM))
+            .bottom(px(theme::GAP_SM));
 
         div()
             .id("search-top-card")
@@ -737,6 +780,12 @@ impl SearchPage {
             .gap(px(theme::GAP_MD))
             .p(px(theme::GAP_MD))
             .bg(theme::elevated())
+            .when(theme::is_shittim(), |el| {
+                el.rounded(px(theme::radius_lg()))
+                    .border_1()
+                    .border_color(theme::border())
+                    .shadow(theme::card_shadow())
+            })
             .cursor_pointer()
             .tooltip(crate::common::tooltip::builder(tip))
             .on_click(move |_, _, cx| {
@@ -744,24 +793,7 @@ impl SearchPage {
                     library.activate_in_view(id, cx);
                 });
             })
-            .child(
-                div().relative().flex_none().child(cover).child(
-                    div()
-                        .absolute()
-                        .right(px(theme::GAP_SM))
-                        .bottom(px(theme::GAP_SM))
-                        .size(px(36.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(theme::accent())
-                        .child(crate::common::ornament::cut_br(
-                            theme::CUT_SM,
-                            theme::elevated(),
-                        ))
-                        .child(icon(Glyph::Play, 16., theme::text_on_accent())),
-                ),
-            )
+            .child(div().relative().flex_none().child(cover).child(play_badge))
             .child(
                 div()
                     .flex_1()
@@ -864,7 +896,7 @@ impl SearchPage {
             &self.library,
             row.id,
             ROW_THUMB,
-            theme::RADIUS_MD,
+            theme::radius_md(),
             is_artist,
             &row.name,
             cx,
@@ -888,7 +920,7 @@ impl SearchPage {
             .items_center()
             .gap(px(theme::GAP_SM))
             .p(px(theme::GAP_XS))
-            .rounded(px(theme::RADIUS_MD))
+            .rounded(px(theme::radius_md()))
             .cursor_pointer()
             .hover(|style| style.bg(theme::hover()))
             .tooltip(crate::common::tooltip::builder(tip))
@@ -1032,7 +1064,11 @@ fn thumb(
     label: &str,
     cx: &mut App,
 ) -> AnyElement {
-    let radius = if circular { theme::RADIUS_PILL } else { radius };
+    let radius = if circular {
+        theme::radius_pill()
+    } else {
+        radius
+    };
     let glyph = if circular {
         Glyph::Artist
     } else {
@@ -1055,6 +1091,7 @@ fn history_chip(index: usize, query: String, library: &Entity<LibraryEntity>) ->
         .items_center()
         .h(px(26.))
         .px(px(theme::GAP_SM))
+        .when(theme::is_shittim(), |el| el.rounded(px(theme::radius_sm())))
         .bg(theme::elevated())
         .cursor_pointer()
         .text_size(px(theme::FONT_CAPTION))
@@ -1071,7 +1108,7 @@ fn history_chip(index: usize, query: String, library: &Entity<LibraryEntity>) ->
         .into_any_element()
 }
 
-fn loading_state() -> impl IntoElement {
+fn loading_state(reduce: bool) -> impl IntoElement {
     div()
         .flex_none()
         .flex()
@@ -1096,7 +1133,7 @@ fn loading_state() -> impl IntoElement {
             div()
                 .w_full()
                 .pt(px(theme::GAP_SM))
-                .child(crate::common::anim::unknown_progress()),
+                .child(crate::common::anim::unknown_progress_with_motion(reduce)),
         )
 }
 
@@ -1105,6 +1142,8 @@ fn no_results(
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
+    let shittim = theme::is_shittim();
+    let dark = theme::mode().is_dark();
     div()
         .relative()
         .mt(px(theme::GAP_XL))
@@ -1115,8 +1154,14 @@ fn no_results(
         .items_start()
         .gap(px(theme::GAP_SM))
         .p(px(theme::GAP_XL))
-        .border_1()
-        .border_color(theme::border())
+        .when(!shittim, |el| el.border_1().border_color(theme::border()))
+        .when(shittim, |el| {
+            el.child(crate::common::shittim_assets::slice9(
+                crate::common::shittim_assets::AssetId::DialogBg,
+                crate::common::shittim_assets::BakeMode::SurfaceAdaptive { dark },
+                0.45,
+            ))
+        })
         .child(crate::common::ornament::hatch_fill(
             theme::text().opacity(0.05),
         ))

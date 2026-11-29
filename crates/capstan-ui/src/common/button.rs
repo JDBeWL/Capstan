@@ -13,7 +13,7 @@ pub struct IconButton {
     color: Rgba,
     hover_color: Rgba,
     base_bg: Rgba,
-    hover_bg: Rgba,
+    hover_fill: Rgba,
     enabled: bool,
     label: Option<&'static str>,
     /// 悬停擦入进度；`None` 表示该按钮不参与动效，即调用方未提供 window。
@@ -34,7 +34,7 @@ impl IconButton {
             color: theme::text_muted(),
             hover_color: theme::text(),
             base_bg: theme::transparent(),
-            hover_bg: theme::elevated(),
+            hover_fill: theme::elevated(),
             enabled: true,
             label: None,
             hover: None,
@@ -76,13 +76,20 @@ impl IconButton {
         self
     }
 
-    /// 选中态，整块黄底墨字。仅凭白与灰两档无法判断开关状态。
+    /// 选中态。`YesPlay` 用柔和主题蓝高亮，`Shittim` 与 `Endfield` 用强调色底板。
     pub fn active(mut self, active: bool) -> Self {
         if active {
-            self.base_bg = theme::accent();
-            self.hover_bg = theme::accent_hover();
-            self.color = theme::text_on_accent();
-            self.hover_color = theme::text_on_accent();
+            if theme::is_yesplay() {
+                self.base_bg = theme::active_row_bg();
+                self.hover_fill = theme::active_row_bg();
+                self.color = theme::active_row_fg();
+                self.hover_color = theme::active_row_fg();
+            } else {
+                self.base_bg = theme::accent();
+                self.hover_fill = theme::accent_hover();
+                self.color = theme::text_on_accent();
+                self.hover_color = theme::text_on_accent();
+            }
         }
         self
     }
@@ -105,7 +112,7 @@ impl IconButton {
             color,
             hover_color,
             base_bg,
-            hover_bg,
+            hover_fill,
             enabled,
             label,
             hover,
@@ -114,6 +121,8 @@ impl IconButton {
 
         let effective_color = if enabled { color } else { theme::text_faint() };
         let hover_id = id.clone();
+        let shittim = theme::is_shittim();
+        let has_hover = hover.is_some();
 
         let mut element = div()
             .id(id)
@@ -126,24 +135,49 @@ impl IconButton {
             .text_color(effective_color);
 
         if let Some(progress) = hover {
-            element = element.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(relative(progress))
-                    .bg(hover_bg),
-            );
+            if theme::is_endfield() {
+                element = element.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(relative(progress))
+                        .bg(hover_fill),
+                );
+            } else if !shittim {
+                // 默认风格保留柔和淡入；蔚蓝档案改由悬停样式瞬时铺底，与按钮外壳一致。
+                element = element.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(theme::radius_sm()))
+                        .bg(hover_fill)
+                        .opacity(progress),
+                );
+            }
+        }
+
+        if !theme::is_endfield() {
+            element = element.rounded(px(if shittim {
+                theme::radius_controls()
+            } else {
+                theme::radius_sm()
+            }));
         }
 
         element = element.child(icon_inherit(glyph, glyph_size));
 
         if enabled {
+            element = element.cursor_pointer();
+            if has_hover && !shittim {
+                element = element.on_hover(crate::common::hover::bind(hover_id));
+            }
             element = element
-                .cursor_pointer()
-                .on_hover(crate::common::hover::bind(hover_id))
-                .hover(move |style| style.text_color(hover_color))
+                .hover(move |style| {
+                    let style = style.text_color(hover_color);
+                    if shittim { style.bg(hover_fill) } else { style }
+                })
                 // 按下就下沉一像素。100ms 级的回应，不做过渡。
                 .active(|style| style.top(px(1.)).opacity(0.92))
                 // 进入 Tab 序列。gpui 不提供默认的 Tab 绑定，需由 `capstan-app::keymap` 自行绑定；
@@ -212,6 +246,28 @@ impl ButtonKind {
 
     /// 常态底色、常态文字色、悬停底色与悬停文字色。
     fn colors(self) -> (Rgba, Rgba, Rgba, Rgba) {
+        if theme::is_yesplay() {
+            return match self {
+                Self::Primary => (
+                    theme::active_row_bg(),
+                    theme::active_row_fg(),
+                    theme::accent(),
+                    theme::text_on_accent(),
+                ),
+                Self::Secondary => (
+                    theme::elevated(),
+                    theme::text(),
+                    theme::cursor(),
+                    theme::text(),
+                ),
+                Self::Ghost | Self::Outline => (
+                    theme::transparent(),
+                    theme::text_muted(),
+                    theme::hover(),
+                    theme::text(),
+                ),
+            };
+        }
         match self {
             Self::Primary => (
                 theme::control(),
@@ -259,8 +315,13 @@ fn button_shell_with_hover(
     kind: ButtonKind,
     hover: Option<f32>,
 ) -> Stateful<Div> {
-    let (base_bg, base_color, hover_bg, hover_color) = kind.colors();
+    if theme::is_shittim() {
+        return shittim_button_shell(id, kind, hover);
+    }
+
+    let (base_bg, base_color, hover_fill, hover_color) = kind.colors();
     let id = id.into();
+    let yesplay = theme::is_yesplay();
 
     let mut shell = div()
         .id(id.clone())
@@ -270,8 +331,9 @@ fn button_shell_with_hover(
         .items_center()
         .gap(px(theme::GAP_XS))
         .pl(px(BTN_PX))
-        .pr(px(BTN_PX + theme::CUT))
+        .pr(px(BTN_PX + if yesplay { 0.0 } else { theme::CUT }))
         .py(px(kind.pad_y()))
+        .when(yesplay, |el| el.rounded(px(theme::radius_sm())))
         .text_size(px(BTN_FONT))
         .font_weight(theme::WEIGHT_BUTTON)
         .text_color(base_color)
@@ -282,20 +344,36 @@ fn button_shell_with_hover(
         .role(Role::Button);
 
     shell = match hover {
-        Some(progress) => shell
-            // 黄块从左擦入，盖在常态底色上、切角和文字之下。
-            .on_hover(crate::common::hover::bind(id))
-            .hover(move |style| style.text_color(hover_color))
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(relative(progress))
-                    .bg(hover_bg),
-            ),
-        None => shell.hover(move |style| style.bg(hover_bg).text_color(hover_color)),
+        Some(progress) => {
+            if yesplay {
+                shell
+                    .on_hover(crate::common::hover::bind(id))
+                    .hover(move |style| style.text_color(hover_color))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(theme::radius_sm()))
+                            .bg(hover_fill)
+                            .opacity(progress),
+                    )
+            } else {
+                shell
+                    // 黄块从左擦入，盖在常态底色上、切角和文字之下。
+                    .on_hover(crate::common::hover::bind(id))
+                    .hover(move |style| style.text_color(hover_color))
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(relative(progress))
+                            .bg(hover_fill),
+                    )
+            }
+        }
+        None => shell.hover(move |style| style.bg(hover_fill).text_color(hover_color)),
     };
 
     // 切角画在背景之后、内容之前；右侧留白保证内容不进入切角。
@@ -310,23 +388,111 @@ fn button_shell_with_hover(
     }
 }
 
+fn shittim_button_shell(
+    id: impl Into<ElementId>,
+    kind: ButtonKind,
+    hover: Option<f32>,
+) -> Stateful<Div> {
+    // Shittim 用瞬时悬停，不做擦入；进度参数仅为签名对齐保留。
+    let _ = hover;
+    let id = id.into();
+    let (bg, fg, border, press_edge, hover_fill, hover_text) = match kind {
+        ButtonKind::Primary => (
+            theme::accent(),
+            theme::text_on_accent(),
+            theme::transparent(),
+            theme::accent_press(),
+            theme::accent_hover(),
+            theme::text_on_accent(),
+        ),
+        ButtonKind::Secondary => (
+            theme::raised(),
+            theme::text(),
+            theme::border_strong(),
+            theme::border(),
+            theme::sunken(),
+            theme::text(),
+        ),
+        ButtonKind::Outline => (
+            theme::raised(),
+            theme::text(),
+            theme::border(),
+            theme::border(),
+            theme::sunken(),
+            theme::text(),
+        ),
+        ButtonKind::Ghost => (
+            theme::transparent(),
+            theme::text_muted(),
+            theme::transparent(),
+            theme::transparent(),
+            theme::hover(),
+            theme::text(),
+        ),
+    };
+
+    let mut shell = div()
+        .id(id.clone())
+        .relative()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(theme::GAP_XS))
+        .px(px(BTN_PX + 8.0))
+        .h(px(32.))
+        .rounded(px(theme::radius_controls()))
+        .text_size(px(BTN_FONT))
+        .font_weight(theme::WEIGHT_BUTTON)
+        .text_color(fg)
+        .bg(bg)
+        .cursor_pointer()
+        .tab_index(TAB_STOP)
+        .focus_visible(theme::focus_ring)
+        .role(Role::Button)
+        .active(|style| style.top(px(1.)).opacity(0.94));
+
+    // 底部 2px 压边做微立体。用底边框而不是绝对定位的色条：边框随圆角收口，
+    // 不会在圆角外露出细线。Primary 只留底边，Secondary/Outline 再套一圈 1px 描边。
+    if kind == ButtonKind::Primary {
+        shell = shell.border_b(px(2.0)).border_color(press_edge);
+    } else if border != theme::transparent() {
+        shell = shell.border_1().border_color(border).border_b(px(2.0));
+    }
+
+    shell.hover(move |style| style.bg(hover_fill).text_color(hover_text))
+}
+
 pub fn chip_colors(active: bool) -> (Rgba, Rgba) {
     if active {
-        (theme::accent(), theme::text_on_accent())
+        if theme::is_yesplay() {
+            (theme::active_row_bg(), theme::active_row_fg())
+        } else {
+            (theme::accent(), theme::text_on_accent())
+        }
     } else {
         (theme::elevated(), theme::text_muted())
     }
 }
 
-/// 「开关」小块。图标 + 文字，选中态走 [`chip_colors`]。右下切角、计数是真实数字。
+/// 「开关」小块。图标 + 文字，`YesPlay` 为圆角柔和胶囊，`Endfield` 为切角块，`Shittim` 为渐变胶囊。
 pub fn toggle_chip(
     id: impl Into<ElementId>,
     glyph: Glyph,
     label: impl Into<SharedString>,
     active: bool,
 ) -> Stateful<Div> {
+    if theme::is_shittim() {
+        return shittim_chip_shell(id, glyph, label, active, theme::accent());
+    }
+
     let label: SharedString = label.into();
+    let yesplay = theme::is_yesplay();
     let (base_bg, base_color) = chip_colors(active);
+    let (hover_fill, hover_ink) = if yesplay {
+        (theme::active_row_bg(), theme::active_row_fg())
+    } else {
+        (theme::accent(), theme::text_on_accent())
+    };
 
     div()
         .id(id)
@@ -338,8 +504,9 @@ pub fn toggle_chip(
         .items_center()
         .gap(px(theme::GAP_SM))
         .pl(px(theme::GAP_MD))
-        .pr(px(theme::GAP_MD + theme::CUT))
-        .py(px(6.))
+        .pr(px(theme::GAP_MD + if yesplay { 0.0 } else { theme::CUT }))
+        .py(px(if yesplay { 8. } else { 6. }))
+        .when(yesplay, |el| el.rounded(px(theme::radius_sm())))
         .tab_index(TAB_STOP)
         .focus_visible(theme::focus_ring)
         .role(Role::Button)
@@ -348,17 +515,87 @@ pub fn toggle_chip(
         .text_color(base_color)
         .cursor_pointer()
         .when(!active, |chip| {
-            chip.hover(|style| {
-                style
-                    .bg(theme::accent())
-                    .text_color(theme::text_on_accent())
-            })
+            chip.hover(move |style| style.bg(hover_fill).text_color(hover_ink))
         })
         .active(|style| style.top(px(1.)).opacity(0.92))
         .text_size(px(theme::FONT_CAPTION))
         .font_weight(theme::WEIGHT_BUTTON)
         .child(crate::common::ornament::cut_br(theme::CUT, theme::bg()))
         // 图标跟随父级 `text_color`，见 [`icon_inherit`]。
+        .child(icon_inherit(glyph, 14.))
+        .child(div().min_w_0().truncate().child(label))
+}
+
+/// 关注/羁绊开关小块。Shittim 下激活态呈现 `MomoTalk` 玫瑰粉羁绊胶囊，Endfield 与常规 chip 一致。
+pub fn bond_chip(
+    id: impl Into<ElementId>,
+    glyph: Glyph,
+    label: impl Into<SharedString>,
+    active: bool,
+) -> Stateful<Div> {
+    if !theme::is_shittim() || !active {
+        return toggle_chip(id, glyph, label, active);
+    }
+    let rose = if theme::mode().is_dark() {
+        0xF2_8B_B2
+    } else {
+        0xC83864
+    };
+    shittim_chip_shell(id, glyph, label, true, rgb(rose))
+}
+
+fn shittim_chip_shell(
+    id: impl Into<ElementId>,
+    glyph: Glyph,
+    label: impl Into<SharedString>,
+    active: bool,
+    accent: Rgba,
+) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    let bg = if active {
+        accent.opacity(if theme::mode().is_dark() { 0.20 } else { 0.12 })
+    } else {
+        theme::raised()
+    };
+    let border = if active {
+        accent
+    } else {
+        theme::border_strong()
+    };
+    let fg = if active { accent } else { theme::text() };
+    let hover_fill = if active {
+        accent.opacity(0.16)
+    } else {
+        theme::sunken()
+    };
+
+    div()
+        .id(id)
+        .relative()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(theme::GAP_SM))
+        .px(px(theme::GAP_MD))
+        .h(px(32.))
+        .rounded(px(theme::radius_controls()))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_size(px(theme::FONT_CAPTION))
+        .font_weight(theme::WEIGHT_BUTTON)
+        .text_color(fg)
+        .cursor_pointer()
+        .hover(move |style| {
+            style
+                .bg(hover_fill)
+                .text_color(if active { accent } else { theme::text() })
+        })
+        .active(|style| style.top(px(1.)).opacity(0.94))
+        .tab_index(TAB_STOP)
+        .focus_visible(theme::focus_ring)
+        .role(Role::Button)
+        .aria_selected(active)
         .child(icon_inherit(glyph, 14.))
         .child(div().min_w_0().truncate().child(label))
 }

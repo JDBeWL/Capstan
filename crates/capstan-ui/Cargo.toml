@@ -1,6 +1,6 @@
 [package]
 name = "capstan-ui"
-version = "0.6.0"
+version = "0.7.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -37,3 +37,6 @@ image = { version = "0.25", default-features = false, features = [
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

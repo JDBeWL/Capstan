@@ -58,6 +58,11 @@ pub trait AudioBackend: 'static {
         false
     }
 
+    /// 双轨混音已走比例，`0.0..=1.0`；不分轨的后端恒为 0。
+    fn mix_progress(&self) -> f32 {
+        0.0
+    }
+
     /// 开始（或继续）播放当前曲目。重播是按当前曲目重建音源链路，可能失败，
     /// 返回 `Err` 时上层必须把状态退回「未在播放」并显示错误。
     fn play(&mut self) -> Result<()>;

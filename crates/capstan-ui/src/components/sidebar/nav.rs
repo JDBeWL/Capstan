@@ -158,6 +158,7 @@ fn nav_item_shell(item: NavItem, on_hover: Option<HoverEnter>) -> Stateful<Div> 
         .relative()
         .flex_none()
         .h(px(theme::SIDEBAR_ITEM_H))
+        .rounded(px(theme::radius_sm()))
         .flex()
         .items_center()
         .cursor_pointer();
@@ -165,20 +166,23 @@ fn nav_item_shell(item: NavItem, on_hover: Option<HoverEnter>) -> Stateful<Div> 
     item = if show_label {
         item.gap(px(theme::GAP_MD))
             .px(px(theme::GAP_MD))
-            .pr(px(theme::GAP_MD + theme::CUT_SM))
+            .pr(px(theme::GAP_MD + theme::cut_inset(theme::CUT_SM)))
     } else {
         // 与 lib_fallback_item 同尺寸同居中，收起侧栏后上下两个图标才落回同一条竖线。
         item.w(px(theme::SIDEBAR_ITEM_H)).justify_center()
     };
 
+    let shittim = theme::is_shittim();
+    let selected_fg = theme::text_on_accent();
+
     let mut item = item
-        // 选中行整行压在黄块上。两套主题都用深墨色，深色主题里不能跟着 `text()` 变浅。
-        .when(selected, |item| item.text_color(theme::text_on_accent()))
+        // 选中行压在底板上；Shittim 为深海蓝晶格底配纯白字，Endfield 为黄块配墨字。
+        .when(selected, |item| item.text_color(selected_fg))
         .when(!selected, |item| item.text_color(theme::text_muted()))
         .hover(|style| {
-            // 当前项的黄块由外层画，悬停不再铺一层底，免得盖住正在滑动的块。
+            // 当前项由外层滑动板绘制，悬停不再铺一层底，免得盖住正在滑动的块。
             if selected {
-                style.text_color(theme::text_on_accent())
+                style.text_color(selected_fg)
             } else {
                 style.bg(theme::elevated()).text_color(theme::text())
             }
@@ -194,6 +198,19 @@ fn nav_item_shell(item: NavItem, on_hover: Option<HoverEnter>) -> Stateful<Div> 
         );
 
     if show_label {
+        let eyebrow = if selected {
+            crate::common::section::eyebrow_colored(
+                english,
+                if shittim {
+                    selected_fg.opacity(0.85)
+                } else {
+                    selected_fg
+                },
+                selected_fg,
+            )
+        } else {
+            crate::common::section::eyebrow(english)
+        };
         item = item.child(
             div()
                 .flex_1()
@@ -201,13 +218,7 @@ fn nav_item_shell(item: NavItem, on_hover: Option<HoverEnter>) -> Stateful<Div> 
                 .flex()
                 .flex_col()
                 .gap(px(1.))
-                .child(
-                    crate::common::section::eyebrow(english).text_color(if selected {
-                        theme::text_on_accent()
-                    } else {
-                        theme::text_faint()
-                    }),
-                )
+                .child(eyebrow)
                 .child(
                     div()
                         .min_w_0()
@@ -223,7 +234,7 @@ fn nav_item_shell(item: NavItem, on_hover: Option<HoverEnter>) -> Stateful<Div> 
                 .font(theme::field_font())
                 .text_size(px(theme::FONT_EYEBROW))
                 .text_color(if selected {
-                    theme::text_on_accent()
+                    selected_fg
                 } else {
                     theme::text_faint()
                 });
@@ -260,20 +271,23 @@ fn nav_item_shell(item: NavItem, on_hover: Option<HoverEnter>) -> Stateful<Div> 
 pub(super) fn lib_fallback_item(selected: bool, deps: NavDeps) -> AnyElement {
     let NavDeps { shell, library, .. } = deps;
 
+    let selected_fg = theme::text_on_accent();
+
     div()
         .id("side-lib-fallback")
         .relative()
         .flex_none()
         .size(px(theme::SIDEBAR_ITEM_H))
+        .rounded(px(theme::radius_sm()))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .when(selected, |item| item.text_color(theme::text_on_accent()))
+        .when(selected, |item| item.text_color(selected_fg))
         .when(!selected, |item| item.text_color(theme::text_muted()))
         .hover(|style| {
             if selected {
-                style.text_color(theme::text_on_accent())
+                style.text_color(selected_fg)
             } else {
                 style.bg(theme::elevated()).text_color(theme::text())
             }

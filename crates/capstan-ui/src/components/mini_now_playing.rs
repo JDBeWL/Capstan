@@ -1,10 +1,12 @@
 //! 底栏左侧的迷你曲目信息。底栏是唯一常驻的区域，右面板收起后靠它显示当前曲目。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use capstan_analysis::TrackAnalysis;
-use capstan_core::{AudioInfo, Quality};
+use capstan_core::{AudioInfo, Quality, Track, TrackId};
 
+use crate::common::anim::{CoverSwap, MetaHandoff, MixPresence};
 use crate::common::menu::MenuTrigger;
 use crate::cover::CoverCache;
 use crate::entities::{
@@ -15,6 +17,8 @@ use crate::platform::*;
 use crate::theme;
 
 const COVER_SIZE: f32 = theme::MINI_COVER;
+/// 紧凑模式（窄窗口底栏）的封面边长。整条信息只占一行，高度由它决定。
+const COMPACT_COVER: f32 = 32.0;
 
 /// 用户点了迷你信息区，想去看完整信息。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,18 +31,27 @@ pub struct MiniNowPlaying {
     covers: Entity<CoverCache>,
     library: Entity<LibraryEntity>,
     analysis: Entity<AnalysisEntity>,
-    track_title: String,
-    track_subtitle: String,
-    /// 当前曲目的音质档位。决定标题旁点亮哪一枚徽章，或不予点亮。
-    quality: Quality,
-    /// 采样率、位深、码率，徽章点开就是看它。
-    audio: AudioInfo,
-    /// 当前曲目的格式（小写扩展名），徽章里作为「编码」一行列出。
-    format: Option<String>,
-    /// 当前曲目是否已收藏。爱心按钮据此画实心与空心。
+    /// 封面边长。紧凑模式用小图，整条信息压到一行高。
+    cover_px: f32,
+    /// 紧凑模式：不显示音质徽章，间距收紧。窄窗口底栏没有多余宽度。
+    compact: bool,
+    /// 是否画爱心。精简底栏把收藏收进了「更多」菜单，不再重复放一颗心。
+    show_like: bool,
+    /// 本帧展示的曲目。混音前半段仍是退场曲，与歌词页同一拍换人。
+    shown: Option<TrackId>,
+    /// 展示曲目是否已收藏。爱心按钮据此画实心与空心。
     liked: bool,
-    cover: Option<std::sync::Arc<RenderImage>>,
-    cover_id: Option<capstan_core::TrackId>,
+    /// 屏上那张封面，只用来察觉缓存里的图换了或被淘汰。
+    cover: Option<Arc<RenderImage>>,
+    /// 切歌过渡的序号、方向与旧封面。
+    swap: CoverSwap,
+    /// 展示曲目的换题序号。混音跨过一半时推进，与歌词页同拍翻页。
+    meta: MetaHandoff,
+    /// 混音胶囊的显隐窗口。
+    mix_capsule: MixPresence,
+    /// 混音结束后等淡出播完再通知一帧，把胶囊从树里摘掉。
+    #[allow(dead_code)]
+    mix_hide: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
@@ -52,10 +65,70 @@ impl MiniNowPlaying {
         analysis: Entity<AnalysisEntity>,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::build(false, true, playback, covers, library, analysis, cx)
+    }
+
+    /// 窄窗口底栏用的紧凑版本：小封面、单行信息、不要音质徽章。
+    pub fn compact(
+        playback: Entity<PlaybackEntity>,
+        covers: Entity<CoverCache>,
+        library: Entity<LibraryEntity>,
+        analysis: Entity<AnalysisEntity>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(true, true, playback, covers, library, analysis, cx)
+    }
+
+    /// 精简底栏用：小封面、单行文案，且不画爱心（收藏在「更多」里）。
+    pub fn compact_plain(
+        playback: Entity<PlaybackEntity>,
+        covers: Entity<CoverCache>,
+        library: Entity<LibraryEntity>,
+        analysis: Entity<AnalysisEntity>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(true, false, playback, covers, library, analysis, cx)
+    }
+
+    fn build(
+        compact: bool,
+        show_like: bool,
+        playback: Entity<PlaybackEntity>,
+        covers: Entity<CoverCache>,
+        library: Entity<LibraryEntity>,
+        analysis: Entity<AnalysisEntity>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // 只订阅语义事件，不用 `observe`。播放期间进度通知是 10Hz，而 gpui 的一次 `notify` 让整棵树失效。
         let track_sub = cx.subscribe(&playback, |this, _, event: &PlaybackEvent, cx| {
-            if matches!(event, PlaybackEvent::TrackChanged | PlaybackEvent::Restored) {
-                this.sync(cx);
+            match event {
+                PlaybackEvent::TrackChanged => {
+                    let dir = this.library.read(cx).switch_dir();
+                    this.swap.on_track(dir, this.cover.clone());
+                    this.sync(cx);
+                }
+                // 续播不是切歌，直接落到目标画面。
+                PlaybackEvent::Restored => {
+                    this.swap.clear();
+                    let restored = this.playback.read(cx).current().map(|track| track.id);
+                    this.meta.accept(restored);
+                    this.sync(cx);
+                }
+                PlaybackEvent::MixingChanged => {
+                    if this.playback.read(cx).is_mixing() {
+                        this.mix_hide = None;
+                    } else {
+                        // 淡出动画自己不会让视图重绘，补一次通知把胶囊摘干净，顺带停掉音柱动画。
+                        let executor = cx.background_executor().clone();
+                        this.mix_hide = Some(cx.spawn(async move |this, cx| {
+                            executor.timer(Duration::from_millis(220)).await;
+                            this.update(cx, |_, cx| cx.notify()).ok();
+                        }));
+                    }
+                    cx.notify();
+                }
+                PlaybackEvent::MixProgress => cx.notify(),
+                _ => {}
             }
         });
 
@@ -66,9 +139,7 @@ impl MiniNowPlaying {
 
         // 收藏态可能在别处翻转，所以要 observe 曲库，但仅在实际变化时 notify；扫描期间曲库每 80ms notify 一次。
         let like_sub = cx.observe(&library, |this, library, cx| {
-            let liked = this
-                .cover_id
-                .is_some_and(|id| library.read(cx).is_liked(id));
+            let liked = this.shown.is_some_and(|id| library.read(cx).is_liked(id));
             if liked != this.liked {
                 this.liked = liked;
                 cx.notify();
@@ -76,7 +147,7 @@ impl MiniNowPlaying {
         });
         let analysis_sub = cx.subscribe(&analysis, |this, _, event: &AnalysisEvent, cx| {
             if let AnalysisEvent::Ready(id) = event
-                && this.cover_id == Some(*id)
+                && this.shown == Some(*id)
             {
                 cx.notify();
             }
@@ -87,27 +158,29 @@ impl MiniNowPlaying {
             covers,
             library,
             analysis,
-            track_title: String::new(),
-            track_subtitle: String::new(),
-            quality: Quality::Lossy,
-            audio: AudioInfo::default(),
-            format: None,
+            cover_px: if compact { COMPACT_COVER } else { COVER_SIZE },
+            compact,
+            show_like,
+            shown: None,
             liked: false,
             cover: None,
-            cover_id: None,
+            swap: CoverSwap::new(),
+            meta: MetaHandoff::default(),
+            mix_capsule: MixPresence::new(),
+            mix_hide: None,
             _subs: vec![track_sub, cover_sub, like_sub, analysis_sub],
         };
         this.sync(cx);
         this
     }
 
-    /// 缓存里任何一张图解码完都会 notify，所以这里只问「正在播放这首的图换了没有」，
+    /// 缓存里任何一张图解码完都会 notify，所以这里只问「正在展示这首的图换了没有」，
     /// 没换就不重绘；否则滚动曲库时底栏每一张封面落地都要重排一次。
     fn refresh_cover(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.cover_id else {
+        let Some(track) = self.playback.read(cx).display_track().cloned() else {
             return;
         };
-        let fresh = self.covers.read(cx).ready(id, COVER_SIZE);
+        let fresh = self.covers.read(cx).ready(track.id, self.cover_px);
         let changed = match (&self.cover, &fresh) {
             (Some(current), Some(candidate)) => !Arc::ptr_eq(current, candidate),
             (current, fresh) => current.is_some() != fresh.is_some(),
@@ -115,105 +188,153 @@ impl MiniNowPlaying {
         if !changed {
             return;
         }
-        if fresh.is_none() && self.cover.is_some() {
+        if fresh.is_none()
+            && track.has_cover
+            && !self.covers.read(cx).is_missing(track.id, self.cover_px)
+        {
             // 已被淘汰。重新发一次请求，等解码完成后的 notify 更新图像。
-            let path = App::update_entity(cx, &self.library, |library, _| {
-                library.playlist().by_id(id).map(|track| track.path.clone())
-            });
-            if let Some(path) = path {
-                self.covers
-                    .update(cx, |cache, cx| cache.request(id, path, COVER_SIZE, cx));
-            }
+            let covers = self.covers.clone();
+            let (id, path) = (track.id, track.path.clone());
+            covers.update(cx, |cache, cx| cache.request(id, path, self.cover_px, cx));
         }
         self.cover = fresh;
         cx.notify();
     }
 
+    /// 音频层换了曲目。展示用的曲目另由 `display_track` 决定，这里只负责预取它的封面。
     fn sync(&mut self, cx: &mut Context<Self>) {
         let track = self.playback.read(cx).current().cloned();
-        let Some(track) = track else {
-            self.track_title.clear();
-            self.track_subtitle.clear();
-            self.quality = Quality::Lossy;
-            self.audio = AudioInfo::default();
-            self.format = None;
-            self.liked = false;
-            self.cover = None;
-            self.cover_id = None;
-            cx.notify();
-            return;
-        };
-
-        track.title.clone_into(&mut self.track_title);
-        self.track_subtitle = track.subtitle();
-        self.format = track.format();
-        self.audio = track.audio;
-        self.quality = track.quality();
-        self.liked = self.library.read(cx).is_liked(track.id);
-
-        if track.has_cover {
+        if let Some(track) = &track
+            && track.has_cover
+        {
             let covers = self.covers.clone();
-            covers.update(cx, |cache, cx| {
-                cache.request(track.id, track.path.clone(), COVER_SIZE, cx);
-            });
+            let (id, path) = (track.id, track.path.clone());
+            covers.update(cx, |cache, cx| cache.request(id, path, self.cover_px, cx));
         }
-        self.cover = self.covers.read(cx).ready(track.id, COVER_SIZE);
-        self.cover_id = Some(track.id);
         cx.notify();
     }
 }
 
 impl Render for MiniNowPlaying {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 封面可能在上一次 sync 之后才解码完，这里补一次读取。
-        if let Some(id) = self.cover_id
-            && self.cover.is_none()
-        {
-            self.cover = self.covers.read(cx).ready(id, COVER_SIZE);
+        let reduce = cx.reduce_motion();
+        // 暂停时不展示双轨融合：合成画面会停在半透明中间态，读作「卡住了」。
+        // 曲目信息不受这条约束——混音进度停住，展示曲目也就停在前曲。
+        let (display, current, mixing, prev_track) = {
+            let playback = self.playback.read(cx);
+            (
+                // 混音前半段仍显示退场曲，和歌词页在同一个进度点换人。
+                playback.display_track().cloned(),
+                playback.current().cloned(),
+                playback.is_mixing() && playback.is_playing(),
+                playback.previous_track().cloned(),
+            )
+        };
+        let shown_id = display.as_ref().map(|track| track.id);
+        // 展示曲目换了：封面与歌名必须同一拍翻。旧图留作交叉淡化的底层。
+        if self.shown != shown_id {
+            self.shown = shown_id;
+            let dir = self.library.read(cx).switch_dir();
+            self.swap.on_track(dir, self.cover.clone());
         }
+        let meta_seq = self.meta.key(shown_id);
 
-        let art = div()
+        let cover = shown_id.and_then(|id| self.covers.read(cx).ready(id, self.cover_px));
+        self.cover.clone_from(&cover);
+        self.liked = shown_id.is_some_and(|id| self.library.read(cx).is_liked(id));
+
+        let has_track = shown_id.is_some();
+        let title = display
+            .as_ref()
+            .map_or("未在播放".to_owned(), |track| track.title.clone());
+        let subtitle = display.as_ref().map_or_else(String::new, Track::subtitle);
+        let quality = display.as_ref().map_or(Quality::Lossy, Track::quality);
+        let audio = display
+            .as_ref()
+            .map_or(AudioInfo::default(), |track| track.audio);
+        let format = display.as_ref().and_then(Track::format);
+        let has_cover = display.as_ref().is_some_and(|track| track.has_cover);
+
+        let cur_bpm = current
+            .as_ref()
+            .and_then(|track| self.analysis.read(cx).get(track.id))
+            .map(|analysis| analysis.bpm);
+        let prev_bpm = prev_track
+            .as_ref()
+            .and_then(|track| self.analysis.read(cx).get(track.id))
+            .map(|analysis| analysis.bpm);
+        let capsule_visible = self.mix_capsule.visible(mixing, 200);
+
+        // 还在解码的曲目不能落到首字块，否则切歌会先闪一下字母再换成封面。
+        let pending = has_cover
+            && cover.is_none()
+            && shown_id.is_some_and(|id| !self.covers.read(cx).is_missing(id, self.cover_px));
+        let placeholder = if pending {
+            crate::common::cover::skeleton(self.cover_px, theme::radius_sm()).into_any_element()
+        } else {
+            crate::common::cover::monogram(
+                display
+                    .as_ref()
+                    .and_then(|track| crate::common::cover::initial_of(&track.title)),
+                self.cover_px,
+                theme::radius_sm(),
+            )
+        };
+        // 底栏不做图片级混音过渡：封面照常切歌，混音只由 MIX 胶囊提示。
+        let cover_layer = crate::common::anim::cover_crossfade(
+            "mini-cover",
+            &mut self.swap,
+            cover,
+            placeholder,
+            pending,
+            theme::radius_sm(),
+            reduce,
+        );
+        let mut art = div()
             .relative()
             .flex_none()
-            .size(px(COVER_SIZE))
+            .size(px(self.cover_px))
+            .rounded(px(theme::radius_sm()))
+            .overflow_hidden()
             .bg(theme::elevated())
-            .flex()
-            .items_center()
-            .justify_center();
-
-        let art = match self.cover.clone() {
-            Some(image) => art.child(crate::common::cover::fade_in(
-                &image,
-                img(ImageSource::Render(std::sync::Arc::clone(&image)))
-                    .size_full()
-                    .object_fit(ObjectFit::Cover),
-            )),
-            // 没有封面时画首字块，与专辑网格、正在播放面板是同一个字。
-            None => art.child(crate::common::cover::monogram(
-                self.cover_id
-                    .and_then(|_| crate::common::cover::initial_of(&self.track_title)),
-                COVER_SIZE,
-                theme::RADIUS_SM,
-            )),
+            .child(cover_layer);
+        if capsule_visible {
+            // 一圈极细的混音光环，与 MIX 胶囊同步出现与退场。
+            art = art.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(theme::radius_sm()))
+                    .border_1()
+                    .border_color(theme::cyan().opacity(0.7)),
+            );
         }
-        .child(crate::common::ornament::cut_br(
+        let mut art = art.child(crate::common::ornament::cut_br(
             theme::CUT_SM,
             theme::chrome(),
         ));
+        if capsule_visible {
+            let info = crate::common::anim::MixInfo {
+                prev: prev_track
+                    .as_ref()
+                    .map_or("上一首", |track| track.title.as_str()),
+                next: current
+                    .as_ref()
+                    .map_or("未在播放", |track| track.title.as_str()),
+                prev_bpm,
+                next_bpm: cur_bpm,
+            };
+            let capsule = crate::common::anim::mix_capsule("mini-mix", info, true, reduce, mixing)
+                .absolute()
+                .left(px(3.))
+                .bottom(px(3.));
+            art = art.child(crate::common::anim::mix_capsule_fade(
+                "mini-mix", mixing, reduce, capsule,
+            ));
+        }
 
-        let has_track = self.cover_id.is_some();
-        let title = if has_track {
-            self.track_title.clone()
-        } else {
-            "未在播放".to_owned()
-        };
-        let subtitle = self.track_subtitle.clone();
-        let liked = self.liked;
-        let quality = self.quality;
-        let audio = self.audio;
-        let format = self.format.clone();
-        let like_id = self.cover_id;
-        let track_analysis = like_id.and_then(|id| self.analysis.read(cx).get(id));
+        let like_id = shown_id;
+        let track_analysis = shown_id.and_then(|id| self.analysis.read(cx).get(id));
 
         let mut title_row = div()
             .flex()
@@ -233,7 +354,7 @@ impl Render for MiniNowPlaying {
                     })
                     .child(title),
             );
-        if has_track && quality != Quality::Lossy {
+        if !self.compact && has_track && quality != Quality::Lossy {
             title_row = title_row.child(quality_badge(
                 quality,
                 audio,
@@ -241,16 +362,6 @@ impl Render for MiniNowPlaying {
                 track_analysis.as_deref(),
             ));
         }
-
-        // 换曲时仅标题行重新入场；封面按图自行淡入。
-        let track_key = self.cover_id.map_or(0, |id| id.0);
-        let title_row = crate::common::anim::enter(
-            SharedString::from(format!("mini-title-{track_key}")),
-            0,
-            theme::MOTION_ROW_MS,
-            8.0,
-            title_row,
-        );
 
         // 左侧可点区域。点它展开「正在播放」。爱心在这个区域之外，以免点击冒泡到这里。
         let info = div()
@@ -266,10 +377,19 @@ impl Render for MiniNowPlaying {
                     .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
                         cx.emit(MiniPlayerEvent::OpenNowPlaying);
                     }))
-                    .tooltip(crate::common::tooltip::builder("查看正在播放"))
+                    .tooltip(crate::common::tooltip::builder("展开歌词页"))
             })
             .child(art)
-            .child(
+            .child(crate::common::anim::track_swap(
+                "mini-info",
+                meta_seq,
+                self.swap.dir(),
+                crate::common::anim::SwapMotion {
+                    duration_ms: 180,
+                    delay_ms: 0,
+                    offset: 6.0,
+                },
+                reduce,
                 div()
                     .flex()
                     .flex_col()
@@ -283,7 +403,7 @@ impl Render for MiniNowPlaying {
                             .truncate()
                             .child(subtitle),
                     ),
-            );
+            ));
 
         div()
             .id("mini-now-playing")
@@ -292,8 +412,8 @@ impl Render for MiniNowPlaying {
             .gap(px(theme::GAP_SM))
             .min_w_0()
             .child(info)
-            .when(has_track, |row| {
-                row.child(heart_button(like_id, liked, &self.library))
+            .when(has_track && self.show_like, |row| {
+                row.child(heart_button(like_id, self.liked, &self.library))
             })
     }
 }
@@ -308,12 +428,23 @@ fn heart_button(
         .id("mini-like")
         .flex_none()
         .size(px(28.))
+        .rounded(px(theme::radius_sm()))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_color(theme::text())
-        .hover(|style| style.bg(theme::elevated()).text_color(theme::text()))
+        .text_color(if liked {
+            theme::like_accent()
+        } else {
+            theme::text_muted()
+        })
+        .hover(move |style| {
+            style.bg(theme::hover()).text_color(if liked {
+                theme::like_accent()
+            } else {
+                theme::text()
+            })
+        })
         .tooltip(crate::common::tooltip::builder(if liked {
             "取消收藏"
         } else {
@@ -332,7 +463,7 @@ fn heart_button(
             } else {
                 Glyph::Heart
             },
-            16.,
+            20.,
         ))
         .into_any_element()
 }
@@ -374,6 +505,7 @@ fn quality_badge(
         .flex_none()
         .px(px(theme::GAP_XS + 2.0))
         .py(px(1.))
+        .rounded(px((theme::radius_sm() * 0.67).round()))
         // 音质是标签，不是「当前位置、可点、需要查看」，不占强调色。
         // 与列表里的 wav / mp3 格式标签同一种底，黄色留给需要强调的元素。
         .bg(theme::tag_bg())

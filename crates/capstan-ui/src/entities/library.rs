@@ -14,6 +14,7 @@ use capstan_core::{
 use crate::platform::*;
 
 mod collections;
+mod daily;
 mod groups;
 mod likes_follows;
 mod mutation;
@@ -25,6 +26,7 @@ mod scan;
 mod scope;
 
 pub use collections::CollectionSummary;
+pub use daily::{DAILY_LIMIT, DAILY_NAME, today_badge, today_label};
 pub use playback_control::{RepeatState, Step};
 pub use query::searching;
 pub use scan::ScanProgress;
@@ -124,6 +126,12 @@ pub struct LibraryEntity {
     recents: crate::recents::Recents,
     /// 最近搜索，跨重启。搜索页未输入时列它。
     history: crate::search_history::SearchHistory,
+    /// 当日推荐缓存，键为 (日期, 数据代次)。曲库当天没变时零开销复用。
+    daily_cache: std::cell::RefCell<Option<daily::DailyCache>>,
+    /// 当前队列是否由「私人漫游」发起。切去普通专辑、歌单或列表播放时失效。
+    fm_active: bool,
+    /// 最近一次换曲的方向：`+1` 下一曲或点播，`-1` 上一曲。界面切歌过渡据此决定滑入方向。
+    switch_dir: i8,
     /// 首屏还在等后台读 `library.json`。加载期间不落盘，避免把只有新导入项的曲库覆盖回去。
     loading: bool,
     /// 首屏加载任务，只写不读，留着它才能在实体销毁时取消。
@@ -137,6 +145,54 @@ pub struct LibraryEntity {
 }
 
 impl EventEmitter<LibraryEvent> for LibraryEntity {}
+
+#[cfg(test)]
+impl LibraryEntity {
+    /// 测试用构造：不读盘、不起后台任务，曲目直接装进队列。字段与 `new` 保持同步。
+    pub(crate) fn for_test(tracks: Vec<capstan_core::Track>) -> Self {
+        let mut playlist = Playlist::new();
+        playlist.push(tracks);
+        Self {
+            playlist,
+            focus: None,
+            cursor_visible: false,
+            list_follows_playback: false,
+            now_playing: None,
+            query: String::new(),
+            visible: None,
+            row_by_id: None,
+            search_fields: None,
+            visible_generation: 0,
+            data_revision: 0,
+            scope: Scope::All,
+            scanning: None,
+            import_invalidate_at: std::time::Instant::now(),
+            album_groups: None,
+            artist_groups: None,
+            groups_generation: 0,
+            seed: 0x2545_f491_4f6c_dd1d,
+            recursive: true,
+            roots: Roots::default(),
+            scan_cancel: None,
+            shuffle: false,
+            smart_mix: false,
+            repeat: RepeatState::Off,
+            sort: SortKey::ImportOrder,
+            liked: crate::likes::Likes::default(),
+            followed: crate::follows::Follows::default(),
+            collections: Collections::default(),
+            recents: crate::recents::Recents::default(),
+            history: crate::search_history::SearchHistory::default(),
+            daily_cache: std::cell::RefCell::new(None),
+            fm_active: false,
+            switch_dir: 1,
+            loading: false,
+            load_task: None,
+            _scan: None,
+            verify_task: None,
+        }
+    }
+}
 
 impl LibraryEntity {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -172,6 +228,9 @@ impl LibraryEntity {
             collections: crate::collections_store::load(),
             recents: crate::recents::Recents::load(),
             history: crate::search_history::SearchHistory::load(),
+            daily_cache: std::cell::RefCell::new(None),
+            fm_active: false,
+            switch_dir: 1,
             loading: true,
             load_task: None,
             _scan: None,
@@ -388,6 +447,7 @@ mod tests {
     use capstan_core::{Track, TrackId};
 
     use super::merge_tracks;
+    use crate::platform::AppContext as _;
 
     fn track(name: &str, title: &str) -> Track {
         let path = PathBuf::from(format!("/music/{name}.flac"));
@@ -415,5 +475,170 @@ mod tests {
             merged.tracks()[0].id,
             TrackId::from_path(Path::new("/music/a.flac"))
         );
+    }
+
+    fn fm_library(count: usize) -> Vec<Track> {
+        (0..count)
+            .map(|index| {
+                let mut track = track(&format!("fm-{index}"), &format!("曲目 {index}"));
+                track.artist = Some(format!("艺术家 {index}"));
+                track.album = Some(format!("专辑 {}", index / 2));
+                track
+            })
+            .collect()
+    }
+
+    /// 漫游必须把队列换回整库，并顺手打开智能混排、发出 `Play` 与 `SmartMixRequested`。
+    #[gpui::test]
+    fn personal_fm_uses_the_whole_library_and_turns_on_smart_mix(cx: &mut gpui::TestAppContext) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use super::{LibraryEntity, LibraryEvent};
+
+        let tracks = fm_library(5);
+        let first = tracks[0].id;
+        let library = cx.update(|cx| cx.new(|_| LibraryEntity::for_test(tracks)));
+
+        // 先锁进只有一首的显式队列，模拟「从单张专辑开始播」。
+        cx.update(|app| {
+            library.update(app, |library, cx| {
+                let seed = library.seed;
+                library.playlist.set_queue(Some(vec![first]), seed);
+                library.activate(first, cx);
+            });
+        });
+        let events: Rc<RefCell<Vec<LibraryEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = std::rc::Rc::clone(&events);
+        let subscription = cx.update(|app| {
+            app.subscribe(&library, move |_, event: &LibraryEvent, _| {
+                sink.borrow_mut().push(event.clone());
+            })
+        });
+
+        let played =
+            cx.update(|app| library.update(app, |library, cx| library.start_personal_fm(None, cx)));
+        assert!(played.is_some(), "有可播曲目时漫游应当起手成功");
+
+        cx.update(|app| {
+            let library = library.read(app);
+            assert!(
+                library.playlist().queue().is_none(),
+                "漫游队列必须是整库，不能还锁在原来那张专辑上"
+            );
+            assert!(library.is_smart_mix(), "漫游应自动开启智能混排");
+            assert!(library.is_personal_fm_active());
+            assert!(library.now_playing().is_some());
+        });
+
+        let seen = events.borrow();
+        assert!(
+            seen.iter()
+                .any(|event| matches!(event, LibraryEvent::Play(_))),
+            "起手曲要发 Play 事件"
+        );
+        assert!(
+            seen.iter()
+                .any(|event| matches!(event, LibraryEvent::SmartMixRequested)),
+            "队列要请求上层按智能混排重新编排"
+        );
+        drop(subscription);
+    }
+
+    #[gpui::test]
+    fn personal_fm_honours_the_seed_hint(cx: &mut gpui::TestAppContext) {
+        use super::LibraryEntity;
+
+        let tracks = fm_library(6);
+        let hint = tracks[3].id;
+        let library = cx.update(|cx| cx.new(|_| LibraryEntity::for_test(tracks)));
+        cx.update(|app| {
+            library.update(app, |library, cx| {
+                library.start_personal_fm(Some(hint), cx);
+            });
+        });
+        cx.update(|app| {
+            assert_eq!(library.read(app).now_playing(), Some(hint));
+        });
+    }
+
+    #[gpui::test]
+    fn next_personal_fm_advances_the_queue(cx: &mut gpui::TestAppContext) {
+        use super::LibraryEntity;
+
+        let tracks = fm_library(6);
+        let library = cx.update(|cx| cx.new(|_| LibraryEntity::for_test(tracks)));
+        let first =
+            cx.update(|app| library.update(app, |library, cx| library.start_personal_fm(None, cx)));
+        let first = first.expect("应当起手成功").id;
+        let next = cx.update(|app| library.update(app, LibraryEntity::next_personal_fm));
+        let next = next.expect("队列里还有下一首");
+        assert_ne!(next.id, first, "下一首要换一首");
+        cx.update(|app| {
+            assert_eq!(library.read(app).now_playing(), Some(next.id));
+            assert!(library.read(app).is_personal_fm_active());
+        });
+    }
+
+    #[gpui::test]
+    fn playing_from_a_list_leaves_personal_fm(cx: &mut gpui::TestAppContext) {
+        use super::LibraryEntity;
+
+        let tracks = fm_library(4);
+        let ids: Vec<TrackId> = tracks.iter().map(|track| track.id).collect();
+        let library = cx.update(|cx| cx.new(|_| LibraryEntity::for_test(tracks)));
+        cx.update(|app| {
+            library.update(app, |library, cx| {
+                library.start_personal_fm(None, cx);
+                library.activate_in_view(ids[1], cx);
+            });
+        });
+        cx.update(|app| {
+            let library = library.read(app);
+            assert!(
+                !library.is_personal_fm_active(),
+                "从列表点播就不再是漫游语境，首页应回到预览曲"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn play_daily_mix_queues_exactly_todays_list(cx: &mut gpui::TestAppContext) {
+        use super::LibraryEntity;
+
+        let tracks = fm_library(30);
+        let library = cx.update(|cx| cx.new(|_| LibraryEntity::for_test(tracks)));
+        let (daily_len, queued) = cx.update(|app| {
+            library.update(app, |library, cx| {
+                let daily = library.daily_mix_ids();
+                let played = library.play_daily_mix(cx);
+                assert!(played.is_some());
+                (
+                    daily.len(),
+                    library.playlist().queue().map(<[TrackId]>::len),
+                )
+            })
+        });
+        assert_eq!(queued, Some(daily_len));
+        assert_eq!(daily_len, crate::entities::DAILY_LIMIT);
+    }
+
+    /// 听歌会推进数据代次，但不该让当天的推荐重排。这里只改内存里的播放史，绕开落盘。
+    #[gpui::test]
+    fn daily_mix_survives_new_listening_history_within_the_day(cx: &mut gpui::TestAppContext) {
+        use super::LibraryEntity;
+
+        let tracks = fm_library(40);
+        let listened = tracks[0].id;
+        let library = cx.update(|cx| cx.new(|_| LibraryEntity::for_test(tracks)));
+        let before = cx.update(|app| library.read(app).daily_mix_ids());
+        cx.update(|app| {
+            library.update(app, |library, _| {
+                library.recents.record(listened);
+                library.touch_data();
+            });
+        });
+        let after = cx.update(|app| library.read(app).daily_mix_ids());
+        assert_eq!(before, after, "同一天内听了一首，不该把整份推荐打乱");
     }
 }

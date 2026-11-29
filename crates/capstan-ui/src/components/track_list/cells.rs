@@ -43,7 +43,7 @@ pub(super) fn check_cell(
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(theme::RADIUS_SM))
+                .rounded(px(theme::radius_sm()))
                 .border_1()
                 .border_color(if picked {
                     theme::control()
@@ -82,7 +82,7 @@ pub(super) fn title_cell(
         library,
         track_id,
         thumb_size,
-        theme::RADIUS_SM,
+        theme::radius_sm(),
         Glyph::Music,
         crate::common::cover::initial_of(&track.title),
         cx,
@@ -135,7 +135,7 @@ pub(super) fn title_cell(
                 .truncate()
                 .text_size(px(theme::FONT_TRACK))
                 .font_weight(state.title_weight())
-                .text_color(RowState::title_color())
+                .text_color(state.title_color())
                 // 只给标题文字挂提示，挂在整个标题格上会盖住下面的艺术家与专辑链接。
                 .tooltip(crate::common::tooltip::builder(track.title.clone()))
                 .child(track.title.clone()),
@@ -335,8 +335,9 @@ pub(super) fn like_cell(
                 .flex()
                 .items_center()
                 .justify_center()
+                .rounded(px(theme::radius_sm()))
                 .text_color(if liked {
-                    theme::text()
+                    theme::like_accent()
                 } else {
                     theme::text_faint()
                 })

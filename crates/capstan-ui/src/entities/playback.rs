@@ -17,6 +17,10 @@ use crate::platform::*;
 /// 事件泵节拍。每拍排空积压、只 `notify()` 一次，100ms 把重绘限制在 10Hz。
 const PUMP_INTERVAL: Duration = Duration::from_millis(100);
 
+/// 混音过半的交接点。走到这里耳朵里后曲才开始占多数，界面此前不该把标题先换过去。
+/// 手感需要微调时改它，展示层读的是同一个数。
+pub const MIX_TITLE_HANDOFF: f32 = 0.50;
+
 /// 对外广播的语义事件（进度不在此列，它走 [`PlaybackEntity::position`]）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlaybackEvent {
@@ -40,6 +44,8 @@ pub enum PlaybackEvent {
     },
     /// 双轨混音叠加态发生变化（进入或退出过渡期）。
     MixingChanged,
+    /// 混音进度前进了一小步。只在过渡期间发出，供不 observe 播放实体的视图跟帧。
+    MixProgress,
     /// 用户执行了跳转。后端重建链路会清除预载，上层必须重新下发。
     Sought,
     /// 出声失败。同一句话连续失败只发一次，以免反复重置提示条计时。
@@ -56,6 +62,22 @@ fn exclusive_factory() -> capstan_audio::ExclusiveOpenFn {
             .map(|backend| Box::new(backend) as Box<dyn AudioBackend>)
             .map_err(|err| AudioError::Exclusive(err.to_string()))
     })
+}
+
+/// [`PlaybackEntity::display_track`] 的判据。抽成纯函数，边界条件不必启动音频线程就能断言。
+fn handoff_track<'a>(
+    current: Option<&'a Track>,
+    previous: Option<&'a Track>,
+    mixing: bool,
+    progress: f32,
+) -> Option<&'a Track> {
+    // 没有在播的曲目就没有展示曲目，退场曲不能顶上来。
+    let current = current?;
+    match previous {
+        // 混音前半段且确实记着退场曲：标题仍属它。
+        Some(prev) if mixing && progress < MIX_TITLE_HANDOFF => Some(prev),
+        _ => Some(current),
+    }
 }
 
 pub struct PlaybackEntity {
@@ -81,6 +103,8 @@ pub struct PlaybackEntity {
     auto_mix: bool,
     /// 最近一次触发自动混音前的上一首曲目，供过渡期间界面显示「A → B BPM」。
     previous_track: Option<Track>,
+    /// 换曲代次。UI 的切歌过渡拿它当动画键，连点快切时新键直接顶掉上一段。
+    track_seq: u64,
     /// 已经下发给音频线程的独占开关。
     exclusive_wanted: bool,
     /// 实际生效的输出模式。
@@ -126,6 +150,7 @@ impl PlaybackEntity {
             // 进度只写入共享快照、不发送事件，故「位置变化」与「混音态变化」需自行察觉。
             let mut shown = Duration::ZERO;
             let mut shown_mixing = false;
+            let mut shown_mix_progress = 0.0f32;
             loop {
                 executor.timer(PUMP_INTERVAL).await;
                 let mut batch: Vec<PlayerEvent> = Vec::new();
@@ -157,6 +182,12 @@ impl PlaybackEntity {
                         if mix_flipped {
                             shown_mixing = mixing;
                             emitted.push(PlaybackEvent::MixingChanged);
+                        }
+                        // 混音进度同理：不进快照事件，攒够一小步才推给订阅者。
+                        let mix_progress = this.snapshot.mix_progress();
+                        if mixing && (mix_progress - shown_mix_progress).abs() >= 0.004 {
+                            shown_mix_progress = mix_progress;
+                            emitted.push(PlaybackEvent::MixProgress);
                         }
                         // 暂停与空载时位置不动，也就不重绘。
                         if got_events || moved || mix_flipped {
@@ -193,6 +224,7 @@ impl PlaybackEntity {
             smooth_switch: false,
             auto_mix: false,
             previous_track: None,
+            track_seq: 0,
             exclusive_wanted: false,
             output_mode: OutputMode::Shared,
             output_detail: String::new(),
@@ -216,6 +248,21 @@ impl PlaybackEntity {
         self.snapshot.progress()
     }
 
+    /// 双轨混音已走比例，`0.0..=1.0`。未混音时为 0。
+    pub fn mix_progress(&self) -> f32 {
+        self.snapshot.mix_progress()
+    }
+
+    /// 用户是否开启了自动混音总开关。
+    pub const fn is_auto_mix_enabled(&self) -> bool {
+        self.auto_mix
+    }
+
+    /// 换曲代次。每装载一首新曲加一，动画以它为键。
+    pub const fn track_seq(&self) -> u64 {
+        self.track_seq
+    }
+
     pub fn duration(&self) -> Duration {
         self.duration
     }
@@ -230,6 +277,20 @@ impl PlaybackEntity {
 
     pub fn current(&self) -> Option<&Track> {
         self.current.as_ref()
+    }
+
+    /// 界面展示用的曲目。混音前半段返回退场的前曲——此时耳朵里九成还是它；
+    /// 跨过 [`MIX_TITLE_HANDOFF`] 或未在混音时返回当前曲。
+    ///
+    /// 只影响展示。播放控制、进度、队列与切歌逻辑照旧读 [`Self::current`]，
+    /// 混音被打断时 `is_mixing()` 立刻为假，这里也就立刻回到当前曲，标题不会滞留在旧歌。
+    pub fn display_track(&self) -> Option<&Track> {
+        handoff_track(
+            self.current.as_ref(),
+            self.previous_track.as_ref(),
+            self.is_mixing(),
+            self.mix_progress(),
+        )
     }
 
     pub fn previous_track(&self) -> Option<&Track> {
@@ -285,6 +346,7 @@ impl PlaybackEntity {
         });
         self.current = Some(track);
 
+        self.track_seq = self.track_seq.wrapping_add(1);
         cx.emit(PlaybackEvent::TrackChanged);
         cx.notify();
     }
@@ -304,6 +366,7 @@ impl PlaybackEntity {
         });
         self.send(PlayerCommand::Seek(position));
         self.current = Some(track);
+        self.track_seq = self.track_seq.wrapping_add(1);
         cx.emit(PlaybackEvent::Restored);
         cx.notify();
     }
@@ -369,6 +432,7 @@ impl PlaybackEntity {
             plan,
         });
         self.current = Some(from);
+        self.track_seq = self.track_seq.wrapping_add(1);
         cx.emit(PlaybackEvent::TrackChanged);
         cx.notify();
     }
@@ -381,6 +445,7 @@ impl PlaybackEntity {
         }
         self.previous_track = self.current.take();
         self.current = Some(track);
+        self.track_seq = self.track_seq.wrapping_add(1);
         // 播放与暂停状态沿用音频线程上报的值，用户恰在边界按下暂停时不得显示为播放中。
         cx.emit(PlaybackEvent::TrackChanged);
         cx.notify();
@@ -509,5 +574,73 @@ impl PlaybackEntity {
             // 降级不动播放状态。声音还在出，只是输出口径和用户的选择不一样。
             PlayerEvent::Notice(message) => emitted.push(PlaybackEvent::Notice(message)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use capstan_core::{AudioInfo, FieldSources, FileStamp, Track, TrackId};
+
+    use super::{MIX_TITLE_HANDOFF, handoff_track};
+
+    fn track(path: &str) -> Track {
+        Track {
+            id: TrackId::from_path(Path::new(path)),
+            path: PathBuf::from(path),
+            title: path.to_owned(),
+            artist: None,
+            album: None,
+            track_no: None,
+            duration: Some(Duration::from_secs(200)),
+            has_cover: false,
+            audio: AudioInfo::default(),
+            sources: FieldSources::default(),
+            stamp: FileStamp::default(),
+            bpm_tag: None,
+        }
+    }
+
+    /// 混音前半段标题仍属前曲：耳朵里九成还是它，界面不能先跑。
+    #[test]
+    fn 混音过半前展示退场曲() {
+        let current = track("b.flac");
+        let previous = track("a.flac");
+        for progress in [0.0, 0.2, 0.49] {
+            assert_eq!(
+                handoff_track(Some(&current), Some(&previous), true, progress)
+                    .map(|t| t.title.as_str()),
+                Some("a.flac"),
+                "进度 {progress} 时仍应显示前曲"
+            );
+        }
+        // 跨到中点（含恰好 0.5）就交给当前曲。
+        for progress in [MIX_TITLE_HANDOFF, 0.6, 1.0] {
+            assert_eq!(
+                handoff_track(Some(&current), Some(&previous), true, progress)
+                    .map(|t| t.title.as_str()),
+                Some("b.flac"),
+                "进度 {progress} 时应显示当前曲"
+            );
+        }
+    }
+
+    /// 混音被打断时 `is_mixing` 立刻为假，标题必须立刻回到当前曲，不滞留旧歌名。
+    #[test]
+    fn 中断混音立刻回到当前曲() {
+        let current = track("b.flac");
+        let previous = track("a.flac");
+        assert_eq!(
+            handoff_track(Some(&current), Some(&previous), false, 0.1).map(|t| t.title.as_str()),
+            Some("b.flac")
+        );
+        // 没有退场曲可显示时也退回当前曲，不能给出空标题。
+        assert_eq!(
+            handoff_track(Some(&current), None, true, 0.1).map(|t| t.title.as_str()),
+            Some("b.flac")
+        );
+        assert!(handoff_track(None, Some(&previous), true, 0.1).is_none());
     }
 }

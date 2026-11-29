@@ -12,8 +12,12 @@ use crate::theme;
 const TRI_MAGENTA: u32 = 0xff00f0;
 const TRI_MINT: u32 = 0x00ffa2;
 
-/// 3px 三色条。只放在页面最顶上（以及详情标题下方）。
-pub fn tri_strip() -> impl IntoElement {
+/// 3px 顶部三色强调条，仅在 `Endfield` 风格绘制。
+pub fn tri_strip() -> AnyElement {
+    if !theme::is_endfield() {
+        return div().into_any_element();
+    }
+
     div()
         .flex_none()
         .h(px(theme::TRI_H))
@@ -22,10 +26,15 @@ pub fn tri_strip() -> impl IntoElement {
         .child(div().flex_1().h_full().bg(rgb(TRI_MAGENTA)))
         .child(div().flex_1().h_full().bg(theme::accent()))
         .child(div().flex_1().h_full().bg(rgb(TRI_MINT)))
+        .into_any_element()
 }
 
-/// 启动首帧的三色条。从左往右铺满 600ms，只播一次。
-pub fn tri_strip_sweep() -> impl IntoElement {
+/// 启动首帧的顶部强调条，从左往右扫满，只播一次。
+pub fn tri_strip_sweep() -> AnyElement {
+    if !theme::is_endfield() {
+        return div().into_any_element();
+    }
+    let duration_ms = crate::common::anim::MOTION_SWEEP_MS;
     div()
         .flex_none()
         .h(px(theme::TRI_H))
@@ -33,25 +42,26 @@ pub fn tri_strip_sweep() -> impl IntoElement {
         .overflow_hidden()
         .with_animation(
             "startup-tri-sweep",
-            Animation::new(Duration::from_millis(crate::common::anim::MOTION_SWEEP_MS))
-                .with_easing(theme::ease_std()),
-            |el, t| {
+            Animation::new(Duration::from_millis(duration_ms)).with_easing(theme::ease_ui_std()),
+            move |el, t| {
                 el.child(
                     div()
                         .h_full()
                         .w(relative(t))
-                        .flex()
-                        .child(div().flex_1().h_full().bg(rgb(TRI_MAGENTA)))
-                        .child(div().flex_1().h_full().bg(theme::accent()))
-                        .child(div().flex_1().h_full().bg(rgb(TRI_MINT))),
+                        .overflow_hidden()
+                        .child(tri_strip()),
                 )
             },
         )
+        .into_any_element()
 }
 
-/// 右下角切角。`backdrop` 是块所在容器的底色，用来盖掉三角区域。
-/// 作为块的首个子元素使用；绝对定位，不参与布局。
-pub fn cut_br(size: f32, backdrop: Rgba) -> impl IntoElement {
+/// 右下角切角。`backdrop` 是块所在容器的底色，用来盖掉三角区域；仅 `Endfield` 绘制。
+pub fn cut_br(size: f32, backdrop: Rgba) -> AnyElement {
+    if !theme::is_endfield() {
+        return div().into_any_element();
+    }
+
     canvas(
         |_bounds, _window, _cx| (),
         move |bounds, (), window, _cx| {
@@ -68,10 +78,15 @@ pub fn cut_br(size: f32, backdrop: Rgba) -> impl IntoElement {
     .right_0()
     .w(px(size))
     .h(px(size))
+    .into_any_element()
 }
 
-/// 左上角切角，给底部面板与对话框这类从下或从上推进来的块用。
-pub fn cut_tl(size: f32, backdrop: Rgba) -> impl IntoElement {
+/// 左上角切角，仅 `Endfield` 风格绘制。
+pub fn cut_tl(size: f32, backdrop: Rgba) -> AnyElement {
+    if !theme::is_endfield() {
+        return div().into_any_element();
+    }
+
     canvas(
         |_bounds, _window, _cx| (),
         move |bounds, (), window, _cx| {
@@ -88,11 +103,20 @@ pub fn cut_tl(size: f32, backdrop: Rgba) -> impl IntoElement {
     .left_0()
     .w(px(size))
     .h(px(size))
+    .into_any_element()
 }
 
-/// 45° 斜线纹（/ 方向），铺满所在容器。线宽 1.5px、周期 6.5px。
+/// 斜线纹（`/` 方向），铺满所在容器。`Endfield` 为 45° 工业细纹，`Shittim` 为 37° 斜纹，`YesPlay` 不绘制。
 /// 容器要 `relative`；作为背景层时放在第一个子元素。
-pub fn hatch_fill(color: Rgba) -> impl IntoElement {
+pub fn hatch_fill(color: Rgba) -> AnyElement {
+    if theme::is_yesplay() {
+        return div().into_any_element();
+    }
+    if theme::is_shittim() {
+        return crate::common::shittim::stripe_37_fill(theme::stripe_color(), 3.0, 12.0)
+            .into_any_element();
+    }
+
     canvas(
         |_bounds, _window, _cx| (),
         move |bounds, (), window, _cx| {
@@ -115,6 +139,7 @@ pub fn hatch_fill(color: Rgba) -> impl IntoElement {
     )
     .absolute()
     .size_full()
+    .into_any_element()
 }
 
 /// 两角各一片极淡的等高线，不闭合。几何由 [`crate::common::contour`] 生成，
@@ -377,10 +402,19 @@ fn stamp(
     }
 }
 
-/// 页面背景。两角各一片等高线，不含渐变与投影，也不叠别的纹样。
-/// 纸面只有一层薄墨，避免压过标题与列表。
-pub fn page_backdrop() -> impl IntoElement {
-    div().absolute().inset_0().child(contour_fill())
+/// 页面背景。`YesPlay` 保持纯净底色，`Endfield` 为双角等高线，`Shittim` 为轻量角饰。
+pub fn page_backdrop() -> AnyElement {
+    if theme::is_yesplay() {
+        return div().into_any_element();
+    }
+    if theme::is_shittim() {
+        return crate::common::shittim::backdrop();
+    }
+    div()
+        .absolute()
+        .inset_0()
+        .child(contour_fill())
+        .into_any_element()
 }
 
 /// 三色条必须是一条窄带，不能变成色块。

@@ -44,7 +44,7 @@ impl SearchBox {
     ) -> Self {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("搜索标题、艺术家或专辑")
+                .placeholder("搜索")
                 .clean_on_escape()
         });
         let sub = cx.subscribe_in(&input, window, on_input_event);
@@ -179,8 +179,18 @@ impl Render for SearchBox {
         let has_text = !self.input.read(cx).value().is_empty();
         let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
 
+        let yesplay = theme::is_yesplay();
+        let shittim = theme::is_shittim();
         let border_color = if focused {
-            theme::text()
+            if yesplay {
+                theme::transparent()
+            } else if shittim {
+                theme::cyan()
+            } else {
+                theme::text()
+            }
+        } else if yesplay {
+            theme::transparent()
         } else {
             theme::border()
         };
@@ -193,6 +203,46 @@ impl Render for SearchBox {
             theme::GAP_SM
         };
 
+        let prefix = if yesplay || shittim {
+            let icon_color = if focused {
+                if yesplay {
+                    theme::active_row_fg()
+                } else {
+                    theme::accent()
+                }
+            } else {
+                theme::text_faint()
+            };
+            div()
+                .flex_none()
+                .pl(px(theme::GAP_MD))
+                .child(crate::icon::icon(
+                    crate::icon::Glyph::Search,
+                    14.,
+                    icon_color,
+                ))
+        } else {
+            div()
+                .flex_none()
+                .pl(px(theme::GAP_MD))
+                .font(theme::field_font())
+                .text_size(px(theme::FONT_CAPTION))
+                .text_color(theme::text_faint())
+                .child("//")
+        };
+
+        let dark = theme::mode().is_dark();
+        let pill_bg = if shittim {
+            theme::transparent()
+        } else if yesplay {
+            if focused {
+                theme::active_row_bg()
+            } else {
+                theme::elevated()
+            }
+        } else {
+            theme::surface()
+        };
         let mut root = div()
             .flex_none()
             .relative()
@@ -200,12 +250,26 @@ impl Render for SearchBox {
             .w_full()
             .max_w(px(theme::SEARCH_W))
             .h(px(theme::SEARCH_H))
+            .rounded(px(theme::radius_sm()))
             .flex()
             .items_center()
-            .bg(theme::surface())
+            .bg(pill_bg)
+            .when(shittim, |el| {
+                el.child(crate::common::shittim_assets::slice9(
+                    crate::common::shittim_assets::AssetId::SearchField,
+                    crate::common::shittim_assets::BakeMode::SurfaceAdaptive { dark },
+                    0.5,
+                ))
+            })
             .border_1()
-            .border_color(border_color)
-            .hover(|style| style.border_color(theme::text_faint()))
+            .border_color(if shittim && !focused {
+                theme::transparent()
+            } else {
+                border_color
+            })
+            .when(!shittim && !yesplay, |el| {
+                el.hover(|style| style.border_color(theme::border_strong()))
+            })
             // `Input` 只有 32px 高且左右各留 12px 内边距，点击这些空白不会聚焦；
             // 整条转发一次焦点，任意位置点击都聚焦搜索框；在 `Input` 内部时 `focus` 幂等。
             .cursor_text()
@@ -215,16 +279,7 @@ impl Render for SearchBox {
                     input.update(cx, |input, cx| input.focus(window, cx));
                 }
             })
-            // `//` 前缀。字段语言的一部分，不额外占一个图标。
-            .child(
-                div()
-                    .flex_none()
-                    .pl(px(theme::GAP_MD))
-                    .font(theme::field_font())
-                    .text_size(px(theme::FONT_CAPTION))
-                    .text_color(theme::text_faint())
-                    .child("//"),
-            )
+            .child(prefix)
             .child(
                 div()
                     .flex_1()
@@ -317,5 +372,20 @@ mod tests {
             ratio(input_text_dark, light) < 4.5 && ratio(input_text_light, dark) < 4.5,
             "输入文字色与主题明暗对不上：亮色文字压在亮底、或深色文字压在深底上"
         );
+
+        let arona = rgb(theme::palette_for_style(
+            theme::UiStyle::Shittim,
+            Appearance::Light,
+            theme::ShittimSchool::Schale,
+        )
+        .panel);
+        let plana = rgb(theme::palette_for_style(
+            theme::UiStyle::Shittim,
+            Appearance::Dark,
+            theme::ShittimSchool::Schale,
+        )
+        .panel);
+        assert!(ratio(input_text_light, arona) >= 4.5);
+        assert!(ratio(input_text_dark, plana) >= 4.5);
     }
 }

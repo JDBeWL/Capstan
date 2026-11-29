@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::event::PlaybackState;
@@ -14,6 +14,8 @@ pub struct Snapshot {
     volume_bits: AtomicU32,
     /// 当前是否处于双轨混音叠加期。
     mixing: AtomicBool,
+    /// 混音已走比例，千分比存整数，`0..=1000`。未混音时为 0。
+    mix_progress_milli: AtomicU16,
 }
 
 impl Default for Snapshot {
@@ -24,6 +26,7 @@ impl Default for Snapshot {
             state: AtomicU8::new(PlaybackState::Idle.as_u8()),
             volume_bits: AtomicU32::new(1.0f32.to_bits()),
             mixing: AtomicBool::new(false),
+            mix_progress_milli: AtomicU16::new(0),
         }
     }
 }
@@ -72,6 +75,16 @@ impl Snapshot {
         self.mixing.store(active, Ordering::Relaxed);
     }
 
+    /// 双轨混音已走比例，`0.0..=1.0`。未混音时恒为 0。
+    pub fn mix_progress(&self) -> f32 {
+        f32::from(self.mix_progress_milli.load(Ordering::Relaxed)) / 1000.0
+    }
+
+    pub fn set_mix_progress(&self, value: f32) {
+        let milli = (value.clamp(0.0, 1.0) * 1000.0).round() as u16;
+        self.mix_progress_milli.store(milli, Ordering::Relaxed);
+    }
+
     /// 已播比例，`0.0..=1.0`。时长未知时返回 0。
     pub fn progress(&self) -> f32 {
         let total = self.duration().as_secs_f32();
@@ -85,6 +98,18 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mix_progress_round_trips_and_clamps() {
+        let snapshot = Snapshot::default();
+        assert_eq!(snapshot.mix_progress(), 0.0);
+        snapshot.set_mix_progress(0.625);
+        assert!((snapshot.mix_progress() - 0.625).abs() < 0.002);
+        snapshot.set_mix_progress(2.0);
+        assert_eq!(snapshot.mix_progress(), 1.0);
+        snapshot.set_mix_progress(f32::NAN);
+        assert!(snapshot.mix_progress().is_finite());
+    }
 
     #[test]
     fn round_trips_state_through_atomic() {

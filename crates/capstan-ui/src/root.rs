@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use crate::common::toast::ToastEntity;
 use crate::components::{
-    AlbumGrid, BottomBar, GridEvent, HomeView, LyricsView, MiniNowPlaying, MiniPlayerEvent,
-    MixEditor, MixEditorEvent, NowPlaying, NowPlayingEvent, QueuePanel, QueuePanelEvent, SearchBox,
-    SearchBoxEvent, SearchPage, SeekBar, SettingsEntity, SettingsPanel, Sidebar, TopBar, TrackList,
-    TrackListEvent, Transport, TransportEvent, VolumeControl,
+    AlbumGrid, BottomBar, GridEvent, HomeView, LibraryHub, LyricsView, MiniNowPlaying,
+    MiniPlayerEvent, MixEditor, MixEditorEvent, NowPlaying, NowPlayingEvent, QueuePanel,
+    QueuePanelEvent, SearchBox, SearchBoxEvent, SearchPage, SeekBar, SettingsEntity, SettingsPanel,
+    Sidebar, TopBar, TrackList, TrackListEvent, Transport, TransportEvent, VolumeControl,
 };
 use crate::cover::{CoverCache, CoverCacheEvent};
 // `Scope` 必须显式导入。`platform::*` 里带着 `gpui::Scope<'_>`，靠 glob 引进来会撞名。
@@ -31,7 +31,7 @@ mod resume;
 mod taskbar;
 
 pub use nav::{
-    BACK_BTN, BACK_INSET_TOP, HEADER_BACK_INSET, NavDirection, nav_click, toggle_settings,
+    BACK_INSET_TOP, NavDirection, back_btn, header_back_inset, nav_click, toggle_settings,
 };
 
 pub struct RootView {
@@ -46,6 +46,7 @@ pub struct RootView {
     track_list: Entity<TrackList>,
     album_grid: Entity<AlbumGrid>,
     home: Entity<HomeView>,
+    library_hub: Entity<LibraryHub>,
     /// 歌词遮罩。自行 observe 播放实体，根视图仅负责在打开时挂载。
     lyrics: Entity<LyricsView>,
     /// 输入状态是 `search` 另建的一份，两者内容同步。
@@ -73,6 +74,8 @@ pub struct RootView {
     last_panel_overlay: bool,
     lyrics_closing: bool,
     last_lyrics: bool,
+    /// 歌词退场动画的代次。每次重新关闭都换一个新 id，反复开关不会沿用上一次的动画进度。
+    lyrics_close_seq: u64,
     _panel_close: Option<Task<()>>,
     _lyrics_close: Option<Task<()>>,
     /// 窗口几何的防抖写入。拖拽改尺寸会连续回调，只留最后一次。
@@ -102,8 +105,13 @@ impl RootView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // 先读盘，下面的实体按它初始化。
         let stored = Settings::load();
-        // 明暗必须在建控件之前确定。输入框、菜单等组件库控件会按创建时的 ThemeMode 取色。
-        crate::platform::set_appearance(stored.appearance, cx);
+        // 主题风格与明暗必须在建控件之前确定，组件库浮层按创建时的主题取色。
+        crate::platform::apply_theme(
+            stored.ui_style,
+            stored.appearance,
+            stored.shittim_school,
+            cx,
+        );
 
         let playback = cx.new(|cx| PlaybackEntity::new(stored.preferred_device.clone(), cx));
         let library = cx.new(LibraryEntity::new);
@@ -165,8 +173,36 @@ impl RootView {
                 cx,
             )
         });
-        let search_page =
-            cx.new(|cx| SearchPage::new(library.clone(), shell.clone(), covers.clone(), cx));
+        // 窄窗口的堆叠底栏另用一份紧凑实例：同一个视图换尺寸会牵动封面缓存与切换动画。
+        let mini_compact = cx.new(|cx| {
+            MiniNowPlaying::compact(
+                playback.clone(),
+                covers.clone(),
+                library.clone(),
+                analysis.clone(),
+                cx,
+            )
+        });
+        // 精简底栏用：小尺寸且不画爱心，收藏收在「更多」菜单里。
+        let mini_plain = cx.new(|cx| {
+            MiniNowPlaying::compact_plain(
+                playback.clone(),
+                covers.clone(),
+                library.clone(),
+                analysis.clone(),
+                cx,
+            )
+        });
+        let search = cx.new(|cx| SearchBox::new(window, library.clone(), cx));
+        let search_page = cx.new(|cx| {
+            SearchPage::new(
+                library.clone(),
+                shell.clone(),
+                covers.clone(),
+                search.clone(),
+                cx,
+            )
+        });
         let track_list = cx.new(|cx| {
             TrackList::new(
                 library.clone(),
@@ -180,7 +216,6 @@ impl RootView {
         });
         let album_grid =
             cx.new(|cx| AlbumGrid::new(library.clone(), shell.clone(), covers.clone(), cx));
-        let search = cx.new(|cx| SearchBox::new(window, library.clone(), cx));
         let sidebar = cx.new(|cx| {
             Sidebar::new(
                 shell.clone(),
@@ -190,8 +225,28 @@ impl RootView {
                 cx,
             )
         });
-        let home = cx.new(|cx| HomeView::new(shell.clone(), library.clone(), covers.clone(), cx));
-        let lyrics = cx.new(|cx| LyricsView::new(playback.clone(), shell.clone(), cx));
+        let home = cx.new(|cx| {
+            HomeView::new(
+                shell.clone(),
+                library.clone(),
+                playback.clone(),
+                covers.clone(),
+                cx,
+            )
+        });
+        let library_hub =
+            cx.new(|cx| LibraryHub::new(shell.clone(), library.clone(), covers.clone(), cx));
+        let lyrics = cx.new(|cx| {
+            LyricsView::new(
+                playback.clone(),
+                shell.clone(),
+                covers.clone(),
+                library.clone(),
+                analysis.clone(),
+                &settings,
+                cx,
+            )
+        });
         let queue_panel = cx.new(|cx| {
             QueuePanel::new(
                 library.clone(),
@@ -226,6 +281,8 @@ impl RootView {
                 playback.clone(),
                 settings.clone(),
                 mini.clone(),
+                mini_compact.clone(),
+                mini_plain.clone(),
                 transport.clone(),
                 seek_bar.clone(),
                 volume.clone(),
@@ -301,7 +358,9 @@ impl RootView {
                     this.sync_taskbar_track(cx);
                     this.sync_taskbar_state(cx);
                 }
-                PlaybackEvent::VolumeChanged | PlaybackEvent::MixingChanged => {}
+                PlaybackEvent::VolumeChanged
+                | PlaybackEvent::MixingChanged
+                | PlaybackEvent::MixProgress => {}
             }
         });
 
@@ -426,11 +485,21 @@ impl RootView {
             }
         });
 
+        // 三份迷你信息都可能是当前栏面上那一份，点击语义一致：进歌词页。
         let on_mini = cx.subscribe(&mini, |this, _, event: &MiniPlayerEvent, cx| {
             if matches!(event, MiniPlayerEvent::OpenNowPlaying) {
-                this.shell.update(cx, |shell, cx| {
-                    shell.toggle_panel(PanelTab::NowPlaying, cx);
-                });
+                open_lyrics(this, cx);
+            }
+        });
+        let on_mini_compact =
+            cx.subscribe(&mini_compact, |this, _, event: &MiniPlayerEvent, cx| {
+                if matches!(event, MiniPlayerEvent::OpenNowPlaying) {
+                    open_lyrics(this, cx);
+                }
+            });
+        let on_mini_plain = cx.subscribe(&mini_plain, |this, _, event: &MiniPlayerEvent, cx| {
+            if matches!(event, MiniPlayerEvent::OpenNowPlaying) {
+                open_lyrics(this, cx);
             }
         });
 
@@ -537,6 +606,11 @@ impl RootView {
                 crate::persist::flush();
                 let (writes, bytes) = crate::persist::write_stats();
                 log::info!("关窗：本次运行持久化写入 {writes} 次，共 {bytes} 字节");
+                // GPUI 的调试态关窗清理可能卡住；续播与设置已刷盘。
+                #[cfg(target_os = "windows")]
+                std::process::exit(0);
+                #[cfg(not(target_os = "windows"))]
+                cx.quit();
             })
         };
 
@@ -629,6 +703,7 @@ impl RootView {
             track_list,
             album_grid,
             home,
+            library_hub,
             lyrics,
             search_page,
             sidebar,
@@ -649,6 +724,7 @@ impl RootView {
             last_panel_overlay,
             lyrics_closing: false,
             last_lyrics,
+            lyrics_close_seq: 0,
             _panel_close: None,
             _lyrics_close: None,
             _window_save: None,
@@ -667,6 +743,8 @@ impl RootView {
                 on_transport,
                 on_list_event,
                 on_mini,
+                on_mini_compact,
+                on_mini_plain,
                 on_grid,
                 on_search,
                 on_shell,
@@ -724,6 +802,7 @@ impl RootView {
                 self._lyrics_close = None;
             } else {
                 self.lyrics_closing = true;
+                self.lyrics_close_seq = self.lyrics_close_seq.wrapping_add(1);
                 let executor = cx.background_executor().clone();
                 self._lyrics_close = Some(cx.spawn(async move |this, cx| {
                     executor
@@ -813,6 +892,11 @@ const WINDOW_SAVE_DELAY_MS: u64 = 600;
 
 /// 窗口在窗口态下的位置与尺寸。最大化与全屏时 gpui 报的是还原尺寸，存下来会让下次
 /// 以窗口态开局，与用户关窗时的状态不符，因此只认窗口态。
+/// 副标题里的一份迷你信息被点了一下：它想去看完整歌词。
+fn open_lyrics(this: &mut RootView, cx: &mut App) {
+    this.shell.update(cx, ShellEntity::toggle_lyrics);
+}
+
 fn windowed_rect(window: &Window) -> Option<crate::settings::WindowRect> {
     let WindowBounds::Windowed(bounds) = window.window_bounds() else {
         return None;

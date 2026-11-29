@@ -67,6 +67,9 @@ pub struct GaplessState {
     segment_start: AtomicU64,
     samples: AtomicU64,
     mixing: AtomicBool,
+    /// 当前双轨叠加段的起止累计样本数，用来算混音进度。未混音时两者相等。
+    mix_start: AtomicU64,
+    mix_end: AtomicU64,
     boundaries: Mutex<VecDeque<SegmentBoundary>>,
 }
 
@@ -84,6 +87,21 @@ impl GaplessState {
     /// 是否正处于双轨叠加过渡期间。
     pub fn is_mixing(&self) -> bool {
         self.mixing.load(Ordering::Acquire)
+    }
+
+    /// 双轨混音已走比例，`0.0..=1.0`；未混音或长度未知时为 0。
+    pub fn mix_progress(&self) -> f32 {
+        if !self.is_mixing() {
+            return 0.0;
+        }
+        let start = self.mix_start.load(Ordering::Acquire);
+        let end = self.mix_end.load(Ordering::Acquire);
+        if end <= start {
+            return 0.0;
+        }
+        let played = self.samples.load(Ordering::Relaxed);
+        let ratio = (played.saturating_sub(start)) as f64 / (end - start) as f64;
+        ratio.clamp(0.0, 1.0) as f32
     }
 
     /// 当前段已经输出的时长。
@@ -490,6 +508,10 @@ impl GaplessSource {
             start_sample: start,
             mix_end_sample: start + mix_samples,
         });
+        self.state.mix_start.store(start, Ordering::Release);
+        self.state
+            .mix_end
+            .store(start + mix_samples, Ordering::Release);
 
         self.segment_frames = 0;
         self.active_trim = None;
@@ -499,6 +521,8 @@ impl GaplessSource {
             // 零长度硬切，立即丢弃旧段并切到新段。
             self.current = TrackSource::Direct(next_source);
             self.state.mixing.store(false, Ordering::Release);
+            self.state.mix_start.store(start, Ordering::Release);
+            self.state.mix_end.store(start, Ordering::Release);
             if mix.b_trim.is_active() {
                 self.active_trim = Some(mix.b_trim);
             }
@@ -528,6 +552,7 @@ impl GaplessSource {
             mix_end_sample: start,
         });
         self.state.mixing.store(false, Ordering::Release);
+        self.state.mix_end.store(start, Ordering::Release);
         self.current = TrackSource::Direct(segment.source);
         self.segment_frames = 0;
         self.channel_index = 0;
@@ -546,6 +571,9 @@ impl GaplessSource {
             self.current = overlap.next;
             self.unwrap_current_if_ready();
             self.state.mixing.store(false, Ordering::Release);
+            let end = self.state.samples.load(Ordering::Relaxed);
+            self.state.mix_start.store(end, Ordering::Release);
+            self.state.mix_end.store(end, Ordering::Release);
             self.active_trim = overlap.mix.b_trim.is_active().then_some(overlap.mix.b_trim);
             self.current_trim_gain = 1.0;
             self.next_poll_frame = self.segment_frames;
@@ -726,6 +754,20 @@ mod tests {
         state: Arc<GaplessState>,
     ) -> GaplessSource {
         GaplessSource::new(current, slot, state, rate(), channels())
+    }
+
+    #[test]
+    fn mix_progress_tracks_the_overlap_window() {
+        let state = GaplessState::default();
+        state.mixing.store(true, Ordering::Release);
+        state.mix_start.store(1000, Ordering::Release);
+        state.mix_end.store(3000, Ordering::Release);
+        state.samples.store(1500, Ordering::Relaxed);
+        assert!((state.mix_progress() - 0.25).abs() < 1e-6);
+        state.samples.store(5000, Ordering::Relaxed);
+        assert_eq!(state.mix_progress(), 1.0);
+        state.mixing.store(false, Ordering::Release);
+        assert_eq!(state.mix_progress(), 0.0);
     }
 
     #[test]

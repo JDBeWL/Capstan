@@ -134,6 +134,7 @@ impl VolumeControl {
 
 impl Render for VolumeControl {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shittim = theme::is_shittim();
         let volume = self.shown(cx);
         let muted = self.muted_from.is_some() || volume <= 0.01;
 
@@ -147,6 +148,7 @@ impl Render for VolumeControl {
             .id("volume-mute")
             .flex_none()
             .size(px(32.))
+            .rounded(px(theme::radius_sm()))
             .flex()
             .items_center()
             .justify_center()
@@ -252,6 +254,7 @@ impl Render for VolumeControl {
                             .relative()
                             .w_full()
                             .h(px(track_height))
+                            .when(shittim, Styled::rounded_full)
                             .bg(theme::track())
                             .child(
                                 div()
@@ -260,11 +263,16 @@ impl Render for VolumeControl {
                                     .top_0()
                                     .h_full()
                                     .w(relative(volume))
-                                    .bg(if muted {
-                                        theme::text_faint()
-                                    } else {
-                                        theme::control()
-                                    }),
+                                    .when(shittim, Styled::rounded_full)
+                                    .when(muted, |el| el.bg(theme::text_faint()))
+                                    .when(!muted && shittim, |el| {
+                                        el.bg(linear_gradient(
+                                            90.0,
+                                            linear_color_stop(theme::accent(), 0.0),
+                                            linear_color_stop(theme::cyan(), 1.0),
+                                        ))
+                                    })
+                                    .when(!muted && !shittim, |el| el.bg(theme::control())),
                             )
                             .child(
                                 div()
@@ -274,7 +282,13 @@ impl Render for VolumeControl {
                                     .left(relative(volume))
                                     .ml(px(-5.))
                                     .size(px(10.))
-                                    .bg(theme::accent())
+                                    .when(shittim, |el| {
+                                        el.rounded_full()
+                                            .bg(theme::cyan())
+                                            .border_2()
+                                            .border_color(theme::panel())
+                                    })
+                                    .when(!shittim, |el| el.bg(theme::accent()))
                                     .opacity(if active { 1.0 } else { 0.0 }),
                             ),
                     ),
@@ -297,12 +311,18 @@ impl Render for VolumeControl {
                 .bottom(px(HIT_H + 4.0))
                 .left(px(left))
                 .w(px(BUBBLE_W))
+                .rounded(px(theme::radius_sm()))
                 .flex()
                 .justify_center()
                 .py(px(theme::GAP_XS))
-                .bg(theme::elevated())
+                .bg(if shittim {
+                    theme::panel()
+                } else {
+                    theme::elevated()
+                })
                 .border_1()
-                .border_color(theme::border())
+                .border_color(theme::border_strong())
+                .when(shittim, |el| el.shadow(theme::card_shadow()))
                 .font(theme::field_font())
                 .text_size(px(theme::FONT_MICRO))
                 .text_color(theme::text())

@@ -2,11 +2,12 @@
 
 use capstan_core::SortKey;
 
-use crate::common::button::{ButtonKind, button_shell_animated, text_button_animated};
+use crate::common::button::{ButtonKind, button_shell_animated};
 use crate::common::thousands;
 use crate::entities::{LibraryEntity, ScanProgress, ScopeKind};
 use crate::icon::{Glyph, icon_inherit};
 use crate::platform::*;
+use crate::shell::{NavSection, ShellEntity};
 use crate::theme;
 
 use super::{TrackList, TrackListEvent};
@@ -84,6 +85,7 @@ fn shows_actions(scoped: bool, in_search: bool) -> bool {
 
 pub(super) fn toolbar(
     library: Entity<LibraryEntity>,
+    shell: &Entity<ShellEntity>,
     list: WeakEntity<TrackList>,
     state: ToolbarState,
     window: &mut Window,
@@ -105,16 +107,16 @@ pub(super) fn toolbar(
         follow,
     } = state;
 
-    // 进详情时让出左内边距，以免大标题被浮动返回按钮压住；与按钮位置同源于 `crate::root::HEADER_BACK_INSET`。
+    // 进详情时让出左内边距，以免大标题被浮动返回按钮压住；与按钮位置同源于 `crate::root::header_back_inset`。
     let back_inset = if scoped {
-        crate::root::HEADER_BACK_INSET
+        crate::root::header_back_inset()
     } else {
         theme::GAP_XL
     };
 
     // 详情里的上留白再叠一档返回按钮的高度，让大标题落在按钮下方。
     let top_pad = if scoped {
-        crate::root::HEADER_BACK_INSET + theme::GAP_XL
+        crate::root::header_back_inset() + theme::GAP_XL
     } else {
         theme::GAP_XL
     };
@@ -122,6 +124,7 @@ pub(super) fn toolbar(
     let title = header_title(filtering, scope.as_deref());
     let meta = header_meta(filtering, count, total);
     let eyebrow = header_eyebrow(filtering, kind, from_list);
+    let yesplay = theme::is_yesplay();
 
     let mut bar = div()
         .flex_none()
@@ -132,8 +135,7 @@ pub(super) fn toolbar(
         .pb(px(theme::GAP_MD))
         .pl(px(back_inset))
         .pr(px(theme::GAP_XL))
-        // 曲库页工具条就是页头，补上其它页头相同的一条细线。
-        .when(!headed_elsewhere, |bar| {
+        .when(!headed_elsewhere && !yesplay, |bar| {
             bar.border_b_1().border_color(theme::border())
         })
         .child(
@@ -146,95 +148,226 @@ pub(super) fn toolbar(
                 .gap(px(6.))
                 // 扫描指示与页头归属无关，`headed_elsewhere` 时仍要画。
                 .when(!headed_elsewhere, |col| {
-                    col.child(crate::common::section::eyebrow(eyebrow))
-                        .child(crate::common::section::page_title(title).flex_shrink_1())
-                        .child(crate::common::section::field_band(meta))
+                    col.when(!yesplay, |col| {
+                        col.child(crate::common::section::eyebrow(eyebrow))
+                    })
+                    .child(crate::common::section::page_title(title).flex_shrink_1())
+                    .child(crate::common::section::field_band(meta))
                 })
                 .children(scanning.map(scan_indicator)),
         );
 
-    // 「跟随播放」的闭包要长期持有曲库，先克隆一份，让 `library` 本体留给「清空」。
-    let follow_library = library.clone();
-
     if shows_actions(scoped, in_search) {
-        bar = bar.child(sort_menu(library.clone(), total, sort_key, window, cx));
+        bar = bar
+            .child(view_switch(&library, shell))
+            .child(div().flex_none().w(px(1.)).h(px(16.)).bg(theme::border()));
 
-        if total > 0 {
-            let list = list.clone();
-            bar = bar.child(text_button_animated(
-                "header-clear",
-                "清空",
-                ButtonKind::Secondary,
-                window,
-                cx,
-                move |_, _, cx| {
-                    let previous = library.update(cx, LibraryEntity::clear);
-                    list.update(cx, |_, cx| cx.emit(TrackListEvent::Cleared(previous)))
-                        .ok();
-                },
-            ));
-        }
+        let import_lib = library.clone();
+        bar = bar.child(
+            button_shell_animated("header-import", ButtonKind::Primary, window, cx)
+                .tooltip(crate::common::tooltip::builder("导入音乐"))
+                .child(icon_inherit(Glyph::Import, 14.))
+                .child("导入")
+                .on_click(move |_, _, cx| {
+                    import_lib.update(cx, LibraryEntity::open_dialog);
+                }),
+        );
+        bar = bar.child(sort_menu(library.clone(), total, sort_key, window, cx));
     }
 
     // 两个视图级开关都只留在曲库页工具条里。详情页走头图的「更多操作」，搜索页不提供多选。
     if !headed_elsewhere && count > 0 {
-        bar = bar.child(follow_toggle(follow_library, follow, window, cx));
-        bar = bar.child(selection_toggle(list, selecting, window, cx));
+        bar = bar
+            .child(follow_toggle(library.clone(), follow))
+            .child(selection_toggle(list.clone(), selecting));
+    }
+
+    if shows_actions(scoped, in_search) && total > 0 {
+        bar = bar.child(clear_button(library, list));
     }
 
     bar
 }
 
-/// 「跟随播放」开关。只管自动推进，手动点歌本来就会把那一行滚进视野。
-fn follow_toggle(
-    library: Entity<LibraryEntity>,
+/// 曲目 / 专辑 / 艺术家 的一体化分段胶囊。当前页（曲目）用抬升滑块，其余是纯文字入口。
+fn view_switch(library: &Entity<LibraryEntity>, shell: &Entity<ShellEntity>) -> Div {
+    let labels = NavSection::LIBRARY;
+    let max_chars = labels
+        .iter()
+        .map(|section| section.label().chars().count())
+        .max()
+        .unwrap_or(1);
+    let seg_w = max_chars as f32 * theme::FONT_BODY + 2.0 * theme::GAP_MD;
+
+    let mut track = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .p(px(3.))
+        .h(px(32.))
+        .rounded(px(theme::radius_controls()))
+        .bg(theme::sunken())
+        .border_1()
+        .border_color(theme::border());
+
+    for target in labels.iter().copied() {
+        let active = target == NavSection::Tracks;
+        let nav_shell = shell.clone();
+        let nav_library = library.clone();
+        track = track.child(
+            div()
+                .id(SharedString::from(format!("tracks-tab-{target:?}")))
+                .w(px(seg_w))
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(theme::radius_controls()))
+                .cursor_pointer()
+                .text_size(px(theme::FONT_BODY))
+                .font_weight(if active {
+                    theme::WEIGHT_TITLE
+                } else {
+                    theme::WEIGHT_TRACK
+                })
+                .text_color(if active {
+                    theme::trace()
+                } else {
+                    theme::text_muted()
+                })
+                .when(active, |el| el.bg(theme::raised()).shadow(seg_shadow()))
+                .when(!active, |el| {
+                    el.hover(|style| style.text_color(theme::text()))
+                })
+                .on_click(move |_, _, cx| {
+                    if !active {
+                        crate::shell::go_to(target, &nav_shell, &nav_library, cx);
+                    }
+                })
+                .child(target.label()),
+        );
+    }
+
+    track
+}
+
+/// 滑块的一层很轻的投影，让它在凹槽里像浮起来一点点。
+fn seg_shadow() -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: rgba(0x0000_0022).into(),
+        offset: point(px(0.0), px(1.0)),
+        blur_radius: px(3.0),
+        spread_radius: px(0.0),
+        inset: false,
+    }]
+}
+
+/// 轻量 Toggle Pill：关闭态透明底、悬停浮现；开启态学院色柔底 + 描边 + 文字，右侧一点圆灯。
+/// 状态色用 `trace`：终末地浅色下 accent 是纯黄，压在白底上看不清。
+fn toggle_pill(
+    id: &'static str,
+    glyph: Glyph,
+    label: &'static str,
     on: bool,
-    window: &mut Window,
-    cx: &mut App,
-) -> impl IntoElement {
-    button_shell_animated(
-        "header-follow",
-        if on {
-            ButtonKind::Secondary
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let state = theme::trace();
+    div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .h(px(32.))
+        .px(px(theme::GAP_MD))
+        .rounded(px(theme::radius_controls()))
+        .border_1()
+        .border_color(if on { state } else { theme::transparent() })
+        .bg(if on {
+            theme::accent_soft()
         } else {
-            ButtonKind::Ghost
+            theme::transparent()
+        })
+        .text_size(px(theme::FONT_BODY))
+        .font_weight(theme::WEIGHT_BUTTON)
+        .text_color(if on { state } else { theme::text_muted() })
+        .cursor_pointer()
+        .hover(move |style| {
+            if on {
+                style.text_color(state)
+            } else {
+                style.bg(theme::hover()).text_color(theme::text())
+            }
+        })
+        .on_click(on_click)
+        .child(icon_inherit(glyph, 14.))
+        .child(label)
+        .when(on, |el| {
+            el.child(div().flex_none().size(px(6.)).rounded_full().bg(state))
+        })
+}
+
+/// 「跟随播放」开关。只管自动推进，手动点歌本来就会把那一行滚进视野。
+fn follow_toggle(library: Entity<LibraryEntity>, on: bool) -> impl IntoElement {
+    toggle_pill(
+        "header-follow",
+        Glyph::ArrowRight,
+        "跟随播放",
+        on,
+        move |_, _, cx| {
+            library.update(cx, |library, cx| {
+                let on = !library.list_follows_playback();
+                library.set_list_follows_playback(on, cx);
+            });
         },
-        window,
-        cx,
     )
     .tooltip(crate::common::tooltip::builder(
         "自动切歌时把当前曲滚进视野",
     ))
-    .child("跟随播放")
-    .on_click(move |_, _, cx| {
-        library.update(cx, |library, cx| {
-            let on = !library.list_follows_playback();
-            library.set_list_follows_playback(on, cx);
-        });
-    })
 }
 
 /// 多选开关，只出现在曲库页工具条里。
-pub(super) fn selection_toggle(
-    list: WeakEntity<TrackList>,
-    selecting: bool,
-    window: &mut Window,
-    cx: &mut App,
-) -> impl IntoElement {
-    text_button_animated(
+pub(super) fn selection_toggle(list: WeakEntity<TrackList>, selecting: bool) -> impl IntoElement {
+    toggle_pill(
         "header-select",
+        Glyph::Check,
         if selecting { "退出多选" } else { "多选" },
-        if selecting {
-            ButtonKind::Secondary
-        } else {
-            ButtonKind::Ghost
-        },
-        window,
-        cx,
+        selecting,
         move |_, _, cx| {
             list.update(cx, TrackList::toggle_selection_mode).ok();
         },
     )
+}
+
+/// 清空：低调的危险 Ghost，只有悬停才露出柔和警示红。
+fn clear_button(library: Entity<LibraryEntity>, list: WeakEntity<TrackList>) -> impl IntoElement {
+    div()
+        .id("header-clear")
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .h(px(32.))
+        .px(px(theme::GAP_MD))
+        .rounded(px(theme::radius_controls()))
+        .text_size(px(theme::FONT_BODY))
+        .font_weight(theme::WEIGHT_BUTTON)
+        .text_color(theme::text_muted())
+        .cursor_pointer()
+        .hover(|style| {
+            style
+                .bg(theme::danger().opacity(0.12))
+                .text_color(theme::danger())
+        })
+        .tooltip(crate::common::tooltip::builder("清空曲库"))
+        .on_click(move |_, _, cx| {
+            let previous = library.update(cx, LibraryEntity::clear);
+            list.update(cx, |_, cx| cx.emit(TrackListEvent::Cleared(previous)))
+                .ok();
+        })
+        .child(icon_inherit(Glyph::Trash, 14.))
+        .child("清空")
 }
 
 /// 扫描读数。目录走完之前分母不明，只能报「正在清点」；走到头了才给真比值，不画假进度。
@@ -246,14 +379,25 @@ fn scan_counts(found: usize, total: usize) -> String {
     }
 }
 
-/// 扫描进度指示。黄块 + 墨字 = 需要注意，不用红绿。
+/// 扫描进度指示。状态块 + 墨字 = 需要注意，不用红绿。
 fn scan_indicator(progress: ScanProgress) -> impl IntoElement {
+    let mark = if theme::is_shittim() {
+        crate::common::shittim::halo_spinner("scan-halo", 14.0, true).into_any_element()
+    } else {
+        div()
+            .flex_none()
+            .size(px(8.))
+            // trace：终末地浅色取墨，深色取黄；accent 的纯黄在浅色底上是一个看不见的方块。
+            .bg(theme::trace())
+            .into_any_element()
+    };
+
     div()
         .flex_none()
         .flex()
         .items_center()
         .gap(px(theme::GAP_SM))
-        .child(div().flex_none().size(px(8.)).bg(theme::accent()))
+        .child(mark)
         .child(
             div()
                 .flex_none()
@@ -288,7 +432,8 @@ fn sort_menu(
     )
     .tooltip(crate::common::tooltip::builder("排序方式"))
     .child(icon_inherit(Glyph::Sort, 14.))
-    .child(current.label());
+    .child(current.label())
+    .child(icon_inherit(Glyph::ChevronDown, 12.));
 
     // 菜单项在闭包里现造。`PopupMenuItem` 不是 `Clone`（内含 `Box<dyn Fn>`），而 builder 会被反复调用。
     crate::common::menu::dropdown(trigger, Anchor::TopRight, move |menu, _window, _cx| {

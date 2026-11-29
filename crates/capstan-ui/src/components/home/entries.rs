@@ -28,6 +28,8 @@ pub(super) fn entry_card(
         _ => "Browse",
     };
 
+    let shittim = theme::is_shittim();
+
     div()
         .id(id)
         .relative()
@@ -35,15 +37,22 @@ pub(super) fn entry_card(
         .h(px(ENTRY_H))
         .flex_1()
         .min_w_0()
+        .rounded(px(theme::radius_md()))
+        .overflow_hidden()
         .flex()
         .flex_col()
         .justify_center()
         .gap(px(2.))
         .px(px(theme::GAP_MD))
-        .pr(px(theme::GAP_MD + theme::CUT))
-        .bg(theme::window_base())
+        .pr(px(theme::GAP_MD + theme::cut_inset(theme::CUT)))
+        .bg(if shittim {
+            theme::panel()
+        } else {
+            theme::window_base()
+        })
         .border_1()
         .border_color(theme::border())
+        .when(shittim, |el| el.shadow(theme::card_shadow()))
         .cursor_pointer()
         .hover(|style| style.bg(theme::elevated()))
         .on_click(move |_, _, cx| {
@@ -51,16 +60,24 @@ pub(super) fn entry_card(
             crate::shell::go_to(section, &shell, &library, cx);
         })
         .child(crate::common::ornament::cut_br(theme::CUT, theme::bg()))
-        // 顶边一小段墨色页签，悬停时铺满整条边。
-        .child(
+        // 顶边装饰条：Endfield 为短墨块，Shittim 为全宽 3px 学院主色条。
+        .child(if shittim {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(3.))
+                .bg(theme::accent())
+        } else {
             div()
                 .absolute()
                 .top_0()
                 .left_0()
                 .h(px(5.))
                 .w(px(32.))
-                .bg(theme::text()),
-        )
+                .bg(theme::text())
+        })
         .child(
             div()
                 .flex()

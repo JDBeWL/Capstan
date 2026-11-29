@@ -13,16 +13,57 @@ pub fn section_heading(text: impl Into<SharedString>) -> impl IntoElement {
         .child(text.into())
 }
 
-/// `// RECORDS` 眉标，宽体、大写、次要墨色三样。
+/// 眉标，Endfield 为 `// RECORDS`，Shittim 为冰青竖条前导的几何标题。
 pub fn eyebrow(text: impl Into<SharedString>) -> Div {
+    eyebrow_colored(text, theme::text_faint(), theme::cyan())
+}
+
+/// 可指定前景色与前导竖条色的眉标，用于深色导航选中块等高对比容器。
+pub fn eyebrow_colored(text: impl Into<SharedString>, fg: Rgba, bar: Rgba) -> Div {
     let text: SharedString = text.into();
+    if theme::is_yesplay() {
+        return div()
+            .min_w_0()
+            .truncate()
+            .font(theme::label_font())
+            .text_size(px(theme::FONT_EYEBROW))
+            .font_weight(theme::WEIGHT_BUTTON)
+            .text_color(fg)
+            .child(SharedString::from(text.to_uppercase()));
+    }
+    if theme::is_shittim() {
+        return div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(3.))
+                    .h(px(10.))
+                    .rounded_full()
+                    .bg(bar),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font(theme::label_font())
+                    .text_size(px(theme::FONT_EYEBROW))
+                    .font_weight(theme::WEIGHT_BUTTON)
+                    .text_color(fg)
+                    .child(SharedString::from(text.to_uppercase())),
+            );
+    }
+
     div()
         .min_w_0()
         .truncate()
         .font(theme::label_font())
         .text_size(px(theme::FONT_EYEBROW))
         .font_weight(theme::WEIGHT_BUTTON)
-        .text_color(theme::text_faint())
+        .text_color(fg)
         .child(SharedString::from(format!("// {}", text.to_uppercase())))
 }
 
@@ -69,23 +110,26 @@ pub fn field(text: impl Into<SharedString>) -> Div {
 /// 页头那行字段，后面拖一条极淡的斜线纹带，把标题和右边的控件接起来。
 /// 纹样带占满剩余宽度，窄窗口下自行收缩，不挤压字段。
 pub fn field_band(text: impl Into<SharedString>) -> Div {
-    div()
+    let row = div()
         .w_full()
         .flex()
         .items_center()
         .gap(px(theme::GAP_MD))
-        .child(field(text))
-        .child(
-            div()
-                .relative()
-                .flex_1()
-                .min_w_0()
-                .h(px(10.))
-                .overflow_hidden()
-                .child(crate::common::ornament::hatch_fill(
-                    theme::text().opacity(0.05),
-                )),
-        )
+        .child(field(text));
+    if theme::is_yesplay() {
+        return row;
+    }
+    row.child(
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h(px(10.))
+            .overflow_hidden()
+            .child(crate::common::ornament::hatch_fill(
+                theme::text().opacity(0.05),
+            )),
+    )
 }
 
 /// 竖线分隔的一组字段。

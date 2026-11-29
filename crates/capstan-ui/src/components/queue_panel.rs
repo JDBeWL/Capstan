@@ -544,6 +544,7 @@ fn mode_badge(mode: PlayMode, library: &Entity<LibraryEntity>) -> impl IntoEleme
         .gap(px(theme::GAP_XS))
         .px(px(theme::GAP_SM))
         .py(px(3.))
+        .when(theme::is_shittim(), |el| el.rounded(px(theme::radius_sm())))
         .bg(if active {
             theme::control()
         } else {
@@ -721,18 +722,6 @@ fn queue_row(
         .child(queue_drop_zone(number, true, track_id, library));
 
     row = row
-        // 竖条不用 `border`，那会把内容整体往右推，切换当前曲时整列文字横跳。
-        .child(
-            div()
-                .flex_none()
-                .w(px(2.))
-                .h(px(ROW_H * 0.5))
-                .bg(if current {
-                    theme::accent()
-                } else {
-                    theme::transparent()
-                }),
-        )
         .child(index_cell(
             number,
             current,
@@ -749,7 +738,7 @@ fn queue_row(
                     library,
                     track_id,
                     COVER,
-                    theme::RADIUS_SM,
+                    theme::radius_sm(),
                     Glyph::Music,
                     crate::common::cover::initial_of(&track.title),
                     cx,
@@ -918,7 +907,33 @@ fn index_cell(
             .items_center()
             .justify_end()
             .pr(px(theme::ROW_INDEX_GAP))
-            .child(
+            .child(if theme::is_shittim() {
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(28.))
+                    .h(px(20.))
+                    .child(crate::common::shittim::skewed_plate(
+                        crate::common::shittim::SkewPlateSpec {
+                            top: theme::accent(),
+                            bottom: theme::accent_hover(),
+                            bevel: theme::border_strong(),
+                            outline: None,
+                            bevel_px: 0.0,
+                            specular: false,
+                        },
+                    ))
+                    .child(
+                        div()
+                            .relative()
+                            .font(theme::field_font())
+                            .text_size(px(theme::FONT_CAPTION))
+                            .text_color(theme::text_on_accent())
+                            .child(format!("{number}")),
+                    )
+            } else {
                 div()
                     .relative()
                     .flex()
@@ -934,8 +949,8 @@ fn index_cell(
                             .text_size(px(theme::FONT_CAPTION))
                             .text_color(theme::text_on_accent())
                             .child(format!("{number}")),
-                    ),
-            )
+                    )
+            })
             .into_any_element();
     }
 

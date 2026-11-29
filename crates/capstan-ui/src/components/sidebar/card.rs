@@ -62,22 +62,47 @@ impl Sidebar {
             }
         };
 
+        let shittim = theme::is_shittim();
         let mut rail = div().flex_none().relative().flex().flex_col();
         if let Some(index) = active_index(section, scoped) {
             let slide = anim::nav_slide(SharedString::from("side-nav"), index, window, cx);
-            rail = rail.child(
+            let plate = if shittim {
                 div()
                     .absolute()
                     .left_0()
                     .top(px(slide * theme::SIDEBAR_ITEM_H))
                     .w_full()
                     .h(px(theme::SIDEBAR_ITEM_H))
+                    .shadow(theme::card_shadow())
+                    .child(crate::common::shittim_assets::slice3(
+                        crate::common::shittim_assets::AssetId::NavigatorBg,
+                        crate::common::shittim_assets::plate_bake(),
+                    ))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(4.))
+                            .top(px(9.))
+                            .bottom(px(9.))
+                            .w(px(3.))
+                            .rounded_full()
+                            .bg(theme::text_on_accent()),
+                    )
+            } else {
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(slide * theme::SIDEBAR_ITEM_H))
+                    .w_full()
+                    .h(px(theme::SIDEBAR_ITEM_H))
+                    .rounded(px(theme::radius_sm()))
                     .bg(theme::accent())
                     .child(crate::common::ornament::cut_br(
                         theme::CUT_SM,
                         theme::window_base(),
-                    )),
-            );
+                    ))
+            };
+            rail = rail.child(plate);
         }
 
         rail = rail
@@ -203,36 +228,47 @@ impl Sidebar {
             .gap(px(gap))
             .pb(px(theme::GAP_SM));
 
-        // 灰底铺在后面，黄块在它们上面滑动，文字最后画。
+        let shittim = theme::is_shittim();
+        let dark = theme::mode().is_dark();
+        let radius = theme::radius_sm();
         for index in 0..3 {
-            row = row.child(
-                div()
-                    .absolute()
-                    .left(px(index as f32 * (chip_w + gap)))
-                    .top_0()
-                    .w(px(chip_w))
-                    .h(px(28.))
-                    .bg(theme::elevated())
-                    .child(crate::common::ornament::cut_br(
-                        theme::CUT_SM,
-                        theme::window_base(),
-                    )),
-            );
-        }
-        row = row.child(
-            div()
+            let bg_slot = div()
                 .absolute()
-                .left(px(slide * (chip_w + gap)))
+                .left(px(index as f32 * (chip_w + gap)))
                 .top_0()
                 .w(px(chip_w))
-                .h(px(28.))
-                .bg(theme::accent())
-                .child(crate::common::ornament::cut_br(
-                    theme::CUT_SM,
-                    theme::window_base(),
-                )),
-        );
+                .h(px(28.));
+            let bg_slot = if shittim {
+                bg_slot.child(crate::common::shittim_assets::slice3(
+                    crate::common::shittim_assets::AssetId::TabBg,
+                    crate::common::shittim_assets::BakeMode::SurfaceAdaptive { dark },
+                ))
+            } else {
+                bg_slot.rounded(px(radius)).bg(theme::elevated()).child(
+                    crate::common::ornament::cut_br(theme::CUT_SM, theme::window_base()),
+                )
+            };
+            row = row.child(bg_slot);
+        }
+        let active_slot = div()
+            .absolute()
+            .left(px(slide * (chip_w + gap)))
+            .top_0()
+            .w(px(chip_w))
+            .h(px(28.));
+        let active_slot = if shittim {
+            active_slot.child(crate::common::shittim_assets::slice3(
+                crate::common::shittim_assets::AssetId::TabSelectedBg,
+                crate::common::shittim_assets::plate_bake(),
+            ))
+        } else {
+            active_slot.rounded(px(radius)).bg(theme::accent()).child(
+                crate::common::ornament::cut_br(theme::CUT_SM, theme::window_base()),
+            )
+        };
+        row = row.child(active_slot);
 
+        let active_fg = theme::text_on_accent();
         let mut labels = div().flex_none().flex().gap(px(gap)).h(px(28.));
         for (index, (id, label, listing)) in [
             ("side-chip-collections", "歌单", Listing::Collections),
@@ -242,7 +278,7 @@ impl Sidebar {
         .into_iter()
         .enumerate()
         {
-            // 字色跟着黄块走，滑动中间不会有一半时间字压在对比不足的底色上。
+            // 字色跟着滑块走，滑动中间不会有一半时间字压在对比不足的底色上。
             let under = (slide - index as f32).abs() < 0.5;
             labels = labels.child(
                 div()
@@ -256,7 +292,7 @@ impl Sidebar {
                     .font_weight(theme::WEIGHT_BUTTON)
                     .cursor_pointer()
                     .text_color(if under {
-                        theme::text_on_accent()
+                        active_fg
                     } else {
                         theme::text_muted()
                     })
@@ -320,18 +356,26 @@ impl Sidebar {
 
         if let Some(index) = icon_index(section) {
             let slide = anim::nav_slide(SharedString::from("side-nav-icons"), index, window, cx);
-            rail = rail.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(px(slide * step))
-                    .size(px(theme::SIDEBAR_ITEM_H))
+            let marker = div()
+                .absolute()
+                .left_0()
+                .top(px(slide * step))
+                .size(px(theme::SIDEBAR_ITEM_H));
+            let marker = if theme::is_shittim() {
+                marker.child(crate::common::shittim_assets::slice3(
+                    crate::common::shittim_assets::AssetId::NavigatorBg,
+                    crate::common::shittim_assets::plate_bake(),
+                ))
+            } else {
+                marker
+                    .rounded(px(theme::radius_sm()))
                     .bg(theme::accent())
                     .child(crate::common::ornament::cut_br(
                         theme::CUT_SM,
                         theme::window_base(),
-                    )),
-            );
+                    ))
+            };
+            rail = rail.child(marker);
         }
 
         rail = rail
@@ -403,12 +447,19 @@ fn brand_mark() -> impl IntoElement {
                 .ml(px(dot_offset))
                 .size(px(BRAND_DOT))
                 .rounded_full()
-                .bg(theme::accent()),
+                .bg(if theme::is_shittim() {
+                    theme::cyan()
+                } else {
+                    theme::accent()
+                }),
         )
 }
 
-/// 侧栏顶部的字标。C 作首字母，黄点留在开口里，颜色随主题走，不开新卡片。
+/// 侧栏顶部的字标。C 作首字母，点留在开口里，Shittim 下左附夏莱徽章、右附当前学院名牌。
 fn brand_row() -> AnyElement {
+    let shittim = theme::is_shittim();
+    let crest_color = theme::accent_rgb();
+
     div()
         .flex_none()
         .h(px(56.))
@@ -416,6 +467,20 @@ fn brand_row() -> AnyElement {
         .items_center()
         .gap(px(0.))
         .px(px(4.))
+        .when(shittim, |row| {
+            row.child(
+                div()
+                    .mr(px(6.))
+                    .child(crate::common::shittim_assets::icon_asset(
+                        crate::common::shittim_assets::AssetId::SchaleCrest,
+                        crate::common::shittim_assets::BakeMode::Tint {
+                            color: crest_color,
+                            alpha: 235,
+                        },
+                        20.0,
+                    )),
+            )
+        })
         .child(brand_mark())
         .child(
             div()
@@ -425,6 +490,30 @@ fn brand_row() -> AnyElement {
                 .text_color(theme::text())
                 .child("APSTAN"),
         )
+        .when(shittim, |row| {
+            row.child(
+                div()
+                    .relative()
+                    .ml_auto()
+                    .px(px(10.))
+                    .py(px(2.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(crate::common::shittim_assets::slice3(
+                        crate::common::shittim_assets::AssetId::NavigatorBg,
+                        crate::common::shittim_assets::plate_bake(),
+                    ))
+                    .child(
+                        div()
+                            .relative()
+                            .text_size(px(theme::FONT_MICRO))
+                            .font_weight(theme::WEIGHT_TITLE)
+                            .text_color(theme::text_on_accent())
+                            .child(theme::school().label_en()),
+                    ),
+            )
+        })
         .into_any_element()
 }
 

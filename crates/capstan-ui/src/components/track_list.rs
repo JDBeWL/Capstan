@@ -390,7 +390,7 @@ impl Render for TrackList {
         let selecting = self.selecting && !in_search;
         let selected = Rc::clone(&self.selected);
 
-        let center_width = self.shell.read(cx).center_width();
+        let center_width = self.shell.read(cx).center_width().min(theme::CONTENT_MAX_W);
         let breakpoint = self.shell.read(cx).breakpoint();
         let row_extras = theme::ROW_PAD_LEFT
             + theme::GAP_MD
@@ -558,6 +558,7 @@ impl Render for TrackList {
                     }
                     header = header.child(chrome(
                         &library,
+                        &shell,
                         list_weak.clone(),
                         env,
                         &toolbar,
@@ -607,12 +608,22 @@ impl Render for TrackList {
             .into_any_element();
 
             return div()
-                .flex()
-                .flex_col()
+                .relative()
                 .size_full()
                 .min_h_0()
-                .child(div().flex_1().min_h_0().relative().child(page_body).child(
-                    crate::common::scroll::scrollbar(&self.page, "track-page-scrollbar"),
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(theme::CONTENT_MAX_W))
+                        .h_full()
+                        .mx_auto()
+                        .flex()
+                        .flex_col()
+                        .child(div().flex_1().min_h_0().child(page_body)),
+                )
+                .child(crate::common::scroll::scrollbar(
+                    &self.page,
+                    "track-page-scrollbar",
                 ))
                 .into_any_element();
         }
@@ -620,6 +631,7 @@ impl Render for TrackList {
         self.page_head = None;
         let header = chrome(
             &self.library,
+            &self.shell,
             list_weak.clone(),
             env,
             &toolbar_state,
@@ -674,21 +686,33 @@ impl Render for TrackList {
         };
 
         div()
-            .flex()
-            .flex_col()
+            .relative()
             .size_full()
             .min_h_0()
-            .child(header)
-            .child(div().flex_1().min_h_0().relative().child(body).child(
-                crate::common::scroll::scrollbar(&self.scroll, "track-list-scrollbar"),
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(theme::CONTENT_MAX_W))
+                    .h_full()
+                    .mx_auto()
+                    .flex()
+                    .flex_col()
+                    .child(header)
+                    .child(div().flex_1().min_h_0().child(body)),
+            )
+            .child(crate::common::scroll::scrollbar(
+                &self.scroll,
+                "track-list-scrollbar",
             ))
             .into_any_element()
     }
 }
 
 /// 工具条、批量操作条与列头，纯列表模式固定在顶部，合成页里属于页头那一项。
+#[allow(clippy::too_many_arguments)]
 fn chrome(
     library: &Entity<LibraryEntity>,
+    shell: &Entity<ShellEntity>,
     list: WeakEntity<TrackList>,
     env: RowEnv,
     state: &toolbar::ToolbarState,
@@ -706,6 +730,7 @@ fn chrome(
     if toolbar_visible {
         column = column.child(toolbar::toolbar(
             library.clone(),
+            shell,
             list.clone(),
             state.clone(),
             window,
@@ -741,7 +766,7 @@ fn empty_body(
     cx: &mut App,
 ) -> AnyElement {
     if loading {
-        empty::loading_library().into_any_element()
+        empty::loading_library(cx.reduce_motion()).into_any_element()
     } else if total == 0 {
         empty::empty_library(library.clone(), window, cx).into_any_element()
     } else if count == 0 {

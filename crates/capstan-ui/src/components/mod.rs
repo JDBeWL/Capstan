@@ -5,6 +5,7 @@ pub mod album_grid;
 pub mod bottom_bar;
 pub mod detail;
 pub mod home;
+pub mod library_hub;
 pub mod lyrics;
 pub mod mini_now_playing;
 pub mod mix_editor;
@@ -25,6 +26,7 @@ pub mod window_controls;
 pub use album_grid::{AlbumGrid, GridEvent};
 pub use bottom_bar::BottomBar;
 pub use home::HomeView;
+pub use library_hub::LibraryHub;
 pub use lyrics::LyricsView;
 pub use mini_now_playing::{MiniNowPlaying, MiniPlayerEvent};
 pub use mix_editor::{MixEditor, MixEditorEvent};
@@ -44,12 +46,26 @@ use capstan_core::TrackId;
 
 use crate::common::tooltip;
 use crate::entities::LibraryEntity;
-use crate::icon::{Glyph, icon};
+use crate::icon::{Glyph, icon, icon_inherit};
 use crate::platform::*;
 use crate::shell::{NavSection, ShellEntity};
 use crate::theme;
 
-/// 卡片封面右下角的悬浮播放键，只在 hover 时出现；`el_id` 由调用方保证唯一（同一首会同时出现在多个区块）。
+/// 封面上的圆形播放徽标外观：强调色圆底 + 强调色上的播放三角。位置与交互由调用方补。
+/// 所有封面卡共用这一处配色，不再按主题分叉成白底或黄底贴图。
+pub(crate) fn play_badge_visual(size: f32) -> Div {
+    div()
+        .size(px(size))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(theme::accent())
+        .text_color(theme::text_on_accent())
+        .child(icon_inherit(Glyph::Play, (size * 0.52).round()))
+}
+
+/// 卡片封面上的悬浮播放键，只在 hover 时出现；`el_id` 由调用方保证唯一。
 /// 必须阻断冒泡，否则一次点击同时播放并触发卡片自身的点击。
 pub(crate) fn card_play_button(
     el_id: impl Into<ElementId>,
@@ -59,43 +75,46 @@ pub(crate) fn card_play_button(
     title: &str,
     kind: NavSection,
 ) -> AnyElement {
-    // 点击闭包为 `'static`，队列所需的名字必须自持一份，不得借用 `title`。
     let play_name = title.to_owned();
-    div()
+    let library = library.clone();
+    let interactive = play_badge_visual(38.)
         .id(el_id)
-        .absolute()
-        .right(px(theme::GAP_SM))
-        .bottom(px(theme::GAP_SM))
-        .size(px(36.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(theme::accent())
         .opacity(0.0)
         .cursor_pointer()
         .group_hover(group, |style| style.opacity(1.0))
-        // 键盘用户看不到 hover 态。设置 Tab 停靠点后必须在聚焦时显形，否则按下 Enter 屏幕无任何反应。
         .tab_index(crate::common::button::TAB_STOP)
         .focus(|style| style.opacity(1.0))
         .focus_visible(theme::focus_ring)
         .role(Role::Button)
         .hover(|style| style.bg(theme::accent_hover()))
-        .child(crate::common::ornament::cut_br(theme::CUT_SM, theme::bg()))
-        .on_click({
-            let library = library.clone();
-            move |_, _, cx| {
-                cx.stop_propagation();
-                // 播放统一经由 `activate_*`，不在此处自行修改 cursor；队列按整张专辑与整位艺术家确定。
-                library.update(cx, |library, cx| match kind {
-                    NavSection::Albums => library.activate_album(&play_name, track_id, cx),
-                    _ => library.activate_artist(&play_name, track_id, cx),
-                });
-            }
+        .active(|style| style.opacity(0.9))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            library.update(cx, |library, cx| match kind {
+                NavSection::Albums => library.activate_album(&play_name, track_id, cx),
+                _ => library.activate_artist(&play_name, track_id, cx),
+            });
         })
         .tooltip(tooltip::builder(format!("播放《{title}》")))
-        .aria_label(format!("播放《{title}》"))
-        .child(icon(Glyph::Play, 16., theme::text_on_accent()))
-        .into_any_element()
+        .aria_label(format!("播放《{title}》"));
+
+    // YesPlay 的卡片播放键一直是盖在封面正中，其余主题放在右下角。
+    if theme::is_yesplay() {
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(interactive)
+            .into_any_element()
+    } else {
+        interactive
+            .absolute()
+            .right(px(theme::GAP_SM))
+            .bottom(px(theme::GAP_SM))
+            .into_any_element()
+    }
 }
 
 /// 浮层右面板的关闭键。窄档下点击遮罩也能关，但需要一个看得见的明确出口。
@@ -105,6 +124,7 @@ pub(crate) fn panel_close_button(el_id: &'static str, shell: &Entity<ShellEntity
         .id(el_id)
         .flex_none()
         .size(px(28.))
+        .rounded(px(theme::radius_sm()))
         .flex()
         .items_center()
         .justify_center()

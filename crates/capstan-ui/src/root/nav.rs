@@ -1,5 +1,5 @@
 //! 返回与前进的落点管理与主区左上角的浮动返回按钮。
-//! [`HEADER_BACK_INSET`] 由 [`BACK_BTN`] 算出，各页头都靠它让位。
+//! [`header_back_inset`] 由 [`back_btn`] 算出，各页头都靠它让位。
 
 use crate::entities::{LibraryEntity, Scope};
 use crate::icon::{Glyph, icon_inherit};
@@ -79,6 +79,7 @@ pub(super) fn back_tooltip(spot: Option<(NavSection, Option<String>)>) -> String
         Some((_, Some(label))) => format!("返回「{label}」"),
         Some((NavSection::Albums, None)) => "返回专辑".to_owned(),
         Some((NavSection::Artists, None)) => "返回艺术家".to_owned(),
+        Some((NavSection::Library, None)) => "返回音乐库".to_owned(),
         Some((NavSection::Home, None)) => "返回首页".to_owned(),
         Some((NavSection::Search, None)) => "返回搜索".to_owned(),
         Some((NavSection::Settings, None)) => "返回设置".to_owned(),
@@ -87,7 +88,7 @@ pub(super) fn back_tooltip(spot: Option<(NavSection, Option<String>)>) -> String
     }
 }
 
-/// 主区左上角的浮动返回按钮，直径 [`BACK_BTN`]、顶端偏移 [`BACK_INSET_TOP`]。
+/// 主区左上角的浮动返回按钮，直径 [`back_btn`]、顶端偏移 [`BACK_INSET_TOP`]。
 /// `hint` 只进悬停提示与无障碍名称，不画在按钮上。
 pub(super) fn floating_back(
     hint: SharedString,
@@ -95,42 +96,75 @@ pub(super) fn floating_back(
     library: Entity<LibraryEntity>,
     window: &mut Window,
     cx: &mut App,
-) -> impl IntoElement {
+) -> AnyElement {
     let on_click = nav_click(shell, library, NavDirection::Back);
     let id = ElementId::from(FLOATING_BACK_ID);
-    let hover = crate::common::hover::progress(id.clone(), window, cx);
-    // 黄底擦入到一半时图标跨在黑与黄之间，颜色必须跟随进度，避免短暂失去可读性。
-    let glyph_color = theme::text_on_control().blend(theme::text_on_accent().opacity(hover));
 
+    // 终末地保留工业风切角方块与黄块擦入。
+    if theme::is_endfield() {
+        let hover = crate::common::hover::progress(id.clone(), window, cx);
+        // 黄底擦入到一半时图标跨在黑与黄之间，颜色必须跟随进度，避免短暂失去可读性。
+        let glyph_color = theme::text_on_control().blend(theme::text_on_accent().opacity(hover));
+        return div()
+            .id(id.clone())
+            .absolute()
+            .left(px(theme::GAP_LG))
+            .top(px(BACK_INSET_TOP))
+            .size(px(back_btn()))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::control())
+            .cursor_pointer()
+            .on_hover(crate::common::hover::bind(id))
+            .on_click(on_click)
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(relative(hover))
+                    .bg(theme::accent()),
+            )
+            .child(crate::common::ornament::cut_br(theme::CUT_SM, theme::bg()))
+            .child(
+                div()
+                    .text_color(glyph_color)
+                    .child(icon_inherit(Glyph::ArrowLeft, 20.)),
+            )
+            .tooltip(crate::common::tooltip::builder(hint))
+            .into_any_element();
+    }
+
+    // 默认与蔚蓝档案：轻量圆角返回钮，悬停柔和提亮，不做擦入。
     div()
-        .id(id.clone())
+        .id(id)
         .absolute()
         .left(px(theme::GAP_LG))
         .top(px(BACK_INSET_TOP))
-        .size(px(BACK_BTN))
+        .size(px(back_btn()))
         .flex()
         .items_center()
         .justify_center()
-        .bg(theme::control())
+        .rounded(px(theme::radius_controls()))
+        .bg(theme::raised())
+        .border_1()
+        .border_color(theme::border())
+        .text_color(theme::text_muted())
         .cursor_pointer()
-        .on_hover(crate::common::hover::bind(id))
+        .hover(|style| {
+            style
+                .bg(theme::hover())
+                .text_color(theme::text())
+                .border_color(theme::border_strong())
+        })
+        // `top` 是绝对定位的落点，不是相对偏移：落点必须从原位再往下压一像素。
+        .active(|style| style.top(px(BACK_PRESS_TOP)).opacity(0.92))
         .on_click(on_click)
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .top_0()
-                .bottom_0()
-                .w(relative(hover))
-                .bg(theme::accent()),
-        )
-        .child(crate::common::ornament::cut_br(theme::CUT_SM, theme::bg()))
-        .child(
-            div()
-                .text_color(glyph_color)
-                .child(icon_inherit(Glyph::ArrowLeft, 20.)),
-        )
+        .child(icon_inherit(Glyph::ArrowLeft, 16.))
         .tooltip(crate::common::tooltip::builder(hint))
+        .into_any_element()
 }
 
 /// 后退与前进只差「从哪条栈取落点」。
@@ -192,12 +226,22 @@ pub fn nav_click(
     }
 }
 
-/// 浮动返回按钮的直径，[`HEADER_BACK_INSET`] 由它算出。
-pub const BACK_BTN: f32 = 40.0;
+/// 浮动返回按钮的直径。默认与蔚蓝档案是 32px 轻量圆钮，终末地保留 40px 工业方块。
+pub fn back_btn() -> f32 {
+    if theme::is_endfield() { 40.0 } else { 32.0 }
+}
+
 /// 按钮离主区卡片顶端的距离，与页头标题行同高。
 pub const BACK_INSET_TOP: f32 = theme::GAP_MD;
+/// 按下时下沉一像素的落点。按钮是绝对定位，`top` 就是落点本身而不是偏移量，
+/// 写成裸的 `1.0` 会把整颗钮吸到卡片顶边——按下的瞬间向上跳，松手再弹回来。
+pub const BACK_PRESS_TOP: f32 = BACK_INSET_TOP + 1.0;
+const _: () = assert!(BACK_PRESS_TOP > BACK_INSET_TOP);
 /// 页头为了让开返回按钮额外增加的左内边距。
-pub const HEADER_BACK_INSET: f32 = BACK_BTN + theme::GAP_LG;
+pub fn header_back_inset() -> f32 {
+    back_btn() + theme::GAP_LG
+}
+
 const FLOATING_BACK_ID: &str = "floating-back";
 
 #[cfg(test)]
@@ -221,6 +265,7 @@ mod tests {
             Some((NavSection::Tracks, None)),
             Some((NavSection::Albums, None)),
             Some((NavSection::Artists, None)),
+            Some((NavSection::Library, None)),
             Some((NavSection::Search, None)),
             Some((NavSection::Settings, None)),
         ] {

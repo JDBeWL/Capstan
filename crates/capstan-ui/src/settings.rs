@@ -9,7 +9,7 @@ use crate::components::sidebar::Listing;
 use crate::entities::RepeatState;
 use crate::persist;
 use crate::shell::{Density, NavSection, PanelTab, SidebarState};
-use crate::theme::Appearance;
+use crate::theme::{Appearance, ShittimSchool, UiStyle};
 
 const FILE: &str = "settings.json";
 
@@ -49,6 +49,41 @@ impl WindowRect {
             width,
             height,
         })
+    }
+}
+
+/// 歌词正文字号档位。整列共用一个基准，不再随窗口宽度自动降档：
+/// 窄窗口里放不下的长句折行，而不是把整屏的字一起缩小。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LyricSize {
+    Small,
+    #[default]
+    Normal,
+    Large,
+    Huge,
+}
+
+impl LyricSize {
+    pub const ALL: [Self; 4] = [Self::Small, Self::Normal, Self::Large, Self::Huge];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "小",
+            Self::Normal => "标准",
+            Self::Large => "大",
+            Self::Huge => "特大",
+        }
+    }
+
+    /// 当前句的基准字号。邻行按比例退一档，译文再退 `TRANSLATION_STEP`。
+    /// `Large` 与主题的 `FONT_HERO` 同高，`Huge` 再上一档，再往上就不像歌词、更像海报了。
+    pub fn base(self) -> f32 {
+        match self {
+            Self::Small => 26.0,
+            Self::Normal => 30.0,
+            Self::Large => 34.0,
+            Self::Huge => 38.0,
+        }
     }
 }
 
@@ -96,6 +131,10 @@ impl TrackColumns {
 pub struct Settings {
     /// 浅色与深色。旧存档没有这个字段时按默认的浅色补齐。
     pub appearance: Appearance,
+    /// 视觉风格。默认沿用既有的终末地风格。
+    pub ui_style: UiStyle,
+    /// 蔚蓝档案风格下的学院配色，默认夏莱。
+    pub shittim_school: ShittimSchool,
     pub density: Density,
     pub default_view: NavSection,
     pub recursive_import: bool,
@@ -103,6 +142,8 @@ pub struct Settings {
     pub default_panel: Option<PanelTab>,
     /// 启动时侧栏的形态，`None` 表示跟随窗口宽度。拖窗口仍会自动调整。
     pub default_sidebar: Option<SidebarState>,
+    /// 歌词正文的字号档位。改动立即作用于正在显示的歌词页。
+    pub lyric_size: LyricSize,
     /// 记住上次播放的位置，下次启动装回同一首的同一秒（落盘见 [`crate::resume`]）。
     pub resume_position: bool,
     /// 用户要的音量，取值 0..=1。静音时这里存的仍是静音前的值，见 [`Settings::muted`]。
@@ -141,12 +182,14 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             appearance: Appearance::Light,
-            density: Density::Compact,
-            default_view: NavSection::Tracks,
+            ui_style: UiStyle::YesPlay,
+            shittim_school: ShittimSchool::Schale,
+            density: Density::Comfortable,
+            default_view: NavSection::Home,
             recursive_import: true,
-            // 默认值必须等于「加这几个字段之前的行为」，否则老用户的 settings.json 升级后行为会改变。
-            default_panel: Some(PanelTab::NowPlaying),
+            default_panel: None,
             default_sidebar: None,
+            lyric_size: LyricSize::Normal,
             resume_position: true,
             volume: 1.0,
             muted: false,
@@ -181,24 +224,35 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::{Settings, TrackColumns, WindowRect};
+    use super::{LyricSize, Settings, TrackColumns, WindowRect};
     use crate::entities::RepeatState;
     use crate::shell::{Density, NavSection, PanelTab, SidebarState};
-    use crate::theme::Appearance;
+    use crate::theme::{Appearance, ShittimSchool, UiStyle};
     use capstan_core::SortKey;
 
     #[test]
     fn defaults_are_the_conservative_choice() {
         let settings = Settings::default();
         assert_eq!(settings.appearance, Appearance::Light, "默认浅色");
-        assert_eq!(settings.density, Density::Compact);
-        assert_eq!(settings.default_view, NavSection::Tracks);
+        assert_eq!(settings.ui_style, UiStyle::YesPlay, "默认 YesPlay 风格");
+        assert_eq!(
+            settings.shittim_school,
+            ShittimSchool::Schale,
+            "默认夏莱学院"
+        );
+        assert_eq!(settings.density, Density::Comfortable);
+        assert_eq!(settings.default_view, NavSection::Home);
         assert!(
             settings.recursive_import,
             "递归导入是默认，因为音乐目录几乎总是分层的"
         );
-        assert_eq!(settings.default_panel, Some(PanelTab::NowPlaying));
-        assert_eq!(settings.default_sidebar, None, "侧栏默认跟随窗口宽度");
+        assert_eq!(settings.default_panel, None);
+        assert_eq!(settings.default_sidebar, None, "无常驻侧栏");
+        assert_eq!(
+            settings.lyric_size,
+            LyricSize::Normal,
+            "默认标准字号，与加这个字段之前的观感接近"
+        );
         assert!(settings.resume_position, "接着上次播是大多数人想要的");
         assert_eq!(
             settings.volume, 1.0,
@@ -266,11 +320,14 @@ mod tests {
     fn round_trips_through_json() {
         let settings = Settings {
             appearance: Appearance::Dark,
+            ui_style: UiStyle::Shittim,
+            shittim_school: ShittimSchool::Millennium,
             density: Density::Comfortable,
             default_view: NavSection::Albums,
             recursive_import: false,
             default_panel: Some(PanelTab::Queue),
             default_sidebar: Some(SidebarState::Icons),
+            lyric_size: LyricSize::Large,
             resume_position: false,
             volume: 0.35,
             muted: true,
@@ -307,17 +364,21 @@ mod tests {
 
     #[test]
     fn an_old_file_still_parses_and_behaves_as_before() {
-        // 缺的要补成升级前的行为，也就是整个结构体的默认值，而不是 `None` / `false`。
+        // 老配置里显式写出的字段按原值保留，缺的字段补成当前默认值。
         let old = r#"{"density":"Compact","default_view":"Tracks","recursive_import":true}"#;
         let back: Settings = serde_json::from_str(old).expect("老文件不该因为多出来的字段读不回来");
-        assert_eq!(back, Settings::default());
+        assert_eq!(back.density, Density::Compact);
+        assert_eq!(back.default_view, NavSection::Tracks);
+        assert!(back.recursive_import);
+        assert_eq!(back.ui_style, UiStyle::YesPlay);
     }
 
     #[test]
     fn missing_fields_fall_back_to_defaults() {
         let back: Settings = serde_json::from_str(r#"{"density":"Compact"}"#)
             .expect("缺字段时应当用默认值补齐而不是报错");
-        assert_eq!(back.default_view, NavSection::Tracks);
+        assert_eq!(back.density, Density::Compact);
+        assert_eq!(back.default_view, NavSection::Home);
         assert!(back.recursive_import);
     }
 

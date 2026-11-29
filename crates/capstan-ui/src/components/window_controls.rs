@@ -1,6 +1,6 @@
 //! 自绘窗口控件，含最小化、最大化、还原与关闭。
-//! Windows 上点击不经 GPUI，而走 `WM_NCHITTEST` → `DefWindowProc`，按钮因此自带系统级按下态；
-//! 其它平台由 `on_click` 作为后备处理。
+//! 统一通过 GPUI 自身的点击事件与圆角悬停提示响应操作，避免 Windows `WM_NCHITTEST`
+//! 触发系统原生黄色气泡与自绘提示重叠。
 //! 这些按钮必须是拖拽区的兄弟节点，命中测试取第一个命中的条目。
 
 use crate::icon::{Glyph, icon_inherit};
@@ -21,14 +21,6 @@ enum Control {
 }
 
 impl Control {
-    fn area(self) -> WindowControlArea {
-        match self {
-            Self::Minimize => WindowControlArea::Min,
-            Self::Maximize | Self::Restore => WindowControlArea::Max,
-            Self::Close => WindowControlArea::Close,
-        }
-    }
-
     fn glyph(self) -> Glyph {
         match self {
             Self::Minimize => Glyph::WindowMinimize,
@@ -89,56 +81,33 @@ pub fn window_controls(window: &Window) -> impl IntoElement {
 
 fn control_button(control: Control) -> impl IntoElement {
     let is_close = control == Control::Close;
-    // 每个按钮一个 group。符号是子元素，要靠 `group_hover` 才能感知整颗按钮的悬停。
-    let group = SharedString::from(format!("winctl-{}", control.code()));
 
     div()
         .id(("window-ctl", control.code()))
-        .group(group.clone())
         .size(px(CTRL_PX))
+        .rounded(px(theme::radius_sm()))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .when(cfg!(target_os = "windows"), |this| {
-            this.window_control_area(control.area())
-        })
-        .hover(|style| {
+        .text_color(theme::text())
+        .cursor_pointer()
+        .hover(move |style| {
             if is_close {
-                style.bg(theme::danger())
+                style
+                    .bg(theme::danger())
+                    .text_color(theme::text_on_danger())
             } else {
-                style.bg(theme::elevated())
+                style.bg(theme::elevated()).text_color(theme::text())
             }
         })
-        .when(!cfg!(target_os = "windows"), |this| {
-            this.cursor_pointer()
-                .on_click(move |_, window, _| match control {
-                    Control::Minimize => window.minimize_window(),
-                    Control::Maximize | Control::Restore => window.zoom_window(),
-                    Control::Close => window.remove_window(),
-                })
-        })
+        .active(|style| style.top(px(1.)).opacity(0.9))
         .tooltip(crate::common::tooltip::builder(control.tooltip()))
-        .child(window_glyph(control, group))
-}
-
-/// 窗口符号。颜色必须为常态与悬停各给一次。gpui 把 SVG 渲成 alpha 蒙版，
-/// 颜色只由 `text_color` 决定，而子元素不继承父级的 `text_color`。
-/// `icon_inherit` 返回的 `impl IntoElement` 已擦除链式方法，所以变色要靠这层 `div`。
-fn window_glyph(control: Control, group: SharedString) -> impl IntoElement {
-    // 关闭键悬停是红底。浅色用白叉，深色用深墨叉，统一取 `text_on_danger`。
-    let idle = theme::text();
-    let hovered = if control == Control::Close {
-        theme::text_on_danger()
-    } else {
-        theme::text()
-    };
-
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(idle)
-        .group_hover(group, |style| style.text_color(hovered))
+        .on_click(move |_, window, _| match control {
+            Control::Minimize => window.minimize_window(),
+            Control::Maximize | Control::Restore => window.zoom_window(),
+            Control::Close => window.remove_window(),
+        })
+        .aria_label(control.tooltip())
         .child(icon_inherit(control.glyph(), GLYPH_PX))
 }

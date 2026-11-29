@@ -123,7 +123,22 @@ impl Render for Sidebar {
             .border_r_1()
             .border_color(theme::border())
             .child(self.home_card(state, counts, window, cx))
-            .child(div().flex_none().h(px(1.)).w_full().bg(theme::border()))
+            .child(if theme::is_shittim() {
+                div()
+                    .flex_none()
+                    .px(px(8.))
+                    .child(crate::common::shittim_assets::title_divider(
+                        theme::mode().is_dark(),
+                    ))
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_none()
+                    .h(px(1.))
+                    .w_full()
+                    .bg(theme::border())
+                    .into_any_element()
+            })
             .child(self.library_card(state, window, cx))
             .into_any_element()
     }

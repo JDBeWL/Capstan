@@ -7,6 +7,7 @@ use std::time::Duration;
 use capstan_analysis::TrackAnalysis;
 use capstan_core::{Track, TrackId, UNKNOWN_ARTIST, artist_keys_str, format_duration};
 
+use crate::common::anim::{CoverSwap, MixPresence};
 use crate::common::thousands;
 use crate::cover::CoverCache;
 use crate::entities::{
@@ -36,6 +37,13 @@ pub struct NowPlaying {
     analysis: Entity<AnalysisEntity>,
     /// 这一栏正在画的两张封面（当前曲 + 下一首），用来判断缓存的 notify 到底有没有改变画面。
     shown: [Option<Arc<RenderImage>>; 2],
+    /// 切歌过渡的序号、方向与旧封面。
+    swap: CoverSwap,
+    /// 混音胶囊的显隐窗口。
+    mix_capsule: MixPresence,
+    /// 混音结束后等淡出播完再通知一帧，把胶囊从树里摘掉。
+    #[allow(dead_code)]
+    mix_hide: Option<Task<()>>,
     _track_sub: Subscription,
     _cover_sub: Subscription,
     _library_sub: Subscription,
@@ -58,12 +66,34 @@ impl NowPlaying {
         // 而 gpui 的 `notify` 是全树失效；逐帧进度归 `SeekBar` / `VolumeControl`。
         let track_sub = cx.subscribe(&playback, |this, _, event: &PlaybackEvent, cx| {
             match event {
-                PlaybackEvent::TrackChanged | PlaybackEvent::Restored => {
+                PlaybackEvent::TrackChanged => {
+                    let dir = this.library.read(cx).switch_dir();
+                    this.swap.on_track(dir, this.shown[0].clone());
                     this.refresh_covers(cx);
                     cx.notify();
                 }
-                // 状态变化与混音态切换也要跟。
-                PlaybackEvent::StateChanged | PlaybackEvent::MixingChanged => cx.notify(),
+                // 续播不是切歌，直接落到目标画面。
+                PlaybackEvent::Restored => {
+                    this.swap.clear();
+                    this.refresh_covers(cx);
+                    cx.notify();
+                }
+                // 状态变化与混音进度都要跟；混音态切换还要作废交叉淡化的旧图。
+                PlaybackEvent::StateChanged | PlaybackEvent::MixProgress => cx.notify(),
+                PlaybackEvent::MixingChanged => {
+                    this.swap.clear();
+                    if this.playback.read(cx).is_mixing() {
+                        this.mix_hide = None;
+                    } else {
+                        // 淡出后补一帧，把胶囊和它的音柱动画一起摘掉。
+                        let executor = cx.background_executor().clone();
+                        this.mix_hide = Some(cx.spawn(async move |this, cx| {
+                            executor.timer(Duration::from_millis(220)).await;
+                            this.update(cx, |_, cx| cx.notify()).ok();
+                        }));
+                    }
+                    cx.notify();
+                }
                 // 设备列表只有底栏的设备菜单关心。失败提示由 `RootView` 统一弹 toast，
                 // 这一栏的错误卡片跟着 `StateChanged` 重绘就够了。
                 PlaybackEvent::Finished
@@ -107,6 +137,9 @@ impl NowPlaying {
             shell,
             analysis,
             shown: [None, None],
+            swap: CoverSwap::new(),
+            mix_capsule: MixPresence::new(),
+            mix_hide: None,
             _track_sub: track_sub,
             _cover_sub: cover_sub,
             _library_sub: library_sub,
@@ -187,14 +220,16 @@ struct Derived {
 impl Render for NowPlaying {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let overlay = self.shell.read(cx).right_panel_overlays();
-        let (track, prev_track, duration, error, is_mixing) = {
+        let (track, prev_track, duration, error, is_mixing, mix_progress) = {
             let playback = self.playback.read(cx);
             (
                 playback.current().cloned(),
                 playback.previous_track().cloned(),
                 playback.duration(),
                 playback.error().map(ToOwned::to_owned),
-                playback.is_mixing(),
+                // 暂停时合成画面停在半透明中间态，按常规态显示。
+                playback.is_mixing() && playback.is_playing(),
+                playback.mix_progress(),
             )
         };
         let Derived { artists, next } = self.derived(track.as_ref(), cx);
@@ -207,49 +242,94 @@ impl Render for NowPlaying {
             )
         };
 
+        let shittim = theme::is_shittim();
+        let cover_radius = theme::radius_lg();
         let canvas = div()
             .relative()
             .flex_none()
             .size(px(COVER_SIZE))
+            .rounded(px(cover_radius))
+            .overflow_hidden()
+            .when(shittim, |el| {
+                el.border_1()
+                    .border_color(theme::border_strong())
+                    .shadow(theme::card_shadow())
+            })
             .bg(theme::elevated())
             .flex()
             .items_center()
             .justify_center();
 
-        let canvas = match track.as_ref() {
-            Some(track) => {
-                let state = crate::common::cover::cover_state(
-                    &self.covers,
-                    &self.library,
-                    track.id,
-                    COVER_SIZE,
-                    cx,
-                );
-                match state {
-                    crate::common::cover::Cover::Ready(image) => canvas.child(
-                        img(ImageSource::Render(image))
-                            .size_full()
-                            .object_fit(ObjectFit::Cover),
-                    ),
-                    crate::common::cover::Cover::Pending => {
-                        canvas.child(crate::common::cover::skeleton(COVER_SIZE, theme::RADIUS_LG))
-                    }
-                    crate::common::cover::Cover::Missing => {
-                        canvas.child(crate::common::cover::monogram(
-                            track.title.chars().next(),
-                            COVER_SIZE,
-                            theme::RADIUS_LG,
-                        ))
-                    }
-                }
-            }
-            None => canvas.child(crate::common::cover::monogram(
-                None,
+        let reduce = cx.reduce_motion();
+        let (cover_image, cover_pending) = match track.as_ref() {
+            Some(track) => match crate::common::cover::cover_state(
+                &self.covers,
+                &self.library,
+                track.id,
                 COVER_SIZE,
-                theme::RADIUS_LG,
-            )),
+                cx,
+            ) {
+                crate::common::cover::Cover::Ready(image) => (Some(image), false),
+                crate::common::cover::Cover::Pending => (None, true),
+                crate::common::cover::Cover::Missing => (None, false),
+            },
+            None => (None, false),
+        };
+        let placeholder = if cover_pending {
+            crate::common::cover::skeleton(COVER_SIZE, cover_radius).into_any_element()
+        } else if let Some(track) = track.as_ref() {
+            crate::common::cover::monogram(track.title.chars().next(), COVER_SIZE, cover_radius)
+        } else {
+            crate::common::cover::monogram(None, COVER_SIZE, cover_radius)
+        };
+        let prev_cover = prev_track
+            .as_ref()
+            .filter(|_| is_mixing)
+            .and_then(|track| self.covers.read(cx).ready(track.id, COVER_SIZE));
+        let cover_layer = if is_mixing {
+            crate::common::anim::mix_blend_cover(
+                prev_cover,
+                cover_image,
+                placeholder,
+                cover_radius,
+                crate::common::anim::MixBlend {
+                    progress: mix_progress,
+                    drift: 16.0,
+                    size: COVER_SIZE,
+                    reduce,
+                },
+            )
+        } else {
+            crate::common::anim::cover_crossfade(
+                "np-cover",
+                &mut self.swap,
+                cover_image,
+                placeholder,
+                cover_pending,
+                cover_radius,
+                reduce,
+            )
+        };
+        let capsule_visible = self.mix_capsule.visible(is_mixing, 200);
+        let mut canvas = canvas
+            .child(cover_layer)
+            .child(crate::common::ornament::cut_br(14., theme::bg()));
+        if capsule_visible {
+            let info = crate::common::anim::MixInfo {
+                prev: prev_track.as_ref().map_or("上一首", |t| t.title.as_str()),
+                next: track.as_ref().map_or("未在播放", |t| t.title.as_str()),
+                prev_bpm: prev_analysis.as_deref().map(|a| a.bpm),
+                next_bpm: cur_analysis.as_deref().map(|a| a.bpm),
+            };
+            let capsule =
+                crate::common::anim::mix_capsule("np-mix", info, false, reduce, is_mixing)
+                    .absolute()
+                    .left(px(12.))
+                    .bottom(px(12.));
+            canvas = canvas.child(crate::common::anim::mix_capsule_fade(
+                "np-mix", is_mixing, reduce, capsule,
+            ));
         }
-        .child(crate::common::ornament::cut_br(14., theme::bg()));
 
         let (title, subtitle) = match track.as_ref() {
             Some(track) => (track.title.clone(), track.subtitle()),
@@ -266,7 +346,16 @@ impl Render for NowPlaying {
             .items_center()
             .gap(px(theme::GAP_LG))
             .child(canvas)
-            .child(
+            .child(crate::common::anim::track_swap(
+                "np-info",
+                self.swap.track_seq(),
+                self.swap.dir(),
+                crate::common::anim::SwapMotion {
+                    duration_ms: 200,
+                    delay_ms: 0,
+                    offset: 8.0,
+                },
+                reduce,
                 div()
                     .flex()
                     .flex_col()
@@ -299,29 +388,10 @@ impl Render for NowPlaying {
                             })
                             .child(subtitle),
                     ),
-            );
+            ));
 
         if track.as_ref().is_some_and(|t| t.duration.is_some()) {
             hero = hero.child(crate::common::section::field(format_duration(duration)));
-        }
-
-        if is_mixing {
-            let label = match (prev_analysis.as_deref(), cur_analysis.as_deref()) {
-                (Some(prev), Some(cur)) => {
-                    format!("混音中 · {:.0} → {:.0} BPM", prev.bpm, cur.bpm)
-                }
-                _ => "混音中".to_owned(),
-            };
-            hero = hero.child(
-                div()
-                    .px(px(theme::GAP_SM))
-                    .py(px(2.))
-                    .bg(theme::accent())
-                    .text_color(theme::text_on_accent())
-                    .font(theme::field_font())
-                    .text_size(px(theme::FONT_CAPTION))
-                    .child(label),
-            );
         }
 
         // 换曲。只让封面 + 标题这一块重新入场，下面的关于与制作信息直接换。
@@ -443,9 +513,11 @@ fn card() -> Div {
         .flex()
         .flex_col()
         .gap(px(theme::GAP_SM))
+        .rounded(px(theme::radius_md()))
         .bg(theme::surface())
         .border_1()
         .border_color(theme::border())
+        .when(theme::is_shittim(), |el| el.shadow(theme::card_shadow()))
         .p(px(theme::GAP_MD))
 }
 
@@ -467,14 +539,21 @@ fn about_artist(
     library: &Entity<LibraryEntity>,
     shell: &Entity<ShellEntity>,
 ) -> AnyElement {
+    let shittim = theme::is_shittim();
     let mut card = div()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(theme::GAP_SM))
-        .bg(theme::window_base())
+        .rounded(px(theme::radius_md()))
+        .bg(if shittim {
+            theme::surface()
+        } else {
+            theme::window_base()
+        })
         .border_1()
         .border_color(theme::border())
+        .when(shittim, |el| el.shadow(theme::card_shadow()))
         .p(px(theme::GAP_MD))
         .child(crate::common::section::eyebrow("Artist"));
 
@@ -503,7 +582,7 @@ fn artist_row(
     } = line;
 
     // id 必须带序号。同一个卡里出现两枚同 id 的按钮，悬停与点击状态会串。
-    let follow = crate::common::button::toggle_chip(
+    let follow = crate::common::button::bond_chip(
         SharedString::from(format!("np-follow-{index}")),
         if following {
             Glyph::HeartFilled
@@ -666,7 +745,7 @@ fn up_next(
     let thumb = div()
         .flex_none()
         .size(px(UP_NEXT_COVER))
-        .rounded(px(theme::RADIUS_LG))
+        .rounded(px(theme::radius_sm()))
         .overflow_hidden()
         .bg(theme::elevated())
         .flex()
@@ -693,7 +772,7 @@ fn up_next(
         crate::common::cover::Cover::Pending => thumb
             .child(crate::common::cover::skeleton(
                 UP_NEXT_COVER,
-                theme::RADIUS_SM,
+                theme::radius_sm(),
             ))
             .into_any_element(),
     };
@@ -718,6 +797,7 @@ fn up_next(
                     .id("np-edit-mix")
                     .px(px(theme::GAP_SM))
                     .py(px(2.))
+                    .rounded(px(theme::radius_sm()))
                     .bg(theme::elevated())
                     .text_size(px(theme::FONT_MICRO))
                     .text_color(theme::text_muted())
@@ -748,7 +828,7 @@ fn up_next(
                 .items_center()
                 .gap(px(theme::GAP_MD))
                 .cursor_pointer()
-                .rounded(px(theme::RADIUS_MD))
+                .rounded(px(theme::radius_md()))
                 .child(thumb)
                 .child(
                     div()

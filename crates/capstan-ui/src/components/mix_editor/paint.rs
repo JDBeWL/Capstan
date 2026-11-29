@@ -41,45 +41,18 @@ pub fn paint_rect(window: &mut Window, x: f32, y: f32, w: f32, h: f32, color: Rg
     window.paint_path(path, color);
 }
 
-/// 批量绘制折线带。将全部线段拼入单个 `Path` 一次提交，避免每段单独一次 draw call。
+/// 绘制连续折线。交给 `PathBuilder` 描边后一次提交：拐点由同一个 tessellator 做斜接，
+/// 相邻段不会像逐段矩形那样在接缝处叠色或开缝。
 pub fn paint_polyline(window: &mut Window, pts: &[(f32, f32)], thickness: f32, color: Rgba) {
     if pts.len() < 2 || thickness <= 0.0 {
         return;
     }
-    let half = thickness * 0.5;
-    let mut path: Option<Path<Pixels>> = None;
-
-    for seg in pts.windows(2) {
-        let (x0, y0) = seg[0];
-        let (x1, y1) = seg[1];
-        let dx = x1 - x0;
-        let dy = y1 - y0;
-        let len = dx.hypot(dy);
-        if len <= 1e-4 {
-            continue;
-        }
-        let nx = -dy / len * half;
-        let ny = dx / len * half;
-        let p0 = point(px(x0 + nx), px(y0 + ny));
-        let p1 = point(px(x1 + nx), px(y1 + ny));
-        let p2 = point(px(x1 - nx), px(y1 - ny));
-        let p3 = point(px(x0 - nx), px(y0 - ny));
-
-        if let Some(existing) = path.as_mut() {
-            existing.move_to(p0);
-            existing.line_to(p1);
-            existing.line_to(p2);
-            existing.line_to(p3);
-        } else {
-            let mut created = Path::new(p0);
-            created.line_to(p1);
-            created.line_to(p2);
-            created.line_to(p3);
-            path = Some(created);
-        }
+    let mut builder = PathBuilder::stroke(px(thickness));
+    builder.move_to(point(px(pts[0].0), px(pts[0].1)));
+    for &(x, y) in &pts[1..] {
+        builder.line_to(point(px(x), px(y)));
     }
-
-    if let Some(path) = path {
+    if let Ok(path) = builder.build() {
         window.paint_path(path, color);
     }
 }
@@ -253,6 +226,28 @@ fn rgb_band_color(lo: f32, mid: f32, hi: f32) -> Rgba {
     rgb(hex).opacity(0.74)
 }
 
+/// 曲线预览的采样数。框内宽约 124px，64 段每段不到 2px，转折看不出折线。
+const CURVE_SAMPLES: usize = 64;
+
+/// 把自动化曲线采成像素点，y 轴向下。
+fn curve_points(
+    eval: impl Fn(f32) -> f32,
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    samples: usize,
+) -> Vec<(f32, f32)> {
+    let samples = samples.max(1);
+    (0..=samples)
+        .map(|idx| {
+            let frac = idx as f32 / samples as f32;
+            let val = eval(frac).clamp(0.0, 1.0);
+            (left + frac * width, top + (1.0 - val) * height)
+        })
+        .collect()
+}
+
 /// 绘制设置页用的紧凑曲线预设预览图（双曲淡出与淡入）。
 pub fn curve_preview(preset: CurvePreset) -> impl IntoElement {
     let out_curve = Automation::preset_out(preset).compile();
@@ -260,8 +255,10 @@ pub fn curve_preview(preset: CurvePreset) -> impl IntoElement {
 
     div()
         .flex_none()
-        .w(px(120.))
-        .h(px(36.))
+        .w(px(140.))
+        .h(px(40.))
+        .rounded(px(theme::radius_sm()))
+        .overflow_hidden()
         .bg(theme::elevated())
         .border_1()
         .border_color(theme::border())
@@ -269,26 +266,46 @@ pub fn curve_preview(preset: CurvePreset) -> impl IntoElement {
             canvas(
                 |_bounds, _window, _cx| (),
                 move |bounds, (), window, _cx| {
-                    let left = f32::from(bounds.origin.x) + 6.0;
+                    let left = f32::from(bounds.origin.x) + 8.0;
                     let top = f32::from(bounds.origin.y) + 5.0;
-                    let width = (f32::from(bounds.size.width) - 12.0).max(1.0);
+                    let width = (f32::from(bounds.size.width) - 16.0).max(1.0);
                     let height = (f32::from(bounds.size.height) - 10.0).max(1.0);
 
-                    let samples = 32usize;
-                    let pts_a: Vec<(f32, f32)> = (0..=samples)
-                        .map(|idx| {
-                            let frac = idx as f32 / samples as f32;
-                            let val = out_curve.eval(frac).clamp(0.0, 1.0);
-                            (left + frac * width, top + (1.0 - val) * height)
-                        })
-                        .collect();
-                    let pts_b: Vec<(f32, f32)> = (0..=samples)
-                        .map(|idx| {
-                            let frac = idx as f32 / samples as f32;
-                            let val = in_curve.eval(frac).clamp(0.0, 1.0);
-                            (left + frac * width, top + (1.0 - val) * height)
-                        })
-                        .collect();
+                    // 0.5 交叉基准线，给曲线一个可读的参照系。
+                    let guide = theme::border();
+                    paint_rect(
+                        window,
+                        left,
+                        top + height * 0.5,
+                        width,
+                        1.0,
+                        guide.opacity(0.7),
+                    );
+                    paint_rect(
+                        window,
+                        left + width * 0.5,
+                        top,
+                        1.0,
+                        height,
+                        guide.opacity(0.5),
+                    );
+
+                    let pts_a = curve_points(
+                        |t| out_curve.eval(t),
+                        left,
+                        top,
+                        width,
+                        height,
+                        CURVE_SAMPLES,
+                    );
+                    let pts_b = curve_points(
+                        |t| in_curve.eval(t),
+                        left,
+                        top,
+                        width,
+                        height,
+                        CURVE_SAMPLES,
+                    );
 
                     paint_polyline(window, &pts_a, 2.0, theme::text());
                     paint_polyline(window, &pts_b, 2.0, track_b_color());
@@ -296,4 +313,25 @@ pub fn curve_preview(preset: CurvePreset) -> impl IntoElement {
             )
             .size_full(),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::curve_points;
+
+    #[test]
+    fn curve_points_span_the_box_and_clamp_the_value() {
+        let pts = curve_points(|t| t * 2.0 - 0.5, 0.0, 0.0, 100.0, 10.0, 64);
+        assert_eq!(pts.len(), 65, "64 段采样要有 65 个点");
+        assert_eq!(pts[0], (0.0, 10.0), "起点 x 贴左，值被夹到 0 后落在底边");
+        assert_eq!(pts[64], (100.0, 0.0), "终点 x 贴右，值被夹到 1 后落在顶边");
+        for pair in pts.windows(2) {
+            assert!(pair[1].0 > pair[0].0, "x 必须单调递增，折回会自交");
+            assert!(
+                (0.0..=10.0).contains(&pair[1].1),
+                "y 越出预览框：{}",
+                pair[1].1
+            );
+        }
+    }
 }

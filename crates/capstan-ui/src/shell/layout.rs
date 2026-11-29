@@ -19,8 +19,8 @@ pub enum Breakpoint {
 /// 网格卡片的宽度区间，列数由它反推。
 pub const CARD_MIN_W: f32 = 132.0;
 pub const CARD_MAX_W: f32 = 200.0;
-/// 列数硬上限，避免 4K 以上的超宽屏出现十几列。
-pub const MAX_GRID_COLUMNS: usize = 8;
+/// 列数硬上限，桌面阅读容器最多排 5 列封面，视觉呼吸更松弛。
+pub const MAX_GRID_COLUMNS: usize = 5;
 /// 网格四周外边距，必须与 `album_grid` 的 `PAD` 一致。
 const GRID_PAD: f32 = crate::theme::PAGE_PAD;
 /// 卡片间距，必须与 `album_grid` 的 `GAP` 一致。
@@ -29,9 +29,9 @@ const GRID_GAP: f32 = crate::theme::GAP_MD;
 pub const WIDE_MIN: f32 = 1180.0;
 pub const MEDIUM_MIN: f32 = 860.0;
 /// 底栏改为两行的阈值，此时传输区独占一行。
-pub const STACKED_BOTTOM_MIN: f32 = 640.0;
+pub const COMPACT_BOTTOM_MIN: f32 = 760.0;
 /// 必须低于 `MEDIUM_MIN`，否则「是否堆叠底栏」按档位和按宽度会算出两种结果。
-const _: () = assert!(STACKED_BOTTOM_MIN < MEDIUM_MIN);
+const _: () = assert!(COMPACT_BOTTOM_MIN < MEDIUM_MIN);
 
 impl Breakpoint {
     pub fn for_width(width: f32) -> Self {
@@ -45,15 +45,14 @@ impl Breakpoint {
     }
 
     pub fn sidebar(self) -> SidebarState {
-        match self {
-            Self::Wide | Self::Medium => SidebarState::Expanded,
-            Self::Narrow => SidebarState::Icons,
-        }
+        let _ = self;
+        SidebarState::Hidden
     }
 
-    /// 右侧面板默认是否展开。非宽档默认收起，点击后中档仍占一列，窄档改为浮层。
+    /// 右侧面板默认收起，用户从底栏按需打开。中档仍占一列，窄档改为浮层。
     pub fn right_panel_expanded(self) -> bool {
-        matches!(self, Self::Wide)
+        let _ = self;
+        false
     }
 
     /// 打开着的右面板是否盖在主区上。窄档才浮层，中档仍按列排布。
@@ -67,7 +66,7 @@ impl Breakpoint {
     }
 
     pub fn stacks_bottom_bar(self) -> bool {
-        // 按档位只是近似，真实阈值看实际宽度，见 `ShellEntity::stacks_bottom_bar`。
+        // 按档位只是近似，真实阈值看实际宽度，见 `ShellEntity::compact_bottom_bar`。
         matches!(self, Self::Narrow)
     }
 }
@@ -93,15 +92,6 @@ impl SidebarState {
 
     pub fn shows_labels(self) -> bool {
         matches!(self, Self::Expanded)
-    }
-
-    /// 展开程度，`Expanded`(2) > `Icons`(1) > `Hidden`(0)。生效形态取手动值与断点默认里数值小的那个。
-    fn openness(self) -> u8 {
-        match self {
-            Self::Expanded => 2,
-            Self::Icons => 1,
-            Self::Hidden => 0,
-        }
     }
 }
 
@@ -148,13 +138,15 @@ impl ShellEntity {
         self.right_panel.is_some() && !self.breakpoint.right_panel_overlays()
     }
 
-    /// 生效形态取手动值 `sidebar_override` 与断点默认中更收起的一个。手动收起后拉宽不自动展开，
-    /// 窄窗口也不强制展开。`toggle_sidebar` 从这里起循环。
+    /// 生效形态取手动值 `sidebar_override` 与断点控制；窄档禁止展开态。
     pub fn sidebar(&self) -> SidebarState {
         let by_breakpoint = self.breakpoint.sidebar();
         match self.sidebar_override {
-            Some(over) if over.openness() < by_breakpoint.openness() => over,
-            _ => by_breakpoint,
+            Some(SidebarState::Expanded) if self.breakpoint == Breakpoint::Narrow => {
+                SidebarState::Icons
+            }
+            Some(over) => over,
+            None => by_breakpoint,
         }
     }
 
@@ -198,9 +190,10 @@ impl ShellEntity {
         self.density.row_height()
     }
 
-    /// 底栏是否改成两行，按实际宽度而非档位；640px 的阈值落在 `Narrow` 档内部。
-    pub fn stacks_bottom_bar(&self) -> bool {
-        self.width < STACKED_BOTTOM_MIN
+    /// 底栏是否用精简版排布，按实际宽度而非档位。760 落在 `Narrow` 档内部：
+    /// 精简版把低频控件收进「更多」菜单，只留曲目信息、三个播控与队列。
+    pub fn compact_bottom_bar(&self) -> bool {
+        self.width < COMPACT_BOTTOM_MIN
     }
 
     /// 专辑网格每行几列。按该宽度下的默认布局推导，即三栏、两栏或侧栏收成图标条；供测试与首次开窗使用。
@@ -229,7 +222,7 @@ impl ShellEntity {
     /// 由可用宽度算出 `(列数, 单卡宽度)`，两者必须同源算。
     /// 卡宽是预测值，算法是一行 N 个等宽 `flex_1` 子项加 N-1 个固定间距，taffy 的布局结果即此值。
     pub(super) fn grid_metrics(available: f32) -> (usize, f32) {
-        let usable = (available - GRID_PAD * 2.0).max(0.0);
+        let usable = (available.min(crate::theme::CONTENT_MAX_W) - GRID_PAD * 2.0).max(0.0);
         if usable <= 0.0 {
             return (1, 0.0);
         }
@@ -244,18 +237,13 @@ impl ShellEntity {
         ((columns), ((usable - gaps) / columns as f32).max(0.0))
     }
 
-    /// 底栏左侧的迷你曲目信息是否显示，只管内容不管几何；宽度见 [`Self::bottom_left_width`]。
-    pub fn shows_mini_now_playing(&self) -> bool {
-        self.width >= MEDIUM_MIN
-    }
-
     /// 底栏左栏宽度随窗口连续收缩而不是两态，否则中间列会整组横向瞬移。
     /// 分两段斜坡。堆叠阈值到中档先涨到 [`crate::theme::BOTTOM_LEFT_MEDIUM_W`]，
     /// 中档以后才涨到满宽 [`crate::theme::BOTTOM_LEFT_W`]。中档处主区只剩传输带，左栏不得再占用主区空间。
     pub fn bottom_left_width(&self) -> f32 {
         let (from, to, start, end) = if self.width <= MEDIUM_MIN {
             (
-                STACKED_BOTTOM_MIN,
+                COMPACT_BOTTOM_MIN,
                 MEDIUM_MIN,
                 crate::theme::GAP_LG,
                 crate::theme::BOTTOM_LEFT_MEDIUM_W,
@@ -329,8 +317,8 @@ impl ShellEntity {
 #[cfg(test)]
 mod tests {
     use super::{
-        Breakpoint, CARD_MIN_W, Density, GRID_GAP, GRID_PAD, MAX_GRID_COLUMNS, MEDIUM_MIN,
-        PanelTab, STACKED_BOTTOM_MIN, ShellEntity, SidebarState, WIDE_MIN,
+        Breakpoint, CARD_MIN_W, COMPACT_BOTTOM_MIN, Density, GRID_GAP, GRID_PAD, MAX_GRID_COLUMNS,
+        MEDIUM_MIN, PanelTab, ShellEntity, SidebarState, WIDE_MIN,
     };
     use crate::platform::Subscription;
     use crate::shell::NavSection;
@@ -368,7 +356,8 @@ mod tests {
             0.0
         };
         let columns = ShellEntity::grid_columns_for(width);
-        let usable = width - breakpoint.sidebar().width() - panel - GRID_PAD * 2.0;
+        let usable =
+            width.min(theme::CONTENT_MAX_W) - breakpoint.sidebar().width() - panel - GRID_PAD * 2.0;
         (usable - GRID_GAP * (columns.saturating_sub(1)) as f32) / columns as f32
     }
 
@@ -382,10 +371,10 @@ mod tests {
     }
 
     #[test]
-    fn wide_keeps_every_region() {
+    fn wide_hides_chrome_and_keeps_album_column() {
         let wide = Breakpoint::for_width(1600.0);
-        assert_eq!(wide.sidebar(), SidebarState::Expanded);
-        assert!(wide.right_panel_expanded());
+        assert_eq!(wide.sidebar(), SidebarState::Hidden);
+        assert!(!wide.right_panel_expanded());
         assert!(wide.shows_album_column());
     }
 
@@ -449,9 +438,9 @@ mod tests {
     #[test]
     fn toggling_in_a_narrow_window_still_cycles() {
         let narrow = shell_at(800.0, None);
-        assert_eq!(narrow.sidebar(), SidebarState::Icons, "窄档默认是图标态");
+        assert_eq!(narrow.sidebar(), SidebarState::Hidden, "默认隐藏侧栏");
 
-        // 窄档点了「展开」。手动值更展开，被断点默认压回 `Icons`。
+        // 窄档点了「展开」。手动值更展开，仍被窄档压回 `Icons`。
         let after = shell_at(800.0, Some(SidebarState::Expanded));
         assert_eq!(after.sidebar(), SidebarState::Icons);
     }
@@ -459,7 +448,7 @@ mod tests {
     #[test]
     fn narrow_collapses_sidebar_and_drops_album_column() {
         let narrow = Breakpoint::for_width(800.0);
-        assert_eq!(narrow.sidebar(), SidebarState::Icons);
+        assert_eq!(narrow.sidebar(), SidebarState::Hidden);
         assert!(!narrow.right_panel_expanded());
         assert!(
             !narrow.shows_album_column(),
@@ -545,19 +534,12 @@ mod tests {
     }
 
     #[test]
-    fn crossing_into_wide_costs_the_grid_a_column() {
-        // 已知非单调点。跨过 WIDE_MIN 时右面板自动展开、主区少 320px，列数下降。
-        // 这不是 bug，卡宽仍保持在下限之上，由下一个断言兜住。
-        let before = ShellEntity::grid_columns_for(WIDE_MIN - 1.0);
-        let after = ShellEntity::grid_columns_for(WIDE_MIN);
-        assert!(
-            after < before,
-            "右面板展开理应让列数从 {before} 降到 {after}；\
-             若此断言失败说明右面板已不再占用网格宽度，下面的宽度断言需重估"
-        );
+    fn grid_columns_respect_content_max_width() {
+        assert_eq!(ShellEntity::grid_columns_for(WIDE_MIN), MAX_GRID_COLUMNS);
+        assert_eq!(ShellEntity::grid_columns_for(3840.0), MAX_GRID_COLUMNS);
         assert!(
             card_width_for(WIDE_MIN) >= CARD_MIN_W - 0.5,
-            "少一列之后卡片仍不该被挤到 {}px 以下，实际 {:.1}px",
+            "宽屏下卡片仍不该被挤到 {}px 以下，实际 {:.1}px",
             CARD_MIN_W,
             card_width_for(WIDE_MIN)
         );
@@ -641,15 +623,15 @@ mod tests {
         // 上限按最陡那段斜坡算。窗口每走 `stride`，左栏最多增长该值。两态实现会在阈值处
         // 一步跳完整个差值，触犯这条约束；写死绝对值会在调整左栏目标宽度时误报。
         let slope = ((theme::BOTTOM_LEFT_MEDIUM_W - theme::GAP_LG)
-            / (MEDIUM_MIN - STACKED_BOTTOM_MIN))
+            / (MEDIUM_MIN - COMPACT_BOTTOM_MIN))
             .max(
                 (theme::BOTTOM_LEFT_W - theme::BOTTOM_LEFT_MEDIUM_W)
                     / (theme::BOTTOM_LEFT_FULL_W - MEDIUM_MIN),
             );
         let allowed = slope * stride + 0.5;
 
-        let mut previous = shell_at(STACKED_BOTTOM_MIN, None).bottom_left_width();
-        let mut width = STACKED_BOTTOM_MIN + stride;
+        let mut previous = shell_at(COMPACT_BOTTOM_MIN, None).bottom_left_width();
+        let mut width = COMPACT_BOTTOM_MIN + stride;
         while width <= theme::BOTTOM_LEFT_FULL_W + 40.0 {
             let current = shell_at(width, None).bottom_left_width();
             let delta = current - previous;
@@ -669,7 +651,7 @@ mod tests {
 
     #[test]
     fn bottom_left_width_spans_the_documented_range_and_clamps() {
-        let bottom = shell_at(STACKED_BOTTOM_MIN, None).bottom_left_width();
+        let bottom = shell_at(COMPACT_BOTTOM_MIN, None).bottom_left_width();
         assert!(
             (bottom - theme::GAP_LG).abs() < 0.01,
             "堆叠阈值处应当只剩一个 {:.0}px 占位，实际 {bottom:.1}px",
@@ -696,7 +678,7 @@ mod tests {
     #[test]
     fn hiding_the_sidebar_adds_room_for_another_column() {
         // 隐藏侧栏腾出的宽度必须真的换来多一列。
-        let width = WIDE_MIN;
+        let width = MEDIUM_MIN;
         let with_sidebar = ShellEntity::columns_in(width - theme::SIDEBAR_W);
         let without = ShellEntity::columns_in(width);
         assert!(

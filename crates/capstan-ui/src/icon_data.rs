@@ -49,11 +49,6 @@ pub fn stroke_svg(glyph: Glyph) -> &'static str {
             r#"  <path d="M8 12h13" />"#,
             r#"  <path d="M8 19h13" />"#,
         ),
-        Glyph::Grid => wrap!(
-            r#"  <path d="M12 3v18" />"#,
-            r#"  <path d="M3 12h18" />"#,
-            r#"  <rect x="3" y="3" width="18" height="18" rx="2" />"#,
-        ),
         Glyph::Queue => wrap!(
             r#"  <path d="M16 5H3" />"#,
             r#"  <path d="M11 12H3" />"#,
@@ -97,15 +92,6 @@ pub fn stroke_svg(glyph: Glyph) -> &'static str {
             r#"  <path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8" />"#,
             r#"  <path d="M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />"#,
         ),
-        Glyph::PanelLeft => wrap!(
-            r#"  <rect width="18" height="18" x="3" y="3" rx="2" />"#,
-            r#"  <path d="M9 3v18" />"#,
-        ),
-        Glyph::PanelLeftOpen => wrap!(
-            r#"  <rect width="18" height="18" x="3" y="3" rx="2" />"#,
-            r#"  <path d="M9 3v18" />"#,
-            r#"  <path d="m14 9 3 3-3 3" />"#,
-        ),
         Glyph::VolumeHigh => wrap!(
             r#"  <path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z" />"#,
             r#"  <path d="M16 9a5 5 0 0 1 0 6" />"#,
@@ -121,10 +107,6 @@ pub fn stroke_svg(glyph: Glyph) -> &'static str {
             r#"  <line x1="16" x2="22" y1="9" y2="15" />"#,
         ),
         Glyph::Check => wrap!(r#"  <path d="M20 6 9 17l-5-5" />"#,),
-        Glyph::Undo => wrap!(
-            r#"  <path d="M9 14 4 9l5-5" />"#,
-            r#"  <path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11" />"#,
-        ),
         Glyph::Clock => wrap!(
             r#"  <path d="M12 6v6l4 2" />"#,
             r#"  <circle cx="12" cy="12" r="10" />"#,
@@ -161,16 +143,7 @@ pub fn stroke_svg(glyph: Glyph) -> &'static str {
             r#"  <circle cx="6" cy="18" r="3" />"#,
             r#"  <circle cx="18" cy="16" r="3" />"#,
         ),
-        // 顶栏右上用户区，图标取自 Lucide 的 bell 与 user。
-        Glyph::Bell => wrap!(
-            r#"  <path d="M10.268 21a2 2 0 0 0 3.464 0" />"#,
-            r#"  <path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326" />"#,
-        ),
-        Glyph::User => wrap!(
-            r#"  <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />"#,
-            r#"  <circle cx="12" cy="7" r="4" />"#,
-        ),
-        // 底栏入口，图标取自 Lucide 的 mic、cast、maximize 与 panel-right。
+        // 底栏入口，图标取自 Lucide 的 mic、cast 与 panel-right。
         Glyph::Lyrics => wrap!(
             r#"  <path d="M12 19v3" />"#,
             r#"  <path d="M19 10v2a7 7 0 0 1-14 0v-2" />"#,
@@ -181,12 +154,6 @@ pub fn stroke_svg(glyph: Glyph) -> &'static str {
             r#"  <path d="M2 12a9 9 0 0 1 8 8" />"#,
             r#"  <path d="M2 16a5 5 0 0 1 4 4" />"#,
             r#"  <path d="M2 20h.01" />"#,
-        ),
-        Glyph::Fullscreen => wrap!(
-            r#"  <path d="M8 3H5a2 2 0 0 0-2 2v3" />"#,
-            r#"  <path d="M21 8V5a2 2 0 0 0-2-2h-3" />"#,
-            r#"  <path d="M3 16v3a2 2 0 0 0 2 2h3" />"#,
-            r#"  <path d="M16 21h3a2 2 0 0 0 2-2v-3" />"#,
         ),
         Glyph::PanelRight => wrap!(
             r#"  <rect width="18" height="18" x="3" y="3" rx="2" />"#,

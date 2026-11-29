@@ -64,6 +64,8 @@ const UI_FONTS: [&[u8]; 8] = [
 /// 初始化组件库。必须在开窗前调用，否则开窗时 panic：
 /// `no state of type gpui_component::theme::Theme exists`。
 pub fn init(cx: &mut App) {
+    // ClearType 的彩边在截图和非 RGB 子像素面板上会显糊。
+    cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
     if let Err(err) = cx.text_system().add_fonts(
         UI_FONTS
             .iter()
@@ -78,10 +80,15 @@ pub fn init(cx: &mut App) {
     set_appearance(crate::theme::Appearance::Light, cx);
 }
 
-/// 一次切换两边的明暗。先定本项目的 palette，再把组件库的 `ThemeMode` 和颜色跟上。
+/// 一次切换全部视觉主题维度。先写入本项目的风格、明暗与学院状态，再同步组件库的 `ThemeMode` 与配色。
 /// 窗口已经开着时，调用方还要 `cx.refresh_windows()`，否则缓存过的元素不会重画。
-pub fn set_appearance(appearance: crate::theme::Appearance, cx: &mut App) {
-    crate::theme::set_mode(appearance);
+pub fn apply_theme(
+    style: crate::theme::UiStyle,
+    appearance: crate::theme::Appearance,
+    school: crate::theme::ShittimSchool,
+    cx: &mut App,
+) {
+    crate::theme::set_theme(style, appearance, school);
     let mode = if appearance.is_dark() {
         ThemeMode::Dark
     } else {
@@ -90,11 +97,11 @@ pub fn set_appearance(appearance: crate::theme::Appearance, cx: &mut App) {
     Theme::change(mode, None, cx);
 
     Theme::update(cx, |theme| {
-        theme.radius = px(0.);
-        theme.radius_lg = px(0.);
-        theme.shadow = false;
-        theme.font_family = crate::theme::FONT_UI.into();
-        theme.mono_font_family = crate::theme::FONT_FIELD.into();
+        theme.radius = px(crate::theme::radius_sm());
+        theme.radius_lg = px(crate::theme::radius_lg());
+        theme.shadow = !crate::theme::is_endfield();
+        theme.font_family = crate::theme::ui_font_family().into();
+        theme.mono_font_family = crate::theme::field_font_family().into();
         theme.font_size = px(crate::theme::FONT_BODY);
 
         theme.colors.background = crate::theme::bg().into();
@@ -109,14 +116,24 @@ pub fn set_appearance(appearance: crate::theme::Appearance, cx: &mut App) {
         theme.colors.accent_foreground = crate::theme::text_on_accent().into();
         theme.colors.primary = crate::theme::control().into();
         theme.colors.primary_foreground = crate::theme::text_on_control().into();
-        theme.colors.primary_hover = crate::theme::text_muted().into();
-        theme.colors.primary_active = crate::theme::text_muted().into();
+        theme.colors.primary_hover = crate::theme::control_hover().into();
+        theme.colors.primary_active = crate::theme::control_hover().into();
         theme.colors.ring = crate::theme::trace().into();
         theme.colors.caret = crate::theme::text().into();
         theme.colors.selection = crate::theme::mark().into();
         theme.colors.scrollbar_thumb = crate::theme::border().into();
         theme.colors.scrollbar_thumb_hover = crate::theme::text_faint().into();
     });
+}
+
+/// 兼容既有的仅明暗切换入口，保留当前视觉风格与学院选择。
+pub fn set_appearance(appearance: crate::theme::Appearance, cx: &mut App) {
+    apply_theme(
+        crate::theme::style(),
+        appearance,
+        crate::theme::school(),
+        cx,
+    );
 }
 
 pub fn rooted<T: Render + 'static>(
@@ -145,5 +162,16 @@ pub fn window_hwnd(window: &Window) -> Option<isize> {
     {
         let _ = window;
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[gpui::test]
+    fn initialization_uses_grayscale_text_rendering(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            super::init(cx);
+            assert_eq!(cx.text_rendering_mode(), gpui::TextRenderingMode::Grayscale);
+        });
     }
 }

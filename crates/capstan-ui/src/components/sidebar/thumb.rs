@@ -24,7 +24,7 @@ pub(super) fn row_thumb(
             covers,
             library,
             LIB_COVER,
-            theme::RADIUS_SM,
+            theme::radius_sm(),
             entry.cover_file.as_deref(),
             entry.cover_id,
             &entry.title,
@@ -36,9 +36,9 @@ pub(super) fn row_thumb(
         Some(id) => {
             let artist_row = entry.scope == SideScope::Artist;
             let (radius, glyph) = if artist_row {
-                (theme::RADIUS_PILL, Glyph::Artist)
+                (theme::radius_pill(), Glyph::Artist)
             } else {
-                (theme::RADIUS_SM, Glyph::Album)
+                (theme::radius_sm(), Glyph::Album)
             };
             // 艺术家是人，用图标；专辑用标题首字，和网格里那张占位是同一个字。
             let initial = (!artist_row).then(|| entry.title.chars().next()).flatten();
@@ -58,7 +58,7 @@ fn glyph_thumb(scope: SideScope) -> AnyElement {
     div()
         .flex_none()
         .size(px(LIB_COVER))
-        .rounded(px(theme::RADIUS_SM))
+        .rounded(px(theme::radius_sm()))
         .bg(theme::elevated())
         .flex()
         .items_center()

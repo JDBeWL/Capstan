@@ -8,7 +8,7 @@ mod playback;
 pub use analysis::{AnalysisEntity, AnalysisEvent, AnalysisPriority};
 pub use capstan_audio::PlaybackState;
 pub use library::{
-    CollectionSummary, FAVORITES_NAME, LibraryEntity, LibraryEvent, RepeatState, ScanProgress,
-    Scope, ScopeKind, Step, searching,
+    CollectionSummary, DAILY_LIMIT, DAILY_NAME, FAVORITES_NAME, LibraryEntity, LibraryEvent,
+    RepeatState, ScanProgress, Scope, ScopeKind, Step, searching, today_badge, today_label,
 };
-pub use playback::{PlaybackEntity, PlaybackEvent};
+pub use playback::{MIX_TITLE_HANDOFF, PlaybackEntity, PlaybackEvent};

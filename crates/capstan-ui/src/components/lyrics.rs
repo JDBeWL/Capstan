@@ -5,31 +5,36 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use capstan_core::{LyricLine, Lyrics, Track, UNKNOWN_ARTIST, format_duration};
+use capstan_core::{LyricLine, Lyrics, Quality, Track, UNKNOWN_ARTIST, format_duration};
 
-use crate::entities::PlaybackEntity;
-use crate::icon::Glyph;
+use crate::common::anim::{CoverSwap, MetaHandoff, MixPresence, smoothstep};
+use crate::components::SettingsEntity;
+use crate::cover::CoverCache;
+use crate::entities::{
+    AnalysisEntity, LibraryEntity, MIX_TITLE_HANDOFF, PlaybackEntity, PlaybackEvent, Scope,
+};
+use crate::icon::{Glyph, icon_inherit};
 use crate::platform::*;
 use crate::shell::ShellEntity;
 use crate::theme;
+
+pub(crate) const SPLIT_MIN_W: f32 = 820.0;
 
 /// 文字盒高 = 字号 × 这个比例。gpui 默认行高是字号的 1.618 倍，用它会使原文盒高 52 远大于译文盒。
 const LINE_BOX_RATIO: f32 = 1.3;
 /// 药丸的上下内边距，左右用 `GAP_LG`。
 const PILL_PAD_Y: f32 = theme::GAP_XS;
-const ROW_GAP: f32 = theme::GAP_SM;
-/// 整列共用的基准字号档位，从大到小取第一个放得下典型长句的一档。
-const BASE_TIERS: [f32; 3] = [theme::FONT_HERO, 26.0, 22.0];
-/// 最小基准字号，必须与 `BASE_TIERS` 末项一致。
-const BASE_FLOOR: f32 = 22.0;
-const _: () = assert!(BASE_FLOOR == BASE_TIERS[BASE_TIERS.len() - 1]);
-/// 挑档位时按多长的句子算「放得下」。再长的让它折行，而不是把整列拖小。
-const LONG_LINE_EM: f32 = 20.0;
-/// 邻行相对当前行的字号比例。用比例而非固定 px 差，基准降到 22 时再减 8 就只剩 14。
+/// 相邻两行的净间距。与字号档位解耦，长短句与是否为当前行都留同样的空隙；
+/// 药丸在槽位里居中，上下各半格，相邻两句之间正好是一个 `ROW_GAP`。
+const ROW_GAP: f32 = 22.0;
+/// 整列的基准字号来自设置（`LyricSize::base`），不再按窗口宽度自动降档：
+/// 窄窗口里放不下的长句折行，而不是把整屏的字一起缩小。
+/// 邻行相对当前行的字号比例。用比例而非固定 px 差，最小档 26 时邻行还有 18。
 const IDLE_RATIO: f32 = 0.7;
-/// 邻行字号的可读下限。基准最低为 22，`22 × 0.7 = 15.4` 会触及该下限。
+/// 邻行字号的可读下限，`26 × 0.7 = 18.2` 高于该值，留作存档被改坏时的兜底。
 const IDLE_FLOOR: f32 = 16.0;
 /// 译文相对原文的字号差，单位 px。
 const TRANSLATION_STEP: f32 = 4.0;
@@ -61,8 +66,6 @@ const SCROLL_SETTLE: Duration = Duration::from_millis(24);
 const NOTICE_EYEBROW: f32 = 15.0;
 /// 入场位移的时长，比遮罩自身的淡入晚到位。
 const MOTION_IN_MS: u64 = 320;
-/// 正文比页头晚这一档起步，两段位移才分得开。
-const MOTION_BODY_DELAY_MS: u64 = 38;
 
 #[derive(Clone, Debug)]
 enum Loaded {
@@ -102,6 +105,13 @@ impl Scroll {
         self.started = Some(Instant::now());
     }
 
+    /// 直接落到目标，不播缓动。换曲时用，新歌词从第一句的位置出现，不从旧歌的偏移滑回来。
+    fn jump_to(&mut self, to: f32) {
+        self.from = to;
+        self.to = to;
+        self.started = None;
+    }
+
     fn is_animating(&self) -> bool {
         let Some(started) = self.started else {
             return false;
@@ -113,6 +123,10 @@ impl Scroll {
 pub struct LyricsView {
     playback: Entity<PlaybackEntity>,
     shell: Entity<ShellEntity>,
+    covers: Entity<CoverCache>,
+    library: Entity<LibraryEntity>,
+    /// 读 BPM 用。混音状态条要显示前后曲的速度。
+    analysis: Entity<AnalysisEntity>,
     state: Loaded,
     /// `state` 属于哪首曲目。换曲靠它识别，也用来丢弃过期请求的结果。
     path: Option<PathBuf>,
@@ -121,11 +135,15 @@ pub struct LyricsView {
     word: Option<usize>,
     /// 逐字填充的节拍器。见 [`Self::new`] 里的说明。
     _sweep_clock: Task<()>,
-    /// 槽位高度表，与 [`Self::heights_key`] 配套。`slot_height` 要对每一行折行，
-    /// 每帧重算的开销随曲长线性增长，100 行 × 60 fps 即每秒六千次折行。
+    /// 邻行高度表（非当前行的字号与字重），按歌词与正文宽度缓存。见 [`Self::ensure_heights`]。
+    /// 每帧重算要对每一行折行，开销随曲长线性增长，100 行 × 60 fps 即每秒六千次折行。
+    idle_heights: Vec<f32>,
+    /// 实际排布高度：`idle_heights` 的副本，当前行换成当前行高度。
     heights: Vec<f32>,
-    /// `heights` 对应的歌词与正文宽度。歌词用 `Rc` 地址判定，换曲即换地址。
-    heights_key: Option<(usize, f32)>,
+    /// `idle_heights` 对应的歌词、正文宽度与基准字号。歌词用 `Rc` 地址判定，换曲即换地址。
+    heights_key: Option<(usize, f32, u32)>,
+    /// `heights` 尚未按当前 `active` 重建。换行、换歌词、改宽都会置位。
+    heights_stale: bool,
     /// 列的滚动位置。换行时缓动过去，暂停时仍会走完。
     scroll: Scroll,
     /// 当前句视图。逐字节拍只通知它；它挂在遮罩层上与本视图并列，不是本视图的子树。
@@ -135,23 +153,257 @@ pub struct LyricsView {
     overlay_origin: Rc<Cell<Option<Point<Pixels>>>>,
     /// 正文列矩形（窗口坐标）。
     body_rect: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// 正文列宽预算。`render` 写一次，本视图与当前句读它定字号与折行点。
+    /// 正文列宽预算。`render` 写一次，本视图与当前句读它定折行点。
     budget: f32,
+    /// 当前句的基准字号。来自设置的歌词字号，整列共用；窄窗口靠折行，不降字号。
+    base: f32,
+    /// 当前帧是否采用左右分栏排版，供 `ActiveRow` 同步对齐方式。
+    split: bool,
     /// 本帧的滚动偏移。本视图据此平移整列，当前句据此把行定位到同一条锚线上。
     shown_offset: f32,
+    /// 下一帧把滚动直接落到目标而不是缓动。换曲时置位，见 [`Scroll::jump_to`]。
+    scroll_snap: bool,
+    /// 歌词屏开着还是关着。关闭瞬间要显式刷新当前句层，见 [`Self::sync_active`]。
+    active_visible: bool,
+    /// 上一帧遮罩是否展开。重新打开的那一帧要把滚动直接吸附到当前句，见 [`Self::sync_active`]。
+    was_open: bool,
+    /// 切歌过渡：封面交叉淡化与信息滑入共用同一份序号与方向。
+    swap: CoverSwap,
+    /// 展示曲目的换题序号。混音跨过 `MIX_TITLE_HANDOFF` 时推进一次，点标题的换题动效。
+    meta: MetaHandoff,
+    /// 混音进度的推进器。快照只有 20Hz，直接拿它算三阶段几何会一格一格地走。
+    mix_ramp: MixRamp,
+    /// 推进器的上一拍时刻，用来按真实间隔累加活动时钟。
+    mix_at: Option<Instant>,
+    /// 混音胶囊的显隐窗口。
+    mix_capsule: MixPresence,
+    /// 自己的弱句柄，用来逐帧把自己标脏，见 `render` 里的帧时钟。
+    frame_tick: WeakEntity<LyricsView>,
+    /// 上一帧是否在跑双碟编排。收尾那一帧要靠它把封面直接落位，不再淡入一次。
+    was_dual: bool,
+    /// 混音结束后等淡出播完再通知一帧，把胶囊和它的音柱动画摘掉。
+    #[allow(dead_code)]
+    mix_hide: Option<Task<()>>,
+    /// 上一次渲染时屏上的大封面，切歌时留作交叉淡化的底层。
+    shown_cover: Option<Arc<RenderImage>>,
     _subs: Vec<Subscription>,
+}
+
+/// 混音进度的推进器。
+///
+/// 音频线程每 50ms 才写一次快照，还量化到千分之一；直接追随它，画面就是一条 20Hz 的台阶。
+/// 一阶低通也救不了：每一档快照到达时先冲一大步，再慢下来等下一档，「冲一下、停一下」读起来
+/// 就是抖。混音进度在采样数上是线性的，所以这里按锁相环走——用最近几档快照最小二乘出斜率，
+/// 按斜率匀速前进，快照值只负责慢慢纠偏。速度因此是连续的，台阶传不到画面上。
+#[derive(Clone, Copy, Debug)]
+struct MixRamp {
+    /// 交给渲染的展示值。
+    shown: f32,
+    /// 最近一档快照值。
+    raw: f32,
+    /// 只在出声时累加的活动时钟，样本按它计时。
+    clock: f32,
+    /// 最近几档 `(时刻, 进度)`。六档约 0.3s，把 0.001 的量化误差摊到千分之三。
+    samples: [(f32, f32); 6],
+    count: usize,
+    /// 距最近一档快照的活动秒数。目标和它一起外推，快照的台阶才不会漏到画面上。
+    since_raw: f32,
+    /// 估出来的每秒增量。0 表示还没估出来。
+    rate: f32,
+    /// 是否已经见过第一档快照。混音中途打开歌词页时据此直接落位，不倒放前情。
+    started: bool,
+}
+
+impl Default for MixRamp {
+    fn default() -> Self {
+        Self {
+            shown: 0.0,
+            raw: 0.0,
+            clock: 0.0,
+            samples: [(0.0, 0.0); 6],
+            count: 0,
+            since_raw: 0.0,
+            rate: 0.0,
+            started: false,
+        }
+    }
+}
+
+impl MixRamp {
+    /// 纠偏的时间常数。目标已经沿斜率外推成连续的，这里只吃掉少量残差；取长一点，
+    /// 观测时刻被帧量化的那点噪声才传不到速度上。
+    const PULL_SECS: f32 = 0.12;
+    /// 斜率还没估出来时的纠偏时间常数。这时目标仍是台阶，太长会明显晚起步，取一半。
+    const BOOT_SECS: f32 = 0.06;
+    /// 外推上限。两档快照之间最多外推这么久，掉帧后回来也不会冲出去。
+    const HORIZON: f32 = 0.12;
+    /// 斜率至少要三档快照才敢用：两档之间只有 0.05s，量化误差会把斜率放大两成。
+    const MIN_SAMPLES: usize = 3;
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// 推进一帧，返回展示值。`dt` 是距上一拍的真实间隔，`advance` 为假表示没在出声。
+    fn step(&mut self, raw: f32, dt: f32, advance: bool) -> f32 {
+        // 暂停：画面定格。这里不收拢到 `raw`，否则按下暂停的那一帧会看到封面轻轻回跳。
+        if !advance {
+            return self.shown;
+        }
+        let raw = raw.clamp(0.0, 1.0);
+        let dt = dt.clamp(0.0, 0.25);
+        self.clock += dt;
+        self.since_raw += dt;
+
+        if !self.started {
+            // 第一次看到进度。两种情形要分开处理：
+            // 混音刚起步时，快照可能已经走了几十毫秒（线程 50ms 才写一次），直接落在当前值上
+            // 会让封面在首帧平白缩掉十几个像素——那一下就是过渡开头的「抖」；从 0 起，由纠偏
+            // 把这点误差抹平，画面才是从整张连续长出来的。
+            // 混音过半才打开歌词页时值已经很大，这时反过来要直接落位，不能把前情倒放一遍。
+            self.started = true;
+            self.shown = if raw < 0.05 { 0.0 } else { raw };
+            self.raw = raw;
+            self.push(raw);
+            return self.shown;
+        }
+        if raw + 0.02 < self.raw {
+            // 快照倒退：拖动进度条或换了一条混音时间轴。重来一遍，不倒放也不追赶。
+            self.reset();
+            self.started = true;
+            self.shown = raw;
+            self.push(raw);
+            return self.shown;
+        }
+        if raw > self.raw + 1e-4 {
+            self.raw = raw;
+            self.since_raw = 0.0;
+            self.push(raw);
+            if let Some(slope) = self.slope() {
+                // 新斜率只占六成：最小二乘的窗口在滑动，权重太满会让速度跟着台阶轻轻起伏。
+                self.rate = if self.rate > 0.0 {
+                    self.rate * 0.4 + slope * 0.6
+                } else {
+                    slope
+                };
+            }
+        }
+
+        // 目标沿斜率外推出两档之间存在的那一段，正好在下一档快照到达时接上。
+        // 因此目标是连续的，纠偏项不会跟着 50ms 的台阶一起脉动。
+        let target = (raw + self.rate * self.since_raw.min(Self::HORIZON)).min(1.0);
+        // 匀速前进：这一帧走多少只由斜率决定。
+        self.shown += self.rate * dt;
+        // 纠偏：把「以为走过的」与「实际走过的」之差慢慢补上。斜率准的时候这一项接近零。
+        let tau = if self.rate > 0.0 {
+            Self::PULL_SECS
+        } else {
+            Self::BOOT_SECS
+        };
+        let pull = 1.0 - 0.5f32.powf(dt / tau);
+        self.shown += (target - self.shown) * pull;
+        self.shown = self.shown.clamp(0.0, 1.0);
+        self.shown
+    }
+
+    fn push(&mut self, value: f32) {
+        if self.count == self.samples.len() {
+            self.samples.copy_within(1.., 0);
+            self.count -= 1;
+        }
+        self.samples[self.count] = (self.clock, value);
+        self.count += 1;
+    }
+
+    /// 最小二乘斜率。进度在采样数上是线性的，窗口里几个点几乎落成一条直线。
+    fn slope(&self) -> Option<f32> {
+        if self.count < Self::MIN_SAMPLES {
+            return None;
+        }
+        let (t0, p0) = self.samples[0];
+        let n = self.count as f32;
+        let (mut sum_t, mut sum_p) = (0.0, 0.0);
+        for &(t, p) in &self.samples[..self.count] {
+            sum_t += t - t0;
+            sum_p += p - p0;
+        }
+        let (mean_t, mean_p) = (sum_t / n, sum_p / n);
+        let (mut cov, mut var) = (0.0, 0.0);
+        for &(t, p) in &self.samples[..self.count] {
+            let offset = (t - t0) - mean_t;
+            cov += offset * ((p - p0) - mean_p);
+            var += offset * offset;
+        }
+        (var > 1e-6).then(|| (cov / var).max(0.0))
+    }
 }
 
 impl LyricsView {
     pub fn new(
         playback: Entity<PlaybackEntity>,
         shell: Entity<ShellEntity>,
+        covers: Entity<CoverCache>,
+        library: Entity<LibraryEntity>,
+        analysis: Entity<AnalysisEntity>,
+        settings: &Entity<SettingsEntity>,
         cx: &mut Context<Self>,
     ) -> Self {
         // observe 而不是 subscribe。进度本身不发事件，只会 `notify` 播放实体。
         let observe = cx.observe(&playback, |this, _, cx| this.on_playback(cx));
         // 暂停时播放实体不再通知，遮罩打开那一刻要靠外壳的这次通知补上当前句。
         let watch = cx.observe(&shell, |this, _, cx| this.sync_active(cx));
+        // 字号改了整表要按新基准重算。高度表本身按字号缓存，这里只需作废旧键并点亮一帧。
+        let size_watch = cx.observe(settings, |this, settings, cx| {
+            let base = settings.read(cx).lyric_size().base();
+            if (base - this.base).abs() > f32::EPSILON {
+                this.base = base;
+                this.heights_key = None;
+                this.heights_stale = false;
+                this.scroll_snap = true;
+                cx.notify();
+            }
+        });
+        let base = settings.read(cx).lyric_size().base();
+        let cover_sub = cx.observe(&covers, |this, _, cx| {
+            if this.shell.read(cx).shows_lyrics() {
+                cx.notify();
+            }
+        });
+        let lib_sub = cx.observe(&library, |this, _, cx| {
+            if this.shell.read(cx).shows_lyrics() {
+                cx.notify();
+            }
+        });
+        // 混音状态条的 BPM 来自离线分析，结果晚于开屏时也要补上。
+        let analysis_sub = cx.observe(&analysis, |this, _, cx| {
+            if this.shell.read(cx).shows_lyrics() {
+                cx.notify();
+            }
+        });
+        // 混音起止各点燃一帧：开始这一帧之后由 `render` 里的 `on_next_frame` 逐帧接力，
+        // 结束这一帧负责把胶囊与其音柱动画从树里摘掉。
+        let mix_sub = cx.subscribe(&playback, |this, _, event: &PlaybackEvent, cx| {
+            if !matches!(event, PlaybackEvent::MixingChanged) {
+                return;
+            }
+            if this.playback.read(cx).is_mixing() {
+                this.mix_hide = None;
+            } else {
+                // 页面开着时，收尾由渲染那一帧自己落位（见 `split_left_pane` 的双碟判据），
+                // 这里只管页面关着的情况：丢掉混音前那张旧底图，下次打开不要又淡入一次上一首。
+                if !this.shell.read(cx).shows_lyrics() {
+                    this.swap.adopt_shown();
+                }
+                let executor = cx.background_executor().clone();
+                this.mix_hide = Some(cx.spawn(async move |this, cx| {
+                    executor.timer(Duration::from_millis(220)).await;
+                    this.update(cx, |_, cx| cx.notify()).ok();
+                }));
+            }
+            if this.shell.read(cx).shows_lyrics() {
+                cx.notify();
+            }
+        });
         // 逐字填充按播放位置计算，不用 `with_animation`，后者每帧重排整叠裁剪层。
         // 这里按固定相位推帧，间隔以绝对时刻对齐；滚动与填充各用各的间隔，见两个常量。
         let executor = cx.background_executor().clone();
@@ -182,17 +434,22 @@ impl LyricsView {
         // 当前句只持本视图的弱句柄，状态只有一份。创建时本实体尚未就位，
         // `upgrade` 在此刻会失败，渲染期不会。
         let weak = cx.weak_entity();
-        let active_row = cx.new(|_| ActiveRow::new(weak));
+        let active_row = cx.new(|_| ActiveRow::new(weak.clone()));
         Self {
             playback,
             shell,
+            covers,
+            library,
+            analysis,
             state: Loaded::Idle,
             path: None,
             active: None,
             word: None,
             _sweep_clock: sweep_clock,
             heights: Vec::new(),
+            idle_heights: Vec::new(),
             heights_key: None,
+            heights_stale: false,
             scroll: Scroll {
                 from: 0.0,
                 to: 0.0,
@@ -202,8 +459,30 @@ impl LyricsView {
             overlay_origin: Rc::new(Cell::new(None)),
             body_rect: Rc::new(Cell::new(None)),
             budget: 0.0,
+            base,
+            split: false,
             shown_offset: 0.0,
-            _subs: vec![observe, watch],
+            scroll_snap: false,
+            active_visible: false,
+            was_open: false,
+            swap: CoverSwap::new(),
+            meta: MetaHandoff::default(),
+            mix_ramp: MixRamp::default(),
+            mix_at: None,
+            mix_capsule: MixPresence::new(),
+            frame_tick: weak,
+            was_dual: false,
+            mix_hide: None,
+            shown_cover: None,
+            _subs: vec![
+                observe,
+                watch,
+                size_watch,
+                cover_sub,
+                lib_sub,
+                analysis_sub,
+                mix_sub,
+            ],
         }
     }
 
@@ -235,18 +514,68 @@ impl LyricsView {
         }
     }
 
-    /// 重算槽位高度表。整列每帧都要用它，但只有歌词更换或正文宽度变化时才需要重算。
-    fn ensure_heights(&mut self, lyrics: &Rc<Lyrics>, budget: f32) {
-        let key = (Rc::as_ptr(lyrics) as usize, budget);
-        if self.heights_key == Some(key) {
-            return;
+    /// 推进混音进度，返回本帧的展示值。混音不在了就归零，下一帧标题与封面立刻回到当前曲。
+    ///
+    /// 只有 `render` 一个调用点：帧时钟由 `render` 里的 `on_next_frame` 接力，`dt` 因此
+    /// 严格等于两帧之间的真实间隔（60Hz 是 16.67ms、120Hz 是 8.33ms），不会被定时器
+    /// 和渲染各推一档打断节奏。
+    fn advance_mix(&mut self, mixing: bool, raw: f32, playing: bool) -> f32 {
+        if !mixing {
+            self.mix_ramp.reset();
+            self.mix_at = None;
+            return 0.0;
         }
-        self.heights = lyrics
-            .lines
-            .iter()
-            .map(|line| slot_height(line, budget))
-            .collect();
-        self.heights_key = Some(key);
+        let now = Instant::now();
+        let dt = self
+            .mix_at
+            .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f32());
+        self.mix_at = Some(now);
+        self.mix_ramp.step(raw, dt, playing)
+    }
+
+    /// 混音前半段后曲的歌词先压暗预览，跨到后半段随标题换题一起亮起：
+    /// 左封面重心右移、左下标题翻页、右侧歌词点亮，三件事在同一个进度点上共振。
+    fn lyrics_preview(&self, mixing: bool) -> f32 {
+        if !mixing {
+            return 1.0;
+        }
+        let shown = self.mix_ramp.shown;
+        if shown < MIX_TITLE_HANDOFF {
+            lerp(0.25, 0.45, shown / MIX_TITLE_HANDOFF)
+        } else {
+            lerp(
+                0.45,
+                1.0,
+                (shown - MIX_TITLE_HANDOFF) / (1.0 - MIX_TITLE_HANDOFF),
+            )
+        }
+    }
+
+    /// 重算高度表。整列每帧都要用它，但邻行高度只在歌词更换或正文宽度变化时重算；
+    /// 当前行高度随换行变化，只在副本里替换那一行，不整表折行。
+    /// 返回真表示高度表按新宽度、新字号或新歌词重建，调用方应把滚动直接吸附到目标位置。
+    fn ensure_heights(&mut self, lyrics: &Rc<Lyrics>, budget: f32, base: f32) -> bool {
+        // 字号也算进 key：改设置换档位时整表必须重算，否则列的偏移还按旧行高。
+        let key = (Rc::as_ptr(lyrics) as usize, budget, base.to_bits());
+        let rebuilt = self.heights_key != Some(key);
+        if rebuilt {
+            self.idle_heights = lyrics
+                .lines
+                .iter()
+                .map(|line| row_height(line, false, budget, base))
+                .collect();
+            self.heights_key = Some(key);
+            self.heights_stale = true;
+        }
+        if self.heights_stale {
+            self.heights.clear();
+            self.heights.extend_from_slice(&self.idle_heights);
+            if let Some(index) = self.active.filter(|index| *index < self.heights.len()) {
+                self.heights[index] = row_height(&lyrics.lines[index], true, budget, base);
+            }
+            self.heights_stale = false;
+        }
+        rebuilt
     }
 
     /// 作废与当前这份歌词绑定的派生数据。换曲与换歌词都必须调用，
@@ -254,8 +583,14 @@ impl LyricsView {
     fn forget_lyrics(&mut self, cx: &mut Context<Self>) {
         self.active = None;
         self.word = None;
+        self.idle_heights.clear();
         self.heights.clear();
         self.heights_key = None;
+        self.heights_stale = false;
+        // 丢弃旧歌的滚动进度，新歌词出现时按自己的高度表直接定位。
+        self.scroll.jump_to(0.0);
+        self.shown_offset = 0.0;
+        self.scroll_snap = true;
         self.refresh_active_row(cx);
     }
 
@@ -268,15 +603,24 @@ impl LyricsView {
             .map(|track| track.path.clone());
 
         match current {
-            Some(path)
-                if self.path.as_deref() != Some(path.as_path())
-                    || matches!(self.state, Loaded::Idle) =>
-            {
+            Some(path) if self.path.as_deref() != Some(path.as_path()) => {
+                // 混音期的双封面由进度直接驱动，普通交叉淡化的旧图状态作废。
+                if self.playback.read(cx).is_mixing() {
+                    self.swap.clear();
+                } else {
+                    let dir = self.library.read(cx).switch_dir();
+                    self.swap.on_track(dir, self.shown_cover.clone());
+                }
+                self.request(path, cx);
+            }
+            Some(path) if matches!(self.state, Loaded::Idle) => {
                 self.request(path, cx);
             }
             None if !matches!(self.state, Loaded::Idle) => {
                 self.path = None;
                 self.state = Loaded::Idle;
+                self.shown_cover = None;
+                self.swap.clear();
                 self.forget_lyrics(cx);
                 cx.notify();
             }
@@ -329,7 +673,21 @@ impl LyricsView {
 
     /// 重算当前行与当前字。遮罩关着就不动，两者都没变也不重绘。
     fn sync_active(&mut self, cx: &mut Context<Self>) {
-        if !self.shell.read(cx).shows_lyrics() {
+        let showing = self.shell.read(cx).shows_lyrics();
+        if showing != self.active_visible {
+            self.active_visible = showing;
+            // 当前句是独立缓存的兄弟视图，外层遮罩的淡出带不动它。开关瞬间必须显式刷新，
+            // 否则关闭后缓存里的高亮句会继续浮在首页上。
+            self.refresh_active_row(cx);
+        }
+        if showing && !self.was_open {
+            // 关着的这段时间歌曲可能已经往前走了十几句，旧偏移作废。打开的第一帧直接吸附，
+            // 不能当着用户的面从上次关闭的位置滚过来。
+            self.scroll_snap = true;
+            self.refresh_active_row(cx);
+        }
+        self.was_open = showing;
+        if !showing {
             return;
         }
         let Loaded::Ready(lyrics) = &self.state else {
@@ -341,6 +699,8 @@ impl LyricsView {
         if next != self.active {
             self.active = next;
             self.word = next_word;
+            // 当前行换了，实际高度表要换一行重新排；邻行表不动。
+            self.heights_stale = true;
             // 换行时整列的邻行字号与浓淡都变，列与当前句都要重画。
             self.refresh_active_row(cx);
             cx.notify();
@@ -455,17 +815,9 @@ fn text_budget(window: f32, sidebar: f32, panel_open: bool) -> f32 {
         .max(0.0)
 }
 
-/// 整列的基准字号。只看正文预算，不看每句长短，因签名中不含句子。
-fn active_size(budget: f32) -> f32 {
-    *BASE_TIERS
-        .iter()
-        .find(|size| LONG_LINE_EM * **size <= budget)
-        .unwrap_or(&BASE_FLOOR)
-}
-
 /// 邻行的字号。基准退一档比例，夹在可读下限上。
-fn idle_size(budget: f32) -> f32 {
-    (active_size(budget) * IDLE_RATIO).round().max(IDLE_FLOOR)
+fn idle_size(base: f32) -> f32 {
+    (base * IDLE_RATIO).round().max(IDLE_FLOOR)
 }
 
 fn visual_rows(text: &str, size: f32, budget: f32, bold: bool) -> usize {
@@ -481,6 +833,12 @@ fn translation_size(original: f32) -> f32 {
 /// 药丸内部的文字列宽。药丸左右各有 `GAP_LG` 内边距，正文不能顶到行边。
 fn text_column(budget: f32) -> f32 {
     (budget - 2.0 * theme::GAP_LG).max(1.0)
+}
+
+/// 药丸外层（含其左右内边距）可用的列宽上限。列容器按它封顶，药丸再扣自己的
+/// 内边距，文字区正好等于折行估算的 [`text_column`]，不会既扣列宽又被药丸重扣一次。
+fn inner_max(budget: f32) -> f32 {
+    budget
 }
 
 /// 一个文字盒的高度，同时用作 `line_height` 和 `h`，所以布局不依赖字体度量：
@@ -513,10 +871,12 @@ fn pill_height(line: &LyricLine, size: f32, budget: f32, bold: bool) -> f32 {
             .sum::<f32>()
 }
 
-/// 一行的槽位高度。按「这一行是当前行」的字号与粗体算，槽位才永远装得下药丸；
-/// 且不随谁是当前行变化，否则弹簧每步位移不等距，滚动会一长一短地跳。
-fn slot_height(line: &LyricLine, budget: f32) -> f32 {
-    pill_height(line, active_size(budget), budget, true) + 2.0 * PILL_PAD_Y + ROW_GAP
+/// 一行的排布高度。当前行按大字号、粗体折行，邻行按小字号、常规字重折行；
+/// 各自只装自己的药丸，再加同一份 `ROW_GAP`。相邻两句的视觉净间距因此恒定，
+/// 不随句子长短或是否为当前行变化。
+fn row_height(line: &LyricLine, is_active: bool, budget: f32, base: f32) -> f32 {
+    let size = if is_active { base } else { idle_size(base) };
+    pill_height(line, size, budget, is_active) + 2.0 * PILL_PAD_Y + ROW_GAP
 }
 
 /// 当前行的中心到正文列顶部的距离，列由「容器正中」的锚点向上偏移该距离。
@@ -538,45 +898,279 @@ fn sample_rate_label(rate: u32) -> String {
     }
 }
 
+fn split_budget(avail_w: f32, left_w: f32) -> f32 {
+    let inner_w = avail_w.min(theme::CONTENT_MAX_W);
+    (inner_w - 96.0 - left_w - 56.0).max(220.0)
+}
+
+/// 双碟编排里单张封面的一帧。原点在舞台左上角，单位都是逻辑像素。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CoverFrame {
+    x: f32,
+    y: f32,
+    size: f32,
+    opacity: f32,
+}
+
+/// 三阶段编排的结果：两张封面，加上胶囊与底部连线的亮度。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DualCoverLayout {
+    prev: CoverFrame,
+    next: CoverFrame,
+    /// `AutoMix` 胶囊的不透明度。
+    capsule: f32,
+    /// 底部能量连线的亮度。
+    rail: f32,
+}
+
+/// 入场拆分结束、退场接管开始的进度点。想调入退场快慢就改这两个数。
+const SPLIT_END: f32 = 0.14;
+const HANDOFF_BEGIN: f32 = 0.86;
+/// 并排时两张封面之间的净空。
+const PAIR_GAP: f32 = 12.0;
+/// 中段「次席」那张的不透明度。入场时后曲淡到这里，交接结束时升回 1。
+const FOCUS_SECONDARY: f32 = 0.68;
+
+/// 端点落在端点值上，首尾两帧才能与常态单张逐像素重合。
+fn lerp(from: f32, to: f32, t: f32) -> f32 {
+    if t <= 0.0 {
+        from
+    } else if t >= 1.0 {
+        to
+    } else {
+        from + (to - from) * t
+    }
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let rest = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - rest * rest * rest
+}
+
+fn ease_in_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        let rest = -2.0 * t + 2.0;
+        1.0 - rest * rest * rest / 2.0
+    }
+}
+
+/// 在缓动里掺一条匀速底座，专治「落位前爬行」。
+///
+/// 纯缓动在两端的速度趋近于零：拿 `ease_out_cubic` 收尾，最后 1% 的距离要磨掉将近两成的
+/// 时长。画面又是整像素吸附的，那几像素就变成一秒里跳三五次的单像素位移，读起来是抖动，
+/// 而不是减速。掺进一小段匀速之后，移动始终有可见速度，落位是一次干脆的到达。
+fn travel(t: f32, ease: impl Fn(f32) -> f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    ease(t) * (1.0 - TRAVEL_FLOOR) + t * TRAVEL_FLOOR
+}
+
+/// 匀速底座占的比重。太小治不住爬行，太大就成了线性动画、丢掉缓动的手感。
+const TRAVEL_FLOOR: f32 = 0.16;
+
+/// 双封面的三段编排：`stage` 是舞台边长，`p` 是混音进度。
+///
+/// 中段两张封面锁死在整数基准尺寸与整数位置上，一像素都不动：重心交接全部交给不触发
+/// 布局重排的 opacity、阴影与底部流光。画面是整像素吸附的，缓慢的几何微动只会被读成
+/// 一格一格的抖；把中段钉死，边缘与胶囊才不会跟着抽动。
+///
+/// 纯函数，不读视图状态也不读主题，首尾两帧可以直接断言：
+/// `p = 0` 时前曲就是常态单张、后曲完全透明；`p = 1` 时后曲严丝合缝接管，前曲退净。
+fn dual_cover_layout(stage: f32, p: f32) -> DualCoverLayout {
+    let s = stage.max(1.0);
+    // 并排基准取整：中段两张封面占的是整数像素框，不参与任何亚像素位移。
+    let pair = ((s - PAIR_GAP) / 2.0).floor().max(1.0);
+    let pair_y = ((s - pair) / 2.0).floor();
+    let p = p.clamp(0.0, 1.0);
+    // 连线的呼吸：两端熄灭、正中过半时最亮，与重心交接同步。
+    let glow = (std::f32::consts::PI * p).sin() * 0.7;
+
+    if p <= SPLIT_END {
+        // 阶段一：前曲从整张缩到并排基准，后曲从舞台右缘外浮入右半格。这一段是高速缩放，
+        // 每帧位移都在两个像素以上，整像素进位看不出来。
+        let u = travel(p / SPLIT_END, ease_out_cubic);
+        let prev_size = lerp(s, pair, u);
+        let next_size = lerp(pair * 0.82, pair, u);
+        DualCoverLayout {
+            prev: CoverFrame {
+                x: 0.0,
+                // 纵向落点直接收在整数基准上，中段接过来时才不会跳半像素。
+                y: lerp((s - prev_size) / 2.0, pair_y, u),
+                size: prev_size,
+                opacity: 1.0,
+            },
+            next: CoverFrame {
+                x: lerp(s - next_size + 24.0, s - pair, u),
+                y: lerp((s - next_size) / 2.0, pair_y, u),
+                size: next_size,
+                opacity: lerp(0.0, FOCUS_SECONDARY, u),
+            },
+            // 后曲站稳之后胶囊再淡入，不跟封面一起抢注意力。
+            capsule: smoothstep(((u - 0.4) / 0.6).clamp(0.0, 1.0)),
+            rail: glow * u * u,
+        }
+    } else if p <= HANDOFF_BEGIN {
+        // 阶段二：尺寸与位置全部锁死，只让亮度与流光完成重心交接。
+        let u = smoothstep((p - SPLIT_END) / (HANDOFF_BEGIN - SPLIT_END));
+        DualCoverLayout {
+            prev: CoverFrame {
+                x: 0.0,
+                y: pair_y,
+                size: pair,
+                opacity: lerp(1.0, 0.50, u),
+            },
+            next: CoverFrame {
+                x: s - pair,
+                y: pair_y,
+                size: pair,
+                opacity: lerp(FOCUS_SECONDARY, 1.0, u),
+            },
+            capsule: 1.0,
+            rail: glow,
+        }
+    } else {
+        // 阶段三：后曲从并排基准放大归位到整张，前曲左退消隐。同样是高速缩放。
+        let u = travel(
+            (p - HANDOFF_BEGIN) / (1.0 - HANDOFF_BEGIN),
+            ease_in_out_cubic,
+        );
+        let prev_size = lerp(pair, pair * 0.80, u);
+        let next_size = lerp(pair, s, u);
+        DualCoverLayout {
+            prev: CoverFrame {
+                x: lerp(0.0, -24.0, u),
+                y: lerp(pair_y, (s - prev_size) / 2.0, u),
+                size: prev_size,
+                opacity: lerp(0.50, 0.0, u),
+            },
+            next: CoverFrame {
+                x: lerp(s - pair, 0.0, u),
+                y: lerp(pair_y, (s - next_size) / 2.0, u),
+                size: next_size,
+                opacity: 1.0,
+            },
+            capsule: 1.0 - u,
+            rail: glow * (1.0 - u),
+        }
+    }
+}
+
+/// 双碟下方那条极细的能量连线。落在 S×S 舞台内部的留白里，不撑开外层排版。
+/// 光段随进度从左向右流过，进度本身是平滑过的，这里不必再补动画。
+fn mix_rail(stage: f32, p: f32, alpha: f32) -> AnyElement {
+    let d = (stage - PAIR_GAP) / 2.0;
+    let y = f32::midpoint(stage, d) + 14.0;
+    let width = (stage - 16.0).max(1.0);
+    div()
+        .absolute()
+        .left(px(8.))
+        .top(px(y))
+        .w(px(width))
+        .h(px(2.))
+        .rounded_full()
+        .bg(theme::text().opacity(0.06))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(relative((-0.3 + 1.3 * p).clamp(-0.3, 1.0)))
+                .w(relative(0.26))
+                .rounded_full()
+                .bg(theme::cyan().opacity(alpha)),
+        )
+        .into_any_element()
+}
+
 impl Render for LyricsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (track, duration) = {
+        let (track, display, duration, mixing, playing, raw_mix) = {
             let playback = self.playback.read(cx);
-            (playback.current().cloned(), playback.duration())
+            (
+                playback.current().cloned(),
+                // 混音前半段标题仍属退场曲，与耳朵里听到的多数派一致。
+                playback.display_track().cloned(),
+                playback.duration(),
+                playback.is_mixing(),
+                playback.is_playing(),
+                playback.mix_progress(),
+            )
         };
-        let budget = {
+        // 平滑后的混音进度。三阶段几何、标题交接与歌词预览都以它为同一根时间轴。
+        let mix_p = self.advance_mix(mixing, raw_mix, playing);
+        // 逐帧驱动。几何是连续的，必须跟着显示器的帧走：定时器只按固定毫秒推帧，在
+        // 120/144Hz 屏上比刷新慢，一部分刷新会重复上一帧，快速缩放时就看得出抖。
+        // 请求下一帧是每帧一次，任何刷新率下节奏都对。
+        if (mixing && playing) || self.scroll.is_animating() {
+            let view = self.frame_tick.clone();
+            window.on_next_frame(move |_, cx| {
+                view.update(cx, |_, cx| cx.notify()).ok();
+            });
+        }
+        let info_seq = self.meta.key(display.as_ref().map(|t| t.id));
+        let (avail_w, single_budget) = {
             let shell = self.shell.read(cx);
-            text_budget(
+            let panel_docked = shell.right_panel().is_some() && !shell.right_panel_overlays();
+            let panel = if panel_docked {
+                theme::RIGHT_PANEL_W
+            } else {
+                0.0
+            };
+            let avail = (shell.width() - shell.sidebar().width() - panel).max(0.0);
+            let single = text_budget(
                 shell.width(),
                 shell.sidebar().width(),
                 shell.right_panel().is_some(),
-            )
+            );
+            (avail, single)
         };
-        // 列宽与滚动偏移只在这里计算一次，当前句读的是同一份数。
-        // 逐字节拍里本视图不重绘，只有当前句那一个视图在动。
-        self.budget = budget;
-        let anchor = self.active.unwrap_or(0);
-        let offset = active_center_from_top(&self.heights, anchor);
-        self.scroll.animate_to(offset);
-        self.shown_offset = self.scroll.value();
+        let split = avail_w >= SPLIT_MIN_W;
+        let left_w = if avail_w >= 1060.0 { 360.0 } else { 290.0 };
+        let cover_px = if avail_w >= 1060.0 { 340.0 } else { 270.0 };
+        let budget = if split {
+            split_budget(avail_w, left_w)
+        } else {
+            single_budget
+        };
 
-        // 槽位高度表按歌词与正文宽度缓存，换曲或窗口宽度变化时才重算一次。
-        // 逐字节拍每 16 ms 重绘一帧，这段处于每帧必经路径，必须先查表而不是重算。
+        self.split = split;
+        self.budget = budget;
+        // 高度必须先建好再算偏移。首帧或改宽时，偏移若取旧高度表，滚动会先跳一下再回正。
         let ready = match &self.state {
             Loaded::Ready(lyrics) => Some(Rc::clone(lyrics)),
             _ => None,
         };
-        if let Some(lyrics) = &ready {
-            self.ensure_heights(lyrics, budget);
+        if let Some(lyrics) = &ready
+            && self.ensure_heights(lyrics, budget, self.base)
+        {
+            // 宽度或歌词变了，旧偏移对应的是另一套像素坐标，直接吸附不补间。
+            self.scroll_snap = true;
         }
 
+        let anchor = self.active.unwrap_or(0);
+        let offset = active_center_from_top(&self.heights, anchor);
+        if self.scroll_snap {
+            self.scroll.jump_to(offset);
+            self.scroll_snap = false;
+        } else {
+            self.scroll.animate_to(offset);
+        }
+        self.shown_offset = self.scroll.value();
+
+        let reduce = cx.reduce_motion();
+        let closing = !self.shell.read(cx).shows_lyrics();
         let body = match (&self.state, track.as_ref()) {
-            (Loaded::Ready(lyrics), Some(_)) => self.lyrics_body(lyrics),
+            (Loaded::Ready(lyrics), Some(_)) => {
+                self.lyrics_body(lyrics, closing, self.lyrics_preview(mixing))
+            }
             (Loaded::Loading, _) => notice(
                 "Loading",
                 "正在读取歌词",
                 Some("读完会在这一屏显示，不用切歌。".to_owned()),
                 true,
+                reduce,
             )
             .into_any_element(),
             (_, None) | (Loaded::Idle, _) => notice(
@@ -584,50 +1178,132 @@ impl Render for LyricsView {
                 "没有在播放的歌",
                 Some("先播放一首，歌词会跟着进度往上滚。".to_owned()),
                 false,
+                reduce,
             )
             .into_any_element(),
             (Loaded::Missing, Some(_)) => {
-                notice("No Lyrics", "这首歌没有歌词", None, false).into_any_element()
+                notice("No Lyrics", "这首歌没有歌词", None, false, reduce).into_any_element()
             }
         };
 
-        let head = header(
-            track.as_ref(),
-            duration,
-            budget >= 640.0,
-            self.shell.clone(),
-            window,
-            cx,
-        );
-        // 遮罩淡入时页头再往下落 8px，正文晚一档。减少动态效果时两者都不位移。
-        let reduce = cx.reduce_motion();
-        let head = if reduce {
-            head.into_any_element()
-        } else {
-            drop_in("lyrics-head", 0, 8.0, head).into_any_element()
-        };
-        // 上下留出与进度线的空隙，否则第一句会被贴着线切掉半个字。
-        let body = div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .py(px(theme::GAP_XL))
-            .child(body);
-        let body = if reduce {
-            body.into_any_element()
-        } else {
-            drop_in("lyrics-body", MOTION_BODY_DELAY_MS, 12.0, body).into_any_element()
-        };
-
-        // 遮罩原点交给 `ActiveRow` 换算坐标。它与本视图同处一个遮罩框，坐标差即原点之差。
         let origin_cell = Rc::clone(&self.overlay_origin);
         let capture_origin = move |bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut App| {
             origin_cell.set(Some(bounds.origin));
         };
 
+        let inner: AnyElement = if split {
+            let left_pane = self.split_left_pane(
+                track.as_ref(),
+                display.as_ref(),
+                duration,
+                left_w,
+                cover_px,
+                reduce,
+                mix_p,
+                mixing,
+                info_seq,
+                cx,
+            );
+            let close_shell = self.shell.clone();
+            let close_btn = crate::common::button::IconButton::new("lyrics-close", Glyph::Cross)
+                .label("关闭歌词")
+                .box_size(34.)
+                .glyph_size(16.)
+                .color(theme::text_muted())
+                .on_click(move |_, _, cx| close_shell.update(cx, ShellEntity::toggle_lyrics))
+                .hover_progress(window, cx)
+                .render();
+
+            let lyrics_col = div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .py(px(theme::GAP_XL))
+                .child(body);
+            let lyrics_col = if reduce {
+                lyrics_col.into_any_element()
+            } else {
+                crate::common::anim::swap_fade(
+                    "lyrics-stage",
+                    self.swap.track_seq(),
+                    320,
+                    false,
+                    lyrics_col,
+                )
+            };
+
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(
+                    div()
+                        .size_full()
+                        .max_w(px(theme::CONTENT_MAX_W))
+                        .mx_auto()
+                        .px(px(48.))
+                        .py(px(32.))
+                        .flex()
+                        .items_center()
+                        .gap(px(56.))
+                        .child(left_pane)
+                        .child(lyrics_col),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(20.))
+                        .right(px(24.))
+                        .child(close_btn),
+                )
+                .into_any_element()
+        } else {
+            let head = header(
+                display.as_ref(),
+                duration,
+                budget >= 640.0,
+                self.shell.clone(),
+                window,
+                cx,
+            );
+            let head = if reduce {
+                head.into_any_element()
+            } else {
+                drop_in("lyrics-head", 0, 8.0, head).into_any_element()
+            };
+            let body = div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .py(px(theme::GAP_XL))
+                .child(body);
+            let body = if reduce {
+                body.into_any_element()
+            } else {
+                crate::common::anim::swap_fade(
+                    "lyrics-stage",
+                    self.swap.track_seq(),
+                    320,
+                    false,
+                    body,
+                )
+            };
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .px(px(theme::GAP_XL))
+                .pt(px(theme::GAP_XL))
+                .pb(px(theme::GAP_LG))
+                .child(head)
+                .child(body)
+                .into_any_element()
+        };
+
         div()
-            // 遮罩必须自行拦截鼠标事件。命中测试默认继续向下传递，主区里的卡片仍被判定为悬停，
-            // 它的浮层提示就会画在这一屏之上。
             .id("lyrics-overlay")
             .occlude()
             .absolute()
@@ -639,28 +1315,21 @@ impl Render for LyricsView {
             .flex_col()
             .overflow_hidden()
             .bg(theme::bg())
+            .when(!theme::is_endfield(), |el| {
+                el.child(div().absolute().inset_0().bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(theme::active_row_bg().opacity(0.45), 0.0),
+                    linear_color_stop(theme::transparent(), 1.0),
+                )))
+            })
             .child(
                 canvas(capture_origin, |_bounds, _state, _window, _cx| {})
                     .absolute()
                     .size_full(),
             )
             .child(crate::common::ornament::page_backdrop())
-            // 遮罩盖掉了主区卡片顶上的三色条，这一屏需另起一条。
             .child(crate::common::ornament::tri_strip())
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .px(px(theme::GAP_XL))
-                    .pt(px(theme::GAP_XL))
-                    .pb(px(theme::GAP_LG))
-                    .child(head)
-                    .child(body)
-                    .into_any_element(),
-            )
-            // 遮罩淡入 200ms；退出时 shell 直接移除。
+            .child(inner)
             .with_animation(
                 "lyrics-overlay-in",
                 Animation::new(Duration::from_millis(200)).with_easing(theme::ease_std()),
@@ -670,9 +1339,499 @@ impl Render for LyricsView {
 }
 
 impl LyricsView {
-    /// 歌词正文。每行一个固定槽位，见 [`slot_height`]；由缓动偏移把当前句送到容器垂直中央。
-    /// 当前句由兄弟视图 [`ActiveRow`] 叠在同一个位置，这里给它留一块等高的空位。
-    fn lyrics_body(&self, lyrics: &Rc<Lyrics>) -> AnyElement {
+    /// 左栏：封面舞台 + 曲目信息。
+    ///
+    /// `current` 是音频层的当前曲，封面与混音胶囊读它；`display` 是展示曲目，混音前半段仍是
+    /// 退场曲。两者只在混音期不同：封面按三阶段编排交接，文字在过半时换题。
+    #[allow(clippy::too_many_arguments)]
+    fn split_left_pane(
+        &mut self,
+        current: Option<&Track>,
+        display: Option<&Track>,
+        duration: Duration,
+        left_w: f32,
+        cover_px: f32,
+        reduce: bool,
+        mix_p: f32,
+        mixing: bool,
+        info_seq: u64,
+        cx: &mut App,
+    ) -> AnyElement {
+        let prev_track = self.playback.read(cx).previous_track().cloned();
+
+        let mut next_image = None;
+        let mut pending = false;
+        let mut placeholder =
+            crate::common::cover::monogram(Some('♪'), cover_px, theme::radius_lg());
+        if let Some(t) = current {
+            let state =
+                crate::common::cover::cover_state(&self.covers, &self.library, t.id, cover_px, cx);
+            let initial = crate::common::cover::initial_of(&t.title);
+            match state {
+                crate::common::cover::Cover::Ready(image) => {
+                    next_image = Some(image);
+                    placeholder =
+                        crate::common::cover::monogram(initial, cover_px, theme::radius_lg());
+                }
+                crate::common::cover::Cover::Missing => {
+                    placeholder =
+                        crate::common::cover::monogram(initial, cover_px, theme::radius_lg());
+                }
+                crate::common::cover::Cover::Pending => {
+                    pending = true;
+                    placeholder = crate::common::cover::skeleton(cover_px, theme::radius_lg())
+                        .into_any_element();
+                }
+            }
+        }
+        self.shown_cover.clone_from(&next_image);
+
+        let prev_cover = prev_track
+            .as_ref()
+            .and_then(|t| self.covers.read(cx).ready(t.id, cover_px));
+        // 两张封面都就绪才做并排；缺一张时退回单张。
+        let pair_images = match (&prev_cover, &next_image) {
+            (Some(prev), Some(next)) if mixing => Some((Arc::clone(prev), Arc::clone(next))),
+            _ => None,
+        };
+        // 上一帧还是双碟、这一帧回到单张：后曲已经被编排放大成整张，收尾直接落位。
+        // 若照常走交叉淡化，同一张封面会从透明再淡进来一次，读起来像收尾闪了一下。
+        if self.was_dual && pair_images.is_none() {
+            self.swap.adopt_shown();
+        }
+        self.was_dual = pair_images.is_some();
+        let cover_el = if mixing {
+            // 混音期单张位显示退场曲，双张出现时读作「一张分裂成两张」。
+            match prev_cover.as_ref().or(next_image.as_ref()) {
+                Some(image) => img(ImageSource::Render(Arc::clone(image)))
+                    .size_full()
+                    .rounded(px(theme::radius_lg()))
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element(),
+                None => placeholder,
+            }
+        } else {
+            crate::common::anim::cover_crossfade(
+                "lyrics-cover",
+                &mut self.swap,
+                next_image,
+                placeholder,
+                pending,
+                theme::radius_lg(),
+                reduce,
+            )
+        };
+
+        let title = display.map_or("未在播放".to_owned(), |t| t.title.clone());
+        let artist_raw = display.and_then(|t| t.artist.clone());
+        let artist_shown = artist_raw
+            .clone()
+            .unwrap_or_else(|| UNKNOWN_ARTIST.to_owned());
+        let liked = display.is_some_and(|t| self.library.read(cx).is_liked(t.id));
+        let track_id = display.map(|t| t.id);
+
+        let like_lib = self.library.clone();
+        let heart = div()
+            .id("lyrics-split-like")
+            .flex_none()
+            .size(px(34.))
+            .rounded(px(theme::radius_sm()))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_color(if liked {
+                theme::like_accent()
+            } else {
+                theme::text_muted()
+            })
+            .hover(|s| s.bg(theme::hover()))
+            .on_click(move |_, _, cx| {
+                if let Some(id) = track_id {
+                    like_lib.update(cx, |library, cx| {
+                        library.toggle_like(id, cx);
+                    });
+                }
+            })
+            .child(icon_inherit(
+                if liked {
+                    Glyph::HeartFilled
+                } else {
+                    Glyph::Heart
+                },
+                18.,
+            ));
+
+        let artist_el: AnyElement = if let Some(name) = artist_raw.filter(|n| !n.trim().is_empty())
+        {
+            let nav_lib = self.library.clone();
+            let nav_shell = self.shell.clone();
+            div()
+                .id("lyrics-split-artist")
+                .min_w_0()
+                .truncate()
+                .text_size(px(theme::FONT_SUBTITLE))
+                .text_color(theme::text_muted())
+                .cursor_pointer()
+                .hover(|s| s.text_color(theme::text()))
+                .on_click(move |_, _, cx| {
+                    nav_shell.update(cx, ShellEntity::close_lyrics);
+                    crate::shell::enter_scope_from_here(
+                        Scope::Artist(name.clone()),
+                        &nav_shell,
+                        &nav_lib,
+                        cx,
+                    );
+                })
+                .child(artist_shown)
+                .into_any_element()
+        } else {
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(theme::FONT_SUBTITLE))
+                .text_color(theme::text_muted())
+                .child(artist_shown)
+                .into_any_element()
+        };
+
+        // 底栏在歌词分栏时收起迷你信息，这里补上专辑名作为可跳转的元信息，补回被播控占掉的位置。
+        // 没有专辑的那一首也留一行同高的空位：整栏是垂直居中的，混音过半换题时信息块矮一截，
+        // 封面就会跟着上下跳半行——正是过渡里那一下「抖」。
+        let album_row = div()
+            .h(px(theme::FONT_CAPTION * 1.5))
+            .flex()
+            .items_center()
+            .min_w_0();
+        let album_el: AnyElement = match display
+            .and_then(|t| t.album.clone())
+            .filter(|album| !album.trim().is_empty())
+        {
+            Some(album) => {
+                let nav_lib = self.library.clone();
+                let nav_shell = self.shell.clone();
+                let album_label = album.clone();
+                album_row
+                    .child(
+                        div()
+                            .id("lyrics-split-album")
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(theme::FONT_CAPTION))
+                            .text_color(theme::text_faint())
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(theme::text()))
+                            .on_click(move |_, _, cx| {
+                                nav_shell.update(cx, ShellEntity::close_lyrics);
+                                crate::shell::enter_scope_from_here(
+                                    Scope::Album(album.clone()),
+                                    &nav_shell,
+                                    &nav_lib,
+                                    cx,
+                                );
+                            })
+                            .child(album_label),
+                    )
+                    .into_any_element()
+            }
+            None => album_row.into_any_element(),
+        };
+
+        let has_track = display.is_some();
+
+        let cover_shadow = vec![BoxShadow {
+            color: rgba(0x0000_0036).into(),
+            offset: point(px(0.0), px(14.0)),
+            blur_radius: px(32.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }];
+
+        let info = div()
+            .w(px(cover_px))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .id("lyrics-split-title")
+                            .flex_1()
+                            .min_w_0()
+                            // 单行截断。长标题折成两行会让信息块长高，居中的整栏把封面顶上去。
+                            .truncate()
+                            .text_size(px(22.))
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .text_color(theme::text())
+                            .tooltip(crate::common::tooltip::builder(title.clone()))
+                            .child(title),
+                    )
+                    .when(has_track, |row| row.child(heart)),
+            )
+            .child(artist_el)
+            .child(album_el)
+            .child(meta_compact(display, duration));
+        // 换题动效以 `meta` 的序号为键：混音跨过一半时它推进一次，标题就在那一拍翻页。
+        let info = crate::common::anim::track_swap(
+            "lyrics-info",
+            info_seq,
+            self.swap.dir(),
+            crate::common::anim::SwapMotion {
+                duration_ms: 220,
+                delay_ms: 0,
+                offset: 8.0,
+            },
+            reduce,
+            info,
+        );
+
+        // 暂停时混音进度停住：封面定格在原地，胶囊收起——音柱还在跳会读作仍在出声。
+        let capsule_live = mixing && self.playback.read(cx).is_playing();
+        let capsule_visible = self.mix_capsule.visible(capsule_live, 200);
+        let (prev_bpm, cur_bpm) = {
+            let analysis = self.analysis.read(cx);
+            (
+                prev_track
+                    .as_ref()
+                    .and_then(|t| analysis.get(t.id))
+                    .map(|a| a.bpm),
+                current.and_then(|t| analysis.get(t.id)).map(|a| a.bpm),
+            )
+        };
+
+        let mix_info = crate::common::anim::MixInfo {
+            prev: prev_track.as_ref().map_or("上一首", |t| t.title.as_str()),
+            next: current.map_or("未在播放", |t| t.title.as_str()),
+            prev_bpm,
+            next_bpm: cur_bpm,
+        };
+        let single = div()
+            .absolute()
+            .inset_0()
+            .rounded(px(theme::radius_lg()))
+            .overflow_hidden()
+            .bg(theme::elevated())
+            .shadow(cover_shadow.clone())
+            .child(cover_el);
+
+        let mut cover_stack = div().relative().size(px(cover_px));
+        if capsule_visible {
+            cover_stack = cover_stack.child(crate::common::anim::mix_halo(
+                mix_p,
+                theme::radius_lg(),
+                reduce,
+                capsule_live,
+            ));
+        }
+
+        // 胶囊的固定落点：右半格的底边再收 6px。全是整数，整段过渡都不变。
+        let pair_side = ((cover_px - PAIR_GAP) / 2.0).floor();
+        let pair_y = ((cover_px - pair_side) / 2.0).floor();
+        let capsule_bottom = (cover_px - pair_y - pair_side).max(0.0) + 6.0;
+
+        let dual = pair_images.map(|(prev, next)| (prev, next, dual_cover_layout(cover_px, mix_p)));
+        match dual {
+            // 混音期：大封面拆成两张、重心交接、后曲放大接管，全程由同一个进度驱动。
+            Some((prev_image, next_image, frames)) if !reduce => {
+                // 圆角随尺寸等比过渡：放大回整张时更圆润，缩成小格时收一点。
+                let frame_el = |image: Arc<RenderImage>, frame: CoverFrame| {
+                    let radius = lerp(
+                        theme::radius_md(),
+                        theme::radius_lg(),
+                        (frame.size / cover_px).clamp(0.0, 1.0),
+                    );
+                    div()
+                        .absolute()
+                        .left(px(frame.x))
+                        .top(px(frame.y))
+                        .size(px(frame.size))
+                        .rounded(px(radius))
+                        .overflow_hidden()
+                        .bg(theme::elevated())
+                        .shadow(cover_shadow.clone())
+                        .opacity(frame.opacity)
+                        .child(
+                            img(ImageSource::Render(image))
+                                .size_full()
+                                .rounded(px(radius))
+                                .object_fit(ObjectFit::Cover),
+                        )
+                };
+                let next_el = frame_el(next_image, frames.next);
+                // 连线先画，后曲放大时会自然盖住它，不必再算一次透明度。
+                if frames.rail > 0.01 {
+                    cover_stack = cover_stack.child(mix_rail(cover_px, mix_p, frames.rail));
+                }
+                // 两张只在入场头半拍与退场尾段相交，其余时间隔着 `PAIR_GAP`。相交时谁压在谁上面
+                // 决定观感：入场让后曲从前曲背后浮出，退场让前曲退到后曲背后。切换点正好是两张
+                // 不相交的那一帧，换序不会被看见。
+                let prev_el = frame_el(prev_image, frames.prev);
+                cover_stack = if mix_p > HANDOFF_BEGIN {
+                    cover_stack.child(prev_el).child(next_el)
+                } else {
+                    cover_stack.child(next_el).child(prev_el)
+                };
+                if capsule_visible {
+                    // 胶囊挂在固定的舞台上，锚在右半格右下角的整数位置：整段过渡里它一像素
+                    // 都不动，只做淡入淡出。挂进后曲就会跟着封面缩放，字形边缘一直抽。
+                    let capsule = crate::common::anim::mix_capsule(
+                        "lyrics-mix",
+                        mix_info,
+                        cover_px < 320.0,
+                        reduce,
+                        capsule_live,
+                    )
+                    .absolute()
+                    .right(px(6.))
+                    .bottom(px(capsule_bottom));
+                    // 淡入淡出与阶段透明度必须落在两层上：`with_animation` 每帧会整体重写
+                    // 元素的 opacity，写在同一层会把胶囊的阶段值盖掉。
+                    cover_stack = cover_stack.child(
+                        div().absolute().inset_0().opacity(frames.capsule).child(
+                            crate::common::anim::mix_capsule_fade(
+                                "lyrics-mix",
+                                capsule_live,
+                                reduce,
+                                capsule,
+                            ),
+                        ),
+                    );
+                }
+            }
+            // 减少动态：不缩放不位移，两张静置并排。标题仍在过半时换题。
+            Some((prev_image, next_image, _)) => {
+                let side = ((cover_px - PAIR_GAP) / 2.0).floor();
+                let y = ((cover_px - side) / 2.0).floor();
+                let still = |image: Arc<RenderImage>, x: f32| {
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .size(px(side))
+                        .rounded(px(theme::radius_lg()))
+                        .overflow_hidden()
+                        .bg(theme::elevated())
+                        .shadow(theme::card_shadow())
+                        .child(
+                            img(ImageSource::Render(image))
+                                .size_full()
+                                .rounded(px(theme::radius_lg()))
+                                .object_fit(ObjectFit::Cover),
+                        )
+                };
+                let mut next_el = still(next_image, cover_px - side);
+                if capsule_visible {
+                    let capsule = crate::common::anim::mix_capsule(
+                        "lyrics-mix",
+                        mix_info,
+                        true,
+                        reduce,
+                        capsule_live,
+                    )
+                    .absolute()
+                    .right(px(6.))
+                    .bottom(px(6.));
+                    next_el = next_el.child(capsule);
+                }
+                cover_stack = cover_stack.child(still(prev_image, 0.0)).child(next_el);
+            }
+            // 未混音，或两张图缺一张：常规单张，胶囊挂在右下角。
+            None => {
+                cover_stack = cover_stack.child(single);
+                if capsule_visible {
+                    let capsule = crate::common::anim::mix_capsule(
+                        "lyrics-mix",
+                        mix_info,
+                        false,
+                        reduce,
+                        capsule_live,
+                    )
+                    .absolute()
+                    .right(px(12.))
+                    .bottom(px(12.));
+                    cover_stack = cover_stack.child(crate::common::anim::mix_capsule_fade(
+                        "lyrics-mix",
+                        capsule_live,
+                        reduce,
+                        capsule,
+                    ));
+                }
+            }
+        }
+
+        div()
+            .flex_none()
+            .w(px(left_w))
+            .flex()
+            .flex_col()
+            .gap(px(22.))
+            .child(cover_stack)
+            .child(info)
+            .into_any_element()
+    }
+}
+
+/// 封面下方的一行安静规格：无损标签 + `FLAC · 48 kHz · 4:38`。拿不到规格时为空。
+fn meta_compact(track: Option<&Track>, duration: Duration) -> AnyElement {
+    let Some(track) = track else {
+        return div().into_any_element();
+    };
+    let shown = track.duration.unwrap_or(duration);
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(fmt) = track.format() {
+        parts.push(fmt.to_uppercase());
+    }
+    if let Some(rate) = track.audio.sample_rate {
+        parts.push(sample_rate_label(rate));
+    }
+    if shown > Duration::ZERO {
+        parts.push(format_duration(shown));
+    }
+    let quality = track.quality();
+    div()
+        .flex()
+        .items_center()
+        .gap(px(theme::GAP_SM))
+        .when(quality != Quality::Lossy, |row| {
+            row.child(
+                div()
+                    .flex_none()
+                    .px(px(theme::GAP_XS + 2.0))
+                    .py(px(1.))
+                    .rounded(px((theme::radius_sm() * 0.67).round()))
+                    .bg(theme::tag_bg())
+                    .text_size(px(theme::FONT_TAG))
+                    .font_weight(theme::WEIGHT_BUTTON)
+                    .text_color(theme::tag_fg())
+                    .child(if quality == Quality::HiRes {
+                        "HI-RES"
+                    } else {
+                        "LOSSLESS"
+                    }),
+            )
+        })
+        .child(
+            div()
+                .font(theme::field_font())
+                .text_size(px(theme::FONT_CAPTION))
+                .text_color(theme::text_faint())
+                .child(parts.join(" · ")),
+        )
+        .into_any_element()
+}
+
+impl LyricsView {
+    /// 歌词正文。每行按自身状态的药丸高度加一个 `ROW_GAP` 排布，见 [`row_height`]；
+    /// 由缓动偏移把当前句送到容器垂直中央。当前句由兄弟视图 [`ActiveRow`] 叠在同一个位置，
+    /// 这里按它的真实高度给它留空位，其余行按邻行高度留空位。
+    /// `closing` 为真时遮罩正在退场、当前句层已自行清空，由这里把当前句静态画回原位，
+    /// 整屏一起淡出。
+    fn lyrics_body(&self, lyrics: &Rc<Lyrics>, closing: bool, preview: f32) -> AnyElement {
         let anchor = self.active.unwrap_or(0);
         let (first, last) = visible_window(self.active, lyrics.lines.len());
         let above: f32 = self.heights[..first].iter().sum();
@@ -682,7 +1841,8 @@ impl LyricsView {
             .relative()
             .flex()
             .flex_col()
-            .items_center()
+            .when(!self.split, Styled::items_center)
+            .when(self.split, Styled::items_start)
             .w_full()
             .min_w_0()
             // 位置由 `Scroll` 按时间计算，不交给动画系统：
@@ -698,8 +1858,32 @@ impl LyricsView {
             .take(last + 1 - first)
         {
             // 当前句由 `ActiveRow` 画在同一个位置，这里留等高空位，后面的行才不会错位。
+            // 退场期间当前句层已清空，改为在这里静态画回（逐字层已唱完、不跑 canvas）。
             if self.active == Some(index) {
-                column = column.child(div().flex_none().w_full().h(px(self.heights[index])));
+                let slot = if closing {
+                    // 逐字位置用当前句最后一次记录的进度，退场途中不再推进。
+                    lyric_row(
+                        index,
+                        line,
+                        true,
+                        self.word.filter(|w| *w < line.words.len()),
+                        Duration::ZERO,
+                        self.heights[index],
+                        self.budget,
+                        self.base,
+                        self.split,
+                        anchor,
+                        &self.playback,
+                    )
+                    .into_any_element()
+                } else {
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .h(px(self.heights[index]))
+                        .into_any_element()
+                };
+                column = column.child(slot);
                 continue;
             }
             column = column.child(lyric_row(
@@ -710,6 +1894,8 @@ impl LyricsView {
                 Duration::ZERO,
                 self.heights[index],
                 self.budget,
+                self.base,
+                self.split,
                 anchor,
                 &self.playback,
             ));
@@ -728,6 +1914,9 @@ impl LyricsView {
             .min_h_0()
             .relative()
             .overflow_hidden()
+            // 混音前半段后曲歌词只做安静预览，过半随标题换题一起亮起。
+            // 必须落在这里：外层的换内容过渡会按动画值整体重写 opacity，写在外面会被盖掉。
+            .opacity(preview)
             .child(
                 canvas(capture_body, |_bounds, _state, _window, _cx| {})
                     .absolute()
@@ -891,6 +2080,30 @@ fn field_separator() -> Div {
 
 /// 空状态的眉标。与 [`crate::common::section::eyebrow`] 同款，只是字级大一档。
 fn notice_eyebrow(text: &'static str) -> Div {
+    if theme::is_shittim() {
+        return div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(3.))
+                    .h(px(12.))
+                    .rounded_full()
+                    .bg(theme::cyan()),
+            )
+            .child(
+                div()
+                    .font(theme::label_font())
+                    .text_size(px(NOTICE_EYEBROW))
+                    .font_weight(theme::WEIGHT_BUTTON)
+                    .text_color(theme::text_faint())
+                    .child(SharedString::from(text.to_uppercase())),
+            );
+    }
+
     div()
         .flex_none()
         .font(theme::label_font())
@@ -906,12 +2119,13 @@ fn notice(
     headline: &'static str,
     detail: Option<String>,
     loading: bool,
+    reduce: bool,
 ) -> Div {
     let mark = if loading {
         div()
             .flex_none()
             .w(px(280.))
-            .child(crate::common::anim::unknown_progress())
+            .child(crate::common::anim::unknown_progress_with_motion(reduce))
             .into_any_element()
     } else {
         // 斜线纹只在这里与禁用态出现，空状态不必再画框；尺寸跟着眉标放大，否则只是一条灰线。
@@ -991,6 +2205,8 @@ fn lyric_row(
     position: Duration,
     height: f32,
     budget: f32,
+    base: f32,
+    split: bool,
     anchor: usize,
     playback: &Entity<PlaybackEntity>,
 ) -> Stateful<Div> {
@@ -1004,24 +2220,18 @@ fn lyric_row(
         1..=2 => OPACITY_NEAR,
         _ => OPACITY_FAR,
     };
-    let size = if is_active {
-        active_size(budget)
-    } else {
-        idle_size(budget)
-    };
+    let size = if is_active { base } else { idle_size(base) };
     let original_box = line_box(size);
 
-    // 宽度约束必须落在容器上。整句包进 `flex_none` 子项时按最大内容宽度测量，
-    // 只会横向撑出正文列；flex 只在子项之间折行，不在子项内部折行。
     let text_w = text_column(budget);
     let original = if is_active && !line.words.is_empty() {
-        // 逐字行每格一个子项，只在格与格之间折行，各格按演唱进度调亮度。
         div()
             .flex_none()
             .flex()
             .flex_wrap()
             .items_center()
-            .justify_center()
+            .when(!split, Styled::justify_center)
+            .when(split, Styled::justify_start)
             .max_w(px(text_w))
             .min_w_0()
             .line_height(px(original_box))
@@ -1030,12 +2240,12 @@ fn lyric_row(
             .text_color(theme::text())
             .children(word_spans(line, word, position))
     } else {
-        // 整行是一个文本元素，交给文本系统断行；中文没有空格，只有文本系统能判断换行点。
         div()
             .flex_none()
             .max_w(px(text_w))
             .min_w_0()
-            .text_center()
+            .when(!split, Styled::text_center)
+            .when(split, Styled::text_left)
             .line_height(px(original_box))
             .text_size(px(size))
             .font_weight(if is_active {
@@ -1048,16 +2258,16 @@ fn lyric_row(
             .child(wrap_text(&line.text, size, is_active, text_w))
     };
 
-    // 药丸按内容收缩；槽位高度只用于滚动偏移。
     let group = SharedString::from(format!("lyric-row-{index}"));
     let mut pill = div()
         .flex_none()
         .flex()
         .flex_col()
-        .items_center()
+        .when(!split, Styled::items_center)
+        .when(split, Styled::items_start)
         .px(px(theme::GAP_LG))
         .py(px(PILL_PAD_Y))
-        .rounded(px(theme::RADIUS_LG))
+        .rounded(px(theme::radius_lg()))
         .group_hover(group.clone(), |style| style.bg(theme::hover()))
         .child(original);
 
@@ -1069,7 +2279,8 @@ fn lyric_row(
                 .flex_none()
                 .max_w(px(text_w))
                 .min_w_0()
-                .text_center()
+                .when(!split, Styled::text_center)
+                .when(split, Styled::text_left)
                 .line_height(px(trans_box))
                 .opacity(opacity)
                 .text_size(px(trans_size))
@@ -1078,8 +2289,6 @@ fn lyric_row(
         );
     }
 
-    // 行首竖条。当前句常亮，其余行悬停时出现，表明这一句可以点击。
-    // 颜色用 trace 而非强调色；浅色主题中黄色与纸色对比度仅 1.1:1，细条无法辨认。
     let marker = div()
         .absolute()
         .left_0()
@@ -1092,6 +2301,19 @@ fn lyric_row(
                 .group_hover(group.clone(), |style| style.opacity(0.45))
         });
 
+    let inner = div()
+        .relative()
+        .flex()
+        .flex_col()
+        .when(!split, Styled::items_center)
+        .when(split, Styled::items_start)
+        // 封顶到整段预算，药丸自己再扣左右内边距；若这里先扣一次 `GAP_LG`，
+        // 药丸里的文字就只剩 `budget − 4·GAP_LG`，比折行估算窄，临界句会多折一行。
+        .max_w(px(inner_max(budget)))
+        .min_w_0()
+        .child(pill)
+        .when(!theme::is_yesplay(), |el| el.child(marker));
+
     div()
         .id(SharedString::from(format!("lyric-{index}")))
         .group(group)
@@ -1101,23 +2323,14 @@ fn lyric_row(
         .relative()
         .flex()
         .flex_col()
-        .items_center()
+        .when(!split, Styled::items_center)
+        .when(split, Styled::items_start)
         .justify_center()
-        .text_center()
+        .when(!split, Styled::text_center)
+        .when(split, Styled::text_left)
         .cursor_pointer()
         .on_click(seek_handler(playback, line.start))
-        .child(
-            div()
-                .relative()
-                .flex()
-                .flex_col()
-                .items_center()
-                .max_w(px(text_w))
-                .min_w_0()
-                .child(pill)
-                // 竖条排在药丸之后，才不会被悬停底色盖住。
-                .child(marker),
-        )
+        .child(inner)
 }
 
 /// 当前句。逐字节拍唯一重绘的视图，一帧的工作量是一行字加一格逐像素亮字。
@@ -1160,23 +2373,31 @@ impl Render for ActiveRow {
             return div().into_any_element();
         };
         let view = view.read(cx);
+        // 遮罩已关：这一层是独立缓存的兄弟视图，外层淡出带不动它，必须自己立刻退场。
+        // 退场那 160ms 由歌词屏把当前句静态画回列内，见 `lyrics_body`。
+        if !view.shell.read(cx).shows_lyrics() {
+            return div().into_any_element();
+        }
         let (Some(lyrics), Some(index)) = (view.lyrics(), view.active) else {
             return div().into_any_element();
         };
-        let (Some(line), Some(&height)) = (lyrics.lines.get(index), view.heights.get(index)) else {
+        let (Some(line), Some(_)) = (lyrics.lines.get(index), view.idle_heights.get(index)) else {
             return div().into_any_element();
         };
+        // 当前行按自己的字号与粗体折行，直接按状态算一次，不依赖排布高度表是否已按本行重建。
+        let height = row_height(line, true, view.budget, view.base);
         // 正文列的矩形由歌词屏在 prepaint 时写入。首帧尚未写入，不绘制。
         let (Some(origin), Some(body)) = (view.overlay_origin.get(), view.body_rect.get()) else {
             return div().into_any_element();
         };
         // 进度必须在这里按帧计算。`LyricsView` 只在换行换字时重绘，其所持位置已经过期。
-        let (raw, playing, duration) = {
+        let (raw, playing, duration, mixing) = {
             let playback = view.playback.read(cx);
             (
                 playback.position(),
                 playback.is_playing(),
                 playback.duration(),
+                playback.is_mixing(),
             )
         };
         let position = self.smooth_position(raw, playing, duration);
@@ -1186,9 +2407,9 @@ impl Render for ActiveRow {
             return div().into_any_element();
         }
 
-        // 与静态行同一条锚线，即容器正中减去滚动偏移，再加上前面各行的高度。
-        // 两边的几何都只由高度表决定，逐像素一致。
-        let top_in_body = body_h / 2.0 + row_top(&view.heights, view.shown_offset, index);
+        // 与静态行同一条锚线，即容器正中减去滚动偏移，再加上上方各行的高度。
+        // 当前行上方的行全是邻行，故只查邻行高度表；静态列把这些行也按邻行高度排。
+        let top_in_body = body_h / 2.0 + row_top(&view.idle_heights, view.shown_offset, index);
 
         div()
             .absolute()
@@ -1197,6 +2418,8 @@ impl Render for ActiveRow {
             .w(px(width))
             .h(px(body_h))
             .overflow_hidden()
+            // 与静态列同一档预览亮度，两边差一档就会看出当前句浮在暗列上。
+            .opacity(view.lyrics_preview(mixing))
             .child(
                 div()
                     .absolute()
@@ -1205,7 +2428,8 @@ impl Render for ActiveRow {
                     .top(px(top_in_body))
                     .flex()
                     .flex_col()
-                    .items_center()
+                    .when(!view.split, Styled::items_center)
+                    .when(view.split, Styled::items_start)
                     .child(lyric_row(
                         index,
                         line,
@@ -1216,6 +2440,8 @@ impl Render for ActiveRow {
                         position,
                         height,
                         view.budget,
+                        view.base,
+                        view.split,
                         index,
                         &view.playback,
                     )),
@@ -1384,11 +2610,12 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        LINE_BOX_RATIO, PILL_PAD_Y, ROW_GAP, TRANSLATION_STEP, WIPE_FEATHER,
-        active_center_from_top, active_size, idle_size, line_box, pill_height, sample_rate_label,
-        slot_height, text_budget, text_column, text_width, translation_rows, translation_size,
-        visual_rows, wrap_text,
+        CoverFrame, HANDOFF_BEGIN, LINE_BOX_RATIO, MixRamp, PAIR_GAP, PILL_PAD_Y, ROW_GAP,
+        SPLIT_END, TRANSLATION_STEP, WIPE_FEATHER, active_center_from_top, dual_cover_layout,
+        idle_size, inner_max, line_box, pill_height, row_height, sample_rate_label, text_budget,
+        text_column, text_width, translation_rows, translation_size, visual_rows, wrap_text,
     };
+    use crate::settings::LyricSize;
     use crate::theme;
     use capstan_core::{LyricLine, LyricWord};
 
@@ -1415,34 +2642,60 @@ mod tests {
     const WIDE: f32 = 1500.0;
     /// 最小窗口时的预算，此时宽 560、侧栏收成图标条。
     const NARROW: f32 = 150.0;
+    /// 测试用的基准字号，必须与默认档一致。
+    const BASE: f32 = 30.0;
 
-    /// 608 = 1264px 窗口开着右面板，355 = 1011px。
+    /// 字号只由设置给，不看预算，也不看句子长短。
     #[test]
-    fn 字号只看预算不看句子() {
-        for budget in [WIDE, 900.0, 608.0, 355.0, NARROW, 0.0] {
-            let (current, idle) = (active_size(budget), idle_size(budget));
+    fn 字号只由设置决定() {
+        assert_eq!(BASE, LyricSize::Normal.base(), "默认档应当就是测试基准");
+        let bases: Vec<f32> = LyricSize::ALL.iter().map(|size| size.base()).collect();
+        assert!(
+            bases.windows(2).all(|window| window[1] > window[0]),
+            "档位必须严格递增，改设置才有可见差别：{bases:?}"
+        );
+        for size in LyricSize::ALL {
+            let base = size.base();
             assert!(
-                (22.0..=theme::FONT_HERO).contains(&current),
-                "预算 {budget} 时整列字号 {current} 越界"
+                (24.0..=theme::FONT_HERO + 4.0).contains(&base),
+                "{size:?} 档的基准 {base} 越界"
             );
             assert!(
-                current - idle >= 4.0,
-                "预算 {budget}：当前句 {current}、邻句 {idle}，差 {} 看不出来",
-                current - idle
+                base - idle_size(base) >= 4.0,
+                "{:?} 档：当前句 {base}、邻句 {}，差太小看不出来",
+                size,
+                idle_size(base)
             );
         }
-        assert_eq!(active_size(WIDE), theme::FONT_HERO);
-        assert!(
-            active_size(NARROW) < active_size(WIDE),
-            "窄窗口必须降一档，否则整屏都在折行"
+    }
+
+    /// 窄预算不再缩字，而是折成更多行：同一句话的槽位随预算变高，字号一格不变。
+    #[test]
+    fn 窄预算靠折行而不是缩字() {
+        let text = "最後の最後まで初心に麗らかでありますように";
+        let row = line(text, None, 0);
+        let wide = row_height(&row, true, WIDE, BASE);
+        let narrow = row_height(&row, true, NARROW, BASE);
+        assert_eq!(
+            visual_rows(text, BASE, WIDE, true),
+            1,
+            "宽窗口里这句该是一行"
         );
+        assert!(
+            visual_rows(text, BASE, NARROW, true) > 3,
+            "窄窗口应当折成多行，实测 {} 行",
+            visual_rows(text, BASE, NARROW, true)
+        );
+        assert!(narrow > wide, "窄预算没靠折行腾出高度：{narrow} vs {wide}");
+        // 折行只改变行数，行盒高度始终按设置的字号算。
+        assert_eq!(line_box(BASE), (BASE * LINE_BOX_RATIO).round());
     }
 
     /// 放不下的长句折行，所以槽位要按「几个视觉行」留高。只留一行高就会把第二行裁掉。
     #[test]
     fn 长句按行数占位() {
         let budget = 608.0;
-        let size = active_size(budget);
+        let size = BASE;
         assert_eq!(
             visual_rows(&"字".repeat(30), size, budget, true),
             2,
@@ -1451,11 +2704,12 @@ mod tests {
         let short = line("短句", None, 0);
         let long = line(&"字".repeat(30), None, 0);
         assert!(
-            slot_height(&long, budget) >= 2.0 * line_box(size) + 2.0 * PILL_PAD_Y + ROW_GAP,
+            row_height(&long, true, budget, BASE)
+                >= 2.0 * line_box(size) + 2.0 * PILL_PAD_Y + ROW_GAP,
             "两行的句子只留了一行高：{}",
-            slot_height(&long, budget)
+            row_height(&long, true, budget, BASE)
         );
-        assert!(slot_height(&long, budget) > slot_height(&short, budget));
+        assert!(row_height(&long, true, budget, BASE) > row_height(&short, true, budget, BASE));
     }
 
     /// 放不下的句子要折行，且优先断在标点后；按字符切会把一个词拆到两行。
@@ -1508,19 +2762,53 @@ mod tests {
         assert_eq!(text_column(10.0), 1.0, "极窄窗口不能扣成 0 或负数");
     }
 
+    /// 药丸的内边距只能扣一次：列上限扣掉左右内边距后，必须正好等于折行估算的列宽。
+    /// 否则临界长度的句子会按估算放得下、实际却多折一行。
+    #[test]
+    fn 列上限扣掉药丸内边距正好等于折行列宽() {
+        for budget in [WIDE, 608.0, 355.0] {
+            assert_eq!(
+                inner_max(budget) - 2.0 * theme::GAP_LG,
+                text_column(budget),
+                "预算 {budget}：药丸内文字宽与折行估算不一致，临界句会多折一行"
+            );
+        }
+    }
+
+    /// 相邻两句无论长短、是否当前行，视觉净间距都应恒定，否则列面忽疏忽密。
+    #[test]
+    fn 邻行净间距不随句子长短变化() {
+        let budget = 608.0;
+        let short = line("日々", None, 0);
+        let long = line("最後の最後まで初心に麗らかでありますように", None, 0);
+        let slack = |row: &LyricLine| {
+            row_height(row, false, budget, BASE)
+                - (pill_height(row, idle_size(BASE), budget, false) + 2.0 * PILL_PAD_Y)
+        };
+        assert_eq!(
+            slack(&short),
+            slack(&long),
+            "长短句的留白不一致：{} vs {}",
+            slack(&short),
+            slack(&long)
+        );
+        assert_eq!(slack(&short), ROW_GAP, "邻行净间距应恒为 ROW_GAP");
+    }
+
     /// 译文常远长于原文，行数需按其自身字号计算，不可仅按原文预留高度。
     #[test]
     fn 译文行按自己的字号数行数() {
         let budget = 608.0;
-        let size = active_size(budget);
+        let size = BASE;
         let trans = translation_size(size);
         let plain = line("答えは もう", None, 0);
         let bilingual = line("答えは もう", Some(&"我的回答是的".repeat(6)), 0);
         assert!(
-            slot_height(&bilingual, budget) >= slot_height(&plain, budget) + line_box(trans),
+            row_height(&bilingual, true, budget, BASE)
+                >= row_height(&plain, true, budget, BASE) + line_box(trans),
             "长译文没多占行数：{} vs {}",
-            slot_height(&bilingual, budget),
-            slot_height(&plain, budget)
+            row_height(&bilingual, true, budget, BASE),
+            row_height(&plain, true, budget, BASE)
         );
     }
 
@@ -1558,17 +2846,17 @@ mod tests {
 
     #[test]
     fn 译文只比原文小四像素() {
-        for budget in [WIDE, 900.0, 608.0, 355.0, NARROW] {
-            let original = active_size(budget);
+        for size in LyricSize::ALL {
+            let original = size.base();
             assert_eq!(
                 translation_size(original),
                 original - TRANSLATION_STEP,
-                "预算 {budget} 时译文差得不对"
+                "{size:?} 档的译文差得不对"
             );
             assert!(
-                translation_size(idle_size(budget)) >= 12.0,
+                translation_size(idle_size(original)) >= 12.0,
                 "邻句的译文小到读不清：{}",
-                translation_size(idle_size(budget))
+                translation_size(idle_size(original))
             );
         }
     }
@@ -1649,16 +2937,16 @@ mod tests {
     }
 
     #[test]
-    fn 槽位包含自己的译文行且永远装得下药丸() {
+    fn 行高各自装得下自己的药丸() {
         let plain = line("原文原文", None, 0);
         let bilingual = line("原文原文", Some("译文译文"), 0);
-        let trans_box = line_box(translation_size(active_size(WIDE)));
+        let trans_box = line_box(translation_size(BASE));
         assert!(
-            slot_height(&bilingual, WIDE) > slot_height(&plain, WIDE),
+            row_height(&bilingual, true, WIDE, BASE) > row_height(&plain, true, WIDE, BASE),
             "多一行译文就要多占一行"
         );
         assert_eq!(
-            slot_height(&bilingual, WIDE) - slot_height(&plain, WIDE),
+            row_height(&bilingual, true, WIDE, BASE) - row_height(&plain, true, WIDE, BASE),
             trans_box,
             "译文行按自己的字号加高"
         );
@@ -1670,22 +2958,25 @@ mod tests {
             [] as [&str; 0]
         );
         assert_eq!(
-            slot_height(&three_languages, WIDE) - slot_height(&line("原文", None, 0), WIDE),
+            row_height(&three_languages, true, WIDE, BASE)
+                - row_height(&line("原文", None, 0), true, WIDE, BASE),
             2.0 * trans_box
         );
 
-        // 槽位按「当前行」的字号与行数计算，邻行字号更小、行数更少，永远装得下。
+        // 当前行与邻行各按自己的字号与字重折行，行高都要装得下自己的药丸。
         for chars in [3usize, 14, 15, 24, 25, 60] {
             let text = "字".repeat(chars);
             for translation in [None, Some("译文译文"), Some(&"译".repeat(50) as &str)] {
                 let row = line(&text, translation, 0);
                 for budget in [WIDE, NARROW, 320.0, 608.0] {
-                    for (size, bold) in [(active_size(budget), true), (idle_size(budget), false)] {
+                    for (is_active, size, bold) in
+                        [(true, BASE, true), (false, idle_size(BASE), false)]
+                    {
                         let pill = pill_height(&row, size, budget, bold) + 2.0 * PILL_PAD_Y;
                         assert!(
-                            pill + ROW_GAP <= slot_height(&row, budget),
+                            pill + ROW_GAP <= row_height(&row, is_active, budget, BASE) + 0.5,
                             "{chars} 字 / 译文 {translation:?} / 预算 {budget} / 字号 {size} 顶出槽位：{pill} > {}",
-                            slot_height(&row, budget) - ROW_GAP
+                            row_height(&row, is_active, budget, BASE) - ROW_GAP
                         );
                     }
                 }
@@ -1713,7 +3004,7 @@ mod tests {
         };
         let middle = |boxes: &[f32]| boxes.iter().sum::<f32>() / 2.0;
 
-        let size = active_size(WIDE);
+        let size = BASE;
         let sizes = [size, translation_size(size)];
         let boxes = [line_box(sizes[0]), line_box(sizes[1])];
         assert!(
@@ -1754,5 +3045,240 @@ mod tests {
         assert_eq!(sample_rate_label(44_100), "44.1 kHz");
         assert_eq!(sample_rate_label(96_000), "96 kHz");
         assert_eq!(sample_rate_label(192_000), "192 kHz");
+    }
+
+    /// 起点必须与不混音时的常态单张逐像素一致，否则混音一开始封面会先跳一下再动。
+    #[test]
+    fn 混音起点就是常态单张() {
+        for stage in [340.0f32, 270.0] {
+            let layout = dual_cover_layout(stage, 0.0);
+            assert_eq!(
+                layout.prev,
+                CoverFrame {
+                    x: 0.0,
+                    y: 0.0,
+                    size: stage,
+                    opacity: 1.0
+                },
+                "{stage}px 舞台：起点必须正好是整张前曲"
+            );
+            assert_eq!(
+                layout.next.opacity, 0.0,
+                "{stage}px 舞台：后曲起点必须完全透明"
+            );
+            assert!(layout.capsule.abs() < 0.001, "胶囊起点不该已经亮起");
+        }
+    }
+
+    /// 中点是唯一权重打平的进度：两张接近等大、间距恒定、关于中线对称。
+    /// 标题就在这一刻换人，几何与文字必须同一个节拍。
+    #[test]
+    fn 混音中点半程两张打平() {
+        for stage in [340.0f32, 270.0] {
+            let layout = dual_cover_layout(stage, 0.5);
+            let (a, b) = (layout.prev, layout.next);
+            let side = (stage - PAIR_GAP) / 2.0;
+            assert_eq!(a.x, 0.0, "前曲始终贴左");
+            assert!(
+                (b.x + b.size - stage).abs() < 0.01,
+                "{stage}px 舞台：后曲右缘应贴齐舞台，实际 {}",
+                b.x + b.size
+            );
+            assert!(
+                (b.x - (a.x + a.size) - PAIR_GAP).abs() < 0.01,
+                "{stage}px 舞台：两张之间的净空应恒为 {PAIR_GAP}，实际 {}",
+                b.x - (a.x + a.size)
+            );
+            assert!(
+                (a.size - side).abs() < 4.0 && (b.size - side).abs() < 4.0,
+                "{stage}px 舞台：中点附近两张应接近并排基准 {side}，实际 {} / {}",
+                a.size,
+                b.size
+            );
+            assert!(
+                (a.opacity - b.opacity).abs() < 0.18,
+                "{stage}px 舞台：中点的视觉权重应打平，实际 {} vs {}",
+                a.opacity,
+                b.opacity
+            );
+            let center = (a.x + a.size / 2.0 + b.x + b.size / 2.0) / 2.0;
+            assert!(
+                (center - stage / 2.0).abs() <= 2.0,
+                "{stage}px 舞台：两张应关于中线对称，中心落在 {center}"
+            );
+            assert!(layout.capsule > 0.99, "中点胶囊应已完全亮起");
+        }
+    }
+
+    /// 终点必须严丝合缝交给后曲：它就是整张常态封面，前曲退净，胶囊熄掉。
+    /// 少了这一条，混音结束那一帧会跳一下。
+    #[test]
+    fn 混音终点严丝合缝交给后曲() {
+        for stage in [340.0f32, 270.0] {
+            let layout = dual_cover_layout(stage, 1.0);
+            assert_eq!(
+                layout.next,
+                CoverFrame {
+                    x: 0.0,
+                    y: 0.0,
+                    size: stage,
+                    opacity: 1.0
+                },
+                "{stage}px 舞台：终点必须正好是整张后曲"
+            );
+            assert_eq!(layout.prev.opacity, 0.0, "前曲必须退净，否则会拖一条残影");
+            assert!(layout.capsule.abs() < 0.001, "胶囊终点应已淡出");
+        }
+    }
+
+    /// 三个阶段首尾相接：密采样下每一小步都不该出现硬切。
+    #[test]
+    fn 三阶段之间没有跳变() {
+        let stage = 340.0;
+        let mut last = dual_cover_layout(stage, 0.0);
+        let mut p = 0.0f32;
+        while p < 1.0 {
+            p = (p + 0.005).min(1.0);
+            let now = dual_cover_layout(stage, p);
+            for (name, before, after) in
+                [("前曲", last.prev, now.prev), ("后曲", last.next, now.next)]
+            {
+                assert!(
+                    (before.x - after.x).abs() < 24.0
+                        && (before.y - after.y).abs() < 24.0
+                        && (before.size - after.size).abs() < 24.0
+                        && (before.opacity - after.opacity).abs() < 0.15,
+                    "p = {p} 时{name}跳变：{before:?} → {after:?}"
+                );
+            }
+            last = now;
+        }
+    }
+
+    /// 混音进度按估出来的斜率匀速走：20Hz 的快照台阶不该变成画面的台阶。
+    #[test]
+    fn 混音进度匀速推进() {
+        let mut ramp = MixRamp::default();
+        // 8 秒的混音，快照 20Hz、量化到千分之一；画面 60fps。
+        let (mix_secs, frame) = (8.0f32, 1.0 / 60.0);
+        let (mut t, mut shown) = (0.0f32, 0.0f32);
+        let mut steps: Vec<f32> = Vec::new();
+        while t < 3.0 {
+            t += frame;
+            let raw = (t / 0.05).floor() * 0.05 / mix_secs;
+            let next = ramp.step(raw.min(1.0), frame, true);
+            assert!(next >= shown - 1e-6, "进度倒退了：{shown} → {next}");
+            if t > 0.8 {
+                steps.push(next - shown);
+            }
+            shown = next;
+        }
+        let mean = steps.iter().sum::<f32>() / steps.len() as f32;
+        let (min, max) = steps
+            .iter()
+            .fold((f32::MAX, 0.0f32), |(lo, hi), &d| (lo.min(d), hi.max(d)));
+        assert!(mean > 0.0, "混音期必须一直在前进");
+        assert!(
+            max / min < 1.25,
+            "每帧位移不该忽大忽小：min {min} / mean {mean} / max {max}"
+        );
+        // 匀速不等于飘走：追到 3 秒时应该贴住快照。
+        let raw = (t / 0.05).floor() * 0.05 / mix_secs;
+        assert!(
+            (shown - raw).abs() < 0.01,
+            "展示值跑偏了：shown {shown} / raw {raw}"
+        );
+    }
+
+    /// 混音到一半才打开歌词页：直接落到当前进度，不倒放一遍前情。
+    #[test]
+    fn 混音中途出现直接落位() {
+        let mut ramp = MixRamp::default();
+        assert!((ramp.step(0.42, 0.016, true) - 0.42).abs() < 1e-6);
+    }
+
+    /// 混音刚起步的那一帧：快照晚到几十毫秒，值已经不是 0 了，画面却必须从整张起步。
+    /// 直接落在快照值上，封面会在首帧平白缩掉十几个像素，就是过渡开头那一下「抖」。
+    #[test]
+    fn 混音起步不从半路插入() {
+        let mut ramp = MixRamp::default();
+        assert_eq!(ramp.step(0.008, 1.0 / 60.0, true), 0.0);
+        assert!(ramp.step(0.013, 1.0 / 60.0, true) > 0.0);
+    }
+
+    /// 中段几何一像素都不动：重心交接全靠亮度、阴影与流光。只要中段还在缓慢缩放，
+    /// 整像素吸附就会把它变成一格一格的抖。
+    #[test]
+    fn 中段几何保持不动() {
+        let stage = 340.0;
+        let first = dual_cover_layout(stage, SPLIT_END);
+        let mut p = SPLIT_END;
+        while p < HANDOFF_BEGIN {
+            p = (p + 0.02).min(HANDOFF_BEGIN);
+            let now = dual_cover_layout(stage, p);
+            for (name, a, b) in [
+                ("前曲", first.prev, now.prev),
+                ("后曲", first.next, now.next),
+            ] {
+                assert_eq!(
+                    (a.x, a.y, a.size),
+                    (b.x, b.y, b.size),
+                    "p = {p} 时{name}动了"
+                );
+            }
+        }
+        // 交接确实发生了：亮度在两个端点上按设计落位。
+        let end = dual_cover_layout(stage, HANDOFF_BEGIN);
+        assert!((first.prev.opacity - 1.0).abs() < 1e-6);
+        assert!((first.next.opacity - 0.68).abs() < 1e-6);
+        assert!((end.prev.opacity - 0.50).abs() < 1e-6);
+        assert!((end.next.opacity - 1.0).abs() < 1e-6);
+    }
+
+    /// 落位前不能长时间爬行。画面是整像素吸附的，最后那一两像素要是磨掉几百毫秒，
+    /// 看起来就是一格一格地抖，而不是减速。
+    #[test]
+    fn 入退场落位不再爬行() {
+        let stage = 340.0;
+        let rest = ((stage - PAIR_GAP) / 2.0).floor();
+        // 按 16 秒混音、60fps 折算：阶段一持续 2.56 秒。
+        let per_frame = 1.0 / (16.0 * 60.0);
+        let mut p = SPLIT_END - 0.03;
+        let mut crawl = 0;
+        while p < SPLIT_END {
+            p += per_frame;
+            let size = dual_cover_layout(stage, p.min(SPLIT_END)).prev.size;
+            if size - rest < 2.0 {
+                crawl += 1;
+            }
+        }
+        assert!(
+            crawl < 20,
+            "最后 2px 用了 {crawl} 帧（约 {:.2}s），会读成一格一格地爬",
+            crawl as f32 / 60.0
+        );
+    }
+
+    /// 暂停时画面定格，且不收拢到快照值——否则按下暂停的那一帧会看到封面回跳。
+    #[test]
+    fn 混音暂停后定格() {
+        let mut ramp = MixRamp::default();
+        let mut shown = 0.0;
+        for i in 0..120 {
+            shown = ramp.step(i as f32 * 0.05 / 8.0, 1.0 / 60.0, true);
+        }
+        let paused = ramp.step(shown + 0.02, 0.5, false);
+        assert_eq!(paused, shown);
+    }
+
+    /// 快照倒退（拖动进度条、换了一条混音时间轴）：跟着重来，不追赶也不倒放。
+    #[test]
+    fn 混音快照倒退后重来() {
+        let mut ramp = MixRamp::default();
+        for i in 0..120 {
+            ramp.step(i as f32 * 0.005, 1.0 / 60.0, true);
+        }
+        assert!((ramp.step(0.3, 1.0 / 60.0, true) - 0.3).abs() < 1e-6);
+        assert!((ramp.step(0.35, 1.0 / 60.0, true) - 0.35).abs() < 0.05);
     }
 }

@@ -42,23 +42,23 @@ fn is_active(id: &ElementId) -> bool {
     ACTIVE.with(|active| active.borrow().as_ref() == Some(id))
 }
 
-/// 按钮类，280ms mech。
+/// 按钮类悬停进度。
 pub fn progress(id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> f32 {
     sample(
         id.into(),
-        theme::MOTION_HOVER_MS,
-        theme::ease_mech(),
+        theme::motion_hover_ms(),
+        theme::ease_ui(),
         window,
         cx,
     )
 }
 
-/// 列表行，250ms snap。
+/// 列表行悬停进度。
 pub fn row_progress(id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> f32 {
     sample(
         id.into(),
-        theme::MOTION_HOVER_ROW_MS,
-        theme::ease_snap(),
+        theme::motion_hover_row_ms(),
+        theme::ease_ui_snap(),
         window,
         cx,
     )

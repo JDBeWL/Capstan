@@ -5,7 +5,7 @@ use capstan_core::CollectionId;
 
 use crate::platform::*;
 
-use super::{LibraryEntity, LibraryEvent};
+use super::{DAILY_NAME, LibraryEntity, LibraryEvent};
 
 /// 「我喜欢的音乐」的显示名，侧栏、面包屑、后退提示共用这一处。
 pub const FAVORITES_NAME: &str = "我喜欢的音乐";
@@ -24,6 +24,8 @@ pub enum Scope {
     Collection(CollectionId),
     /// 「我喜欢的音乐」。成员由收藏决定，不是一个真的歌单。
     Favorites,
+    /// 「每日推荐」。成员由日期种子决定，同样不是真的歌单。
+    DailyMix,
 }
 
 impl Scope {
@@ -31,10 +33,10 @@ impl Scope {
         !matches!(self, Self::All)
     }
 
-    /// 歌单与收藏都归 [`ScopeKind::All`]。曲目不来自单一容器，专辑列不能省。
+    /// 歌单、收藏与每日推荐都归 [`ScopeKind::All`]。曲目不来自单一容器，专辑列不能省。
     pub fn kind(&self) -> ScopeKind {
         match self {
-            Self::All | Self::Collection(_) | Self::Favorites => ScopeKind::All,
+            Self::All | Self::Collection(_) | Self::Favorites | Self::DailyMix => ScopeKind::All,
             Self::Album(_) => ScopeKind::Album,
             Self::Artist(_) => ScopeKind::Artist,
         }
@@ -74,6 +76,10 @@ impl LibraryEntity {
         self.set_scope(Scope::Favorites, cx);
     }
 
+    pub fn enter_daily_mix(&mut self, cx: &mut Context<Self>) {
+        self.set_scope(Scope::DailyMix, cx);
+    }
+
     /// 当前作用域的面包屑文字。
     pub fn scope_label(&self) -> Option<String> {
         self.label_for(&self.scope)
@@ -87,6 +93,7 @@ impl LibraryEntity {
             Scope::Album(title) | Scope::Artist(title) => Some(title.clone()),
             Scope::Collection(id) => self.collections.get(*id).map(|list| list.name.clone()),
             Scope::Favorites => Some(FAVORITES_NAME.to_owned()),
+            Scope::DailyMix => Some(DAILY_NAME.to_owned()),
         }
     }
 

@@ -185,15 +185,29 @@ impl Render for AlbumGrid {
         let item_count = total_items(&rows);
         let columns = self.columns(cx);
 
-        let header = grid_header(section, item_count, columns);
+        let header = grid_header(section, item_count, columns, &self.shell, &self.library);
 
         if row_count == 0 {
             return div()
                 .flex()
                 .flex_col()
                 .size_full()
-                .child(header)
-                .child(div().flex_1().min_h_0().child(empty_grid()))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(theme::CONTENT_MAX_W))
+                        .mx_auto()
+                        .child(header),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .max_w(px(theme::CONTENT_MAX_W))
+                        .mx_auto()
+                        .child(empty_grid()),
+                )
                 .into_any_element();
         }
 
@@ -227,6 +241,8 @@ impl Render for AlbumGrid {
                 .collect::<Vec<AnyElement>>()
         })
         .size_full()
+        .max_w(px(theme::CONTENT_MAX_W))
+        .mx_auto()
         .pt(px(theme::GAP_LG))
         .px(px(PAD))
         // 句柄必须挂上。滚动条读的就是它，不挂则偏移恒为 0。
@@ -237,7 +253,13 @@ impl Render for AlbumGrid {
             .flex()
             .flex_col()
             .size_full()
-            .child(header)
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(theme::CONTENT_MAX_W))
+                    .mx_auto()
+                    .child(header),
+            )
             .child(div().flex_1().min_h_0().relative().child(list).child(
                 crate::common::scroll::scrollbar(&self.scroll, "album-grid-scrollbar"),
             ))
@@ -250,7 +272,13 @@ fn total_items(rows: &[Vec<Card>]) -> usize {
     rows.iter().map(Vec::len).sum()
 }
 
-fn grid_header(section: NavSection, count: usize, columns: usize) -> impl IntoElement {
+fn grid_header(
+    section: NavSection,
+    count: usize,
+    columns: usize,
+    shell: &Entity<ShellEntity>,
+    library: &Entity<LibraryEntity>,
+) -> impl IntoElement {
     let noun = match section {
         NavSection::Albums => "张专辑",
         _ => "位艺术家",
@@ -260,25 +288,73 @@ fn grid_header(section: NavSection, count: usize, columns: usize) -> impl IntoEl
         _ => "Artists",
     };
     let hint = format!("每行 {columns} 个 │ 共 {} {noun}", thousands(count));
+    let endfield = theme::is_endfield();
 
-    // 网格页没有浮动返回按钮，左内边距不让位。
-    let back_inset = theme::PAGE_PAD;
-    let top_pad = theme::GAP_XL;
+    let mut tabs = div().flex().items_center().gap(px(theme::GAP_SM));
+    for target in NavSection::LIBRARY {
+        let active = target == section;
+        let shell = shell.clone();
+        let library = library.clone();
+        tabs = tabs.child(
+            div()
+                .id(SharedString::from(format!("grid-tab-{target:?}")))
+                .px(px(14.))
+                .py(px(6.))
+                .rounded(px(theme::radius_sm()))
+                .cursor_pointer()
+                .text_size(px(theme::FONT_BODY))
+                .font_weight(theme::WEIGHT_BUTTON)
+                .bg(if active {
+                    if endfield {
+                        theme::accent()
+                    } else {
+                        theme::active_row_bg()
+                    }
+                } else {
+                    theme::elevated()
+                })
+                .text_color(if active {
+                    if endfield {
+                        theme::text_on_accent()
+                    } else {
+                        theme::active_row_fg()
+                    }
+                } else {
+                    theme::text_muted()
+                })
+                .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+                .on_click(move |_, _, cx| {
+                    if !active {
+                        crate::shell::go_to(target, &shell, &library, cx);
+                    }
+                })
+                .child(target.label()),
+        );
+    }
 
     div()
         .flex_none()
         .flex()
         .flex_col()
         .items_start()
-        .gap(px(6.))
-        .pt(px(top_pad))
+        .gap(px(theme::GAP_SM))
+        .pt(px(theme::GAP_XL))
         .pb(px(theme::GAP_MD))
-        .pl(px(back_inset))
-        .pr(px(theme::GAP_XL))
-        .border_b_1()
-        .border_color(theme::border())
-        .child(crate::common::section::eyebrow(eyebrow))
-        .child(crate::common::section::page_title(title_for(section)))
+        .px(px(theme::PAGE_PAD))
+        .when(endfield, |el| el.border_b_1().border_color(theme::border()))
+        .when(endfield, |el| {
+            el.child(crate::common::section::eyebrow(eyebrow))
+        })
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(theme::GAP_MD))
+                .child(crate::common::section::page_title(title_for(section)))
+                .child(tabs),
+        )
         .child(crate::common::section::field_band(hint))
 }
 
@@ -362,6 +438,8 @@ fn card_item(
         format!("{} │ {}", card.title, card.subtitle)
     };
 
+    let artist_round = card.kind == NavSection::Artists && !theme::is_endfield();
+
     div()
         // id 用标题而不是 `representative`。一首歌挂在多个艺术家下时，每个分组都选中同一首代表，
         // 同一行就会冒出两个相同 id。debug 构建直接 panic。
@@ -373,6 +451,7 @@ fn card_item(
         .max_w(px(CARD_MAX_W))
         .flex()
         .flex_col()
+        .when(artist_round, Styled::items_center)
         .gap(px(theme::GAP_SM))
         // 左右不留内边距。封面要铺满列宽才是正方形，标题与封面左缘对齐。
         // 上下内边距必须常态就有，hover 时才加会让卡片抖一下。
@@ -384,8 +463,9 @@ fn card_item(
                 .relative()
                 .flex_none()
                 .w_full()
+                .flex()
+                .justify_center()
                 .child(cover)
-                // 左上切角，封面本身可以点进去。
                 .child(crate::common::ornament::cut_tl(12., theme::bg()))
                 .child(super::card_play_button(
                     ("card-play", track_id.0),
@@ -402,6 +482,7 @@ fn card_item(
             div()
                 .w_full()
                 .min_w_0()
+                .when(artist_round, Styled::text_center)
                 .text_size(px(theme::FONT_BODY))
                 .font_weight(theme::WEIGHT_BUTTON)
                 .text_color(theme::text())
@@ -409,7 +490,7 @@ fn card_item(
                 .group_hover(group, |style| style.text_color(theme::text()))
                 .child(card.title.clone()),
         )
-        .child(card_meta(card))
+        .child(card_meta(card, artist_round))
         .on_click({
             let grid = grid.clone();
             let event = event.clone();
@@ -440,8 +521,14 @@ fn group_kind(section: NavSection) -> crate::common::menu::GroupKind {
     }
 }
 
-fn card_meta(card: &Card) -> impl IntoElement {
-    let mut meta = div().w_full().min_w_0().flex_none().flex_col().gap(px(1.));
+fn card_meta(card: &Card, centered: bool) -> impl IntoElement {
+    let mut meta = div()
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .flex_col()
+        .gap(px(1.))
+        .when(centered, Styled::text_center);
     if !card.subtitle.is_empty() {
         meta = meta.child(
             div()
@@ -474,18 +561,28 @@ fn cover_cell(
     cx: &mut App,
 ) -> impl IntoElement {
     let id = card.id;
-    // 取图按最宽那一档请求。这一格是 `w_full`，高度却被 `cover_height` 夹在 132 以上，
-    // 窄列时宽 > 高，按高度要图会横向放大。
     let state = crate::common::cover::cover_state(covers, library, id, CARD_MAX_W, cx);
 
+    let artist_round = card.kind == NavSection::Artists && !theme::is_endfield();
+    let radius = if artist_round {
+        height / 2.0
+    } else {
+        theme::radius_lg()
+    };
     let cell = div()
         .flex_none()
         .h(px(height))
-        .w_full()
+        .when(artist_round, |el| el.w(px(height)).rounded_full())
+        .when(!artist_round, |el| {
+            el.w_full()
+                .when(!theme::is_endfield(), |card| card.rounded(px(radius)))
+        })
+        .overflow_hidden()
         .flex()
         .items_center()
         .justify_center()
-        .bg(theme::elevated());
+        .bg(theme::elevated())
+        .shadow(theme::card_shadow());
 
     match state {
         crate::common::cover::Cover::Ready(image) => {
@@ -494,22 +591,18 @@ fn cover_cell(
             cell.child(
                 img(ImageSource::Render(image))
                     .size_full()
-                    .rounded(px(theme::RADIUS_LG))
+                    .rounded(px(radius))
                     .object_fit(ObjectFit::Cover),
             )
             .into_any_element()
         }
         crate::common::cover::Cover::Missing => cell
-            .rounded(px(theme::RADIUS_LG))
-            .child(crate::common::cover::monogram(
-                card.initial,
-                height,
-                theme::RADIUS_LG,
-            ))
+            .rounded(px(radius))
+            .child(crate::common::cover::monogram(card.initial, height, radius))
             .into_any_element(),
         // 还在解码。画骨架屏，避免首字色块短暂显示后被真封面替换。
         crate::common::cover::Cover::Pending => cell
-            .child(crate::common::cover::skeleton(height, theme::RADIUS_LG))
+            .child(crate::common::cover::skeleton(height, radius))
             .into_any_element(),
     }
 }

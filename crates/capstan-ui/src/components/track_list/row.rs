@@ -22,6 +22,7 @@ pub(super) fn show_album_column(breakpoint_allows: bool, kind: ScopeKind) -> boo
 /// 列头。三处分隔线可拖，每根线管它左边那一列（NO.、标题与专辑）。
 /// 主区多余宽度落在时长右侧的空白里，拖一列不会牵动别的列。
 pub(super) fn column_header(env: &RowEnv, list: WeakEntity<TrackList>) -> impl IntoElement {
+    let yesplay = theme::is_yesplay();
     let mut row = div()
         .flex_none()
         .h(px(theme::COLUMN_HEADER_H))
@@ -30,7 +31,11 @@ pub(super) fn column_header(env: &RowEnv, list: WeakEntity<TrackList>) -> impl I
         .pl(px(theme::ROW_PAD_LEFT))
         .pr(px(theme::GAP_MD))
         .border_b_1()
-        .border_color(theme::text())
+        .border_color(if yesplay {
+            theme::border_soft()
+        } else {
+            theme::text()
+        })
         // 列头只写中文，12px。10px 的拉丁字清楚，同字号汉字却会变模糊，
         // 「TITLE / 标题」并排时中文先失去可读性。
         .font(theme::ui_font())
@@ -173,9 +178,10 @@ impl RowState {
     }
 
     fn background(self) -> Rgba {
-        // 播放行靠行首黄块与粗体标出，不再整行铺淡黄，黄色面积要小。
+        // `YesPlay` 与 `Shittim` 整行采用主题柔色底标记播放行，`Endfield` 保持透明配首列黄块。
         match self {
             Self::Focused => theme::cursor(),
+            Self::Playing | Self::PlayingFocused if !theme::is_endfield() => theme::active_row_bg(),
             Self::Playing | Self::PlayingFocused | Self::Idle => theme::transparent(),
         }
     }
@@ -186,9 +192,12 @@ impl RowState {
         self.is_focused()
     }
 
-    /// 黄只做填充；文字一律墨色，播放态靠字重与行首黄块区分。
-    pub(super) fn title_color() -> Rgba {
-        theme::text()
+    pub(super) fn title_color(self) -> Rgba {
+        if self.is_playing() && !theme::is_endfield() {
+            theme::active_row_fg()
+        } else {
+            theme::text()
+        }
     }
 
     pub(super) fn title_weight(self) -> FontWeight {
@@ -235,6 +244,10 @@ pub(super) fn row(
     let idle = matches!(state, RowState::Idle);
     let liked = library.read(cx).is_liked(track_id);
 
+    let yesplay = theme::is_yesplay();
+    let endfield = theme::is_endfield();
+    let row_radius = if yesplay { theme::radius_md() } else { 0.0 };
+
     let mut element = div()
         .id(hover_id.clone())
         .group(group.clone())
@@ -247,29 +260,40 @@ pub(super) fn row(
         .flex()
         .items_center()
         .pl(px(
-            theme::ROW_PAD_LEFT + if idle { 6.0 * hover } else { 0.0 }
+            theme::ROW_PAD_LEFT + if idle && endfield { 6.0 * hover } else { 0.0 }
         ))
         .pr(px(theme::GAP_MD))
-        .border_b_1()
-        .border_color(theme::border_soft())
+        .when(yesplay, |el| el.rounded(px(row_radius)))
+        .when(!yesplay, |el| {
+            el.border_b_1().border_color(theme::border_soft())
+        })
         .bg(state.background())
         .on_hover(crate::common::hover::bind(hover_id));
 
-    // 悬停底色只给空闲行；光标行已有底色，叠上去会分不清。
+    // 悬停底色只给空闲行；光标行和播放行已有底色。
     if idle {
-        element = element.child(div().absolute().inset_0().bg(theme::hover()).opacity(hover));
+        element = element.child(
+            div()
+                .absolute()
+                .inset_0()
+                .when(yesplay, |el| el.rounded(px(row_radius)))
+                .bg(theme::hover())
+                .opacity(hover),
+        );
     }
 
-    // 悬停时左边落下一道 4px 当前条，高度随悬停进度落到底；深色主题里这道线是黄。
-    element = element.child(
-        div()
-            .absolute()
-            .left(px(0.))
-            .top(px(0.))
-            .w(px(4.))
-            .h(relative(hover))
-            .bg(theme::trace()),
-    );
+    // 悬停左侧竖条仅用于 `Endfield` 工业风格。
+    if endfield {
+        element = element.child(
+            div()
+                .absolute()
+                .left(px(0.))
+                .top(px(0.))
+                .w(px(4.))
+                .h(relative(hover))
+                .bg(theme::trace()),
+        );
+    }
 
     // `left(0)` 相对行的 padding box，绝对定位不挤占任何一列。
     if state.shows_cursor_bar() {
@@ -294,33 +318,70 @@ pub(super) fn row(
     }
 
     let index_cell: AnyElement = if state.is_playing() {
+        let badge = if yesplay {
+            div()
+                .font(theme::field_font())
+                .text_size(px(theme::FONT_BODY))
+                .font_weight(FontWeight::BOLD)
+                .text_color(theme::active_row_fg())
+                .child(format!("{}", index + 1))
+                .into_any_element()
+        } else if theme::is_shittim() {
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(28.))
+                .h(px(20.))
+                .child(crate::common::shittim::skewed_plate(
+                    crate::common::shittim::SkewPlateSpec {
+                        top: theme::accent(),
+                        bottom: theme::accent_hover(),
+                        bevel: theme::border_strong(),
+                        outline: None,
+                        bevel_px: 0.0,
+                        specular: false,
+                    },
+                ))
+                .child(
+                    div()
+                        .relative()
+                        .font(theme::field_font())
+                        .text_size(px(theme::FONT_CAPTION))
+                        .text_color(theme::text_on_accent())
+                        .child(format!("{}", index + 1)),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(24.))
+                .h(px(18.))
+                .bg(theme::accent())
+                .relative()
+                .child(crate::common::ornament::cut_br(
+                    theme::CUT_SM,
+                    if_focused_backdrop(state),
+                ))
+                .child(
+                    div()
+                        .font(theme::field_font())
+                        .text_size(px(theme::FONT_CAPTION))
+                        .text_color(theme::text_on_accent())
+                        .child(format!("{}", index + 1)),
+                )
+                .into_any_element()
+        };
         div()
             .flex_none()
             .w(px(env.columns.index))
             .flex()
             .justify_end()
             .pr(px(theme::ROW_INDEX_GAP))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(24.))
-                    .h(px(18.))
-                    .bg(theme::accent())
-                    .relative()
-                    .child(crate::common::ornament::cut_br(
-                        theme::CUT_SM,
-                        if_focused_backdrop(state),
-                    ))
-                    .child(
-                        div()
-                            .font(theme::field_font())
-                            .text_size(px(theme::FONT_CAPTION))
-                            .text_color(theme::text_on_accent())
-                            .child(format!("{}", index + 1)),
-                    ),
-            )
+            .child(badge)
             .into_any_element()
     } else {
         // 序号与悬停播放键重叠在同一格，用 `group_hover` 切换两层透明度。
@@ -570,7 +631,10 @@ mod tests {
             RowState::Playing.background(),
             RowState::PlayingFocused.background()
         );
-        assert_eq!(RowState::title_color(), RowState::title_color());
+        assert_eq!(
+            RowState::Playing.title_color(),
+            RowState::PlayingFocused.title_color()
+        );
         assert_eq!(
             RowState::Playing.title_weight(),
             RowState::PlayingFocused.title_weight()

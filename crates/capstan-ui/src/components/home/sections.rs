@@ -84,27 +84,34 @@ impl RowEdges {
 }
 
 pub(super) fn section_title(index: usize, english: &'static str, text: &'static str) -> Div {
+    let endfield = theme::is_endfield();
     div()
         .flex_none()
         .pb(px(theme::GAP_MD))
-        .border_b_1()
-        .border_color(theme::border())
+        .when(endfield, |el| el.border_b_1().border_color(theme::border()))
         .child(section_heading(index, english, text))
 }
 
-/// 区块标题。`// 01 / RECENT` 眉标在上，中文粗体在下。编号按区块在首页的出现顺序从 01 起。
+/// 区块标题。`Endfield` 附编号眉标，其余风格直接呈献粗体标题。
 fn section_heading(index: usize, english: &'static str, text: &'static str) -> impl IntoElement {
+    let endfield = theme::is_endfield();
     div()
         .flex()
         .flex_col()
         .gap(px(2.))
-        .child(crate::common::section::eyebrow(format!(
-            "{index:02} / {english}"
-        )))
+        .when(endfield, |col| {
+            col.child(crate::common::section::eyebrow(format!(
+                "{index:02} / {english}"
+            )))
+        })
         .child(
             div()
-                .text_size(px(theme::FONT_TITLE))
-                .font_weight(theme::WEIGHT_TITLE)
+                .text_size(px(if endfield {
+                    theme::FONT_TITLE
+                } else {
+                    theme::FONT_TITLE + 2.0
+                }))
+                .font_weight(FontWeight::EXTRA_BOLD)
                 .text_color(theme::text())
                 .child(text),
         )
@@ -256,8 +263,9 @@ fn section_header(
         .items_end()
         .justify_between()
         .pb(px(theme::GAP_SM))
-        .border_b_1()
-        .border_color(theme::border())
+        .when(theme::is_endfield(), |el| {
+            el.border_b_1().border_color(theme::border())
+        })
         .child(section_heading(index, english, title))
         .child(
             div()
@@ -458,7 +466,7 @@ fn list_card(
         covers,
         library,
         POSTER_COVER,
-        theme::RADIUS_LG,
+        theme::radius_lg(),
         info.cover_file.as_deref(),
         info.cover_id,
         &info.title,
@@ -485,7 +493,14 @@ fn list_card(
         .on_click(move |_, _, cx| {
             crate::shell::enter_scope_from_here(scope.clone(), &shell, &library, cx);
         })
-        .child(cover)
+        .child(
+            div()
+                .size(px(POSTER_COVER))
+                .rounded(px(theme::radius_lg()))
+                .overflow_hidden()
+                .shadow(theme::card_shadow())
+                .child(cover),
+        )
         .child(
             div()
                 .w_full()
@@ -519,21 +534,24 @@ fn cover_slot(
 ) -> AnyElement {
     let state = crate::common::cover::cover_state(covers, library, id, size, cx);
 
+    let radius = theme::radius_lg();
     let cell = div()
         .flex_none()
         .size(px(size))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(theme::RADIUS_LG))
-        .bg(theme::elevated());
+        .rounded(px(radius))
+        .overflow_hidden()
+        .bg(theme::elevated())
+        .shadow(theme::card_shadow());
 
     match state {
         crate::common::cover::Cover::Ready(image) => {
             let cell = cell.child(
                 img(ImageSource::Render(std::sync::Arc::clone(&image)))
                     .size_full()
-                    .rounded(px(theme::RADIUS_LG))
+                    .rounded(px(radius))
                     .object_fit(ObjectFit::Cover),
             );
             crate::common::cover::fade_in(&image, cell).into_any_element()
@@ -543,12 +561,12 @@ fn cover_slot(
             .child(crate::common::cover::monogram(
                 crate::common::cover::initial_of(label),
                 size,
-                theme::RADIUS_LG,
+                radius,
             ))
             .into_any_element(),
         // 解码中，骨架屏。
         crate::common::cover::Cover::Pending => cell
-            .child(crate::common::cover::skeleton(size, theme::RADIUS_LG))
+            .child(crate::common::cover::skeleton(size, radius))
             .into_any_element(),
     }
 }
@@ -562,11 +580,15 @@ pub(super) fn showcase_frame(
     covers: &Entity<CoverCache>,
     cx: &mut App,
 ) -> AnyElement {
+    let shittim = theme::is_shittim();
+    let radius = theme::radius_lg();
     let shadow = div()
         .absolute()
         .top(px(12.))
         .left(px(12.))
         .size_full()
+        .rounded(px(radius))
+        .overflow_hidden()
         .bg(theme::elevated())
         .child(crate::common::ornament::hatch_fill(
             theme::text().opacity(0.22),
@@ -577,25 +599,45 @@ pub(super) fn showcase_frame(
         .relative()
         .w(px(360.))
         .h(px(280.))
-        .child(shadow);
+        .when(!shittim, |el| el.child(shadow));
+
+    let border_col = if shittim {
+        theme::border_strong()
+    } else {
+        theme::text()
+    };
 
     let Some(card) = card else {
+        let dark = theme::mode().is_dark();
         let empty = div()
             .relative()
             .size_full()
-            .bg(theme::bg())
-            .border_1()
-            .border_color(theme::text())
+            .rounded(px(radius))
+            .overflow_hidden()
+            .when(!shittim, |el| {
+                el.bg(theme::bg())
+                    .border_1()
+                    .border_color(border_col)
+                    .child(crate::common::ornament::hatch_fill(
+                        theme::text().opacity(0.05),
+                    ))
+            })
+            .when(shittim, |el| {
+                el.shadow(theme::card_shadow())
+                    .child(crate::common::shittim_assets::slice9(
+                        crate::common::shittim_assets::AssetId::DialogBg,
+                        crate::common::shittim_assets::BakeMode::SurfaceAdaptive { dark },
+                        0.45,
+                    ))
+            })
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
             .gap(px(theme::GAP_SM))
-            .child(crate::common::ornament::hatch_fill(
-                theme::text().opacity(0.05),
-            ))
             .child(
                 div()
+                    .relative()
                     .text_size(px(theme::FONT_BODY))
                     .font_weight(theme::WEIGHT_BUTTON)
                     .text_color(theme::text())
@@ -603,6 +645,7 @@ pub(super) fn showcase_frame(
             )
             .child(
                 div()
+                    .relative()
                     .text_size(px(theme::FONT_CAPTION))
                     .text_color(theme::text_muted())
                     .child("播放任意一首后，最近听的那张专辑会出现在这里。"),
@@ -616,9 +659,12 @@ pub(super) fn showcase_frame(
     let mut panel = div()
         .relative()
         .size_full()
-        .bg(theme::bg())
+        .rounded(px(radius))
+        .overflow_hidden()
+        .bg(if shittim { theme::panel() } else { theme::bg() })
         .border_1()
-        .border_color(theme::text());
+        .border_color(border_col)
+        .when(shittim, |el| el.p(px(3.)).shadow(theme::card_shadow()));
 
     match crate::common::cover::cover_image(covers, library, card.id, 360., cx) {
         Some(image) => {
@@ -657,6 +703,13 @@ pub(super) fn showcase_frame(
     } else {
         format!("{} │ {}", card.artist, card.meta)
     };
+    let plate_bg = theme::dialogue_bg();
+    let plate_ink = theme::dialogue_fg();
+    let plate_eyebrow = if shittim {
+        format!("{} / RECENT", theme::school().label_en().to_uppercase())
+    } else {
+        "// RECENT / 最近".to_owned()
+    };
 
     panel = panel
         .child(crate::common::ornament::cut_tl(theme::CUT_LG, theme::bg()))
@@ -664,23 +717,43 @@ pub(super) fn showcase_frame(
         .child(
             div()
                 .absolute()
-                .left_0()
-                .bottom_0()
+                .left(px(if shittim { 10.0 } else { 0.0 }))
+                .bottom(px(if shittim { 10.0 } else { 0.0 }))
                 .max_w(px(290.))
+                .rounded(px(if shittim { theme::radius_md() } else { 0.0 }))
+                .overflow_hidden()
+                .when(shittim, |el| {
+                    el.border_1().border_color(theme::cyan().opacity(0.45))
+                })
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .pl(px(theme::GAP_MD))
-                .pr(px(theme::GAP_MD + theme::CUT_LG))
+                .pl(px(theme::GAP_MD + if shittim { 4.0 } else { 0.0 }))
+                .pr(px(theme::GAP_MD + theme::cut_inset(theme::CUT_LG)))
                 .py(px(theme::GAP_SM))
-                .bg(theme::control())
+                .bg(plate_bg)
+                .when(shittim, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(3.))
+                            .bg(theme::cyan()),
+                    )
+                })
                 .child(
                     div()
                         .font(theme::label_font())
                         .text_size(px(theme::FONT_EYEBROW))
                         .font_weight(theme::WEIGHT_BUTTON)
-                        .text_color(theme::text_on_control())
-                        .child("// RECENT / 最近"),
+                        .text_color(if shittim {
+                            theme::cyan_bright()
+                        } else {
+                            plate_ink
+                        })
+                        .child(plate_eyebrow),
                 )
                 .child(
                     div()
@@ -688,7 +761,7 @@ pub(super) fn showcase_frame(
                         .truncate()
                         .text_size(px(theme::FONT_SUBTITLE))
                         .font_weight(theme::WEIGHT_TITLE)
-                        .text_color(theme::text_on_control())
+                        .text_color(plate_ink)
                         .child(card.album.clone()),
                 )
                 .child(
@@ -697,7 +770,7 @@ pub(super) fn showcase_frame(
                         .truncate()
                         .font(theme::field_font())
                         .text_size(px(theme::FONT_CAPTION))
-                        .text_color(theme::text_on_control().opacity(0.72))
+                        .text_color(plate_ink.opacity(0.72))
                         .child(artist),
                 ),
         );

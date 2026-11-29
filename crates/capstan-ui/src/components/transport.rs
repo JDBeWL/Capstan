@@ -2,7 +2,7 @@
 //! 只 `subscribe` 语义事件、不 `observe`。进度每 100ms 变一次，observe 会让按钮每秒重绘十次。
 
 use crate::entities::{PlaybackEntity, PlaybackEvent};
-use crate::icon::{Glyph, icon};
+use crate::icon::{Glyph, icon_inherit};
 use crate::platform::*;
 use crate::theme;
 
@@ -44,6 +44,7 @@ impl Transport {
                 PlaybackEvent::Finished
                 | PlaybackEvent::TrackStarted { .. }
                 | PlaybackEvent::MixingChanged
+                | PlaybackEvent::MixProgress
                 | PlaybackEvent::Sought
                 | PlaybackEvent::VolumeChanged
                 | PlaybackEvent::DevicesChanged
@@ -63,96 +64,71 @@ impl Transport {
 }
 
 impl Render for Transport {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = self.has_track;
-        let prev_hover =
-            enabled.then(|| crate::common::hover::progress("transport-prev", window, cx));
-        let play_hover =
-            enabled.then(|| crate::common::hover::progress("transport-play", window, cx));
-        let next_hover =
-            enabled.then(|| crate::common::hover::progress("transport-next", window, cx));
 
-        // 三个按钮共享的外观壳子。tooltip 同时充当悬停提示和无障碍名称。
-        let round = |id: &'static str, size: f32, hover: Option<f32>, fill: Rgba| {
-            let hover_id = ElementId::from(id);
+        // 次级控件：透明底 + 主题文字色，悬停才浮出一层极淡底色。
+        let secondary = |id: &'static str, glyph: Glyph| {
             let mut button = div()
                 .id(id)
-                .relative()
                 .flex_none()
-                .size(px(size))
+                .size(px(34.))
+                .rounded_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(relative(hover.unwrap_or(0.0)))
-                        .bg(fill),
-                )
-                .child(crate::common::ornament::cut_br(
-                    theme::CUT_SM,
-                    theme::chrome(),
-                ));
-            if hover.is_some() {
-                button = button.on_hover(crate::common::hover::bind(hover_id));
+                .text_color(theme::text())
+                .child(icon_inherit(glyph, 18.));
+            if enabled {
+                button = button
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .active(|style| style.top(px(1.)).opacity(0.8));
+            } else {
+                button = button.opacity(0.4).cursor_default();
             }
             button
         };
 
-        let mut prev = round("transport-prev", 32., prev_hover, theme::elevated()).child(icon(
-            Glyph::SkipBack,
-            16.,
-            if enabled {
-                theme::text_muted()
-            } else {
-                theme::text_faint()
-            },
-        ));
-        // 柠檬黄实心底配近黑三角，同官网播放钮。黑压黄远超 AA，反过来黄三角在浅底上太弱。
-        let mut play = round("transport-play", 40., play_hover, theme::text_muted())
-            .bg(if enabled {
-                theme::control()
-            } else {
-                theme::track()
-            })
-            .child(icon(
+        let mut prev = secondary("transport-prev", Glyph::SkipBack);
+        let mut next = secondary("transport-next", Glyph::SkipForward);
+
+        // 主操作：唯一的实心强调色圆钮，让播放/暂停仍是一眼的视觉重心。
+        let mut play = div()
+            .id("transport-play")
+            .flex_none()
+            .size(px(38.))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::accent())
+            .text_color(theme::text_on_accent())
+            .child(icon_inherit(
                 if self.playing {
                     Glyph::Pause
                 } else {
                     Glyph::Play
                 },
-                if self.playing { 15. } else { 17. },
-                if enabled {
-                    theme::text_on_control()
-                } else {
-                    // 禁用态图标必须用 `text()`，`text_faint` 压 `track()` 底达不到 AA。
-                    theme::text()
-                },
+                20.,
             ));
-        let mut next = round("transport-next", 32., next_hover, theme::elevated()).child(icon(
-            Glyph::SkipForward,
-            16.,
-            if enabled {
-                theme::text_muted()
-            } else {
-                theme::text_faint()
-            },
-        ));
+        if enabled {
+            play = play
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::accent_hover()))
+                .active(|style| style.top(px(1.)).opacity(0.9));
+        } else {
+            play = play.opacity(0.4).cursor_default();
+        }
 
         if enabled {
             prev = prev
-                .cursor_pointer()
-                .hover(|style| style.text_color(theme::text()))
                 .on_click(cx.listener(|_this, _: &ClickEvent, _window, cx| {
                     cx.emit(TransportEvent::Prev);
                 }))
                 .tooltip(crate::common::tooltip::builder("上一曲"));
             // 播放键的事件只看 `enabled`，不看 `playing`。
             play = play
-                .cursor_pointer()
                 .on_click(cx.listener(|_this, _: &ClickEvent, _window, cx| {
                     cx.emit(TransportEvent::TogglePlay);
                 }))
@@ -162,23 +138,18 @@ impl Render for Transport {
                     "播放"
                 }));
             next = next
-                .cursor_pointer()
-                .hover(|style| style.text_color(theme::text()))
                 .on_click(cx.listener(|_this, _: &ClickEvent, _window, cx| {
                     cx.emit(TransportEvent::Next);
                 }))
                 .tooltip(crate::common::tooltip::builder("下一曲"));
         } else {
-            // 禁用态也要给读屏用户一个说明。按钮存在，只是还不可用。
-            play = play
-                .cursor_default()
-                .tooltip(crate::common::tooltip::builder("先导入音乐才能播放"));
+            play = play.tooltip(crate::common::tooltip::builder("先导入音乐才能播放"));
         }
 
         div()
             .flex()
             .items_center()
-            .gap_3()
+            .gap(px(8.))
             .child(prev)
             .child(play)
             .child(next)

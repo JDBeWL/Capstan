@@ -1,6 +1,7 @@
 //! 底部控制栏分三列，左列曲目身份，中列运输与进度，右列模式、音量与队列。
 //! 左右两栏是显式宽度。左 16→240 随窗口连续变化，右固定 320。
-//! 窄于 `STACKED_BOTTOM_MIN`（640px）时改两行，进度条独占一行。
+//! 窄于 `COMPACT_BOTTOM_MIN`（760px）时用精简版：左侧曲目身份，右侧只留播控、队列与「更多」；
+//! 模式、音量、设备、收藏都收进「更多」菜单。两种排布同为 64 高，进度条贴顶。
 
 use crate::components::mini_now_playing::MiniNowPlaying;
 use crate::components::seek_bar::SeekBar;
@@ -8,9 +9,9 @@ use crate::components::settings_panel::SettingsEntity;
 use crate::components::transport::Transport;
 use crate::components::volume::VolumeControl;
 use crate::entities::{LibraryEntity, PlaybackEntity, PlaybackEvent};
-use crate::icon::Glyph;
+use crate::icon::{Glyph, icon_inherit};
 use crate::platform::*;
-use crate::shell::{PanelTab, ShellEntity};
+use crate::shell::{MEDIUM_MIN, PanelTab, ShellEntity};
 use crate::theme;
 
 pub struct BottomBar {
@@ -19,6 +20,10 @@ pub struct BottomBar {
     playback: Entity<PlaybackEntity>,
     settings: Entity<SettingsEntity>,
     mini: Entity<MiniNowPlaying>,
+    /// 单行布局在 760–860 这段用的小尺寸副本。
+    mini_compact: Entity<MiniNowPlaying>,
+    /// 精简底栏专用：小尺寸且不画爱心（收藏在「更多」里）。
+    mini_plain: Entity<MiniNowPlaying>,
     transport: Entity<Transport>,
     seek: Entity<SeekBar>,
     volume: Entity<VolumeControl>,
@@ -32,6 +37,8 @@ impl BottomBar {
         playback: Entity<PlaybackEntity>,
         settings: Entity<SettingsEntity>,
         mini: Entity<MiniNowPlaying>,
+        mini_compact: Entity<MiniNowPlaying>,
+        mini_plain: Entity<MiniNowPlaying>,
         transport: Entity<Transport>,
         seek: Entity<SeekBar>,
         volume: Entity<VolumeControl>,
@@ -53,6 +60,8 @@ impl BottomBar {
             playback,
             settings,
             mini,
+            mini_compact,
+            mini_plain,
             transport,
             seek,
             volume,
@@ -125,12 +134,13 @@ fn device_menu(
 
 impl Render for BottomBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (show_mini, stacked, left_width) = {
+        let (compact, width, lyrics_open, panel) = {
             let shell = self.shell.read(cx);
             (
-                shell.shows_mini_now_playing(),
-                shell.stacks_bottom_bar(),
-                shell.bottom_left_width(),
+                shell.compact_bottom_bar(),
+                shell.width(),
+                shell.shows_lyrics(),
+                shell.right_panel(),
             )
         };
         let (shuffle, smart_mix, repeat, count) = {
@@ -143,25 +153,55 @@ impl Render for BottomBar {
             )
         };
 
+        let shittim = theme::is_shittim();
         let bar = div()
+            .relative()
             .flex_none()
             .w_full()
-            .h(px(theme::bottom_bar_height(stacked)))
-            .bg(theme::chrome())
-            .border_t_1()
-            .border_color(theme::border());
+            .h(px(theme::BOTTOM_BAR_H))
+            .bg(if shittim {
+                theme::topbar_bg()
+            } else {
+                theme::chrome()
+            })
+            .when(theme::is_endfield(), |bar| {
+                bar.border_t_1().border_color(theme::border())
+            });
 
-        // 曲库为空时三个控件仍常驻、只降级为禁用态，整栏消失会让布局跳动。
         let enabled = count > 0;
-
-        // 随机与循环按钮由 `mode_group` 现场构造。`AnyElement` 不是 `Clone`，两种布局各用一次。
-
-        let panel = self.shell.read(cx).right_panel();
         let now_playing_open = panel == Some(PanelTab::NowPlaying);
         let queue_open = panel == Some(PanelTab::Queue);
-        let lyrics_open = self.shell.read(cx).shows_lyrics();
+        let show_smart_mix = width >= 960.0;
+        let modes = ModeState {
+            shuffle,
+            smart_mix,
+            repeat,
+            enabled,
+        };
 
-        let right = |fixed_width: Option<f32>, window: &mut Window, cx: &mut App| {
+        // 视图类操作：歌词、队列、正在播放、设备。单行与两行布局都摆在右端。
+        let actions = |window: &mut Window, cx: &mut App| {
+            let lyrics = crate::common::button::IconButton::new("bar-lyrics", Glyph::Lyrics)
+                .label(if lyrics_open {
+                    "关闭歌词"
+                } else {
+                    "歌词"
+                })
+                .box_size(28.)
+                .glyph_size(15.)
+                .active(lyrics_open)
+                .enabled(enabled)
+                .on_click({
+                    let shell = self.shell.clone();
+                    move |_, _, cx| {
+                        shell.update(cx, ShellEntity::toggle_lyrics);
+                    }
+                })
+                .hover_progress(window, cx)
+                .render();
+
+            let queue = queue_button(self.shell.clone(), enabled, queue_open, window, cx);
+
             let now_playing =
                 crate::common::button::IconButton::new("bar-now-playing", Glyph::PanelRight)
                     .label(if enabled {
@@ -169,8 +209,8 @@ impl Render for BottomBar {
                     } else {
                         "先导入音乐才能查看"
                     })
-                    .box_size(32.)
-                    .glyph_size(16.)
+                    .box_size(28.)
+                    .glyph_size(15.)
                     .active(now_playing_open)
                     .enabled(enabled)
                     .on_click({
@@ -184,49 +224,11 @@ impl Render for BottomBar {
                     .hover_progress(window, cx)
                     .render();
 
-            let lyrics = crate::common::button::IconButton::new("bar-lyrics", Glyph::Lyrics)
-                .label(if lyrics_open {
-                    "关闭歌词"
-                } else {
-                    "歌词"
-                })
-                .box_size(32.)
-                .glyph_size(16.)
-                .active(lyrics_open)
-                .enabled(enabled)
-                .on_click({
-                    let shell = self.shell.clone();
-                    move |_, _, cx| {
-                        shell.update(cx, ShellEntity::toggle_lyrics);
-                    }
-                })
-                .hover_progress(window, cx)
-                .render();
-
-            let queue = crate::common::button::IconButton::new("bar-queue", Glyph::Queue)
-                .label(if enabled {
-                    "播放队列"
-                } else {
-                    "先导入音乐才能查看队列"
-                })
-                .box_size(32.)
-                .glyph_size(16.)
-                .active(queue_open)
-                .enabled(enabled)
-                .on_click({
-                    let shell = self.shell.clone();
-                    move |_, _, cx| {
-                        shell.update(cx, |shell, cx| shell.toggle_panel(PanelTab::Queue, cx));
-                    }
-                })
-                .hover_progress(window, cx)
-                .render();
-
             let devices = crate::common::menu::dropdown(
                 crate::common::button::IconButton::new("bar-devices", Glyph::Devices)
                     .label("播放设备")
-                    .box_size(32.)
-                    .glyph_size(16.)
+                    .box_size(28.)
+                    .glyph_size(15.)
                     .hover_progress(window, cx)
                     .render(),
                 Anchor::TopRight,
@@ -237,158 +239,293 @@ impl Render for BottomBar {
                 },
             );
 
-            let mut group = div()
+            div()
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_end()
-                .gap(px(theme::GAP_SM))
-                .child(now_playing)
+                .gap(px(4.))
                 .child(lyrics)
                 .child(queue)
+                .child(now_playing)
                 .child(devices)
-                .child(self.volume.clone());
-
-            if let Some(width) = fixed_width {
-                group = group.w(px(width));
-            }
-            group
+                .into_any_element()
         };
 
-        if stacked {
-            return bar
+        let top_seek = div()
+            .absolute()
+            .top(px(if theme::is_endfield() { 1.0 } else { 0.0 }))
+            .left_0()
+            .right_0()
+            .child(self.seek.clone());
+
+        if compact {
+            // 精简版：左侧曲目身份（点一下进歌词页），中间三个播控，右侧音量、队列与「更多」。
+            // 左右两侧都是等宽的弹性区，播控因此严格居中；低频开关仍在「更多」里。
+            let right = div()
+                .flex_none()
                 .flex()
-                .flex_col()
                 .items_center()
-                .justify_center()
                 .gap(px(theme::GAP_XS))
+                .child(self.volume.clone())
+                .child(queue_button(
+                    self.shell.clone(),
+                    enabled,
+                    queue_open,
+                    window,
+                    cx,
+                ))
+                .child(more_button(
+                    self.playback.clone(),
+                    self.library.clone(),
+                    self.settings.clone(),
+                    window,
+                    cx,
+                ));
+
+            // 歌词页上方已经有歌名与歌手，这里只撤掉信息，播控仍然居中。
+            let row = div()
+                .flex_1()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(theme::GAP_MD))
                 .px(px(theme::GAP_LG))
+                .pt(px(2.))
                 .child(
                     div()
-                        .flex_none()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .gap(px(theme::GAP_LG))
-                        .child(mode_group(
-                            self.transport.clone(),
-                            &self.library,
-                            shuffle,
-                            smart_mix,
-                            repeat,
-                            enabled,
-                        ))
-                        .child(right(None, window, cx)),
+                        .when(!lyrics_open, |slot| slot.child(self.mini_plain.clone())),
                 )
+                .child(div().flex_none().child(self.transport.clone()))
                 .child(
                     div()
-                        .flex_none()
-                        .w_full()
+                        .flex_1()
                         .min_w_0()
-                        .child(self.seek.clone()),
-                )
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .child(right),
+                );
+
+            return div()
+                .relative()
+                .flex_none()
+                .w_full()
+                .h(px(theme::BOTTOM_BAR_H))
+                .child(bar.flex().flex_col().child(row))
+                .child(top_seek)
                 .into_any_element();
         }
 
-        let mut row = bar
-            .flex()
-            .items_center()
-            .gap(px(theme::GAP_LG))
-            .px(px(theme::GAP_LG));
+        let center_transport =
+            center_transport_group(self.transport.clone(), &self.library, modes, show_smart_mix);
 
-        // 左栏始终存在；宽度与内容是两件事，`show_mini` 只管要不要往里放东西。
-        row = row.child(
-            div()
-                .flex_none()
-                .w(px(left_width))
-                .min_w_0()
-                .when(show_mini, |col| col.child(self.mini.clone())),
-        );
+        // 歌词页上下都已经有歌名，底栏不再重复一份（分栏与非分栏都算）；
+        // 其余情况单行左栏一定有信息：够宽用完整版，760–860 用紧凑版，别让左侧空着。
+        let mini: Option<AnyElement> = if lyrics_open {
+            None
+        } else if width >= MEDIUM_MIN {
+            Some(self.mini.clone().into_any_element())
+        } else {
+            Some(self.mini_compact.clone().into_any_element())
+        };
 
-        let center = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(theme::GAP_XS))
-            .child(mode_group(
-                self.transport.clone(),
-                &self.library,
-                shuffle,
-                smart_mix,
-                repeat,
-                enabled,
-            ))
+        div()
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(px(theme::BOTTOM_BAR_H))
             .child(
-                div()
-                    .w_full()
-                    .max_w(px(theme::BOTTOM_CENTER_MAX))
-                    .child(self.seek.clone()),
-            );
-
-        row.child(center)
-            .child(right(Some(theme::BOTTOM_RIGHT_W), window, cx))
+                bar.flex().flex_col().child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(theme::GAP_MD))
+                        .px(px(theme::GAP_XL))
+                        .pt(px(2.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .children(mini),
+                        )
+                        .child(div().flex_none().child(center_transport))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(theme::GAP_SM))
+                                .child(actions(window, cx))
+                                .child(self.volume.clone()),
+                        ),
+                ),
+            )
+            .child(top_seek)
             .into_any_element()
     }
 }
 
-/// 传输区两侧的「智能混排」「随机」与「循环」按钮加中间的传输控件，合成一条操作带统一间距与基线。
-fn mode_group(
-    transport: Entity<Transport>,
-    library: &Entity<LibraryEntity>,
+fn transport_mode_button(
+    id: &'static str,
+    glyph: Glyph,
+    label: &'static str,
+    enabled: bool,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    // 开启态用 trace 而不是 accent：终末地浅色下 accent 是纯信号黄，压在近白底栏上看不清；
+    // trace 在浅色取墨、深色取黄，另外两套主题与 accent 同色。
+    let active_color = theme::trace();
+    let mut button = div()
+        .id(id)
+        .relative()
+        .flex_none()
+        .size(px(30.))
+        .rounded(px(theme::radius_sm()))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(if active {
+            active_color
+        } else {
+            theme::text_muted()
+        })
+        .child(icon_inherit(glyph, 16.));
+    if active {
+        // 开启态只让图标吃状态色，底部一点小圆灯提醒这是个开关，不再铺整块彩底。
+        button = button.child(
+            div()
+                .absolute()
+                .bottom(px(3.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(div().size(px(3.)).rounded_full().bg(active_color)),
+        );
+    }
+    if enabled {
+        button = button
+            .cursor_pointer()
+            .hover(move |style| {
+                style.bg(theme::hover()).text_color(if active {
+                    active_color
+                } else {
+                    theme::text()
+                })
+            })
+            .active(|style| style.top(px(1.)).opacity(0.82))
+            .tab_index(crate::common::button::TAB_STOP)
+            .focus_visible(theme::focus_ring)
+            .role(Role::Button)
+            .on_click(on_click);
+    } else {
+        button = button.opacity(0.35).cursor_default();
+    }
+    button
+        .aria_label(label)
+        .tooltip(crate::common::tooltip::builder(label))
+        .into_any_element()
+}
+
+/// 底栏模式键的当前状态。
+#[derive(Clone, Copy)]
+struct ModeState {
     shuffle: bool,
     smart_mix: bool,
     repeat: crate::entities::RepeatState,
     enabled: bool,
-) -> AnyElement {
-    let smart_mix_button = crate::common::button::IconButton::new("bar-smart-mix", Glyph::SmartMix)
-        .label(if smart_mix {
-            "智能混排：开（按 BPM、调性与能量主动编排队列）"
-        } else {
-            "智能混排：关（按 BPM、调性与能量主动编排队列）"
-        })
-        .active(smart_mix)
-        .enabled(enabled)
-        .on_click({
-            let library = library.clone();
-            move |_, _, cx| library.update(cx, LibraryEntity::toggle_smart_mix)
-        })
-        .render();
+}
 
-    let shuffle_button = crate::common::button::IconButton::new("bar-shuffle", Glyph::Shuffle)
-        .label(if shuffle {
+fn shuffle_button(library: &Entity<LibraryEntity>, enabled: bool, active: bool) -> AnyElement {
+    transport_mode_button(
+        "bar-shuffle",
+        Glyph::Shuffle,
+        if active {
             "随机播放：开"
         } else {
             "随机播放：关"
-        })
-        .active(shuffle)
-        .enabled(enabled)
-        .on_click({
+        },
+        enabled,
+        active,
+        {
             let library = library.clone();
             move |_, _, cx| library.update(cx, LibraryEntity::toggle_shuffle)
-        })
-        .render();
+        },
+    )
+}
 
-    let repeat_glyph = match repeat {
-        crate::entities::RepeatState::One => Glyph::RepeatOne,
-        _ => Glyph::RepeatAll,
-    };
-    let repeat_active = repeat != crate::entities::RepeatState::Off;
-    let repeat_button = crate::common::button::IconButton::new("bar-repeat", repeat_glyph)
-        .label(if repeat_active {
+fn repeat_button(
+    library: &Entity<LibraryEntity>,
+    enabled: bool,
+    repeat: crate::entities::RepeatState,
+) -> AnyElement {
+    let active = repeat != crate::entities::RepeatState::Off;
+    transport_mode_button(
+        "bar-repeat",
+        if repeat == crate::entities::RepeatState::One {
+            Glyph::RepeatOne
+        } else {
+            Glyph::RepeatAll
+        },
+        if active {
             repeat.label()
         } else {
             "循环：关"
-        })
-        .active(repeat_active)
-        .enabled(enabled)
-        .on_click({
+        },
+        enabled,
+        active,
+        {
             let library = library.clone();
             move |_, _, cx| library.update(cx, LibraryEntity::cycle_repeat)
-        })
-        .render();
+        },
+    )
+}
+
+fn smart_mix_button(library: &Entity<LibraryEntity>, enabled: bool, active: bool) -> AnyElement {
+    transport_mode_button(
+        "bar-smart-mix",
+        Glyph::SmartMix,
+        if active {
+            "智能混排：开（按 BPM、调性与能量主动编排队列）"
+        } else {
+            "智能混排：关（按 BPM、调性与能量主动编排队列）"
+        },
+        enabled,
+        active,
+        {
+            let library = library.clone();
+            move |_, _, cx| library.update(cx, LibraryEntity::toggle_smart_mix)
+        },
+    )
+}
+
+/// 单行布局的居中播控组：模式键分列播控两侧，整组左右对称，播放键落在正中。
+fn center_transport_group(
+    transport: Entity<Transport>,
+    library: &Entity<LibraryEntity>,
+    modes: ModeState,
+    show_smart_mix: bool,
+) -> AnyElement {
+    let ModeState {
+        shuffle,
+        smart_mix,
+        repeat,
+        enabled,
+    } = modes;
+
+    let smart_btn = show_smart_mix.then(|| smart_mix_button(library, enabled, smart_mix));
 
     div()
         .flex_none()
@@ -396,9 +533,135 @@ fn mode_group(
         .items_center()
         .justify_center()
         .gap(px(theme::GAP_MD))
-        .child(smart_mix_button)
-        .child(shuffle_button)
+        .children(smart_btn)
+        .child(shuffle_button(library, enabled, shuffle))
         .child(transport)
-        .child(repeat_button)
+        .child(repeat_button(library, enabled, repeat))
         .into_any_element()
+}
+
+fn queue_button(
+    shell: Entity<ShellEntity>,
+    enabled: bool,
+    active: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    crate::common::button::IconButton::new("bar-queue", Glyph::Queue)
+        .label(if enabled {
+            "播放队列"
+        } else {
+            "先导入音乐才能查看队列"
+        })
+        .box_size(28.)
+        .glyph_size(15.)
+        .active(active)
+        .enabled(enabled)
+        .on_click(move |_, _, cx| {
+            shell.update(cx, |shell, cx| shell.toggle_panel(PanelTab::Queue, cx));
+        })
+        .hover_progress(window, cx)
+        .render()
+        .into_any_element()
+}
+
+/// 精简底栏的「更多」入口。低频控件全部收进这个菜单，栏面上只留最高频的五个键。
+fn more_button(
+    playback: Entity<PlaybackEntity>,
+    library: Entity<LibraryEntity>,
+    settings: Entity<SettingsEntity>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let trigger = crate::common::button::IconButton::new("bar-more", Glyph::More)
+        .label("更多")
+        .box_size(28.)
+        .glyph_size(15.)
+        .hover_progress(window, cx)
+        .render();
+
+    // `BottomRight` 让面板整个落在按钮上方；用 `TopRight` 会盖住按钮，
+    // 光标恰好停在最下面一项上，子菜单一展开就被误触。
+    crate::common::menu::dropdown(trigger, Anchor::BottomRight, move |menu, window, cx| {
+        more_menu(menu, window, &playback, &library, &settings, cx)
+    })
+}
+
+/// 「更多」面板：随机、循环、智能混排、收藏、音量与输出设备。
+/// 音量不拆成几个档位，直接把底栏那份滑杆搬进来，手感与宽屏一致。
+fn more_menu(
+    menu: PopupMenu,
+    window: &mut Window,
+    playback: &Entity<PlaybackEntity>,
+    library: &Entity<LibraryEntity>,
+    settings: &Entity<SettingsEntity>,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let (shuffle, smart_mix, repeat) = {
+        let library = library.read(cx);
+        (
+            library.is_shuffle(),
+            library.is_smart_mix(),
+            library.repeat_state(),
+        )
+    };
+    let current = playback.read(cx).current().map(|track| track.id);
+    let liked = current.is_some_and(|id| library.read(cx).is_liked(id));
+    let repeat_active = repeat != crate::entities::RepeatState::Off;
+
+    // 勾选图标在本项目的图标主题里没有对应资源，状态直接写进文字，读起来更快。
+    let menu = menu
+        .min_w(px(240.))
+        .item(
+            PopupMenuItem::new(if shuffle {
+                "随机播放：开"
+            } else {
+                "随机播放：关"
+            })
+            .on_click({
+                let library = library.clone();
+                move |_, _, cx| library.update(cx, LibraryEntity::toggle_shuffle)
+            }),
+        )
+        .item(
+            PopupMenuItem::new(if repeat_active {
+                repeat.label()
+            } else {
+                "循环：关"
+            })
+            .on_click({
+                let library = library.clone();
+                move |_, _, cx| library.update(cx, LibraryEntity::cycle_repeat)
+            }),
+        )
+        .item(
+            PopupMenuItem::new(if smart_mix {
+                "智能混排：开"
+            } else {
+                "智能混排：关"
+            })
+            .on_click({
+                let library = library.clone();
+                move |_, _, cx| library.update(cx, LibraryEntity::toggle_smart_mix)
+            }),
+        )
+        .item(
+            PopupMenuItem::new(if liked { "取消收藏" } else { "收藏" })
+                .disabled(current.is_none())
+                .on_click({
+                    let library = library.clone();
+                    move |_, _, cx| {
+                        if let Some(id) = current {
+                            library.update(cx, |library, cx| library.toggle_like(id, cx));
+                        }
+                    }
+                }),
+        )
+        .item(PopupMenuItem::separator());
+
+    // 输出设备沿用原来自菜单，插拔后列表仍然实时。
+    let devices = PopupMenu::build(window, cx, |menu, _window, cx| {
+        device_menu(menu, playback, settings, cx)
+    });
+    menu.item(PopupMenuItem::submenu("播放设备", devices))
 }

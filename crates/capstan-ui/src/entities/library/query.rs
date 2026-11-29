@@ -244,6 +244,13 @@ impl LibraryEntity {
                     .map(|(index, _)| index)
                     .collect(),
             ),
+            // 每日推荐自带推荐序，按它出下标，不跟着曲库顺序走。
+            Scope::DailyMix => Some(
+                self.daily_mix_ids()
+                    .into_iter()
+                    .filter_map(|id| self.playlist.index_of(id))
+                    .collect(),
+            ),
         }
     }
 

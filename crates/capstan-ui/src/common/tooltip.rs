@@ -9,13 +9,19 @@ pub struct TextTooltip {
 
 impl Render for TextTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let shittim = theme::is_shittim();
         div()
             .px(px(theme::GAP_SM))
             .py(px(theme::GAP_XS))
-            .rounded(px(theme::RADIUS_SM))
-            .bg(theme::elevated())
+            .rounded(px(theme::radius_sm()))
+            .bg(if shittim {
+                theme::panel()
+            } else {
+                theme::elevated()
+            })
             .border_1()
-            .border_color(theme::border())
+            .border_color(theme::border_strong())
+            .when(shittim, |el| el.shadow(theme::card_shadow()))
             .text_size(px(theme::FONT_CAPTION))
             .text_color(theme::text())
             .child(self.label.clone())

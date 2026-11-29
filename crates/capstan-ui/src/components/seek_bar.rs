@@ -9,10 +9,10 @@ use crate::entities::PlaybackEntity;
 use crate::platform::*;
 use crate::theme;
 
-const TRACK_H: f32 = 3.0;
-const TRACK_H_ACTIVE: f32 = 6.0;
-/// 命中区高度，不能高到盖住底栏里上下的其它元素。
-const HIT_H: f32 = 22.0;
+const TRACK_H: f32 = 2.0;
+const TRACK_H_ACTIVE: f32 = 4.0;
+/// 顶边通栏进度条命中区高度，停在底栏上缘。
+const HIT_H: f32 = 12.0;
 
 pub struct SeekBar {
     playback: Entity<PlaybackEntity>,
@@ -63,14 +63,16 @@ impl SeekBar {
 
 impl Render for SeekBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (playing_ratio, position, duration) = {
+        let (playing_ratio, position, duration, mixing) = {
             let playback = self.playback.read(cx);
             (
                 playback.progress(),
                 playback.position(),
                 playback.duration(),
+                playback.is_mixing() && playback.is_playing(),
             )
         };
+        let reduce = cx.reduce_motion();
 
         let ratio = self.drag.unwrap_or(playing_ratio);
         let shown = match self.drag {
@@ -78,6 +80,7 @@ impl Render for SeekBar {
             None => position,
         };
 
+        let shittim = theme::is_shittim();
         let active = self.hovered || self.drag.is_some();
         let track_height = if active { TRACK_H_ACTIVE } else { TRACK_H };
 
@@ -87,126 +90,166 @@ impl Render for SeekBar {
                 .ok();
         };
 
-        div()
-            .flex()
-            .items_center()
-            .gap(px(theme::GAP_MD))
+        let mut root = div()
+            .id("seek-bar")
+            .tab_index(crate::common::button::TAB_STOP)
+            .focus_visible(theme::focus_ring)
+            .role(Role::Slider)
+            .aria_label("播放进度")
+            .relative()
             .w_full()
-            .child(time_label(
-                shown,
-                if active {
-                    theme::text()
-                } else {
-                    theme::text_muted()
-                },
-                true,
-            ))
+            .h(px(HIT_H))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    this.drag = Some(this.ratio_at(event.position.x));
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                if this.drag.is_some() {
+                    this.drag = Some(this.ratio_at(event.position.x));
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
+                    this.commit_drag(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
+                    this.commit_drag(cx);
+                }),
+            )
+            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                if this.hovered != *hovered {
+                    this.hovered = *hovered;
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
-                    .id("seek-bar")
-                    // 只进 Tab 序列；聚焦后的操作走全局 ←/→（步长在 `shortcuts::SEEK_SECONDS`），这里不另接一套。
-                    .tab_index(crate::common::button::TAB_STOP)
-                    .focus_visible(theme::focus_ring)
-                    .role(Role::Slider)
-                    .aria_label("播放进度")
                     .relative()
-                    .flex_1()
-                    .h(px(HIT_H))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                            // 按下即从整条轨道取值，不要求先精确抓到滑块。
-                            this.drag = Some(this.ratio_at(event.position.x));
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
-                        if this.drag.is_some() {
-                            this.drag = Some(this.ratio_at(event.position.x));
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
-                            this.commit_drag(cx);
-                        }),
-                    )
-                    // 条外松手也要结束拖动。`on_mouse_up` 要求松手时元素仍被命中，
-                    // 在 22px 命中区外松手就收不到，`drag` 会一直保留、进度显示冻结在预览值。
-                    .on_mouse_up_out(
-                        MouseButton::Left,
-                        cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
-                            this.commit_drag(cx);
-                        }),
-                    )
-                    .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
-                        if this.hovered != *hovered {
-                            this.hovered = *hovered;
-                            cx.notify();
-                        }
-                    }))
+                    .w_full()
+                    .h(px(track_height))
+                    .bg(theme::border_soft())
+                    // 混音期换成前曲强调色到后曲薄荷青的双色轨，结束后淡回单色。
                     .child(
                         div()
                             .relative()
-                            .w_full()
-                            .h(px(track_height))
-                            .bg(theme::track())
-                            .child(
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .h_full()
+                            .w(relative(ratio))
+                            .when(shittim, |el| {
+                                el.bg(linear_gradient(
+                                    90.0,
+                                    linear_color_stop(theme::accent(), 0.0),
+                                    linear_color_stop(theme::cyan(), 1.0),
+                                ))
+                            })
+                            .when(!shittim, |el| el.bg(theme::accent()))
+                            .child({
                                 div()
                                     .absolute()
-                                    .left_0()
-                                    .top_0()
-                                    .h_full()
-                                    .w(relative(ratio))
-                                    .bg(theme::control()),
-                            )
-                            .child(
-                                // 当前位置用一枚黄色小方块标出；静止时不显示，悬停与拖动才出现。
-                                div()
-                                    .absolute()
-                                    .top(relative(0.5))
-                                    .mt(px(-5.))
-                                    .left(relative(ratio))
-                                    .ml(px(-5.))
-                                    .size(px(10.))
-                                    .bg(theme::accent())
-                                    .opacity(if active { 1.0 } else { 0.0 }),
-                            ),
+                                    .inset_0()
+                                    .bg(linear_gradient(
+                                        90.0,
+                                        linear_color_stop(theme::accent(), 0.0),
+                                        linear_color_stop(theme::cyan(), 1.0),
+                                    ))
+                                    .with_animation(
+                                        SharedString::from(format!("seek-mix-fill-{mixing}")),
+                                        Animation::new(Duration::from_millis(160)),
+                                        move |el, t| el.opacity(if mixing { t } else { 1.0 - t }),
+                                    )
+                            }),
                     )
+                    // 混音前沿的呼吸光晕，明暗只走透明度，不挪位置。
+                    .when(mixing && ratio > 0.0, |track| {
+                        if reduce {
+                            track.child(glow(ratio, 0.22))
+                        } else {
+                            track.child(glow(ratio, 0.0).with_animation(
+                                "seek-mix-glow",
+                                Animation::new(Duration::from_millis(900)).repeat(),
+                                |el, t| {
+                                    let pulse = 0.5 + 0.5 * (t * std::f32::consts::TAU).sin();
+                                    el.opacity(0.18 + 0.28 * pulse)
+                                },
+                            ))
+                        }
+                    })
                     .child(
-                        canvas(
-                            capture,
-                            |_bounds: Bounds<Pixels>,
-                             _state: (),
-                             _window: &mut Window,
-                             _cx: &mut App| {},
-                        )
-                        .absolute()
-                        .size_full(),
+                        div()
+                            .absolute()
+                            .top(relative(0.5))
+                            .mt(px(-5.))
+                            .left(relative(ratio))
+                            .ml(px(-5.))
+                            .size(px(10.))
+                            .rounded_full()
+                            .bg(if shittim || mixing {
+                                theme::cyan()
+                            } else {
+                                theme::accent()
+                            })
+                            .border_2()
+                            .border_color(theme::panel())
+                            .opacity(if active { 1.0 } else { 0.0 }),
                     ),
             )
-            .child(time_label(duration, theme::text_muted(), false))
+            .child(
+                canvas(
+                    capture,
+                    |_bounds: Bounds<Pixels>, _state: (), _window: &mut Window, _cx: &mut App| {},
+                )
+                .absolute()
+                .size_full(),
+            );
+
+        if active && duration > Duration::ZERO {
+            root = root.child(
+                div()
+                    .absolute()
+                    .right(px(theme::GAP_LG))
+                    .top(px(track_height + 2.0))
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded(px(theme::radius_sm()))
+                    .bg(theme::panel().opacity(0.92))
+                    .border_1()
+                    .border_color(theme::border())
+                    .font(theme::field_font())
+                    .text_size(px(theme::FONT_MICRO))
+                    .text_color(theme::text())
+                    .child(format!(
+                        "{} / {}",
+                        format_duration(shown),
+                        format_duration(duration)
+                    )),
+            );
+        }
+
+        root
     }
 }
 
-fn time_label(value: Duration, color: Rgba, align_right: bool) -> impl IntoElement {
-    // 固定宽度。时间字符串长度会变（`9:59` ↔ `1:00:00`），不固定会每秒把进度条左右推一下。
-    let label = div()
-        .flex_none()
-        .w(px(52.))
-        .flex()
-        .font(theme::field_font())
-        .text_size(px(theme::FONT_CAPTION))
-        .text_color(color)
-        .child(format_duration(value));
-
-    if align_right {
-        label.justify_end()
-    } else {
-        label.justify_start()
-    }
+/// 混音前沿的光晕。位置跟随播放比例，呼吸靠外层动画改透明度。
+fn glow(ratio: f32, opacity: f32) -> Div {
+    div()
+        .absolute()
+        .top(relative(0.5))
+        .mt(px(-5.))
+        .left(relative(ratio))
+        .ml(px(-5.))
+        .size(px(10.))
+        .rounded_full()
+        .bg(theme::cyan())
+        .opacity(opacity)
 }

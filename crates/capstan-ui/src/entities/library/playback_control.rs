@@ -2,6 +2,8 @@
 //! 由 [`LibraryEntity::effective_mode`] 折算成 `PlayMode`，
 //! 再由 [`LibraryEntity::set_mode`] 拆回来；两个方向必须成对修改。
 
+use std::collections::HashSet;
+
 use capstan_core::{Advance, PlayMode, Track, TrackId, album_key, artist_keys};
 
 use crate::platform::*;
@@ -85,6 +87,7 @@ impl LibraryEntity {
                 .get(*id)
                 .is_some_and(|list| list.contains(track.id)),
             Scope::Favorites => self.liked.contains(track.id),
+            Scope::DailyMix => self.daily_mix_ids().contains(&track.id),
         }
     }
 
@@ -118,6 +121,7 @@ impl LibraryEntity {
         if self.refuse_unplayable(id, cx) {
             return None;
         }
+        self.fm_active = false;
         let queue = self
             .albums()
             .iter()
@@ -142,6 +146,7 @@ impl LibraryEntity {
         if self.refuse_unplayable(id, cx) {
             return None;
         }
+        self.fm_active = false;
         let queue = self
             .artists()
             .iter()
@@ -163,6 +168,7 @@ impl LibraryEntity {
         if self.refuse_unplayable(id, cx) {
             return None;
         }
+        self.fm_active = false;
 
         let whole_library = !self.scope.is_scoped() && !self.has_query();
         let queue = if whole_library {
@@ -217,6 +223,7 @@ impl LibraryEntity {
         if self.refuse_unplayable(first, cx) {
             return None;
         }
+        self.fm_active = false;
         self.playlist.set_queue(Some(ids.to_vec()), self.seed);
         self.persist_queue();
         let played = self.activate(first, cx);
@@ -224,6 +231,117 @@ impl LibraryEntity {
             cx.emit(LibraryEvent::SmartMixRequested);
         }
         played
+    }
+
+    /// 把今日推荐整份设为队列并从第一首开播。首页卡片的播放键用它。
+    pub fn play_daily_mix(&mut self, cx: &mut Context<Self>) -> Option<Track> {
+        let ids = self.daily_mix_ids();
+        if ids.is_empty() {
+            cx.emit(LibraryEvent::Failed(
+                "曲库里没有引擎能播放的曲目".to_owned(),
+            ));
+            return None;
+        }
+        self.activate_selection(&ids, cx)
+    }
+
+    /// 是否正处于「私人漫游」发起的队列里。
+    pub fn is_personal_fm_active(&self) -> bool {
+        self.fm_active
+    }
+
+    /// 启动私人漫游：队列换成整库、打开智能混排，并以 `seed_hint`（或其后的随机好歌）起手。
+    /// 曲目播完由列表循环兜住，不会停在队尾。
+    pub fn start_personal_fm(
+        &mut self,
+        seed_hint: Option<TrackId>,
+        cx: &mut Context<Self>,
+    ) -> Option<Track> {
+        let playable: Vec<TrackId> = self
+            .playlist
+            .tracks()
+            .iter()
+            .filter(|track| track.is_playable())
+            .map(|track| track.id)
+            .collect();
+        if playable.is_empty() {
+            cx.emit(LibraryEvent::Failed(
+                "曲库里没有引擎能播放的曲目".to_owned(),
+            ));
+            return None;
+        }
+
+        let seed_id = if let Some(id) = seed_hint.filter(|id| playable.contains(id)) {
+            id
+        } else {
+            // 优先最近没播过的歌，每次起手都不重复上一轮。
+            let recent: HashSet<TrackId> = self
+                .recents
+                .newest(super::daily::RECENT_WINDOW)
+                .iter()
+                .copied()
+                .collect();
+            let fresh: Vec<TrackId> = playable
+                .iter()
+                .copied()
+                .filter(|id| !recent.contains(id))
+                .collect();
+            let pool: &[TrackId] = if fresh.is_empty() { &playable } else { &fresh };
+            let index = (self.next_rand() % pool.len() as u64) as usize;
+            pool[index]
+        };
+
+        // 整库队列：彻底解除单张专辑或歌单的锁定。
+        self.playlist.set_queue(None, self.seed);
+        self.persist_queue();
+        self.fm_active = true;
+
+        // 电台到队尾继续转，不因「不循环」停播。
+        if self.repeat != RepeatState::All {
+            self.repeat = RepeatState::All;
+            self.apply_mode(false, cx);
+            cx.emit(LibraryEvent::PrefsChanged);
+        }
+        if !self.smart_mix || self.shuffle {
+            self.set_smart_mix(true, cx);
+        }
+
+        let played = self.activate(seed_id, cx);
+        if played.is_some() {
+            // 已开着智能混排时 `set_smart_mix` 不会重发，这里补一次让上层立即编排。
+            cx.emit(LibraryEvent::SmartMixRequested);
+        }
+        played
+    }
+
+    /// 漫游下一首：已在漫游里就顺队列推进，还没开始就用新种子起一轮。
+    pub fn next_personal_fm(&mut self, cx: &mut Context<Self>) -> Option<Track> {
+        if !self.fm_active {
+            return self.start_personal_fm(None, cx);
+        }
+        match self.step_next() {
+            Step::Stop => self.start_personal_fm(None, cx),
+            Step::Play(_) | Step::Restart => {
+                let id = self.current_id()?;
+                self.activate(id, cx)
+            }
+        }
+    }
+
+    /// 换一首随机起手：丢弃当前种子，从全库重新抽一首未听过的歌。
+    pub fn reroll_personal_fm(&mut self, cx: &mut Context<Self>) -> Option<Track> {
+        self.start_personal_fm(None, cx)
+    }
+
+    /// 推进随机种子后取一个混合值，供漫游起手曲使用。
+    fn next_rand(&mut self) -> u64 {
+        self.seed = self
+            .seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let mut z = self.seed;
+        z = (z ^ (z >> 33)).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        z ^ (z >> 33)
     }
 
     /// 让播放队列的光标落在这一首上。续播时用。`set_now_playing` 只挪列表光标，
@@ -245,6 +363,7 @@ impl LibraryEntity {
             return None;
         }
         self.set_focus(id, cx);
+        self.switch_dir = 1;
         // 鼠标点不是键盘导航。光标跟过来了，底色不该因此亮起来（`↑↓` 走 `move_focus` 才会亮）。
         self.cursor_visible = false;
         let track = self.playlist.current()?.clone();
@@ -265,6 +384,7 @@ impl LibraryEntity {
     }
 
     pub fn step_next(&mut self) -> Step {
+        self.switch_dir = 1;
         match self.playlist.next() {
             Advance::To(_) => self.resolve_current(),
             Advance::Restart => Step::Restart,
@@ -273,6 +393,7 @@ impl LibraryEntity {
     }
 
     pub fn step_prev(&mut self) -> Step {
+        self.switch_dir = -1;
         match self.playlist.prev() {
             Advance::To(_) => self.resolve_current(),
             Advance::Restart => Step::Restart,
@@ -282,6 +403,7 @@ impl LibraryEntity {
 
     /// 一首歌自然播完该去哪。单曲循环在这里生效。
     pub fn step_on_end(&mut self) -> Step {
+        self.switch_dir = 1;
         match self.playlist.on_track_ended() {
             Advance::To(_) => self.resolve_current(),
             Advance::Restart => Step::Restart,
@@ -303,6 +425,7 @@ impl LibraryEntity {
     pub fn adopt_playing(&mut self, id: TrackId, cx: &mut Context<Self>) -> Option<Track> {
         let track = self.playlist.by_id(id)?.clone();
         self.playlist.jump_to(id);
+        self.switch_dir = 1;
         self.follow_playback(id, cx);
         self.now_playing = Some(id);
         cx.notify();
@@ -311,6 +434,11 @@ impl LibraryEntity {
 
     pub fn is_shuffle(&self) -> bool {
         self.shuffle
+    }
+
+    /// 最近一次换曲的方向：`+1` 下一曲或点播，`-1` 上一曲。
+    pub const fn switch_dir(&self) -> i8 {
+        self.switch_dir
     }
 
     pub fn is_smart_mix(&self) -> bool {
@@ -373,6 +501,9 @@ impl LibraryEntity {
         self.smart_mix = on;
         if on {
             self.shuffle = false;
+        } else {
+            // 关掉智能混排就是离开漫游语境，首页不再把当前曲当成漫游曲展示。
+            self.fm_active = false;
         }
         self.apply_mode(on, cx);
         cx.emit(LibraryEvent::PrefsChanged);

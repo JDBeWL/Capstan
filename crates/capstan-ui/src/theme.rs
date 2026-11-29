@@ -1,13 +1,26 @@
 //! 设计令牌。纸、板、墨三色，单一强调色、细线与切角，以及字体与动效。
 //! 浅色是默认，深色是一整套平行取值。不是把浅色反相，而是各自的纸、板、墨、细线。
-//! 所有文字色对背景的对比度必须 ≥ 4.5:1，即 WCAG AA 的要求；本文件末尾的测试对两套主题逐项强制。
+//! 所有文字色对背景的对比度必须 ≥ 4.5:1，即 WCAG AA 的要求；本文件末尾的测试对全部主题逐项强制。
+
+mod shittim;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::platform::*;
+
+pub use shittim::{ShittimExtras, ShittimSchool};
+
+/// 界面视觉风格。存档里写 `"YesPlay"` / `"Endfield"` / `"Shittim"`。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiStyle {
+    #[default]
+    YesPlay,
+    Endfield,
+    Shittim,
+}
 
 /// 界面明暗。存档里写 `"Light"` / `"Dark"`。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,7 +42,6 @@ impl Appearance {
 /// `scrim` 与 `mark_alpha` 为此单列。
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
-    pub(crate) dark: bool,
     pub(crate) paper: u32,
     pub(crate) panel: u32,
     pub(crate) ink: u32,
@@ -41,6 +53,7 @@ pub(crate) struct Palette {
     pub(crate) signal: u32,
     pub(crate) on_signal: u32,
     pub(crate) accent_hover: u32,
+    pub(crate) mark_color: u32,
     pub(crate) mark_alpha: f32,
     pub(crate) hover: u32,
     pub(crate) cursor: u32,
@@ -50,11 +63,14 @@ pub(crate) struct Palette {
     pub(crate) scrim_alpha: f32,
     pub(crate) danger: u32,
     pub(crate) on_danger: u32,
+    pub(crate) control: u32,
     pub(crate) on_control: u32,
+    pub(crate) control_hover: u32,
+    pub(crate) on_control_hover: u32,
+    pub(crate) trace: u32,
 }
 
 const LIGHT: Palette = Palette {
-    dark: false,
     paper: 0xf4f4f2,
     panel: 0xffffff,
     ink: 0x161616,
@@ -66,6 +82,7 @@ const LIGHT: Palette = Palette {
     signal: 0xfffa00,
     on_signal: 0x161616,
     accent_hover: 0xe6e100,
+    mark_color: 0xfffa00,
     mark_alpha: 0.55,
     hover: 0xf4f4f2,
     cursor: 0xe4e4e0,
@@ -75,14 +92,17 @@ const LIGHT: Palette = Palette {
     scrim_alpha: 0.50,
     danger: 0xb3_26_1e,
     on_danger: 0xffffff,
+    control: 0x161616,
     on_control: 0xffffff,
+    control_hover: 0xfffa00,
+    on_control_hover: 0x161616,
+    trace: 0x161616,
 };
 
 /// 深色主题为纸 #191919、板 #222222、墨 #EDEDED，黄不变。
 /// 三级文字留出一档台阶，ink → ink2 → faint 依次为 #EDEDED → #C0C0C0 → #A3A3A3；
 /// 遮罩 #000000 @ 0.63、荧光笔黄 @ 0.22 也在这里定值，不从墨色派生。
 const DARK: Palette = Palette {
-    dark: true,
     paper: 0x191919,
     panel: 0x222222,
     ink: 0xededed,
@@ -94,6 +114,7 @@ const DARK: Palette = Palette {
     signal: 0xfffa00,
     on_signal: 0x161616,
     accent_hover: 0xfff84d,
+    mark_color: 0xfffa00,
     mark_alpha: 0.22,
     hover: 0x191919,
     cursor: 0x303030,
@@ -103,36 +124,152 @@ const DARK: Palette = Palette {
     scrim_alpha: 0.63,
     danger: 0xff8a7a,
     on_danger: 0x161616,
+    control: 0xededed,
     on_control: 0x161616,
+    control_hover: 0xfffa00,
+    on_control_hover: 0x161616,
+    trace: 0xfffa00,
 };
 
-static MODE: AtomicU8 = AtomicU8::new(0);
+const YESPLAY_LIGHT: Palette = Palette {
+    paper: 0xffffff,
+    panel: 0xffffff,
+    ink: 0x161616,
+    ink2: 0x59595c,
+    faint: 0x5c5c62,
+    rule: 0xe8e8ed,
+    rule_soft: 0xf0f0f4,
+    chip: 0xf5f5f7,
+    signal: 0x335eea,
+    on_signal: 0xffffff,
+    accent_hover: 0x284fd4,
+    mark_color: 0x335eea,
+    mark_alpha: 0.18,
+    hover: 0xf5f5f7,
+    cursor: 0xd6ddf6,
+    tag_bg: 0xeef0f4,
+    tag_fg: 0x2b2d38,
+    scrim: 0x000000,
+    scrim_alpha: 0.45,
+    danger: 0xd93025,
+    on_danger: 0xffffff,
+    control: 0x335eea,
+    on_control: 0xffffff,
+    control_hover: 0x284fd4,
+    on_control_hover: 0xffffff,
+    trace: 0x335eea,
+};
+
+const YESPLAY_DARK: Palette = Palette {
+    paper: 0x222222,
+    panel: 0x222222,
+    ink: 0xffffff,
+    ink2: 0xc8c8ce,
+    faint: 0xb2b2ba,
+    rule: 0x353538,
+    rule_soft: 0x2c2c2f,
+    chip: 0x323234,
+    signal: 0x335eea,
+    on_signal: 0xffffff,
+    accent_hover: 0x284fd4,
+    mark_color: 0x557aff,
+    mark_alpha: 0.26,
+    hover: 0x2a2a2d,
+    cursor: 0x3b4257,
+    tag_bg: 0x38383c,
+    tag_fg: 0xf4f4f6,
+    scrim: 0x000000,
+    scrim_alpha: 0.62,
+    danger: 0xff6b6b,
+    on_danger: 0x161616,
+    control: 0x335eea,
+    on_control: 0xffffff,
+    control_hover: 0x284fd4,
+    on_control_hover: 0xffffff,
+    trace: 0x82a8ff,
+};
+
+/// 打包存储当前主题态，避免切换风格、明暗与学院时读到半更新组合。
+/// bit 0 = dark，bits 1..=2 = style（0=YesPlay, 1=Endfield, 2=Shittim），bits 3..=6 = school。
+static THEME_STATE: AtomicU32 = AtomicU32::new(0);
+
+fn pack_state(style: UiStyle, mode: Appearance, school: ShittimSchool) -> u32 {
+    let dark_bit = u32::from(mode.is_dark());
+    let style_bits = match style {
+        UiStyle::YesPlay => 0u32,
+        UiStyle::Endfield => 1u32,
+        UiStyle::Shittim => 2u32,
+    } << 1;
+    let school_bits = u32::from(school.as_u8()) << 3;
+    dark_bit | style_bits | school_bits
+}
 
 pub fn mode() -> Appearance {
-    if MODE.load(Ordering::Relaxed) == 1 {
+    if THEME_STATE.load(Ordering::Relaxed) & 1 == 1 {
         Appearance::Dark
     } else {
         Appearance::Light
     }
 }
 
+pub fn style() -> UiStyle {
+    match (THEME_STATE.load(Ordering::Relaxed) >> 1) & 0x03 {
+        1 => UiStyle::Endfield,
+        2 => UiStyle::Shittim,
+        _ => UiStyle::YesPlay,
+    }
+}
+
+pub fn school() -> ShittimSchool {
+    let raw = ((THEME_STATE.load(Ordering::Relaxed) >> 3) & 0x0f) as u8;
+    ShittimSchool::from_u8(raw)
+}
+
+pub fn is_yesplay() -> bool {
+    matches!(style(), UiStyle::YesPlay)
+}
+
+pub fn is_endfield() -> bool {
+    matches!(style(), UiStyle::Endfield)
+}
+
+pub fn is_shittim() -> bool {
+    matches!(style(), UiStyle::Shittim)
+}
+
 pub fn set_mode(mode: Appearance) {
-    MODE.store(u8::from(mode.is_dark()), Ordering::Relaxed);
+    set_theme(style(), mode, school());
+}
+
+pub fn set_theme(style: UiStyle, mode: Appearance, school: ShittimSchool) {
+    THEME_STATE.store(pack_state(style, mode, school), Ordering::Relaxed);
 }
 
 fn palette() -> &'static Palette {
-    match mode() {
-        Appearance::Light => &LIGHT,
-        Appearance::Dark => &DARK,
+    palette_for_style(style(), mode(), school())
+}
+
+pub(crate) fn palette_for_style(
+    style: UiStyle,
+    mode: Appearance,
+    school: ShittimSchool,
+) -> &'static Palette {
+    match style {
+        UiStyle::YesPlay => match mode {
+            Appearance::Light => &YESPLAY_LIGHT,
+            Appearance::Dark => &YESPLAY_DARK,
+        },
+        UiStyle::Endfield => match mode {
+            Appearance::Light => &LIGHT,
+            Appearance::Dark => &DARK,
+        },
+        UiStyle::Shittim => shittim::palette(mode, school),
     }
 }
 
 #[cfg(test)]
 pub(crate) fn palette_for(mode: Appearance) -> &'static Palette {
-    match mode {
-        Appearance::Light => &LIGHT,
-        Appearance::Dark => &DARK,
-    }
+    palette_for_style(UiStyle::Endfield, mode, ShittimSchool::Schale)
 }
 
 fn c(value: u32) -> Rgba {
@@ -165,6 +302,43 @@ pub fn surface() -> Rgba {
 pub fn elevated() -> Rgba {
     c(palette().chip)
 }
+
+/// 陷入板面的凹槽底（分段轨道、搜索框这类区域）。浅色比板面更蓝，深色比板面更沉。
+pub fn sunken() -> Rgba {
+    if mode().is_dark() {
+        panel()
+    } else {
+        elevated()
+    }
+}
+
+/// 浮在板面上的抬升表面（滑块、色票、次级按钮）。浅色取纯白，深色取比板面亮一档的板岩。
+pub fn raised() -> Rgba {
+    if mode().is_dark() {
+        elevated()
+    } else {
+        panel()
+    }
+}
+
+/// 学院强调色的柔底，用于开启态与选中态。深色下提高一档透明度以保持可读。
+pub fn accent_soft() -> Rgba {
+    accent().opacity(if mode().is_dark() { 0.20 } else { 0.12 })
+}
+
+/// 强调色按钮底部 2px 压边的深调色。Shittim 取学院深调 / Plana 压边色，其余主题比强调色再深一档。
+pub fn accent_press() -> Rgba {
+    if is_shittim() {
+        let t = school().tokens();
+        if mode().is_dark() {
+            c(t.plana_bevel)
+        } else {
+            c(t.deep)
+        }
+    } else {
+        accent_hover()
+    }
+}
 /// 列表行的悬停底色，退回纸色。像被按下去一层。
 pub fn hover() -> Rgba {
     c(palette().hover)
@@ -185,17 +359,13 @@ pub fn border_soft() -> Rgba {
     c(palette().rule_soft)
 }
 
-/// 标出「这里」的线。浅色用墨，深色用黄。行首的悬停、光标条与焦点环都走它。
+/// 标出「这里」的线。Endfield 下浅色用墨、深色用黄；Shittim 下用学院主色。
 pub fn trace() -> Rgba {
     trace_for(palette())
 }
 
 pub(crate) fn trace_for(palette: &Palette) -> Rgba {
-    if palette.dark {
-        c(palette.signal)
-    } else {
-        c(palette.ink)
-    }
+    c(palette.trace)
 }
 
 pub fn text() -> Rgba {
@@ -210,39 +380,58 @@ pub fn text_faint() -> Rgba {
     c(palette().faint)
 }
 
-/// 唯一的强调色。当前位置、可点击内容、醒目提醒。只做填充，上面写深色字。
+/// 强调色。Endfield 为信号黄，Shittim 为当前学院主色。
 pub fn accent() -> Rgba {
     c(palette().signal)
 }
-/// 黄块被指到时的填充。浅色压暗一档，深色提亮一档。两套主题里黄都是各自最亮的东西，
-/// 再压暗就等于说「这块不活跃了」。
+
+/// 当前强调色的原始 `0xRRGGBB` 取值，供贴图着色烘焙复用。
+pub fn accent_rgb() -> u32 {
+    palette().signal
+}
+
+/// 青亮按钮与战术黄按钮上的深海蓝前景字色，保证高亮底下的 AAA 对比度。
+pub fn on_cyan_btn() -> Rgba {
+    c(0x1B_30_4E)
+}
+
+/// 深靛蓝导航选中底板与深蓝标签卡上的高对比纯白前景字色。
+pub fn on_navy_plate() -> Rgba {
+    c(0xFF_FF_FF)
+}
+
+/// 强调块悬停填充。
 pub fn accent_hover() -> Rgba {
     c(palette().accent_hover)
 }
-/// 强调色上的字与图形。两套主题都是深墨色，黄块上不存在浅色字。
+/// 强调色上的字与图形。
 pub fn text_on_accent() -> Rgba {
     c(palette().on_signal)
 }
-/// 荧光笔。输入框里选中的文字、搜索命中的片段。底色是黄的，上面照常写墨字。
+/// 荧光笔。输入框里选中的文字、搜索命中的片段。
 pub fn mark() -> Rgba {
-    accent().opacity(palette().mark_alpha)
+    let p = palette();
+    c(p.mark_color).opacity(p.mark_alpha)
 }
 
-/// 主控件的填充色。播放键、进度条已播段、勾选框。墨色，悬停时被黄色擦入。
+/// 主控件的填充色。播放键、进度条已播段、勾选框。
 pub fn control() -> Rgba {
-    text()
+    c(palette().control)
 }
-/// 主控件悬停档，黄色。字与图形同时换成 [`text_on_accent`]。
-/// 与 [`accent`] 同值，单列是为了让按钮侧表达「控件被指到的状态」。
+/// 主控件悬停填充。
 pub fn control_hover() -> Rgba {
-    accent()
+    c(palette().control_hover)
 }
-/// 压在 [`control`] 上的图形，如播放三角与勾选框的对勾，浅色用白、深色用墨。
+/// 压在 [`control`] 上的图形，如播放三角与勾选框的对勾。
 pub fn text_on_control() -> Rgba {
     c(palette().on_control)
 }
+/// 压在 [`control_hover`] 上的字与图形。
+pub fn text_on_control_hover() -> Rgba {
+    c(palette().on_control_hover)
+}
 
-/// 红色只给删除，其余告警用黄块和墨线。
+/// 红色只给删除，其余告警用战术高亮与指示线。
 pub fn danger() -> Rgba {
     c(palette().danger)
 }
@@ -259,14 +448,12 @@ pub fn track() -> Rgba {
 pub fn tag_bg() -> Rgba {
     c(palette().tag_bg)
 }
-/// 格式标签上的字。深色的标签底压到 #3A3A3A，字必须跟着提到墨色，
-/// 否则 10px 的规格字只有 4.5:1，正好踩在 AA 线上。
+/// 格式标签上的字。
 pub fn tag_fg() -> Rgba {
     c(palette().tag_fg)
 }
 
-/// 盖在内容上的遮罩。两套主题都是暗的，不从墨色派生：
-/// 墨色在深色里是 #EDEDED，派生出来的遮罩就是一层白雾，主区被洗成中灰。
+/// 盖在内容上的遮罩。两套主题都是暗的，不从墨色派生。
 pub fn scrim() -> Rgba {
     veil(palette().scrim, palette().scrim_alpha)
 }
@@ -284,6 +471,209 @@ pub fn transparent() -> Rgba {
     rgba(0x00000000)
 }
 
+/// 当前 Shittim 风格附属色板。在非 Shittim 模式下也可安全读取用于配色预览或兜底。
+pub fn shittim_extras() -> ShittimExtras {
+    shittim::extras(mode(), school())
+}
+
+/// 战术高亮黄。Shittim 下严格限用于 ≤ 2% 的主起播按钮与实时混音徽章，Endfield 退回 `accent`。
+pub fn tactical() -> Rgba {
+    if is_shittim() {
+        c(shittim_extras().tactical)
+    } else {
+        accent()
+    }
+}
+
+pub fn tactical_bright() -> Rgba {
+    if is_shittim() {
+        c(shittim_extras().tactical_bright)
+    } else {
+        accent_hover()
+    }
+}
+
+pub fn tactical_deep() -> Rgba {
+    if is_shittim() {
+        c(shittim_extras().tactical_deep)
+    } else {
+        accent_hover()
+    }
+}
+
+pub fn text_on_tactical() -> Rgba {
+    if is_shittim() {
+        c(shittim_extras().on_tactical)
+    } else {
+        text_on_accent()
+    }
+}
+
+/// 冰青辅助高亮，用于 Shittim 光环、进度高光与聚焦指示。
+pub fn cyan() -> Rgba {
+    if is_shittim() {
+        c(shittim_extras().cyan)
+    } else {
+        accent()
+    }
+}
+
+pub fn cyan_bright() -> Rgba {
+    if is_shittim() {
+        c(shittim_extras().cyan_bright)
+    } else {
+        accent_hover()
+    }
+}
+
+pub fn border_strong() -> Rgba {
+    if is_shittim() {
+        c(shittim_extras().border_strong)
+    } else {
+        border()
+    }
+}
+
+pub fn topbar_bg() -> Rgba {
+    if is_shittim() {
+        c(shittim_extras().topbar)
+    } else {
+        chrome()
+    }
+}
+
+pub fn stripe_color() -> Rgba {
+    if is_shittim() {
+        rgba(shittim_extras().stripe_rgba)
+    } else {
+        text().opacity(0.05)
+    }
+}
+
+pub fn shadow_color() -> Rgba {
+    if is_shittim() {
+        rgba(shittim_extras().shadow_rgba)
+    } else {
+        transparent()
+    }
+}
+
+pub fn dialogue_bg() -> Rgba {
+    if is_shittim() {
+        rgba(shittim_extras().dialogue_bg_rgba)
+    } else {
+        control()
+    }
+}
+
+pub fn dialogue_fg() -> Rgba {
+    if is_shittim() {
+        c(shittim_extras().dialogue_fg)
+    } else {
+        text_on_control()
+    }
+}
+
+/// 收藏红心激活色。YesPlay 使用品牌强调色，Shittim 采用 `MomoTalk` 珊瑚粉，Endfield 沿用墨色。
+pub fn like_accent() -> Rgba {
+    if is_shittim() {
+        c(shittim_extras().momo_like)
+    } else if is_yesplay() {
+        trace()
+    } else {
+        text()
+    }
+}
+
+/// 正在播放曲目行与胶囊选中态的柔和底色。
+pub fn active_row_bg() -> Rgba {
+    if is_yesplay() {
+        if mode().is_dark() {
+            c(0x26_31_4c)
+        } else {
+            c(0xea_ef_fd)
+        }
+    } else if is_shittim() {
+        accent().opacity(0.14)
+    } else {
+        transparent()
+    }
+}
+
+/// 正在播放曲目行与胶囊选中态的高亮前景色。
+pub fn active_row_fg() -> Rgba {
+    if is_yesplay() {
+        if mode().is_dark() {
+            c(0x82_a8_ff)
+        } else {
+            c(0x33_5e_ea)
+        }
+    } else if is_shittim() {
+        accent()
+    } else {
+        text()
+    }
+}
+
+/// 关注按钮的 `(背景, 边框, 前景)`。Shittim 激活态走 `MomoTalk` 羁绊粉，YesPlay 走柔和蓝底，Endfield 走常规 chip。
+pub fn bond_colors(active: bool) -> (Rgba, Rgba, Rgba) {
+    if is_shittim() {
+        if active {
+            let ex = shittim_extras();
+            (
+                c(ex.momo_bond_bg),
+                c(ex.momo_bond_border),
+                c(ex.momo_bond_fg),
+            )
+        } else {
+            (panel(), border_strong(), text_muted())
+        }
+    } else if is_yesplay() {
+        if active {
+            (active_row_bg(), active_row_bg(), active_row_fg())
+        } else {
+            (elevated(), elevated(), text_muted())
+        }
+    } else if active {
+        (accent(), accent(), text_on_accent())
+    } else {
+        (elevated(), elevated(), text_muted())
+    }
+}
+
+/// 卡片柔和阴影。Endfield 不用阴影（返回空列表），YesPlay 与 Shittim 返回弥散柔和阴影。
+pub fn card_shadow() -> Vec<BoxShadow> {
+    if is_endfield() {
+        return Vec::new();
+    }
+    if is_yesplay() {
+        let shadow = if mode().is_dark() {
+            rgba(0x0000_0040)
+        } else {
+            rgba(0x0000_0016)
+        };
+        return vec![BoxShadow {
+            color: shadow.into(),
+            offset: point(px(0.0), px(8.0)),
+            blur_radius: px(20.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }];
+    }
+    vec![BoxShadow {
+        color: shadow_color().into(),
+        offset: point(px(0.0), px(4.0)),
+        blur_radius: px(12.0),
+        spread_radius: px(0.0),
+        inset: false,
+    }]
+}
+
+/// 切角内边距让位量。非 Endfield 风格无切角，右侧不额外留白。
+pub fn cut_inset(cut: f32) -> f32 {
+    if is_endfield() { cut } else { 0.0 }
+}
+
 /// 界面宽体拉丁。Saira，静态切到 100% 宽度。
 pub const FONT_UI: &str = "Saira";
 /// 字段数字。Saira 112% 宽，等宽数字。
@@ -291,12 +681,20 @@ pub const FONT_FIELD: &str = "Saira Field";
 /// 眉标与字标，Saira 125% 宽。
 pub const FONT_LABEL: &str = "Saira Label";
 
-/// 界面字体。Saira 没有中文字形，回退到系统黑体。
+pub fn ui_font_family() -> &'static str {
+    FONT_UI
+}
+
+pub fn field_font_family() -> &'static str {
+    FONT_FIELD
+}
+
+/// 界面字体。两套风格共用内置 Saira 静态字重，Shittim 中文优先回退圆体/静宽黑体。
 pub fn ui_font() -> Font {
     Font {
-        family: FONT_UI.into(),
+        family: ui_font_family().into(),
         features: FontFeatures::default(),
-        fallbacks: Some(FontFallbacks::from_fonts(cjk_fallbacks())),
+        fallbacks: Some(FontFallbacks::from_fonts(ui_fallbacks())),
         weight: FontWeight::NORMAL,
         style: FontStyle::Normal,
     }
@@ -305,22 +703,56 @@ pub fn ui_font() -> Font {
 /// 字段字体，宽体 + 等宽数字。
 pub fn field_font() -> Font {
     Font {
-        family: FONT_FIELD.into(),
+        family: field_font_family().into(),
         features: tabular_features(),
-        fallbacks: Some(FontFallbacks::from_fonts(cjk_fallbacks())),
+        fallbacks: Some(FontFallbacks::from_fonts(ui_fallbacks())),
         weight: FontWeight::NORMAL,
         style: FontStyle::Normal,
     }
 }
 
-/// 眉标与字标字体，125% 宽。
+/// 眉标与字标字体。
 pub fn label_font() -> Font {
     Font {
         family: FONT_LABEL.into(),
         features: FontFeatures::default(),
-        fallbacks: Some(FontFallbacks::from_fonts(cjk_fallbacks())),
+        fallbacks: Some(FontFallbacks::from_fonts(ui_fallbacks())),
         weight: FontWeight::SEMIBOLD,
         style: FontStyle::Normal,
+    }
+}
+
+fn ui_fallbacks() -> Vec<String> {
+    if is_shittim() {
+        shittim_fallbacks()
+    } else {
+        cjk_fallbacks()
+    }
+}
+
+fn shittim_fallbacks() -> Vec<String> {
+    if cfg!(target_os = "windows") {
+        vec![
+            "Resource Han Rounded CN".to_owned(),
+            "Microsoft YaHei UI".to_owned(),
+            "Microsoft YaHei".to_owned(),
+            "Segoe UI".to_owned(),
+            "Noto Sans SC".to_owned(),
+        ]
+    } else if cfg!(target_os = "macos") {
+        vec![
+            "Resource Han Rounded CN".to_owned(),
+            "PingFang SC".to_owned(),
+            "Hiragino Sans GB".to_owned(),
+            "Noto Sans SC".to_owned(),
+        ]
+    } else {
+        vec![
+            "Resource Han Rounded CN".to_owned(),
+            "Noto Sans CJK SC".to_owned(),
+            "WenQuanYi Micro Hei".to_owned(),
+            "Noto Sans SC".to_owned(),
+        ]
     }
 }
 
@@ -387,14 +819,46 @@ pub const WEIGHT_BUTTON: FontWeight = FontWeight::SEMIBOLD;
 /// 列表歌名。常态 regular，播放态额外加粗，见 `track_list`。
 pub const WEIGHT_TRACK: FontWeight = FontWeight::NORMAL;
 
-/// 圆角一律为 0，形状语言只分直角与切角。
-pub const RADIUS_SM: f32 = 0.0;
-pub const RADIUS_MD: f32 = 0.0;
-pub const RADIUS_LG: f32 = 0.0;
-pub const RADIUS_XL: f32 = 0.0;
-pub const RADIUS_CARD: f32 = 0.0;
-/// 胶囊圆角退役，保留常量给仍按「旧规格」取值的控件，值为 0。
-pub const RADIUS_PILL: f32 = 0.0;
+/// 形状圆角按风格分派。`YesPlay` 为 8 / 12 / 16 / 999，`Shittim` 为 6 / 10 / 14 / 999，`Endfield` 为 0。
+pub fn radius_sm() -> f32 {
+    match style() {
+        UiStyle::YesPlay => 8.0,
+        UiStyle::Shittim => 6.0,
+        UiStyle::Endfield => 0.0,
+    }
+}
+
+/// 高频工具栏、分段器与色票使用的正交圆角：常规主题 8px，Endfield 保持直角。
+pub fn radius_controls() -> f32 {
+    match style() {
+        UiStyle::Endfield => 0.0,
+        UiStyle::YesPlay | UiStyle::Shittim => 8.0,
+    }
+}
+
+pub fn radius_md() -> f32 {
+    match style() {
+        UiStyle::YesPlay => 12.0,
+        UiStyle::Shittim => 10.0,
+        UiStyle::Endfield => 0.0,
+    }
+}
+
+pub fn radius_lg() -> f32 {
+    match style() {
+        UiStyle::YesPlay => 16.0,
+        UiStyle::Shittim => 14.0,
+        UiStyle::Endfield => 0.0,
+    }
+}
+
+pub fn radius_card() -> f32 {
+    radius_lg()
+}
+
+pub fn radius_pill() -> f32 {
+    if is_endfield() { 0.0 } else { 999.0 }
+}
 
 /// 切角尺寸。可点的小块切右下角，抽屉切左上角。
 pub const CUT_SM: f32 = 6.0;
@@ -418,19 +882,11 @@ pub const GAP_XL: f32 = 24.0;
 pub const UNPLAYABLE_OPACITY: f32 = 0.5;
 
 /// 顶部栏高度。
-pub const TOP_BAR_H: f32 = 52.0;
-pub const BOTTOM_BAR_H: f32 = 76.0;
-/// 底部控制栏在窄窗口下的高度，此时分两行，传输区与进度条。
-pub const BOTTOM_BAR_H_STACKED: f32 = 100.0;
-
-/// 底栏高度。底栏自身与根视图的 toast 定位均需读取此值。
-pub fn bottom_bar_height(stacked: bool) -> f32 {
-    if stacked {
-        BOTTOM_BAR_H_STACKED
-    } else {
-        BOTTOM_BAR_H
-    }
-}
+pub const TOP_BAR_H: f32 = 64.0;
+/// 底栏高度。窄窗口只换排布，不再加高。
+pub const BOTTOM_BAR_H: f32 = 64.0;
+/// 主内容区最大阅读宽度。
+pub const CONTENT_MAX_W: f32 = 1240.0;
 
 /// 页面内容的左右边距。页头、区块与卡片共用这一条竖线。
 pub const PAGE_PAD: f32 = GAP_XL;
@@ -468,8 +924,8 @@ pub const ROW_PAD_LEFT: f32 = 12.0;
 pub const ROW_INDEX_GAP: f32 = 16.0;
 pub const COLUMN_HEADER_H: f32 = 32.0;
 pub const SEARCH_H: f32 = 34.0;
-pub const SEARCH_W: f32 = 280.0;
-pub const MINI_COVER: f32 = 52.0;
+pub const SEARCH_W: f32 = 200.0;
+pub const MINI_COVER: f32 = 46.0;
 
 /// 键盘焦点环的宽度。画在元素外侧，不占布局。
 pub const FOCUS_RING_W: f32 = 2.0;
@@ -500,6 +956,36 @@ pub fn ease_std() -> impl Fn(f32) -> f32 {
     cubic_bezier(0.2, 0.7, 0.1, 1.0)
 }
 
+/// Shittim 轻快减速曲线。
+pub fn ease_shittim() -> impl Fn(f32) -> f32 {
+    cubic_bezier(0.2, 0.8, 0.2, 1.0)
+}
+
+/// 按当前风格分派主要交互曲线。终末地慢起硬停，蔚蓝档案轻快减速，默认保持柔和淡入。
+pub fn ease_ui() -> impl Fn(f32) -> f32 {
+    match style() {
+        UiStyle::Endfield => cubic_bezier(0.7, 0.0, 0.2, 1.0),
+        // 蔚蓝档案轻快减速，默认保持柔和淡入。
+        UiStyle::Shittim | UiStyle::YesPlay => cubic_bezier(0.2, 0.8, 0.2, 1.0),
+    }
+}
+
+/// 按当前风格分派入场与行悬停曲线。
+pub fn ease_ui_snap() -> impl Fn(f32) -> f32 {
+    match style() {
+        UiStyle::Endfield => cubic_bezier(0.16, 1.0, 0.3, 1.0),
+        UiStyle::Shittim | UiStyle::YesPlay => cubic_bezier(0.2, 0.8, 0.2, 1.0),
+    }
+}
+
+/// 按当前风格分派常规渐变过渡曲线。
+pub fn ease_ui_std() -> impl Fn(f32) -> f32 {
+    match style() {
+        UiStyle::Endfield => cubic_bezier(0.2, 0.7, 0.1, 1.0),
+        UiStyle::Shittim | UiStyle::YesPlay => cubic_bezier(0.2, 0.8, 0.2, 1.0),
+    }
+}
+
 /// 一次操作的回应急在 100–400ms；单个入场 ≤ 650ms。
 pub const MOTION_PRESS_MS: u64 = 100;
 pub const MOTION_ROW_MS: u64 = 200;
@@ -513,6 +999,71 @@ pub const MOTION_OVERLAY_OUT_MS: u64 = 160;
 pub const MOTION_PAGE_MS: u64 = 360;
 pub const MOTION_TOAST_IN_MS: u64 = 280;
 pub const MOTION_TOAST_OUT_MS: u64 = 160;
+
+pub fn motion_hover_ms() -> u64 {
+    match style() {
+        UiStyle::Endfield => MOTION_HOVER_MS,
+        // 蔚蓝档案的悬停是瞬时亮起，比默认再快一档，避免拖影。
+        UiStyle::Shittim => 120,
+        UiStyle::YesPlay => 150,
+    }
+}
+
+pub fn motion_hover_row_ms() -> u64 {
+    match style() {
+        UiStyle::Endfield => MOTION_HOVER_ROW_MS,
+        UiStyle::Shittim => 120,
+        UiStyle::YesPlay => 140,
+    }
+}
+
+pub fn motion_panel_in_ms() -> u64 {
+    if is_endfield() {
+        MOTION_PANEL_IN_MS
+    } else {
+        180
+    }
+}
+
+pub fn motion_panel_out_ms() -> u64 {
+    if is_endfield() {
+        MOTION_PANEL_OUT_MS
+    } else {
+        150
+    }
+}
+
+pub fn motion_page_ms() -> u64 {
+    if is_endfield() { MOTION_PAGE_MS } else { 180 }
+}
+
+pub fn motion_toast_in_ms() -> u64 {
+    if is_endfield() {
+        MOTION_TOAST_IN_MS
+    } else {
+        180
+    }
+}
+
+pub fn motion_toast_out_ms() -> u64 {
+    if is_endfield() {
+        MOTION_TOAST_OUT_MS
+    } else {
+        140
+    }
+}
+
+pub fn motion_seg_ms() -> u64 {
+    match style() {
+        UiStyle::Endfield => 280,
+        // 分段滑块的位移：蔚蓝档案 160ms 利落到位，默认同档。
+        UiStyle::Shittim | UiStyle::YesPlay => 160,
+    }
+}
+
+pub fn motion_nav_ms() -> u64 {
+    if is_endfield() { 360 } else { 180 }
+}
 
 /// CSS `cubic-bezier(x1, y1, x2, y2)` 的求值。牛顿迭代解 x(u) = t，再取 y(u)。
 /// gpui 的 `with_easing` 只接受 `Fn(f32) -> f32`，没有现成的贝塞尔构造器。
@@ -958,9 +1509,108 @@ mod tests {
         let ring: Rgba = super::focus_ring_color().into();
         assert_same_color(
             ring,
-            trace_for(super::palette_for(Appearance::Light)),
-            "焦点环（浅色）",
+            trace_for(super::palette_for_style(
+                super::UiStyle::YesPlay,
+                Appearance::Light,
+                super::ShittimSchool::Schale,
+            )),
+            "焦点环（默认 YesPlay 浅色）",
         );
+    }
+
+    #[test]
+    fn yesplay_palettes_pass_aa_and_active_row_contrast() {
+        for mode in [Appearance::Light, Appearance::Dark] {
+            let p = super::palette_for_style(
+                super::UiStyle::YesPlay,
+                mode,
+                super::ShittimSchool::Schale,
+            );
+            let base = color(p.panel);
+
+            for (layer_name, layer) in [
+                ("panel", color(p.panel)),
+                ("paper", color(p.paper)),
+                ("chip", color(p.chip)),
+                ("hover", color(p.hover)),
+                ("cursor", color(p.cursor)),
+            ] {
+                for (fg_name, fg) in [("ink", p.ink), ("ink2", p.ink2), ("faint", p.faint)] {
+                    assert_pass(
+                        color(fg),
+                        layer,
+                        base,
+                        &format!("YesPlay {mode:?} {fg_name} on {layer_name}"),
+                    );
+                }
+            }
+
+            let separation = super::contrast_ratio(color(p.cursor), color(p.hover), base);
+            assert!(
+                separation >= 1.15,
+                "YesPlay {mode:?} 光标行与悬停行分离度只有 {separation:.2}:1"
+            );
+            let cursor_ratio = super::contrast_ratio(color(p.cursor), base, base);
+            assert!(
+                cursor_ratio >= 1.2,
+                "YesPlay {mode:?} 光标行对底色只有 {cursor_ratio:.2}:1"
+            );
+
+            let (active_surface, active_label) = if mode.is_dark() {
+                (rgb(0x26_31_4c), rgb(0x82_a8_ff))
+            } else {
+                (rgb(0xea_ef_fd), rgb(0x33_5e_ea))
+            };
+            assert_pass(
+                active_label,
+                active_surface,
+                base,
+                &format!("YesPlay {mode:?} active_row_fg on active_row_bg"),
+            );
+            assert_pass(
+                color(p.ink),
+                active_surface,
+                base,
+                &format!("YesPlay {mode:?} ink on active_row_bg"),
+            );
+            assert_pass(
+                color(p.on_signal),
+                color(p.signal),
+                base,
+                &format!("YesPlay {mode:?} on_signal on signal"),
+            );
+            assert_pass(
+                color(p.on_signal),
+                color(p.accent_hover),
+                base,
+                &format!("YesPlay {mode:?} on_signal on accent_hover"),
+            );
+            assert_pass(
+                color(p.on_danger),
+                color(p.danger),
+                base,
+                &format!("YesPlay {mode:?} on_danger on danger"),
+            );
+
+            let tag_ratio = super::contrast_ratio(color(p.tag_fg), color(p.tag_bg), base);
+            assert!(
+                tag_ratio >= 7.0,
+                "YesPlay {mode:?} tag 文字只有 {tag_ratio:.2}:1"
+            );
+
+            let ring = trace_for(p);
+            for (name, surface) in [
+                ("bg", color(p.panel)),
+                ("elevated", color(p.chip)),
+                ("chrome", color(p.paper)),
+            ] {
+                let ratio = super::contrast_ratio(ring, surface, base);
+                assert!(
+                    ratio >= NON_TEXT_AA,
+                    "YesPlay {mode:?} 焦点环压在 {name} 上只有 {ratio:.2}:1"
+                );
+            }
+        }
     }
 
     #[test]
@@ -995,5 +1645,170 @@ mod tests {
         check(super::ease_snap());
         check(super::ease_mech());
         check(super::ease_std());
+        check(super::ease_shittim());
+    }
+
+    #[test]
+    fn shittim_palettes_pass_aa_and_have_no_pure_black_across_all_22_variants() {
+        for mode in [Appearance::Light, Appearance::Dark] {
+            for &school in super::ShittimSchool::ALL {
+                let p = super::palette_for_style(super::UiStyle::Shittim, mode, school);
+                let ex = super::shittim::extras(mode, school);
+                let base = color(p.panel);
+
+                // 禁止纯黑。
+                assert_ne!(p.paper, 0x00_00_00, "{mode:?} {school:?} paper 不得为纯黑");
+                assert_ne!(p.panel, 0x00_00_00, "{mode:?} {school:?} panel 不得为纯黑");
+                assert_ne!(p.scrim, 0x00_00_00, "{mode:?} {school:?} scrim 不得为纯黑");
+
+                // 主内容板必须比纸色外壳亮。
+                assert!(
+                    super::relative_luminance(color(p.panel))
+                        > super::relative_luminance(color(p.paper)) + 1e-6,
+                    "{mode:?} {school:?} panel 必须比 paper 亮"
+                );
+
+                // 三级文字在所有表面、悬停行与光标行上必须满足 AA（≥ 4.5:1）。
+                for (layer_name, layer) in [
+                    ("panel", color(p.panel)),
+                    ("paper", color(p.paper)),
+                    ("chip", color(p.chip)),
+                    ("hover", color(p.hover)),
+                    ("cursor", color(p.cursor)),
+                ] {
+                    for (fg_name, fg) in [("ink", p.ink), ("ink2", p.ink2), ("faint", p.faint)] {
+                        assert_pass(
+                            color(fg),
+                            layer,
+                            base,
+                            &format!("Shittim {mode:?} {school:?} {fg_name} on {layer_name}"),
+                        );
+                    }
+                }
+
+                // 光标行与悬停行分离度，以及与底色的对比度。
+                let separation = super::contrast_ratio(color(p.cursor), color(p.hover), base);
+                assert!(
+                    separation >= 1.15,
+                    "Shittim {mode:?} {school:?} 光标行与悬停行分离度只有 {separation:.2}:1"
+                );
+                let cursor_ratio = super::contrast_ratio(color(p.cursor), base, base);
+                assert!(
+                    cursor_ratio >= 1.2,
+                    "Shittim {mode:?} {school:?} 光标行对底色只有 {cursor_ratio:.2}:1"
+                );
+
+                // 学院主色、控件色、战术黄与危险色按钮对比度。
+                assert_pass(
+                    color(p.on_signal),
+                    color(p.signal),
+                    base,
+                    &format!("Shittim {mode:?} {school:?} on_signal on signal"),
+                );
+                assert_pass(
+                    color(p.on_control),
+                    color(p.control),
+                    base,
+                    &format!("Shittim {mode:?} {school:?} on_control on control"),
+                );
+                assert_pass(
+                    color(p.on_control_hover),
+                    color(p.control_hover),
+                    base,
+                    &format!("Shittim {mode:?} {school:?} on_control_hover on control_hover"),
+                );
+                assert_pass(
+                    color(ex.on_tactical),
+                    color(ex.tactical),
+                    base,
+                    &format!("Shittim {mode:?} {school:?} on_tactical on tactical"),
+                );
+                assert_pass(
+                    color(p.on_danger),
+                    color(p.danger),
+                    base,
+                    &format!("Shittim {mode:?} {school:?} on_danger on danger"),
+                );
+                assert_pass(
+                    color(p.danger),
+                    color(p.panel),
+                    base,
+                    &format!("Shittim {mode:?} {school:?} danger on panel"),
+                );
+
+                // 10px 标签文字按 AAA（≥ 7.0:1）检验。
+                let tag_ratio = super::contrast_ratio(color(p.tag_fg), color(p.tag_bg), base);
+                assert!(
+                    tag_ratio >= 7.0,
+                    "Shittim {mode:?} {school:?} tag 文字只有 {tag_ratio:.2}:1"
+                );
+
+                // 焦点环非文字对比度 ≥ 3.0:1。
+                let ring = trace_for(p);
+                for (name, surface) in [
+                    ("bg", color(p.panel)),
+                    ("elevated", color(p.chip)),
+                    ("chrome", color(p.paper)),
+                ] {
+                    let ratio = super::contrast_ratio(ring, surface, base);
+                    assert!(
+                        ratio >= NON_TEXT_AA,
+                        "Shittim {mode:?} {school:?} 焦点环压在 {name} 上只有 {ratio:.2}:1"
+                    );
+                }
+
+                // 遮罩必须压暗内容。
+                let paper_lum = super::relative_luminance(color(p.paper));
+                for (name, veil) in [
+                    ("scrim", super::veil(p.scrim, p.scrim_alpha)),
+                    ("scrim_heavy", super::veil(p.scrim, 0.85)),
+                ] {
+                    let under = super::relative_luminance(super::over(veil, base));
+                    assert!(
+                        under < paper_lum,
+                        "Shittim {mode:?} {school:?} {name} 未压暗内容"
+                    );
+                }
+
+                // 荧光笔在浅色保持天蓝、深色保持樱粉且正文可读。
+                let mark = super::veil(p.mark_color, p.mark_alpha);
+                assert_pass(
+                    color(p.ink),
+                    mark,
+                    base,
+                    &format!("Shittim {mode:?} {school:?} ink on mark"),
+                );
+                let composited = super::over(mark, base);
+                if mode.is_dark() {
+                    assert!(
+                        composited.r > composited.g + 0.04,
+                        "Shittim {mode:?} {school:?} 荧光笔偏离樱粉色相（r={:.2} g={:.2}）",
+                        composited.r,
+                        composited.g
+                    );
+                } else {
+                    assert!(
+                        composited.b > composited.r + 0.04,
+                        "Shittim {mode:?} {school:?} 荧光笔偏离蓝青色相（r={:.2} b={:.2}）",
+                        composited.r,
+                        composited.b
+                    );
+                }
+
+                // MomoTalk 收藏色与羁绊胶囊对比度。
+                assert_pass(
+                    color(ex.momo_like),
+                    base,
+                    base,
+                    &format!("Shittim {mode:?} {school:?} momo_like on panel"),
+                );
+                assert_pass(
+                    color(ex.momo_bond_fg),
+                    color(ex.momo_bond_bg),
+                    base,
+                    &format!("Shittim {mode:?} {school:?} momo_bond_fg on momo_bond_bg"),
+                );
+            }
+        }
     }
 }

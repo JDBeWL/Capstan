@@ -104,7 +104,7 @@ impl ToastEntity {
         let executor = cx.background_executor().clone();
         self._close = Some(cx.spawn(async move |this, cx| {
             executor
-                .timer(Duration::from_millis(theme::MOTION_TOAST_OUT_MS))
+                .timer(Duration::from_millis(theme::motion_toast_out_ms()))
                 .await;
             this.update(cx, |toast, cx| {
                 if toast.generation == generation && toast.closing.is_some() {
@@ -131,76 +131,136 @@ impl Render for ToastEntity {
         let action_label = pending.action_label;
         let has_action = !leaving && pending.action.is_some() && !action_label.is_empty();
 
+        let shittim = theme::is_shittim();
         let action_button = has_action.then(|| {
             let entity = cx.entity().downgrade();
-            div()
+            let mut btn = div()
                 .id("toast-action")
+                .relative()
                 .flex_none()
-                .px(px(theme::GAP_SM))
-                .py(px(2.0))
+                .px(px(if shittim {
+                    theme::GAP_MD
+                } else {
+                    theme::GAP_SM
+                }))
+                .py(px(if shittim { 4.0 } else { 2.0 }))
                 .text_size(px(theme::FONT_CAPTION))
                 .font_weight(theme::WEIGHT_BUTTON)
-                .text_color(theme::text_on_control())
+                .text_color(if shittim {
+                    theme::text_on_accent()
+                } else {
+                    theme::text_on_control()
+                })
                 .cursor_pointer()
                 // 撤销提示只活 6 秒，键盘用户也得够得着，所以它进 Tab 序列。
                 .tab_index(crate::common::button::TAB_STOP)
                 .focus_visible(theme::focus_ring)
                 .role(Role::Button)
-                .aria_label("撤销")
-                .hover(|style| {
+                .aria_label("撤销");
+
+            if shittim {
+                btn = btn.hover(|style| style.opacity(0.92)).child(
+                    crate::common::shittim_assets::slice3(
+                        crate::common::shittim_assets::AssetId::OkBtn,
+                        crate::common::shittim_assets::BakeMode::CrystalTint {
+                            color: theme::accent_rgb(),
+                        },
+                    ),
+                );
+            } else {
+                btn = btn.hover(|style| {
                     style
                         .bg(theme::accent())
                         .text_color(theme::text_on_accent())
-                })
-                .on_click(move |_, window, cx| {
-                    entity
-                        .update(cx, |toast, cx| {
-                            if let Some(pending) = toast.pending.as_mut()
-                                && let Some(action) = pending.action.take()
-                            {
-                                // 先执行撤销，再关闭提示，撤销本身可能又要弹新提示。
-                                action(window, cx);
-                            }
-                            toast.dismiss(cx);
-                        })
-                        .ok();
-                })
-                .child(action_label)
+                });
+            }
+
+            btn.on_click(move |_, window, cx| {
+                entity
+                    .update(cx, |toast, cx| {
+                        if let Some(pending) = toast.pending.as_mut()
+                            && let Some(action) = pending.action.take()
+                        {
+                            // 先执行撤销，再关闭提示，撤销本身可能又要弹新提示。
+                            action(window, cx);
+                        }
+                        toast.dismiss(cx);
+                    })
+                    .ok();
+            })
+            .child(div().relative().child(action_label))
         });
 
-        let toast = div()
-            .id("toast")
-            .relative()
-            .flex()
-            .items_center()
-            .gap(px(theme::GAP_MD))
-            .pl(px(theme::GAP_LG + 6.))
-            .pr(px(theme::GAP_LG))
-            .py(px(theme::GAP_MD))
-            .bg(theme::control())
-            .text_size(px(theme::FONT_CAPTION))
-            .text_color(theme::text_on_control())
-            // 左边 6px 黄条，提示条唯一的强调。
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(6.))
-                    .bg(theme::accent()),
-            )
-            .child(div().max_w(px(420.)).truncate().child(message))
-            .children(action_button);
+        let toast = if shittim {
+            let ex = theme::shittim_extras();
+            let dark = theme::mode().is_dark();
+            div()
+                .id("toast")
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(theme::GAP_MD))
+                .pl(px(theme::GAP_LG + 8.))
+                .pr(px(theme::GAP_LG + 4.))
+                // ToastBg 是 320×80，可见胶囊只占 2..65 行，下方 15 行是烘死的投影。
+                // 三切片把整张图拉满盒子，盒子中心比可见胶囊低约 8% 高度，
+                // 所以上下内边距不对称：内容整体上移 4px 才落在胶囊正中。
+                .pt(px(theme::GAP_MD + 2. - 4.))
+                .pb(px(theme::GAP_MD + 2. + 4.))
+                .text_size(px(theme::FONT_CAPTION))
+                .text_color(theme::text())
+                .child(crate::common::shittim_assets::slice3(
+                    crate::common::shittim_assets::AssetId::ToastBg,
+                    crate::common::shittim_assets::BakeMode::SurfaceAdaptive { dark },
+                ))
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(rgb(ex.school_soft))
+                        .text_size(px(theme::FONT_MICRO))
+                        .font_weight(theme::WEIGHT_TITLE)
+                        .text_color(theme::accent())
+                        .child("SYSTEM"),
+                )
+                .child(div().relative().max_w(px(380.)).truncate().child(message))
+                .children(action_button)
+        } else {
+            div()
+                .id("toast")
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(theme::GAP_MD))
+                .pl(px(theme::GAP_LG + 6.))
+                .pr(px(theme::GAP_LG))
+                .py(px(theme::GAP_MD))
+                .bg(theme::control())
+                .text_size(px(theme::FONT_CAPTION))
+                .text_color(theme::text_on_control())
+                // 左边 6px 黄条，提示条唯一的强调。
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(6.))
+                        .bg(theme::accent()),
+                )
+                .child(div().max_w(px(420.)).truncate().child(message))
+                .children(action_button)
+        };
 
         if leaving {
-            // 退出用 mech 的反向。慢慢松开，然后咔地关掉。
-            let ease = theme::ease_mech();
             toast
                 .with_animation(
                     SharedString::from(format!("toast-out-{generation}")),
-                    Animation::new(Duration::from_millis(theme::MOTION_TOAST_OUT_MS))
-                        .with_easing(ease),
+                    Animation::new(Duration::from_millis(theme::motion_toast_out_ms()))
+                        .with_easing(theme::ease_ui()),
                     |el, delta| el.opacity(1.0 - delta).relative().left(px(delta * 12.0)),
                 )
                 .into_any_element()
@@ -208,8 +268,8 @@ impl Render for ToastEntity {
             toast
                 .with_animation(
                     SharedString::from(format!("toast-in-{generation}")),
-                    Animation::new(Duration::from_millis(theme::MOTION_TOAST_IN_MS))
-                        .with_easing(theme::ease_mech()),
+                    Animation::new(Duration::from_millis(theme::motion_toast_in_ms()))
+                        .with_easing(theme::ease_ui()),
                     |el, delta| el.opacity(delta).relative().left(px(-12.0 * (1.0 - delta))),
                 )
                 .into_any_element()

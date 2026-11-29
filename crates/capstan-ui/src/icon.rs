@@ -22,7 +22,6 @@ pub enum Glyph {
     Pause,
     SkipBack,
     SkipForward,
-    Stop,
     HeartFilled,
 
     // 描边类图标，见 icon_data.rs。
@@ -33,7 +32,6 @@ pub enum Glyph {
     RepeatAll,
     RepeatOne,
     List,
-    Grid,
     Queue,
     Folder,
     Album,
@@ -45,14 +43,10 @@ pub enum Glyph {
     ArrowLeft,
     ArrowRight,
     Home,
-    PanelLeft,
-    /// 侧栏已折叠时用（箭头朝外），与 [`Glyph::PanelLeft`] 区分开合方向。
-    PanelLeftOpen,
     VolumeHigh,
     VolumeLow,
     VolumeMuted,
     Check,
-    Undo,
     Clock,
     Trash,
     Import,
@@ -64,12 +58,8 @@ pub enum Glyph {
     /// 拖拽手柄（两列圆点）。写成实心点。Lucide 的 `grip-vertical` 是描边圆，缩到 14px 会混成一片。
     Grip,
 
-    Bell,
-    User,
-
     Lyrics,
     Devices,
-    Fullscreen,
     PanelRight,
     /// 明暗主题，半实心圆。
     Appearance,
@@ -89,7 +79,6 @@ impl Glyph {
             Glyph::Pause => "暂停",
             Glyph::SkipBack => "上一曲",
             Glyph::SkipForward => "下一曲",
-            Glyph::Stop => "停止",
             Glyph::HeartFilled => "取消收藏",
             Glyph::Search => "搜索",
             Glyph::Shuffle => "随机播放",
@@ -97,7 +86,6 @@ impl Glyph {
             Glyph::RepeatAll => "列表循环",
             Glyph::RepeatOne => "单曲循环",
             Glyph::List => "列表视图",
-            Glyph::Grid => "网格视图",
             Glyph::Queue => "播放队列",
             Glyph::Folder => "文件夹",
             Glyph::Album => "专辑",
@@ -109,13 +97,10 @@ impl Glyph {
             Glyph::ArrowLeft => "返回",
             Glyph::ArrowRight => "前进",
             Glyph::Home => "首页",
-            Glyph::PanelLeft => "折叠侧栏",
-            Glyph::PanelLeftOpen => "展开侧栏",
             Glyph::VolumeHigh => "音量",
             Glyph::VolumeLow => "音量较低",
             Glyph::VolumeMuted => "静音",
             Glyph::Check => "已选中",
-            Glyph::Undo => "撤销",
             Glyph::Clock => "最近",
             Glyph::Trash => "移除",
             Glyph::Import => "导入",
@@ -125,11 +110,8 @@ impl Glyph {
             Glyph::Sort => "排序",
             Glyph::Music => "音乐",
             Glyph::Grip => "拖动排序",
-            Glyph::Bell => "通知",
-            Glyph::User => "账户",
             Glyph::Lyrics => "歌词",
             Glyph::Devices => "播放设备",
-            Glyph::Fullscreen => "全屏",
             Glyph::PanelRight => "正在播放视图",
             Glyph::Appearance => "外观",
             Glyph::WindowMinimize => "最小化",
@@ -143,18 +125,38 @@ impl Glyph {
 /// gpui 把 SVG 渲染成纯 alpha 蒙版（只取 `p.alpha()`）再用 `text_color` 填色，
 /// 所以 SVG 里写的 `fill` / `stroke` 一律无效，`currentColor` 也不会被解析。
 pub fn icon(glyph: Glyph, size: f32, color: Rgba) -> impl IntoElement {
-    Icon::default()
+    let el = Icon::default()
         .data(svg_source(glyph).as_bytes())
         .with_size(px(size))
         .text_color(color)
+        .into_any_element();
+    optically_centered(glyph, size, el)
 }
 
 /// 颜色继承父级的图标。不设色时 `Icon` 回退到 `window.text_style().color`，
 /// 因此能跟随 `.hover(|s| s.text_color(..))`；[`icon`] 设了色就烘死在子元素上。
 pub fn icon_inherit(glyph: Glyph, size: f32) -> impl IntoElement {
-    Icon::default()
+    let el = Icon::default()
         .data(svg_source(glyph).as_bytes())
         .with_size(px(size))
+        .into_any_element();
+    optically_centered(glyph, size, el)
+}
+
+/// 播放三角的路径在 24 视框里本身偏右（底 8→尖 20），flex 居中仍会被读成偏右；
+/// 按字号向左回补一点，按视觉重心居中。其余字形本身居中，不动。
+const PLAY_OPTICAL_RATIO: f32 = 0.06;
+
+fn optically_centered(glyph: Glyph, size: f32, el: AnyElement) -> AnyElement {
+    if glyph == Glyph::Play {
+        div()
+            .relative()
+            .left(px(-(size * PLAY_OPTICAL_RATIO)))
+            .child(el)
+            .into_any_element()
+    } else {
+        el
+    }
 }
 
 fn svg_source(glyph: Glyph) -> &'static str {
@@ -174,7 +176,6 @@ fn svg_source(glyph: Glyph) -> &'static str {
             r#"<rect x="16.7" y="4.5" width="2.8" height="15" rx="1.2"/>"#,
             r#"<path d="M4.5 6.2v11.6c0 1.1 1.2 1.78 2.14 1.22l9.9-5.8a1.42 1.42 0 0 0 0-2.44l-9.9-5.8A1.42 1.42 0 0 0 4.5 6.2Z"/>"#
         ),
-        Glyph::Stop => filled!(r#"<rect x="6" y="6" width="12" height="12" rx="2"/>"#),
         Glyph::Grip => filled!(
             r#"<circle cx="9" cy="6" r="1.6"/>"#,
             r#"<circle cx="9" cy="12" r="1.6"/>"#,

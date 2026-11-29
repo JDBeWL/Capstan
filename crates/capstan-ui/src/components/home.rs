@@ -7,12 +7,13 @@ use std::collections::{HashMap, HashSet};
 use capstan_core::{AlbumGroup, TrackId};
 use chrono::Timelike as _;
 
-use crate::common::{anim, thousands};
+use crate::common::anim::{self, CoverSwap};
+use crate::common::thousands;
 use crate::components::detail::{HeroInfo, hero_for};
 use crate::cover::{CoverCache, CoverCacheEvent};
 // `Scope` 必须显式导入。`platform::*` 里带着 `gpui::Scope<'_>`，靠 glob 引进来会撞名。
-use crate::entities::{LibraryEntity, Scope};
-use crate::icon::Glyph;
+use crate::entities::{LibraryEntity, PlaybackEntity, PlaybackEvent, Scope};
+use crate::icon::{Glyph, icon_inherit};
 use crate::platform::*;
 use crate::shell::{NavSection, ShellEntity};
 use crate::theme;
@@ -26,7 +27,6 @@ pub use cards::{RecentCard, popular_cards, recent_cards, recommend_cards};
 use entries::entry_card;
 use sections::{horizontal_section, list_section, recent_card, section_title, showcase_frame};
 
-const PAD: f32 = theme::PAGE_PAD;
 const RECENT_MAX: usize = 8;
 const SECTION_MAX: usize = 12;
 
@@ -47,7 +47,7 @@ fn local_hour() -> u32 {
 
 fn greeting_hint(empty: bool, has_recents: bool) -> &'static str {
     if empty {
-        "把音频文件拖进窗口，或者点侧栏的「导入音乐」"
+        "把音频文件拖进窗口，或者点击上方「导入文件夹」"
     } else if has_recents {
         "接着上次的继续，或者从下面挑一个"
     } else {
@@ -55,15 +55,41 @@ fn greeting_hint(empty: bool, has_recents: bool) -> &'static str {
     }
 }
 
+/// 私人漫游未开始时的预览曲：优先收藏里一首可播、且不是今日首曲的歌。
+fn fm_preview(library: &LibraryEntity, daily: &[TrackId]) -> Option<TrackId> {
+    let daily_first = daily.first().copied();
+    let tracks = library.tracks();
+    tracks
+        .iter()
+        .find(|track| {
+            track.is_playable() && Some(track.id) != daily_first && library.is_liked(track.id)
+        })
+        .or_else(|| {
+            tracks
+                .iter()
+                .find(|track| track.is_playable() && Some(track.id) != daily_first)
+        })
+        .or_else(|| tracks.iter().find(|track| track.is_playable()))
+        .map(|track| track.id)
+}
+
 pub struct HomeView {
     shell: Entity<ShellEntity>,
     library: Entity<LibraryEntity>,
+    playback: Entity<PlaybackEntity>,
     covers: Entity<CoverCache>,
     /// 每个横向区块一条滚动状态。句柄必须活过这一帧，每帧新建的话偏移永远归零。
     /// `RefCell` 而不是 `&mut self`，区块构造函数还要同时借 `self.library` 等字段。
     rows: RefCell<HashMap<&'static str, ScrollHandle>>,
     /// 首页重型派生的缓存；只在曲库数据代次变化时重建。
     data: Option<HomeData>,
+    /// 播放实体当前是否在出声、播的是哪一首。只跟着 Track/State 事件更新，不听 10Hz 进度。
+    playing: bool,
+    current: Option<TrackId>,
+    /// 漫游卡的切歌过渡状态。
+    swap: CoverSwap,
+    /// 上一次渲染时漫游卡上的封面，切歌时留作交叉淡化的底层。
+    shown_cover: Option<std::sync::Arc<RenderImage>>,
     _subs: Vec<Subscription>,
 }
 
@@ -75,6 +101,10 @@ struct HomeData {
     recommended: Vec<RecentCard>,
     popular: Vec<RecentCard>,
     lists: Vec<(Scope, HeroInfo)>,
+    /// 今日推荐的 25 首，按推荐序。
+    daily: Vec<TrackId>,
+    /// 私人漫游尚未开始时展示的预览曲。
+    fm_preview: Option<TrackId>,
     /// 当前页面显示会用到封面的曲目与图片文件 id；封面事件据此过滤。
     cover_ids: HashSet<TrackId>,
 }
@@ -83,18 +113,53 @@ impl HomeView {
     pub fn new(
         shell: Entity<ShellEntity>,
         library: Entity<LibraryEntity>,
+        playback: Entity<PlaybackEntity>,
         covers: Entity<CoverCache>,
         cx: &mut Context<Self>,
     ) -> Self {
         let observe_library = cx.observe(&library, |_, _, cx| cx.notify());
         let observe_shell = cx.observe(&shell, |_, _, cx| cx.notify());
+        // 不整体 observe 播放实体，每 100ms 的进度通知会带着首页整页重绘。
+        // 只订阅曲目与播放状态，漫游卡片的封面/歌名才能实时跟上。
+        let on_playback = cx.subscribe(&playback, |this, _, event: &PlaybackEvent, cx| {
+            if !matches!(
+                event,
+                PlaybackEvent::TrackChanged | PlaybackEvent::StateChanged | PlaybackEvent::Restored
+            ) {
+                return;
+            }
+            match event {
+                PlaybackEvent::TrackChanged => {
+                    let dir = this.library.read(cx).switch_dir();
+                    this.swap.on_track(dir, this.shown_cover.clone());
+                }
+                PlaybackEvent::Restored => this.swap.clear(),
+                _ => {}
+            }
+            let (playing, current) = {
+                let playback = this.playback.read(cx);
+                (
+                    playback.is_playing(),
+                    playback.current().map(|track| track.id),
+                )
+            };
+            if this.playing != playing || this.current != current {
+                this.playing = playing;
+                this.current = current;
+                cx.notify();
+            }
+        });
         // 不整体 observe 封面缓存，每张图解码完成都重绘整页会导致分组与排序无效重算。
         let on_cover = cx.subscribe(&covers, |this, _, event: &CoverCacheEvent, cx| {
             let relevant = match event {
-                CoverCacheEvent::Ready(key) => this
-                    .data
-                    .as_ref()
-                    .is_some_and(|data| data.cover_ids.contains(&key.track_id())),
+                CoverCacheEvent::Ready(key) => {
+                    let id = key.track_id();
+                    this.current == Some(id)
+                        || this
+                            .data
+                            .as_ref()
+                            .is_some_and(|data| data.cover_ids.contains(&id))
+                }
                 // 淘汰很少发生；错过它会让被清掉的封面一直停在占位图。
                 CoverCacheEvent::Evicted => true,
             };
@@ -103,13 +168,26 @@ impl HomeView {
             }
         });
 
+        let (playing, current) = {
+            let playback = playback.read(cx);
+            (
+                playback.is_playing(),
+                playback.current().map(|track| track.id),
+            )
+        };
+
         Self {
             shell,
             library,
+            playback,
             covers,
             rows: RefCell::default(),
             data: None,
-            _subs: vec![observe_library, observe_shell, on_cover],
+            playing,
+            current,
+            swap: CoverSwap::new(),
+            shown_cover: None,
+            _subs: vec![observe_library, observe_shell, on_playback, on_cover],
         }
     }
 
@@ -129,6 +207,11 @@ impl HomeView {
         let recommended = recommend_cards(&groups, SECTION_MAX);
         let popular = popular_cards(&groups, SECTION_MAX);
         let lists = self.list_cards(cx);
+        let (daily, fm_preview) = App::update_entity(cx, &self.library, |library, _| {
+            let daily = library.daily_mix_ids();
+            let preview = fm_preview(library, &daily);
+            (daily, preview)
+        });
 
         let mut cover_ids = HashSet::new();
         for card in recents.iter().chain(&recommended).chain(&popular) {
@@ -142,6 +225,12 @@ impl HomeView {
                 cover_ids.insert(TrackId::from_path(file));
             }
         }
+        if let Some(id) = daily.first() {
+            cover_ids.insert(*id);
+        }
+        if let Some(id) = fm_preview {
+            cover_ids.insert(id);
+        }
 
         self.data = Some(HomeData {
             revision,
@@ -150,6 +239,8 @@ impl HomeView {
             recommended,
             popular,
             lists,
+            daily,
+            fm_preview,
             cover_ids,
         });
     }
@@ -204,127 +295,146 @@ impl Render for HomeView {
         let recommended = data.recommended.clone();
         let popular = data.popular.clone();
         let lists = data.lists.clone();
+        let daily = data.daily.clone();
+        let fm_preview = data.fm_preview;
 
+        let h_pad = if self.shell.read(cx).breakpoint() == crate::shell::Breakpoint::Narrow {
+            20.0
+        } else {
+            40.0
+        };
         let mut page = div()
-            .id("home-page")
-            .size_full()
             .flex()
             .flex_col()
-            .overflow_y_scroll()
-            .px(px(PAD))
-            .pb(px(PAD));
+            .w_full()
+            .max_w(px(theme::CONTENT_MAX_W))
+            .mx_auto()
+            .px(px(h_pad))
+            .pb(px(theme::GAP_XL * 1.5));
 
         let center_width = self.shell.read(cx).center_width();
-        let stamp = chrono::Local::now().format("%Y.%m.%d").to_string();
-        let mut hero = div()
-            .flex_none()
-            .flex()
-            .gap(px(theme::GAP_XL * 2.0))
-            .pt(px(theme::GAP_XL))
-            .pb(px(theme::GAP_XL))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap(px(theme::GAP_MD))
-                    // 骨架（眉标）硬切；字标两行错开推入，数据晚 160ms 才落位。
-                    .child(crate::common::section::eyebrow("CAPSTAN / ARCHIVE"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(anim::drive(
-                                "home-wordmark-solid",
-                                0,
-                                div()
-                                    .font(theme::label_font())
-                                    .text_size(px(theme::FONT_WORDMARK))
-                                    .font_weight(FontWeight::EXTRA_BOLD)
-                                    .text_color(theme::text())
-                                    .child("CAPSTAN"),
-                            ))
-                            .child(anim::drive(
-                                "home-wordmark-outline",
-                                anim::WORDMARK_STAGGER_MS,
-                                div()
-                                    .font(theme::label_font())
-                                    .text_size(px(theme::FONT_TITLE + 6.))
-                                    .font_weight(theme::WEIGHT_BUTTON)
-                                    .text_color(theme::border())
-                                    .child(".COLLECTION"),
-                            )),
-                    )
-                    .child(anim::scramble_content(
-                        SharedString::from(format!("home-fields-{tracks}-{albums}-{artists}")),
-                        anim::DATA_DELAY_MS + 40,
-                        anim::MOTION_SCRAMBLE_MS,
-                        div(),
-                        move |progress| {
-                            let stamp = stamp.clone();
-                            crate::common::section::fields([
-                                anim::scramble(&format!("{} 首", thousands(tracks)), progress),
-                                anim::scramble(&format!("{} 张专辑", thousands(albums)), progress),
-                                anim::scramble(
-                                    &format!("{} 位艺术家", thousands(artists)),
-                                    progress,
-                                ),
-                                stamp,
-                            ])
-                            .into_any_element()
-                        },
-                    ))
-                    .child(anim::enter(
-                        "home-greeting",
-                        420,
-                        anim::MOTION_COME_MS,
-                        10.0,
-                        div()
-                            .pt(px(theme::GAP_SM))
-                            .text_size(px(theme::FONT_TITLE))
-                            .font_weight(theme::WEIGHT_TITLE)
-                            .text_color(theme::text())
-                            .child(greeting(local_hour())),
-                    ))
-                    .child(anim::enter(
-                        "home-hint",
-                        460,
-                        anim::MOTION_COME_MS,
-                        10.0,
-                        div()
-                            .min_w_0()
-                            .text_size(px(theme::FONT_BODY))
-                            .text_color(theme::text_muted())
-                            .child(if loading {
-                                "正在读取曲库…".to_owned()
-                            } else {
-                                greeting_hint(tracks == 0, !recents.is_empty()).to_owned()
-                            }),
-                    ))
-                    .when(loading, |col| {
-                        col.child(crate::common::anim::unknown_progress())
-                    }),
-            );
+        let endfield = theme::is_endfield();
 
-        // 字标 336 + 间距 48 + showcase 360 + 两侧 PAD 48，低于这个宽度宁可先不摆 showcase，
-        // 否则 `flex_1` 的左列被压到字标以下，「CAPSTAN」会压到封面框上。
-        if center_width >= 800.0 {
-            hero = hero.child(anim::enter(
-                "home-showcase",
-                anim::DATA_DELAY_MS + 40,
-                anim::MOTION_SCRAMBLE_MS,
-                10.0,
-                div().child(showcase_frame(
-                    recents.first(),
-                    &self.library,
-                    &self.covers,
-                    cx,
-                )),
+        if endfield {
+            let stamp = chrono::Local::now().format("%Y.%m.%d").to_string();
+            let left_card = div()
+                .flex_1()
+                .min_w_0()
+                .relative()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(theme::GAP_MD))
+                .child(crate::common::section::eyebrow("CAPSTAN / ARCHIVE"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .child(anim::drive(
+                            "home-wordmark-solid",
+                            0,
+                            div()
+                                .font(theme::label_font())
+                                .text_size(px(theme::FONT_WORDMARK))
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(theme::text())
+                                .child("CAPSTAN"),
+                        ))
+                        .child(anim::drive(
+                            "home-wordmark-outline",
+                            anim::WORDMARK_STAGGER_MS,
+                            div()
+                                .font(theme::label_font())
+                                .text_size(px(theme::FONT_TITLE + 6.))
+                                .font_weight(theme::WEIGHT_BUTTON)
+                                .text_color(theme::border())
+                                .child(".COLLECTION"),
+                        )),
+                )
+                .child(anim::scramble_content(
+                    SharedString::from(format!("home-fields-{tracks}-{albums}-{artists}")),
+                    anim::DATA_DELAY_MS + 40,
+                    anim::MOTION_SCRAMBLE_MS,
+                    div(),
+                    move |progress| {
+                        let stamp = stamp.clone();
+                        crate::common::section::fields([
+                            anim::scramble(&format!("{} 首", thousands(tracks)), progress),
+                            anim::scramble(&format!("{} 张专辑", thousands(albums)), progress),
+                            anim::scramble(&format!("{} 位艺术家", thousands(artists)), progress),
+                            stamp,
+                        ])
+                        .into_any_element()
+                    },
+                ))
+                .child(anim::enter(
+                    "home-greeting",
+                    420,
+                    anim::MOTION_COME_MS,
+                    10.0,
+                    div()
+                        .pt(px(theme::GAP_SM))
+                        .text_size(px(theme::FONT_TITLE))
+                        .font_weight(theme::WEIGHT_TITLE)
+                        .text_color(theme::text())
+                        .child(greeting(local_hour())),
+                ))
+                .child(anim::enter(
+                    "home-hint",
+                    460,
+                    anim::MOTION_COME_MS,
+                    10.0,
+                    div()
+                        .min_w_0()
+                        .text_size(px(theme::FONT_BODY))
+                        .text_color(theme::text_muted())
+                        .child(if loading {
+                            "正在读取曲库…".to_owned()
+                        } else {
+                            greeting_hint(tracks == 0, !recents.is_empty()).to_owned()
+                        }),
+                ))
+                .when(loading, |col| {
+                    col.child(crate::common::anim::unknown_progress_with_motion(
+                        cx.reduce_motion(),
+                    ))
+                });
+
+            let mut hero = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(theme::GAP_XL * 2.0))
+                .pt(px(theme::GAP_XL))
+                .pb(px(theme::GAP_XL))
+                .child(left_card);
+
+            if center_width >= 800.0 {
+                hero = hero.child(anim::enter(
+                    "home-showcase",
+                    anim::DATA_DELAY_MS + 40,
+                    anim::MOTION_SCRAMBLE_MS,
+                    10.0,
+                    div().child(showcase_frame(
+                        recents.first(),
+                        &self.library,
+                        &self.covers,
+                        cx,
+                    )),
+                ));
+            }
+            page = page.child(hero);
+        } else {
+            page = page.child(self.for_you_hero(
+                tracks,
+                loading,
+                &daily,
+                fm_preview,
+                center_width,
+                cx,
             ));
         }
-        page = page.child(hero);
 
         // 区块编号按出现顺序从 01 起。最近播放为空时，下一个区块就是 01。
         let mut section_no = 0usize;
@@ -492,8 +602,531 @@ impl Render for HomeView {
                 ]),
         ));
 
-        page.into_any_element()
+        let _ = window;
+        div()
+            .id("home-page")
+            .size_full()
+            .overflow_y_scroll()
+            .child(page)
+            .into_any_element()
     }
+}
+
+impl HomeView {
+    fn for_you_hero(
+        &mut self,
+        tracks: usize,
+        loading: bool,
+        daily: &[TrackId],
+        fm_preview: Option<TrackId>,
+        center_width: f32,
+        cx: &mut App,
+    ) -> AnyElement {
+        // 宽窗口并排、窄窗口上下叠。叠放时子项不能再带 `flex_1`：列方向下
+        // `flex-basis: 0` 会把整张卡压成 0 高，只剩绝对定位内容的每日推荐会直接消失。
+        let wide = center_width >= 760.0;
+        let daily_track = daily.first().and_then(|id| {
+            App::update_entity(cx, &self.library, |library, _| {
+                library.playlist().by_id(*id).cloned()
+            })
+        });
+
+        let daily_card = if let Some(first) = &daily_track {
+            let id = first.id;
+            let first_title = first.title.clone();
+            let count = daily.len();
+            let open_lib = self.library.clone();
+            let open_shell = self.shell.clone();
+            let play_lib = self.library.clone();
+            let badge = crate::entities::today_badge(chrono::Local::now());
+            let bg_cover =
+                match crate::common::cover::cover_image(&self.covers, &self.library, id, 360.0, cx)
+                {
+                    Some(image) => img(ImageSource::Render(image))
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element(),
+                    None => div()
+                        .absolute()
+                        .inset_0()
+                        .bg(theme::active_row_bg())
+                        .into_any_element(),
+                };
+
+            div()
+                .id("home-for-you-daily")
+                .relative()
+                .when(wide, Styled::flex_1)
+                .when(!wide, Styled::w_full)
+                .min_w_0()
+                .h(px(196.))
+                .rounded(px(theme::radius_lg()))
+                .overflow_hidden()
+                .shadow(theme::card_shadow())
+                .cursor_pointer()
+                .on_click(move |_, _, cx| {
+                    crate::shell::enter_scope_from_here(
+                        Scope::DailyMix,
+                        &open_shell,
+                        &open_lib,
+                        cx,
+                    );
+                })
+                .child(bg_cover)
+                .child(div().absolute().inset_0().bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(rgba(0x0000_0010), 0.0),
+                    linear_color_stop(rgba(0x0000_00a8), 1.0),
+                )))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .p(px(22.))
+                        .flex()
+                        .items_end()
+                        .justify_between()
+                        .gap(px(theme::GAP_MD))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .items_start()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(rgba(0x0000_0040))
+                                        .text_size(px(theme::FONT_MICRO))
+                                        .font_weight(theme::WEIGHT_TITLE)
+                                        .text_color(rgb(0x00ff_ffff))
+                                        .child(badge),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(24.))
+                                        .font_weight(FontWeight::EXTRA_BOLD)
+                                        .text_color(rgb(0x00ff_ffff))
+                                        .child("每日推荐"),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(theme::FONT_BODY))
+                                        .text_color(rgba(0xffff_ffcc))
+                                        .child(format!("{count} 首精选 · 含《{first_title}》")),
+                                ),
+                        )
+                        .child(
+                            super::play_badge_visual(44.)
+                                .id("home-daily-play")
+                                .flex_none()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::accent_hover()))
+                                .tooltip(crate::common::tooltip::builder("播放今日推荐"))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    play_lib.update(cx, |library, cx| {
+                                        library.play_daily_mix(cx);
+                                    });
+                                }),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            let import_lib = self.library.clone();
+            let (title, hint) = if loading {
+                ("正在读取曲库…", "读完就会生成今天的推荐。".to_owned())
+            } else if tracks == 0 {
+                ("导入本地音乐", greeting_hint(true, false).to_owned())
+            } else {
+                (
+                    "没有可播放的曲目",
+                    "当前曲库里的格式引擎都解不了，换一批文件再试。".to_owned(),
+                )
+            };
+            div()
+                .id("home-for-you-empty")
+                .when(wide, Styled::flex_1)
+                .when(!wide, Styled::w_full)
+                .min_w_0()
+                .h(px(196.))
+                .p(px(24.))
+                .rounded(px(theme::radius_lg()))
+                .bg(theme::active_row_bg())
+                .shadow(theme::card_shadow())
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .justify_between()
+                .on_click(move |_, _, cx| {
+                    import_lib.update(cx, LibraryEntity::open_dialog);
+                })
+                .child(
+                    div()
+                        .text_size(px(24.))
+                        .font_weight(FontWeight::EXTRA_BOLD)
+                        .text_color(theme::active_row_fg())
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme::FONT_BODY))
+                        .text_color(theme::text_muted())
+                        .child(hint),
+                )
+                .into_any_element()
+        };
+
+        let fm_card = {
+            let (fm_active, display, liked) = {
+                let library = self.library.read(cx);
+                let fm_active = library.is_personal_fm_active();
+                // 漫游中就实时显示在播的那首；否则展示一首预览曲。
+                let display = if fm_active {
+                    self.current.or(fm_preview)
+                } else {
+                    fm_preview
+                };
+                let liked = display.is_some_and(|id| library.is_liked(id));
+                (fm_active, display, liked)
+            };
+            let fm_track = display.and_then(|id| {
+                App::update_entity(cx, &self.library, |library, _| {
+                    library.playlist().by_id(id).cloned()
+                })
+            });
+            // 只有漫游语境下「当前这首就是卡片这首」才切成暂停；否则这枚键负责起漫游。
+            let playing_this =
+                fm_active && self.playing && display.is_some() && self.current == display;
+
+            let reduce = cx.reduce_motion();
+            let (cover_image, cover_pending) = match &fm_track {
+                Some(track) => match crate::common::cover::cover_state(
+                    &self.covers,
+                    &self.library,
+                    track.id,
+                    148.0,
+                    cx,
+                ) {
+                    crate::common::cover::Cover::Ready(image) => (Some(image), false),
+                    crate::common::cover::Cover::Pending => (None, true),
+                    crate::common::cover::Cover::Missing => (None, false),
+                },
+                None => (None, false),
+            };
+            let placeholder = if cover_pending {
+                crate::common::cover::skeleton(148.0, theme::radius_md()).into_any_element()
+            } else if let Some(track) = &fm_track {
+                crate::common::cover::monogram(
+                    crate::common::cover::initial_of(
+                        track.album.as_deref().unwrap_or(&track.title),
+                    ),
+                    148.0,
+                    theme::radius_md(),
+                )
+            } else {
+                crate::common::cover::monogram(Some('♪'), 148.0, theme::radius_md())
+            };
+            self.shown_cover.clone_from(&cover_image);
+            let cover = crate::common::anim::cover_crossfade(
+                "home-fm-art",
+                &mut self.swap,
+                cover_image,
+                placeholder,
+                cover_pending,
+                theme::radius_md(),
+                reduce,
+            );
+
+            let fm_title = fm_track
+                .as_ref()
+                .map_or_else(|| "私人漫游".to_owned(), |track| track.title.clone());
+            let fm_sub = fm_track.as_ref().map_or_else(
+                || "按节拍与调性自动编排".to_owned(),
+                |track| {
+                    let artist = track.artist.as_deref().unwrap_or("").trim();
+                    let album = track.album.as_deref().unwrap_or("").trim();
+                    match (artist.is_empty(), album.is_empty()) {
+                        (false, false) => format!("{artist} · {album}"),
+                        (false, true) => artist.to_owned(),
+                        (true, false) => album.to_owned(),
+                        (true, true) => "未知艺术家".to_owned(),
+                    }
+                },
+            );
+
+            let mut cover_box = div()
+                .id("home-fm-cover")
+                .flex_none()
+                .size(px(148.))
+                .rounded(px(theme::radius_md()))
+                .overflow_hidden()
+                .shadow(theme::card_shadow())
+                .child(cover);
+            if let Some(album) = fm_track
+                .as_ref()
+                .and_then(|track| track.album.clone())
+                .filter(|album| !album.trim().is_empty())
+            {
+                let nav_lib = self.library.clone();
+                let nav_shell = self.shell.clone();
+                cover_box = cover_box.cursor_pointer().on_click(move |_, _, cx| {
+                    crate::shell::enter_scope_from_here(
+                        Scope::Album(album.clone()),
+                        &nav_shell,
+                        &nav_lib,
+                        cx,
+                    );
+                });
+            }
+
+            let toggle_playback = self.playback.clone();
+            let start_lib = self.library.clone();
+            let next_lib = self.library.clone();
+            let heart_lib = self.library.clone();
+            let reroll_lib = self.library.clone();
+
+            let play_button = div()
+                .id("home-fm-play")
+                .flex_none()
+                .size(px(38.))
+                .rounded_full()
+                .bg(theme::active_row_bg())
+                .text_color(theme::active_row_fg())
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::accent()).text_color(theme::text_on_accent()))
+                .tooltip(crate::common::tooltip::builder(if playing_this {
+                    "暂停漫游"
+                } else {
+                    "开始私人漫游"
+                }))
+                .on_click(move |_, _, cx| {
+                    if playing_this {
+                        toggle_playback.update(cx, PlaybackEntity::toggle_play);
+                    } else {
+                        start_lib.update(cx, |library, cx| {
+                            library.start_personal_fm(display, cx);
+                        });
+                    }
+                })
+                .child(icon_inherit(
+                    if playing_this {
+                        Glyph::Pause
+                    } else {
+                        Glyph::Play
+                    },
+                    20.,
+                ));
+
+            let next_button = fm_control(
+                "home-fm-next",
+                Glyph::SkipForward,
+                "漫游下一首",
+                None,
+                move |_, _, cx| {
+                    next_lib.update(cx, |library, cx| {
+                        library.next_personal_fm(cx);
+                    });
+                },
+            );
+            let heart_button = fm_control(
+                "home-fm-like",
+                if liked {
+                    Glyph::HeartFilled
+                } else {
+                    Glyph::Heart
+                },
+                "收藏当前漫游曲",
+                liked.then(theme::like_accent),
+                move |_, _, cx| {
+                    if let Some(id) = display {
+                        heart_lib.update(cx, |library, cx| {
+                            library.toggle_like(id, cx);
+                        });
+                    }
+                },
+            );
+            let reroll_button = fm_control(
+                "home-fm-shuffle",
+                Glyph::Shuffle,
+                "换一首随机起手",
+                None,
+                move |_, _, cx| {
+                    reroll_lib.update(cx, |library, cx| {
+                        library.reroll_personal_fm(cx);
+                    });
+                },
+            );
+
+            div()
+                .id("home-for-you-fm")
+                .when(wide, Styled::flex_1)
+                .when(!wide, Styled::w_full)
+                .min_w_0()
+                .h(px(196.))
+                .p(px(22.))
+                .rounded(px(theme::radius_lg()))
+                .bg(theme::elevated())
+                .shadow(theme::card_shadow())
+                .flex()
+                .items_center()
+                .gap(px(20.))
+                .child(cover_box)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .child(crate::common::anim::track_swap(
+                            "home-fm-info",
+                            self.swap.track_seq(),
+                            self.swap.dir(),
+                            crate::common::anim::SwapMotion {
+                                duration_ms: 200,
+                                delay_ms: 0,
+                                offset: 8.0,
+                            },
+                            reduce,
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .text_size(px(theme::FONT_CAPTION))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(theme::active_row_fg())
+                                                .child("私人漫游"),
+                                        )
+                                        .when(fm_active, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_none()
+                                                    .size(px(5.))
+                                                    .rounded_full()
+                                                    .bg(theme::accent()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(theme::FONT_MICRO))
+                                                    .text_color(theme::text_muted())
+                                                    .child("漫游中 · 智能混排"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(20.))
+                                        .font_weight(FontWeight::EXTRA_BOLD)
+                                        .text_color(theme::text())
+                                        .child(fm_title),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(theme::FONT_BODY))
+                                        .text_color(theme::text_muted())
+                                        .child(fm_sub),
+                                ),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(play_button)
+                                .child(next_button)
+                                .child(heart_button)
+                                .child(reroll_button),
+                        ),
+                )
+                .into_any_element()
+        };
+
+        let row = if wide {
+            div()
+                .flex()
+                .items_stretch()
+                .gap(px(theme::GAP_XL))
+                .child(daily_card)
+                .child(fm_card)
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(theme::GAP_LG))
+                .child(daily_card)
+                .child(fm_card)
+        };
+
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(theme::GAP_MD))
+            .pt(px(theme::GAP_XL))
+            .pb(px(theme::GAP_XL))
+            .child(
+                div()
+                    .text_size(px(theme::FONT_TITLE + 2.0))
+                    .font_weight(FontWeight::EXTRA_BOLD)
+                    .text_color(theme::text())
+                    .child("For You"),
+            )
+            .child(row)
+            .into_any_element()
+    }
+}
+
+/// 漫游卡片上的小圆钮，与主播放键同一尺寸，只有填充更轻。
+fn fm_control(
+    id: &'static str,
+    glyph: Glyph,
+    tip: &'static str,
+    tint: Option<Rgba>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let ink = tint.unwrap_or_else(theme::text_muted);
+    let hover_ink = tint.unwrap_or_else(theme::text);
+    div()
+        .id(id)
+        .flex_none()
+        .size(px(38.))
+        .rounded_full()
+        .bg(theme::panel())
+        .text_color(ink)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |style| style.bg(theme::hover()).text_color(hover_ink))
+        .tooltip(crate::common::tooltip::builder(tip))
+        .on_click(on_click)
+        .child(icon_inherit(glyph, 16.))
+        .into_any_element()
 }
 
 #[cfg(test)]
