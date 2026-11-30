@@ -160,9 +160,7 @@ impl LibraryEntity {
             return self.activate_in_view(id, cx);
         }
 
-        cx.emit(LibraryEvent::Failed(
-            "没有可播放的曲目".to_owned(),
-        ));
+        cx.emit(LibraryEvent::Failed("没有可播放的曲目".to_owned()));
         None
     }
 }

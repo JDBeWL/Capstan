@@ -237,9 +237,7 @@ impl LibraryEntity {
     pub fn play_daily_mix(&mut self, cx: &mut Context<Self>) -> Option<Track> {
         let ids = self.daily_mix_ids();
         if ids.is_empty() {
-            cx.emit(LibraryEvent::Failed(
-                "没有可播放的曲目".to_owned(),
-            ));
+            cx.emit(LibraryEvent::Failed("没有可播放的曲目".to_owned()));
             return None;
         }
         self.activate_selection(&ids, cx)
@@ -265,9 +263,7 @@ impl LibraryEntity {
             .map(|track| track.id)
             .collect();
         if playable.is_empty() {
-            cx.emit(LibraryEvent::Failed(
-                "没有可播放的曲目".to_owned(),
-            ));
+            cx.emit(LibraryEvent::Failed("没有可播放的曲目".to_owned()));
             return None;
         }
 

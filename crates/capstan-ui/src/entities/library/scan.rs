@@ -177,9 +177,7 @@ impl LibraryEntity {
     fn rescan_with(&mut self, quiet: bool, cx: &mut Context<Self>) {
         if self.roots.is_empty() {
             if !quiet {
-                cx.emit(LibraryEvent::Failed(
-                    "请先导入音乐文件夹".to_owned(),
-                ));
+                cx.emit(LibraryEvent::Failed("请先导入音乐文件夹".to_owned()));
             }
             return;
         }
