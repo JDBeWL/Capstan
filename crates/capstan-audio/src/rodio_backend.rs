@@ -130,7 +130,7 @@ struct Previous {
 fn open_sink(device_id: Option<&str>) -> Result<(MixerDeviceSink, Option<String>)> {
     let selected = device_id.and_then(|id| device::resolve_device(id).map(|device| (id, device)));
     if device_id.is_some() && selected.is_none() {
-        log::warn!("选定的输出设备已不可用，回退到系统默认设备");
+        log::warn!("输出设备不可用，回退默认设备");
     }
 
     let (builder, resolved_id) = match selected {
@@ -866,7 +866,7 @@ pub fn resolve_effective_plan(
         && plan.out_start < current_position.saturating_add(lead)
     {
         log::info!(
-            "混音出点 {:?} 距当前位置 {:?} 不足 {:?}，本次退回无缝衔接",
+            "混音出点余量不足（{:?} / {:?} < {:?}），退回无缝衔接",
             plan.out_start,
             current_position,
             lead

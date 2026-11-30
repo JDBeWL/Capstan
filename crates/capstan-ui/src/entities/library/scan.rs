@@ -100,7 +100,7 @@ impl LibraryEntity {
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    let message = format!("打开文件对话框失败：{err}");
+                    let message = format!("打开文件选择器失败：{err}");
                     this.update(cx, |_, cx| cx.emit(LibraryEvent::Failed(message)))
                         .ok();
                 }
@@ -178,7 +178,7 @@ impl LibraryEntity {
         if self.roots.is_empty() {
             if !quiet {
                 cx.emit(LibraryEvent::Failed(
-                    "还没有添加音乐文件夹：先导入一个文件夹".to_owned(),
+                    "请先导入音乐文件夹".to_owned(),
                 ));
             }
             return;
@@ -264,8 +264,8 @@ impl LibraryEntity {
             });
 
         if let Err(err) = scan {
-            // 线程起不来（资源耗尽）。必须清掉 `scanning`，否则界面永远停在「正在扫描」；还要发 `Failed`，否则点了导入毫无反应。
-            let message = format!("无法启动扫描线程：{err}");
+            // 线程无法启动。必须清除 `scanning` 以结束扫描状态，并发出 `Failed` 报告失败。
+            let message = format!("扫描启动失败：{err}");
             log::error!("{message}");
             self.scanning = None;
             cx.emit(LibraryEvent::Failed(message));

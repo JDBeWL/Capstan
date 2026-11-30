@@ -4,19 +4,19 @@
 #[derive(Debug, thiserror::Error)]
 pub enum ExclusiveError {
     /// 设备不接受任何可用的独占格式（被占用、驱动只支持独占之外的口径）。
-    #[error("设备不接受独占格式：{0}")]
+    #[error("设备不支持独占格式：{0}")]
     Unsupported(String),
 
     /// COM 对象建不起来、流初始化失败。
-    #[error("初始化独占输出失败：{0}")]
+    #[error("独占初始化失败：{0}")]
     Initialize(String),
 
     /// 渲染线程往设备写数据失败。
-    #[error("独占输出写入失败：{0}")]
+    #[error("独占写入失败：{0}")]
     Write(String),
 
     /// 重采样器建不起来。
-    #[error("重采样器创建失败：{0}")]
+    #[error("创建重采样器失败：{0}")]
     Resampler(String),
 
     /// 解码链路建不起来（文件打不开、格式不认识）。
@@ -24,7 +24,7 @@ pub enum ExclusiveError {
     Decode(String),
 
     /// 推送线程还没结束就失效了（切歌、设备切换）。
-    #[error("独占输出已被取消")]
+    #[error("独占输出已取消")]
     Cancelled,
 
     #[error("音频线程创建失败：{0}")]

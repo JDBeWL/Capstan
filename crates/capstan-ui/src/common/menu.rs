@@ -127,7 +127,7 @@ impl TrackMenuHooks {
         Self::default()
     }
 
-    /// 换掉「播放」的落点，默认是列表规则（见 [`track_context_menu`]）。
+    /// 替换「播放」的落点，默认采用列表规则，见 [`track_context_menu`]。
     /// 队列行必须换。走 `activate_in_view` 会把队列重设成曲库顺序，随机模式立即失效。
     pub fn play(mut self, hook: impl Fn(TrackId, &mut App) + 'static) -> Self {
         self.play = Some(Rc::new(hook));
@@ -146,7 +146,7 @@ impl TrackMenuHooks {
         self
     }
 
-    /// 接管移除动作（曲库行用它先播删除动画）。返回 `false` 时退回立即移除。
+    /// 接管移除动作。曲库行先播放删除动画；返回 `false` 时立即移除。
     pub fn remove(mut self, hook: impl Fn(TrackId, &mut App) -> bool + 'static) -> Self {
         self.remove = Some(Rc::new(hook));
         self

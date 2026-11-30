@@ -1,7 +1,6 @@
-//! GPUI 依赖的唯一入口。crates.io 上 `gpui` 有多个互不兼容、版本不互通的分叉，换分叉只改这个文件。
-//! 约定只有这里可以出现 `gpui` / `gpui_component` 这两个名字，
-//! 其余文件一律 `use crate::platform::*;`。
-//! `pub use gpui::*` 带入的同名 `test` 宏会遮蔽内置 `#[test]`，测试模块因此不 glob。
+//! GPUI 依赖的唯一入口。crates.io 上 `gpui` 存在多个互不兼容的分叉，
+//! 切换分叉只需修改此文件；其余文件统一使用 `crate::platform::*`。
+//! `pub use gpui::*` 会导入同名 `test` 宏，测试模块不得使用 glob 导入。
 
 use std::borrow::Cow;
 
@@ -64,7 +63,7 @@ const UI_FONTS: [&[u8]; 8] = [
 /// 初始化组件库。必须在开窗前调用，否则开窗时 panic：
 /// `no state of type gpui_component::theme::Theme exists`。
 pub fn init(cx: &mut App) {
-    // ClearType 的彩边在截图和非 RGB 子像素面板上会显糊。
+    // 灰度渲染避免 ClearType 彩边在非 RGB 子像素面板上模糊。
     cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
     if let Err(err) = cx.text_system().add_fonts(
         UI_FONTS

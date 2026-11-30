@@ -2,10 +2,13 @@
 //! 是否 `observe` 播放实体仅决定组件自身是否重算，祖先被标脏时组件仍会随之重渲染。
 
 pub mod album_grid;
+pub mod artist_links;
 pub mod bottom_bar;
 pub mod detail;
 pub mod home;
 pub mod library_hub;
+pub mod library_tabs;
+pub mod lyric_picker;
 pub mod lyrics;
 pub mod mini_now_playing;
 pub mod mix_editor;
@@ -27,6 +30,7 @@ pub use album_grid::{AlbumGrid, GridEvent};
 pub use bottom_bar::BottomBar;
 pub use home::HomeView;
 pub use library_hub::LibraryHub;
+pub use lyric_picker::{LyricPicker, LyricPickerEvent};
 pub use lyrics::LyricsView;
 pub use mini_now_playing::{MiniNowPlaying, MiniPlayerEvent};
 pub use mix_editor::{MixEditor, MixEditorEvent};
@@ -51,8 +55,8 @@ use crate::platform::*;
 use crate::shell::{NavSection, ShellEntity};
 use crate::theme;
 
-/// 封面上的圆形播放徽标外观：强调色圆底 + 强调色上的播放三角。位置与交互由调用方补。
-/// 所有封面卡共用这一处配色，不再按主题分叉成白底或黄底贴图。
+/// 封面上的圆形播放徽标，使用强调色圆底与反色播放三角。
+/// 位置与交互由调用方补充。
 pub(crate) fn play_badge_visual(size: f32) -> Div {
     div()
         .size(px(size))
@@ -98,8 +102,8 @@ pub(crate) fn card_play_button(
         .tooltip(tooltip::builder(format!("播放《{title}》")))
         .aria_label(format!("播放《{title}》"));
 
-    // YesPlay 的卡片播放键一直是盖在封面正中，其余主题放在右下角。
-    if theme::is_yesplay() {
+    // 默认风格的卡片播放键一直是盖在封面正中，其余主题放在右下角。
+    if theme::is_default() {
         div()
             .absolute()
             .inset_0()

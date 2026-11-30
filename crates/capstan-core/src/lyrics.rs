@@ -18,8 +18,10 @@ pub struct LyricLine {
     pub start: Duration,
     pub end: Duration,
     pub text: String,
-    /// 译文与罗马音。同刻多行时除第一条外都并进这里，用 `\n` 连接。
+    /// 译文。同刻多行时除原文与罗马音外都并进这里，用 `\n` 连接。
     pub translation: Option<String>,
+    /// 罗马音。独立于译文，界面可单独显示或隐藏。
+    pub romaji: Option<String>,
     /// 逐字时间戳。空表示这一行没有逐字信息，界面整行一起点亮。
     pub words: Vec<LyricWord>,
 }
@@ -75,6 +77,7 @@ enum Role {
     /// LRC 没有角色信息，按文件里的先后定。
     Unspecified,
     Translation,
+    Romaji,
 }
 
 struct Draft {
@@ -267,19 +270,17 @@ fn dialogue(fields: &[String], value: &str) -> Option<Draft> {
 /// 中文键才用包含，因为常见写法是带前缀的名字。
 fn style_role(style: &str) -> Role {
     const ORIGINAL: &[&str] = &["orig", "original", "main", "source", "karaoke"];
-    const TRANSLATION: &[&str] = &[
-        "ts",
-        "trans",
-        "translation",
-        "roma",
-        "romaji",
-        "lyricstrans",
-    ];
-    const TRANSLATION_CJK: &[&str] = &["译", "翻", "罗马"];
+    const TRANSLATION: &[&str] = &["ts", "trans", "translation", "lyricstrans"];
+    const ROMAJI: &[&str] = &["roma", "romaji"];
+    const TRANSLATION_CJK: &[&str] = &["译", "翻"];
+    const ROMAJI_CJK: &[&str] = &["罗马"];
     const ORIGINAL_CJK: &[&str] = &["原文", "主"];
 
     let style = style.trim();
     let lowered = style.to_ascii_lowercase();
+    if ROMAJI.contains(&lowered.as_str()) || ROMAJI_CJK.iter().any(|key| style.contains(key)) {
+        return Role::Romaji;
+    }
     if TRANSLATION.contains(&lowered.as_str())
         || TRANSLATION_CJK.iter().any(|key| style.contains(key))
     {
@@ -289,6 +290,20 @@ fn style_role(style: &str) -> Role {
         return Role::Original;
     }
     Role::Unspecified
+}
+
+fn push_romaji(row: &mut LyricLine, part: &str) {
+    let part = part.trim();
+    if part.is_empty() {
+        return;
+    }
+    match &mut row.romaji {
+        Some(existing) => {
+            existing.push('\n');
+            existing.push_str(part);
+        }
+        None => row.romaji = Some(part.to_owned()),
+    }
 }
 
 /// `h:mm:ss.cc` → 时长；也容忍 `h:mm:ss:cc` 与省略厘秒的写法。
@@ -368,11 +383,16 @@ fn split_line_breaks(text: &str) -> Vec<&str> {
         match bytes[index] {
             b'{' => in_tag = true,
             b'}' => in_tag = false,
-            b'\\' if !in_tag && matches!(bytes.get(index + 1), Some(b'N' | b'n')) => {
-                out.push(&text[begin..index]);
-                begin = index + 2;
-                index += 1;
-            }
+            b'\\' if !in_tag => match bytes.get(index + 1) {
+                Some(b'N' | b'n') => {
+                    out.push(&text[begin..index]);
+                    begin = index + 2;
+                    index += 1;
+                }
+                // Escaped backslashes, braces and backslashes are literal text, not syntax.
+                Some(b'\\' | b'{' | b'}') => index += 1,
+                _ => {}
+            },
             _ => {}
         }
         index += 1;
@@ -387,9 +407,25 @@ fn karaoke_words(segment: &str, cursor: &mut Duration) -> (String, Vec<LyricWord
     let mut words: Vec<LyricWord> = Vec::new();
     let mut buf = String::new();
     let mut word_start = *cursor;
+    let mut pending = Vec::new();
     let mut chars = segment.chars().peekable();
 
     while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(literal @ ('\\' | '{' | '}')) = chars.peek() {
+                if let Some(last) = pending.last() {
+                    word_start = cursor.saturating_sub(Duration::from_millis(*last));
+                    pending.clear();
+                }
+                plain.push(*literal);
+                buf.push(*literal);
+                chars.next();
+            } else {
+                plain.push(c);
+                buf.push(c);
+            }
+            continue;
+        }
         if c == '{' {
             let mut tag = String::new();
             for inner in chars.by_ref() {
@@ -410,9 +446,14 @@ fn karaoke_words(segment: &str, cursor: &mut Duration) -> (String, Vec<LyricWord
                     });
                     word_start = *cursor;
                 }
+                pending.push(millis);
                 *cursor = cursor.saturating_add(Duration::from_millis(millis));
             }
             continue;
+        }
+        if let Some(last) = pending.last() {
+            word_start = cursor.saturating_sub(Duration::from_millis(*last));
+            pending.clear();
         }
         plain.push(c);
         buf.push(c);
@@ -484,6 +525,7 @@ fn group(mut drafts: Vec<Draft>) -> Vec<LyricLine> {
                 end: draft.end_hint.unwrap_or(draft.start),
                 text: draft.text,
                 translation: draft.inline_translation,
+                romaji: None,
                 words: draft.words,
             });
             continue;
@@ -493,9 +535,13 @@ fn group(mut drafts: Vec<Draft>) -> Vec<LyricLine> {
         let Some(row) = rows.last_mut() else {
             continue;
         };
-        push_translation(row, &draft.text);
-        if let Some(part) = &draft.inline_translation {
-            push_translation(row, part);
+        if draft.role == Role::Romaji {
+            push_romaji(row, &draft.text);
+        } else {
+            push_translation(row, &draft.text);
+            if let Some(part) = &draft.inline_translation {
+                push_translation(row, part);
+            }
         }
         row.end = row.end.max(draft.end_hint.unwrap_or(draft.start));
     }
@@ -622,13 +668,25 @@ pub fn sidecar_path(audio: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// 侧文件及其真实路径。来源标签与替换确认需要路径，不能从网络元数据反推。
+#[derive(Clone, Debug)]
+pub struct LoadedSidecar {
+    pub path: PathBuf,
+    pub lyrics: Lyrics,
+}
+
 /// 读侧文件并解析，供后台线程直接调用。
 /// 没有侧文件、读不动、或一行歌词都没有时返回 `None`，由界面走「没有歌词」那一档。
 pub fn load_for_audio(audio: &Path) -> Option<Lyrics> {
+    load_for_audio_with_path(audio).map(|loaded| loaded.lyrics)
+}
+
+/// 与 [`load_for_audio`] 相同，但保留实际读取的侧文件路径。
+pub fn load_for_audio_with_path(audio: &Path) -> Option<LoadedSidecar> {
     let path = sidecar_path(audio)?;
-    let text = decode_text(&std::fs::read(path).ok()?);
+    let text = decode_text(&std::fs::read(&path).ok()?);
     let lyrics = parse_document(&text);
-    (!lyrics.is_empty()).then_some(lyrics)
+    (!lyrics.is_empty()).then_some(LoadedSidecar { path, lyrics })
 }
 
 /// 侧文件没有强制编码，中文发行里 GBK 与 GB18030 仍常见。UTF-8 解码失败时
@@ -647,7 +705,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Lyrics, load_for_audio, parse, parse_ass, parse_document, sidecar_candidates, sidecar_path,
+        Lyrics, load_for_audio, load_for_audio_with_path, parse, parse_ass, parse_document,
+        sidecar_candidates, sidecar_path,
     };
 
     fn ms(value: u64) -> Duration {
@@ -684,6 +743,31 @@ Dialogue: 0,00:00:06.69,00:00:10.29,ts,,0,0,0,,乙译文\n\
 Dialogue: 0,00:00:03.24,00:00:06.69,orig,,0,0,0,,{\\kf14}一{\\kf16}二{\\kf20}三{\\kf16}四{\\kf24}五{\\kf24}六{\\kf16}七{\\kf21}八{\\kf24}九{\\kf16}十{\\kf35}十一\n\
 Dialogue: 0,00:00:06.69,00:00:10.29,orig,,0,0,0,,{\\kf39}字{\\kf21}符{\\kf41}串{\\kf17}甲{\\kf42}乙{\\kf24}丙\n\
 Dialogue: 0,00:00:13.97,00:00:17.64,roma,,0,0,0,,romaji placeholder\n";
+
+    #[test]
+    fn ass_romaji_is_independent_from_translation() {
+        let text = "[Script Info]\nScriptType: v4.00+\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Orig,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,0,0,0,1\nStyle: Ts,Arial,16,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,0,0,0,1\nStyle: Roma,Arial,16,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,0,0,0,1\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Roma,,0,0,0,,aishiteru\nDialogue: 0,0:00:01.00,0:00:03.00,Ts,,0,0,0,,我爱你\nDialogue: 0,0:00:01.00,0:00:03.00,Orig,,0,0,0,,あいしてる\n";
+        let lyrics = parse_ass(text);
+        assert_eq!(lyrics.lines.len(), 1);
+        assert_eq!(lyrics.lines[0].text, "あいしてる");
+        assert_eq!(lyrics.lines[0].translation.as_deref(), Some("我爱你"));
+        assert_eq!(lyrics.lines[0].romaji.as_deref(), Some("aishiteru"));
+    }
+
+    #[test]
+    fn sidecar_loader_reports_the_file_it_used() {
+        let dir = temp_dir("source");
+        let audio = dir.join("song.flac");
+        std::fs::write(&audio, b"not audio at all").unwrap();
+        let path = dir.join("song.ass");
+        std::fs::write(&path, ASS_SAMPLE).unwrap();
+
+        let loaded = load_for_audio_with_path(&audio).unwrap();
+        assert_eq!(loaded.path, path);
+        assert_eq!(loaded.lyrics.lines.len(), 3);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn ass_按_style_认原文与译文() {
@@ -783,6 +867,29 @@ Dialogue: 0,00:00:13.97,00:00:17.64,roma,,0,0,0,,romaji placeholder\n";
 Dialogue: 0,00:00:01.00,00:00:02.00,orig,,0,0,0,,你好，世界, 还有逗号\n";
         let lyrics = parse_ass(text);
         assert_eq!(lyrics.lines[0].text, "你好，世界, 还有逗号");
+    }
+
+    #[test]
+    fn ass_escaped_literal_text_round_trips_without_tags_or_line_breaks() {
+        let text = r"literal {text} } \N C:\music\\next";
+        let escaped = text
+            .replace('\\', "\\\\")
+            .replace('{', "\\{")
+            .replace('}', "\\}");
+        let ass = format!("[Events]\nDialogue: 0,00:00:01.00,00:00:03.00,Orig,,0,0,0,,{escaped}\n");
+        let lyrics = parse_ass(&ass);
+        assert_eq!(lyrics.lines.len(), 1);
+        assert_eq!(lyrics.lines[0].text, text);
+        assert_eq!(lyrics.lines[0].translation, None);
+    }
+
+    #[test]
+    fn ass_romaji_alias_accepts_multiple_rows_at_one_timestamp() {
+        let text = "[Events]\nDialogue: 0,00:00:01.00,00:00:03.00,Orig,,0,0,0,,あい\n\
+Dialogue: 0,00:00:01.00,00:00:03.00,Roma,,0,0,0,,a i\n\
+Dialogue: 0,00:00:01.00,00:00:03.00,romaji,,0,0,0,,ai\n";
+        let lyrics = parse_ass(text);
+        assert_eq!(lyrics.lines[0].romaji.as_deref(), Some("a i\nai"));
     }
 
     #[test]

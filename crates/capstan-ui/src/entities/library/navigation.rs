@@ -161,7 +161,7 @@ impl LibraryEntity {
         }
 
         cx.emit(LibraryEvent::Failed(
-            "曲库里没有引擎能播放的曲目".to_owned(),
+            "没有可播放的曲目".to_owned(),
         ));
         None
     }

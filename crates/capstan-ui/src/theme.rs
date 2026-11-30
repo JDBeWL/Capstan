@@ -13,11 +13,11 @@ use crate::platform::*;
 
 pub use shittim::{ShittimExtras, ShittimSchool};
 
-/// 界面视觉风格。存档里写 `"YesPlay"` / `"Endfield"` / `"Shittim"`。
+/// 界面视觉风格。存档里写 `"Default"` / `"Endfield"` / `"Shittim"`。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UiStyle {
     #[default]
-    YesPlay,
+    Default,
     Endfield,
     Shittim,
 }
@@ -36,10 +36,10 @@ impl Appearance {
     }
 }
 
-/// 一套完整的主题取值，字段是原始 sRGB，函数只负责按当前明暗取色。两套的层级关系一致，板比纸亮，切角露出的始终是更暗的纸。
-/// 带 alpha 的颜色也在这里定值，不在调用处叠 `text().opacity(..)`。
-/// 墨色会随主题翻成浅色，派生遮罩与荧光笔会跟着翻，深色下变成一层白雾。
-/// `scrim` 与 `mark_alpha` 为此单列。
+/// 完整主题调色板，字段保存原始 sRGB，函数仅按明暗取色。
+/// 两套主题层级一致，板色亮于纸色，切角处始终露出较暗的纸色。
+/// 带透明度的颜色也在此定值，不在调用处叠加 `text().opacity(..)`。
+/// 深色墨色转为浅色，派生遮罩与荧光笔独立取值，避免变成白雾。
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
     pub(crate) paper: u32,
@@ -131,7 +131,7 @@ const DARK: Palette = Palette {
     trace: 0xfffa00,
 };
 
-const YESPLAY_LIGHT: Palette = Palette {
+const DEFAULT_LIGHT: Palette = Palette {
     paper: 0xffffff,
     panel: 0xffffff,
     ink: 0x161616,
@@ -160,7 +160,7 @@ const YESPLAY_LIGHT: Palette = Palette {
     trace: 0x335eea,
 };
 
-const YESPLAY_DARK: Palette = Palette {
+const DEFAULT_DARK: Palette = Palette {
     paper: 0x222222,
     panel: 0x222222,
     ink: 0xffffff,
@@ -190,13 +190,13 @@ const YESPLAY_DARK: Palette = Palette {
 };
 
 /// 打包存储当前主题态，避免切换风格、明暗与学院时读到半更新组合。
-/// bit 0 = dark，bits 1..=2 = style（0=YesPlay, 1=Endfield, 2=Shittim），bits 3..=6 = school。
+/// bit 0 = dark，bits 1..=2 = style（0=默认, 1=Endfield, 2=Shittim），bits 3..=6 = school。
 static THEME_STATE: AtomicU32 = AtomicU32::new(0);
 
 fn pack_state(style: UiStyle, mode: Appearance, school: ShittimSchool) -> u32 {
     let dark_bit = u32::from(mode.is_dark());
     let style_bits = match style {
-        UiStyle::YesPlay => 0u32,
+        UiStyle::Default => 0u32,
         UiStyle::Endfield => 1u32,
         UiStyle::Shittim => 2u32,
     } << 1;
@@ -216,7 +216,7 @@ pub fn style() -> UiStyle {
     match (THEME_STATE.load(Ordering::Relaxed) >> 1) & 0x03 {
         1 => UiStyle::Endfield,
         2 => UiStyle::Shittim,
-        _ => UiStyle::YesPlay,
+        _ => UiStyle::Default,
     }
 }
 
@@ -225,8 +225,8 @@ pub fn school() -> ShittimSchool {
     ShittimSchool::from_u8(raw)
 }
 
-pub fn is_yesplay() -> bool {
-    matches!(style(), UiStyle::YesPlay)
+pub fn is_default() -> bool {
+    matches!(style(), UiStyle::Default)
 }
 
 pub fn is_endfield() -> bool {
@@ -255,9 +255,9 @@ pub(crate) fn palette_for_style(
     school: ShittimSchool,
 ) -> &'static Palette {
     match style {
-        UiStyle::YesPlay => match mode {
-            Appearance::Light => &YESPLAY_LIGHT,
-            Appearance::Dark => &YESPLAY_DARK,
+        UiStyle::Default => match mode {
+            Appearance::Light => &DEFAULT_LIGHT,
+            Appearance::Dark => &DEFAULT_DARK,
         },
         UiStyle::Endfield => match mode {
             Appearance::Light => &LIGHT,
@@ -574,11 +574,11 @@ pub fn dialogue_fg() -> Rgba {
     }
 }
 
-/// 收藏红心激活色。YesPlay 使用品牌强调色，Shittim 采用 `MomoTalk` 珊瑚粉，Endfield 沿用墨色。
+/// 收藏红心激活色。默认使用品牌强调色，Shittim 采用 `MomoTalk` 珊瑚粉，Endfield 沿用墨色。
 pub fn like_accent() -> Rgba {
     if is_shittim() {
         c(shittim_extras().momo_like)
-    } else if is_yesplay() {
+    } else if is_default() {
         trace()
     } else {
         text()
@@ -587,7 +587,7 @@ pub fn like_accent() -> Rgba {
 
 /// 正在播放曲目行与胶囊选中态的柔和底色。
 pub fn active_row_bg() -> Rgba {
-    if is_yesplay() {
+    if is_default() {
         if mode().is_dark() {
             c(0x26_31_4c)
         } else {
@@ -602,7 +602,7 @@ pub fn active_row_bg() -> Rgba {
 
 /// 正在播放曲目行与胶囊选中态的高亮前景色。
 pub fn active_row_fg() -> Rgba {
-    if is_yesplay() {
+    if is_default() {
         if mode().is_dark() {
             c(0x82_a8_ff)
         } else {
@@ -615,7 +615,8 @@ pub fn active_row_fg() -> Rgba {
     }
 }
 
-/// 关注按钮的 `(背景, 边框, 前景)`。Shittim 激活态走 `MomoTalk` 羁绊粉，YesPlay 走柔和蓝底，Endfield 走常规 chip。
+/// 关注按钮的背景、边框与前景色。Shittim 激活态使用 `MomoTalk` 羁绊粉，
+/// 默认使用柔和蓝底，Endfield 使用常规 chip。
 pub fn bond_colors(active: bool) -> (Rgba, Rgba, Rgba) {
     if is_shittim() {
         if active {
@@ -628,7 +629,7 @@ pub fn bond_colors(active: bool) -> (Rgba, Rgba, Rgba) {
         } else {
             (panel(), border_strong(), text_muted())
         }
-    } else if is_yesplay() {
+    } else if is_default() {
         if active {
             (active_row_bg(), active_row_bg(), active_row_fg())
         } else {
@@ -641,12 +642,12 @@ pub fn bond_colors(active: bool) -> (Rgba, Rgba, Rgba) {
     }
 }
 
-/// 卡片柔和阴影。Endfield 不用阴影（返回空列表），YesPlay 与 Shittim 返回弥散柔和阴影。
+/// 卡片柔和阴影。Endfield 不用阴影（返回空列表），默认与 Shittim 返回弥散柔和阴影。
 pub fn card_shadow() -> Vec<BoxShadow> {
     if is_endfield() {
         return Vec::new();
     }
-    if is_yesplay() {
+    if is_default() {
         let shadow = if mode().is_dark() {
             rgba(0x0000_0040)
         } else {
@@ -819,10 +820,11 @@ pub const WEIGHT_BUTTON: FontWeight = FontWeight::SEMIBOLD;
 /// 列表歌名。常态 regular，播放态额外加粗，见 `track_list`。
 pub const WEIGHT_TRACK: FontWeight = FontWeight::NORMAL;
 
-/// 形状圆角按风格分派。`YesPlay` 为 8 / 12 / 16 / 999，`Shittim` 为 6 / 10 / 14 / 999，`Endfield` 为 0。
+/// 形状圆角按风格分派。`默认` 依次为 8、12、16、999，
+/// `Shittim` 依次为 6、10、14、999，`Endfield` 均为 0。
 pub fn radius_sm() -> f32 {
     match style() {
-        UiStyle::YesPlay => 8.0,
+        UiStyle::Default => 8.0,
         UiStyle::Shittim => 6.0,
         UiStyle::Endfield => 0.0,
     }
@@ -832,13 +834,13 @@ pub fn radius_sm() -> f32 {
 pub fn radius_controls() -> f32 {
     match style() {
         UiStyle::Endfield => 0.0,
-        UiStyle::YesPlay | UiStyle::Shittim => 8.0,
+        UiStyle::Default | UiStyle::Shittim => 8.0,
     }
 }
 
 pub fn radius_md() -> f32 {
     match style() {
-        UiStyle::YesPlay => 12.0,
+        UiStyle::Default => 12.0,
         UiStyle::Shittim => 10.0,
         UiStyle::Endfield => 0.0,
     }
@@ -846,7 +848,7 @@ pub fn radius_md() -> f32 {
 
 pub fn radius_lg() -> f32 {
     match style() {
-        UiStyle::YesPlay => 16.0,
+        UiStyle::Default => 16.0,
         UiStyle::Shittim => 14.0,
         UiStyle::Endfield => 0.0,
     }
@@ -966,7 +968,7 @@ pub fn ease_ui() -> impl Fn(f32) -> f32 {
     match style() {
         UiStyle::Endfield => cubic_bezier(0.7, 0.0, 0.2, 1.0),
         // 蔚蓝档案轻快减速，默认保持柔和淡入。
-        UiStyle::Shittim | UiStyle::YesPlay => cubic_bezier(0.2, 0.8, 0.2, 1.0),
+        UiStyle::Shittim | UiStyle::Default => cubic_bezier(0.2, 0.8, 0.2, 1.0),
     }
 }
 
@@ -974,7 +976,7 @@ pub fn ease_ui() -> impl Fn(f32) -> f32 {
 pub fn ease_ui_snap() -> impl Fn(f32) -> f32 {
     match style() {
         UiStyle::Endfield => cubic_bezier(0.16, 1.0, 0.3, 1.0),
-        UiStyle::Shittim | UiStyle::YesPlay => cubic_bezier(0.2, 0.8, 0.2, 1.0),
+        UiStyle::Shittim | UiStyle::Default => cubic_bezier(0.2, 0.8, 0.2, 1.0),
     }
 }
 
@@ -982,7 +984,7 @@ pub fn ease_ui_snap() -> impl Fn(f32) -> f32 {
 pub fn ease_ui_std() -> impl Fn(f32) -> f32 {
     match style() {
         UiStyle::Endfield => cubic_bezier(0.2, 0.7, 0.1, 1.0),
-        UiStyle::Shittim | UiStyle::YesPlay => cubic_bezier(0.2, 0.8, 0.2, 1.0),
+        UiStyle::Shittim | UiStyle::Default => cubic_bezier(0.2, 0.8, 0.2, 1.0),
     }
 }
 
@@ -1005,7 +1007,7 @@ pub fn motion_hover_ms() -> u64 {
         UiStyle::Endfield => MOTION_HOVER_MS,
         // 蔚蓝档案的悬停是瞬时亮起，比默认再快一档，避免拖影。
         UiStyle::Shittim => 120,
-        UiStyle::YesPlay => 150,
+        UiStyle::Default => 150,
     }
 }
 
@@ -1013,7 +1015,7 @@ pub fn motion_hover_row_ms() -> u64 {
     match style() {
         UiStyle::Endfield => MOTION_HOVER_ROW_MS,
         UiStyle::Shittim => 120,
-        UiStyle::YesPlay => 140,
+        UiStyle::Default => 140,
     }
 }
 
@@ -1057,7 +1059,7 @@ pub fn motion_seg_ms() -> u64 {
     match style() {
         UiStyle::Endfield => 280,
         // 分段滑块的位移：蔚蓝档案 160ms 利落到位，默认同档。
-        UiStyle::Shittim | UiStyle::YesPlay => 160,
+        UiStyle::Shittim | UiStyle::Default => 160,
     }
 }
 
@@ -1510,19 +1512,19 @@ mod tests {
         assert_same_color(
             ring,
             trace_for(super::palette_for_style(
-                super::UiStyle::YesPlay,
+                super::UiStyle::Default,
                 Appearance::Light,
                 super::ShittimSchool::Schale,
             )),
-            "焦点环（默认 YesPlay 浅色）",
+            "焦点环（默认风格浅色）",
         );
     }
 
     #[test]
-    fn yesplay_palettes_pass_aa_and_active_row_contrast() {
+    fn default_palettes_pass_aa_and_active_row_contrast() {
         for mode in [Appearance::Light, Appearance::Dark] {
             let p = super::palette_for_style(
-                super::UiStyle::YesPlay,
+                super::UiStyle::Default,
                 mode,
                 super::ShittimSchool::Schale,
             );
@@ -1540,7 +1542,7 @@ mod tests {
                         color(fg),
                         layer,
                         base,
-                        &format!("YesPlay {mode:?} {fg_name} on {layer_name}"),
+                        &format!("默认风格 {mode:?} {fg_name} on {layer_name}"),
                     );
                 }
             }
@@ -1548,12 +1550,12 @@ mod tests {
             let separation = super::contrast_ratio(color(p.cursor), color(p.hover), base);
             assert!(
                 separation >= 1.15,
-                "YesPlay {mode:?} 光标行与悬停行分离度只有 {separation:.2}:1"
+                "默认风格 {mode:?} 光标行与悬停行分离度只有 {separation:.2}:1"
             );
             let cursor_ratio = super::contrast_ratio(color(p.cursor), base, base);
             assert!(
                 cursor_ratio >= 1.2,
-                "YesPlay {mode:?} 光标行对底色只有 {cursor_ratio:.2}:1"
+                "默认风格 {mode:?} 光标行对底色只有 {cursor_ratio:.2}:1"
             );
 
             let (active_surface, active_label) = if mode.is_dark() {
@@ -1565,37 +1567,37 @@ mod tests {
                 active_label,
                 active_surface,
                 base,
-                &format!("YesPlay {mode:?} active_row_fg on active_row_bg"),
+                &format!("默认风格 {mode:?} active_row_fg on active_row_bg"),
             );
             assert_pass(
                 color(p.ink),
                 active_surface,
                 base,
-                &format!("YesPlay {mode:?} ink on active_row_bg"),
+                &format!("默认风格 {mode:?} ink on active_row_bg"),
             );
             assert_pass(
                 color(p.on_signal),
                 color(p.signal),
                 base,
-                &format!("YesPlay {mode:?} on_signal on signal"),
+                &format!("默认风格 {mode:?} on_signal on signal"),
             );
             assert_pass(
                 color(p.on_signal),
                 color(p.accent_hover),
                 base,
-                &format!("YesPlay {mode:?} on_signal on accent_hover"),
+                &format!("默认风格 {mode:?} on_signal on accent_hover"),
             );
             assert_pass(
                 color(p.on_danger),
                 color(p.danger),
                 base,
-                &format!("YesPlay {mode:?} on_danger on danger"),
+                &format!("默认风格 {mode:?} on_danger on danger"),
             );
 
             let tag_ratio = super::contrast_ratio(color(p.tag_fg), color(p.tag_bg), base);
             assert!(
                 tag_ratio >= 7.0,
-                "YesPlay {mode:?} tag 文字只有 {tag_ratio:.2}:1"
+                "默认风格 {mode:?} tag 文字只有 {tag_ratio:.2}:1"
             );
 
             let ring = trace_for(p);
@@ -1607,7 +1609,7 @@ mod tests {
                 let ratio = super::contrast_ratio(ring, surface, base);
                 assert!(
                     ratio >= NON_TEXT_AA,
-                    "YesPlay {mode:?} 焦点环压在 {name} 上只有 {ratio:.2}:1"
+                    "默认风格 {mode:?} 焦点环压在 {name} 上只有 {ratio:.2}:1"
                 );
             }
         }

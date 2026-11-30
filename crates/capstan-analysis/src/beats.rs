@@ -5,7 +5,7 @@ use crate::stft::{FRAME_RATE, onset_frame_time};
 /// 节拍间隔偏离惩罚权重。与归一化到单位标准差的瞬态包络配套。
 const DP_ALPHA: f32 = 100.0;
 
-/// 跟踪全曲节拍并返回 `(节拍时刻序列, 小节线相位 0..4)`。
+/// 跟踪全曲节拍，返回节拍时刻序列与 0..4 的小节线相位。
 pub fn track_beats(
     onset: &[f32],
     low_onset: &[f32],
@@ -101,7 +101,7 @@ fn refine_beat_time(onset: &[f32], frame: usize) -> f32 {
     (base + delta / FRAME_RATE).max(0.0)
 }
 
-/// 按 4/4 拍比较 4 种相位；小节第一拍通常兼具低频重音与和声及能量跃迁。
+/// 按 4/4 拍比较 4 种相位；小节第一拍通常兼具低频重音、和声与能量跃迁。
 fn detect_downbeat_phase(frames: &[usize], low_onset: &[f32], band_energy: &[[f32; 3]]) -> u8 {
     if frames.len() < 4 {
         return 0;

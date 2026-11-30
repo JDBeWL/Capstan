@@ -1,7 +1,6 @@
-//! 等高线。缓坡上的涟漪，等值线从片的一边穿到另一边，不闭合成圈。
-//! `assets/contours/draw-contours.mjs` 同源。先在网格上算「坡度 + 波浪」标量场，
-//! 再用 marching squares 连成折线，只留横穿整片的开放线。
-//! 几何按像素尺寸缓存在线程里，换窗口大小时才重算。
+//! 等高线由缓坡与涟漪标量场生成，只保留横穿整片的开放线。
+//! 几何算法与 `assets/contours/draw-contours.mjs` 同源，先在网格计算，再用 marching squares 连线。
+//! 几何按像素尺寸缓存在线程内，窗口尺寸变化时重算。
 
 use std::cell::RefCell;
 use std::collections::HashMap;

@@ -32,7 +32,7 @@ impl RootView {
             unlike: Glyph::HeartFilled.label(),
         };
         let Some(taskbar) = Taskbar::attach(hwnd, labels) else {
-            log::warn!("任务栏集成不可用，缩略图继续显示实时窗口");
+            log::warn!("任务栏集成不可用，使用默认缩略图");
             return;
         };
         taskbar.set_art(fallback_art());

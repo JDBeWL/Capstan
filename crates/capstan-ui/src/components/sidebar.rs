@@ -146,7 +146,7 @@ impl Render for Sidebar {
 
 #[cfg(test)]
 mod tests {
-    // 不写 `use super::*`。`crate::platform::*` 会把 gpui 的 `test` 宏带进来，遮蔽内置 `#[test]`。
+    // 显式导入成员，避免 `crate::platform::*` 中的 gpui `test` 宏遮蔽内置 `#[test]`。
     use super::entries::{Listing, SideScope, listing_for};
     use super::nav::library_item_selected;
     use crate::shell::NavSection;

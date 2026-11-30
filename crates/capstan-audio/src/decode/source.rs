@@ -119,7 +119,7 @@ impl LockFreeSource {
                     if batch.is_empty() {
                         break;
                     }
-                    // 通道满了就在这里等，天然形成背压。
+                    // 通道已满时等待消费端归还数据块，以此形成背压。
                     if sender.send(batch).is_err() {
                         finished.store(true, Ordering::Release);
                         return;

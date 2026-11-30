@@ -238,7 +238,7 @@ impl LibraryEntity {
         let ids = self.daily_mix_ids();
         if ids.is_empty() {
             cx.emit(LibraryEvent::Failed(
-                "曲库里没有引擎能播放的曲目".to_owned(),
+                "没有可播放的曲目".to_owned(),
             ));
             return None;
         }
@@ -266,7 +266,7 @@ impl LibraryEntity {
             .collect();
         if playable.is_empty() {
             cx.emit(LibraryEvent::Failed(
-                "曲库里没有引擎能播放的曲目".to_owned(),
+                "没有可播放的曲目".to_owned(),
             ));
             return None;
         }
@@ -506,6 +506,11 @@ impl LibraryEntity {
             self.fm_active = false;
         }
         self.apply_mode(on, cx);
+        // `apply_mode` 已把 `order` 恢复为混排前的原队列，快照随之作废。
+        // 开启时不清，此刻 `queue` 即原队列，编排完成后由 `apply_smart_mix_order` 写入新顺序。
+        if !on {
+            self.forget_smart_mix_order();
+        }
         cx.emit(LibraryEvent::PrefsChanged);
         if on {
             cx.emit(LibraryEvent::SmartMixRequested);
@@ -536,6 +541,9 @@ impl LibraryEntity {
             return;
         }
         self.playlist.apply_arranged_order(order);
+        // 混排产生的顺序需要在重启后保留。不落盘时下次启动按 `queue` 恢复，
+        // 用户退出前看到的顺序会丢失。
+        self.persist_order();
         cx.notify();
     }
 
@@ -554,6 +562,9 @@ impl LibraryEntity {
         cx.emit(LibraryEvent::PrefsChanged);
         if self.smart_mix {
             cx.emit(LibraryEvent::SmartMixRequested);
+        } else {
+            // 已离开混排。`apply_mode` 把 `order` 恢复为原队列，快照不再对应任何顺序。
+            self.forget_smart_mix_order();
         }
     }
 
@@ -564,6 +575,8 @@ impl LibraryEntity {
         cx.emit(LibraryEvent::PrefsChanged);
         if self.smart_mix {
             cx.emit(LibraryEvent::SmartMixRequested);
+        } else {
+            self.forget_smart_mix_order();
         }
     }
 

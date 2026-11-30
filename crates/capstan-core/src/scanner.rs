@@ -29,9 +29,9 @@ const ASF_HEADER_GUID: [u8; 16] = [
     0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C,
 ];
 
-/// 文件头能认出来的格式。扩展名可以随便改，魔数不会，所以它是路由与可播性判定的共同依据：
-/// `capstan-audio` 拿它决定交给哪个解码器，认出来的都不归通用引擎。
-/// `head` 是文件开头至多 [`SIGNATURE_PROBE_LEN`] 字节，短于这个长度也能判。
+/// 文件头能认出来的格式。扩展名可以修改，魔数不变，因此它是路由与可播性判定的共同依据。
+/// `capstan-audio` 据此选择解码器，认出的格式均不交给通用引擎。
+/// `head` 是文件开头至多 [`SIGNATURE_PROBE_LEN`] 字节，短于该长度也能判定。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signature {
     Ape,

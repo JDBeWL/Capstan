@@ -1639,4 +1639,26 @@ mod tests {
         assert_eq!(p.order(), expected.as_slice());
         assert_eq!(p.current_id(), Some(current));
     }
+
+    /// 存在显式队列（例如从一张专辑开播）时，开启混排再关闭应恢复该队列，而非整库顺序。
+    /// UI 侧「关掉混排恢复原顺序」依赖此行为。
+    #[test]
+    fn leaving_smart_mix_restores_the_explicit_queue() {
+        let mut p = playlist(6);
+        let library: Vec<TrackId> = (0..6).map(|n| track(n).id).collect();
+        let album = library[1..5].to_vec();
+
+        p.set_mode(PlayMode::SmartMix, 1);
+        p.set_queue(Some(album.clone()), 1);
+        assert_eq!(p.order(), album.as_slice());
+
+        let mut arranged = album.clone();
+        arranged.reverse();
+        p.apply_arranged_order(arranged.clone());
+        assert_eq!(p.order(), arranged.as_slice(), "混排要生效");
+        assert_eq!(p.queue(), Some(album.as_slice()), "队列本身不能被混排改掉");
+
+        p.set_mode(PlayMode::Sequential, 1);
+        assert_eq!(p.order(), album.as_slice(), "关掉混排要摊回原队列");
+    }
 }

@@ -30,7 +30,8 @@ pub fn initial_of(title: &str) -> Option<char> {
 }
 
 /// 没有封面时的占位，标题首字压在墨色方块上。全应用只此一份，同一张专辑在网格、正在播放、队列与底栏里必须一致。
-/// 元素铺满调用方给的格子，父容器必须已有确定尺寸；`size` 只用来推字与图标的大小（播放器里的格子宽高可能不等）。
+/// 元素铺满调用方给定的格子，父容器必须已有确定尺寸；`size` 只决定字与图标的大小，
+/// 播放器中的格子可能宽高不等。
 pub fn monogram(initial: Option<char>, size: f32, radius: f32) -> AnyElement {
     let cell = div()
         .size_full()
@@ -58,7 +59,7 @@ pub fn monogram(initial: Option<char>, size: f32, radius: f32) -> AnyElement {
 }
 
 /// 封面槽的三态。必须区分「排队中」与「没有封面」：
-/// 前者画骨架屏（内容在路上），后者才是真占位（首字色块、人形图标、音符）。
+/// 前者显示骨架屏，后者显示首字色块、人形图标或音符占位。
 pub enum Cover {
     Ready(Arc<RenderImage>),
     Missing,
@@ -66,7 +67,7 @@ pub enum Cover {
 }
 
 /// 取封面。未命中且并非「确定无封面」时发起一次解码请求，返回 [`Cover::Pending`]。
-/// 分组场景要传该组的 `representative`（第一个有封面的曲目）而非第一首。
+/// 分组场景必须传该组的 `representative`，即首个带封面的曲目，而非分组首曲。
 /// `size` 是这一格的逻辑像素边长，缓存按它分档取图。
 pub fn cover_state(
     covers: &Entity<CoverCache>,

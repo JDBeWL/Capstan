@@ -128,7 +128,7 @@ impl PlaybackEntity {
                 Ok(handle) => Some(handle),
                 Err(err) => {
                     let message = err.to_string();
-                    log::error!("音频线程创建失败，本次运行将没有声音：{message}");
+                    log::error!("音频线程启动失败（无声模式）：{message}");
                     startup_error = Some(message);
                     None
                 }
@@ -279,11 +279,9 @@ impl PlaybackEntity {
         self.current.as_ref()
     }
 
-    /// 界面展示用的曲目。混音前半段返回退场的前曲——此时耳朵里九成还是它；
-    /// 跨过 [`MIX_TITLE_HANDOFF`] 或未在混音时返回当前曲。
-    ///
-    /// 只影响展示。播放控制、进度、队列与切歌逻辑照旧读 [`Self::current`]，
-    /// 混音被打断时 `is_mixing()` 立刻为假，这里也就立刻回到当前曲，标题不会滞留在旧歌。
+    /// 界面展示用曲目，混音未超过 [`MIX_TITLE_HANDOFF`] 时取退场曲，
+    /// 否则取当前曲。仅影响展示，播放控制、进度、队列与切歌仍读 [`Self::current`]；
+    /// 混音中断后立即恢复当前曲，标题不会停留在旧曲。
     pub fn display_track(&self) -> Option<&Track> {
         handoff_track(
             self.current.as_ref(),
@@ -573,6 +571,32 @@ impl PlaybackEntity {
 
             // 降级不动播放状态。声音还在出，只是输出口径和用户的选择不一样。
             PlayerEvent::Notice(message) => emitted.push(PlaybackEvent::Notice(message)),
+        }
+    }
+}
+
+#[cfg(test)]
+impl PlaybackEntity {
+    pub(crate) fn for_test() -> Self {
+        Self {
+            handle: None,
+            snapshot: Arc::new(Snapshot::default()),
+            state: PlaybackState::Idle,
+            current: None,
+            duration: Duration::ZERO,
+            volume: 1.0,
+            error: None,
+            devices: Vec::new(),
+            device: None,
+            device_name: String::new(),
+            smooth_switch: false,
+            auto_mix: false,
+            previous_track: None,
+            track_seq: 0,
+            exclusive_wanted: false,
+            output_mode: OutputMode::Shared,
+            output_detail: String::new(),
+            _pump: Task::ready(()),
         }
     }
 }

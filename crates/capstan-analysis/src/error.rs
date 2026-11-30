@@ -10,7 +10,7 @@ pub enum AnalysisError {
     Resampler(String),
     #[error("分析已取消")]
     Cancelled,
-    #[error("音频时长过短，无法分析节奏")]
+    #[error("音频过短，无法分析")]
     TooShort,
     #[error("缓存读写失败：{0}")]
     Io(#[from] std::io::Error),

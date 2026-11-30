@@ -1,4 +1,4 @@
-//! 批量评估工具，扫描目录中带 BPM 标签的曲目，汇报 Acc1（±4%）与 Acc2（允许倍频或半频）准确率。
+//! 批量评估带 BPM 标签曲目的 Acc1 与 Acc2，Acc1 容差 ±4%，Acc2 允许倍频或半频。
 //! 用法：`cargo run -p capstan-analysis --release --example bpm_eval -- <music-dir>`
 
 use std::path::PathBuf;

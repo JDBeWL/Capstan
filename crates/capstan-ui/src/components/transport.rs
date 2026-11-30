@@ -40,7 +40,7 @@ impl Transport {
                     this.has_track = playback.current().is_some();
                     cx.notify();
                 }
-                // `Finished` 由上层推进队列、设备列表只有底栏的设备菜单关心，失败与降级由 `RootView` 弹提示，这里都不处理。
+                // 队列推进、设备列表与失败提示分别由上层、底栏和 `RootView` 处理。
                 PlaybackEvent::Finished
                 | PlaybackEvent::TrackStarted { .. }
                 | PlaybackEvent::MixingChanged
@@ -93,7 +93,7 @@ impl Render for Transport {
         let mut prev = secondary("transport-prev", Glyph::SkipBack);
         let mut next = secondary("transport-next", Glyph::SkipForward);
 
-        // 主操作：唯一的实心强调色圆钮，让播放/暂停仍是一眼的视觉重心。
+        // 主操作采用唯一的实心强调色圆钮，作为播放与暂停的视觉重心。
         let mut play = div()
             .id("transport-play")
             .flex_none()

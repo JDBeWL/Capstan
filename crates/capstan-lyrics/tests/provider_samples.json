@@ -1,0 +1,71 @@
+{
+  "qq_search": {
+    "code": 0,
+    "req": {
+      "code": 0,
+      "data": {
+        "body": {
+          "song": {
+            "list": [
+              {
+                "id": 101,
+                "mid": "mid101",
+                "name": "Hello",
+                "singer": [{ "name": "Artist" }],
+                "album": { "name": "Album" },
+                "interval": 181
+              },
+              {
+                "id": 102,
+                "mid": "mid102",
+                "name": "Hello",
+                "singer": [{ "name": "Other" }],
+                "album": { "name": "Other Album" },
+                "interval": 200
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "netease_search": {
+    "code": 200,
+    "result": {
+      "songs": [
+        {
+          "id": 201,
+          "name": "Hello",
+          "artists": [{ "name": "Artist" }],
+          "album": { "name": "Album" },
+          "duration": 181000
+        },
+        {
+          "id": 202,
+          "name": "Hello",
+          "artists": [{ "name": "Other" }],
+          "album": { "name": "Other Album" },
+          "duration": 200000
+        }
+      ]
+    }
+  },
+  "kugou_search": {
+    "status": 0,
+    "candidates": [
+      {
+        "id": "301",
+        "accesskey": "key301",
+        "song": "Hello",
+        "singer": "Artist",
+        "duration": 180000
+      },
+      {
+        "id": "302",
+        "accesskey": "key302",
+        "song": "Hello",
+        "singer": "Other"
+      }
+    ]
+  }
+}

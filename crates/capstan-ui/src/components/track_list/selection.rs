@@ -226,7 +226,7 @@ mod tests {
         );
     }
 
-    /// 性能回归。10 万行只选 1 首时，封面连续完成带来的每一次重绘都不该扫可见行。
+    /// 性能基准。10 万行仅选 1 首时，逐次重绘均不应扫描可见行。
     #[test]
     #[ignore = "性能基准，手动运行"]
     fn a_hundred_thousand_rows_with_one_selection_do_not_scan_per_repaint() {
@@ -239,7 +239,7 @@ mod tests {
 
         let old = Instant::now();
         for _ in 0..REPAINTS {
-            // 旧路径，每帧复制全部可见 id 再过滤。
+            // 基线路径每帧复制全部可见 id，再按选择集合过滤。
             let chosen: Vec<TrackId> = visible
                 .iter()
                 .copied()
@@ -251,7 +251,7 @@ mod tests {
 
         let new = Instant::now();
         for _ in 0..REPAINTS {
-            // 新路径，投影没换代就只读一个计数。
+            // 候选路径在投影未换代时仅读取选择集合的计数。
             black_box(selected.len());
         }
         let new = new.elapsed();

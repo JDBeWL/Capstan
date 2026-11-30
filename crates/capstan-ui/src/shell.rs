@@ -11,6 +11,7 @@ pub use layout::{
     Breakpoint, CARD_MAX_W, CARD_MIN_W, COMPACT_BOTTOM_MIN, Density, MAX_GRID_COLUMNS, MEDIUM_MIN,
     SidebarState, WIDE_MIN,
 };
+pub(crate) use nav::drops_query_on;
 pub use nav::{NavSection, enter_scope, enter_scope_from_here, go_to};
 
 /// 右侧面板的页签。`None` 表示整个面板收起。

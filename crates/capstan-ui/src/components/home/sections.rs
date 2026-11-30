@@ -58,7 +58,8 @@ pub(super) struct RowEdges {
 }
 
 impl RowEdges {
-    /// 由句柄读到的三个数推出来。`viewport_w <= 0` 就是「还没量过」，此时返回「两端都没到」。
+    /// 根据视口宽度、偏移与最大偏移判定两端状态。
+    /// `viewport_w <= 0` 表示尚未测量，此时两端均视为可滚动。
     pub(super) fn of(viewport_w: f32, offset_x: f32, max_offset_x: f32) -> Self {
         if viewport_w <= 0.0 {
             return Self {
@@ -571,8 +572,7 @@ fn cover_slot(
     }
 }
 
-/// 没有封面时的占位统一走 [`crate::common::cover::monogram`]，此文件不再自行绘制。
-/// 首页右侧的展示画框，切角封面 + 硬边斜线纹影子 + 墨色铭牌。
+/// 首页右侧展示画框，包含切角封面、斜线纹影子与墨色铭牌。
 /// 内容全部来自最近播放的那张专辑；没有记录时给出空状态。
 pub(super) fn showcase_frame(
     card: Option<&RecentCard>,

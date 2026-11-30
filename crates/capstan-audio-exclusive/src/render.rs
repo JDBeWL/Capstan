@@ -542,7 +542,7 @@ impl Underrun {
     fn record(&mut self, missing: usize) {
         self.samples += missing as u64;
         if self.since.elapsed() >= UNDERRUN_REPORT {
-            log::warn!("独占输出欠载：最近这段时间缺了 {} 个采样", self.samples);
+            log::warn!("独占输出欠载：丢失 {} 采样", self.samples);
             self.reset();
         }
     }

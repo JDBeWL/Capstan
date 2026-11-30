@@ -196,7 +196,7 @@ impl Render for RootView {
                 toggle_settings(&shell, &library, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleLyrics, _window, cx| {
-                this.shell.update(cx, ShellEntity::toggle_lyrics);
+                this.toggle_lyrics(cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleShuffle, _window, cx| {
                 this.library.update(cx, LibraryEntity::toggle_shuffle);
@@ -351,7 +351,7 @@ impl RootView {
         let closing = self.lyrics_closing && !frame.lyrics_open;
         // 退场期间整块重绘、不挂当前句：外层透明度只在每帧绘制时生效，缓存子树
         // （逐字层还走 canvas）会沿用旧画面，表现为整屏淡出而当前句留在最上层。
-        // 当前句由歌词屏自己静态画回列内，见 `lyrics_body`。
+        // 当前句由歌词屏静态画回列内，见 `lyrics_body`。
         let lyrics = if closing {
             self.lyrics.clone().into_any_element()
         } else {
@@ -581,7 +581,7 @@ impl RootView {
             .into_any_element()
     }
 
-    /// 浮在整棵树之上的四层，即窄屏右面板浮层、过渡编辑器、拖拽导入遮罩与底部提示条。
+    /// 浮在整棵树之上的浮层，即窄屏右面板、过渡编辑器、歌词选择器、拖拽导入遮罩与底部提示条。
     /// 返回 `Vec` 而不是包一层 `div()`，多一个 flex 子项会把根布局挤歪。
     fn overlays(&self, frame: &Frame, cx: &App) -> Vec<AnyElement> {
         let mut layers = Vec::new();
@@ -602,6 +602,9 @@ impl RootView {
         }
         if self.mix_editor.read(cx).is_open() {
             layers.push(self.mix_editor.clone().into_any_element());
+        }
+        if self.lyric_picker.read(cx).is_open() {
+            layers.push(self.lyric_picker.clone().into_any_element());
         }
         // 拖拽导入提示要盖在浮层之上。
         if self.drop_active {

@@ -23,7 +23,8 @@ pub use group::{
     group_by_artist,
 };
 pub use lyrics::{
-    LyricLine, LyricWord, Lyrics, load_for_audio as load_lyrics_for_audio, sidecar_path,
+    LoadedSidecar, LyricLine, LyricWord, Lyrics, load_for_audio as load_lyrics_for_audio,
+    load_for_audio_with_path as load_lyrics_for_audio_with_path, sidecar_path,
 };
 pub use metadata::{Cover, infer, read_cover, read_track, read_track_in};
 pub use playlist::{Advance, PlayMode, Playlist, SortKey};

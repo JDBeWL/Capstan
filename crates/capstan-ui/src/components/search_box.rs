@@ -1,35 +1,92 @@
 //! 搜索框，全局只有顶栏这一份输入状态。
+//! 打字只展开候选，不提交查询；仅在回车或点选候选时提交。边打边搜会让点一下框变成重搜上一次的结果。
+//! 切到搜索页由宿主负责，本组件不参与导航，只保证进入后框内不留上一屏的查询词。
 //! 根视图的裸字母快捷键要 `&& !Input` 避让 `Input` 的 key context，否则打字会触发播放快捷键。
 
-use std::time::Duration;
+use capstan_core::{AlbumGroup, ArtistGroup};
 
-use crate::entities::LibraryEntity;
+use crate::entities::{LibraryEntity, Scope, filter};
+use crate::icon::Glyph;
 use crate::platform::*;
 use crate::theme;
 
-/// 等待 120ms 再提交。低于 80ms 起不到防抖作用，高于 200ms 列表明显迟钝。
-const DEBOUNCE: Duration = Duration::from_millis(120);
+/// 候选面板的宽度。比搜索框（`theme::SEARCH_W`）宽，用于容纳长名字与右侧类型标签。
+const SUGGEST_W: f32 = 300.0;
 
-/// 查询词停这么久没有变化才记进历史。120ms 防抖决定提交时机，
-/// 历史只记录用户真正停留过的查询，输入途中的中间态不留。
-const SETTLE: Duration = Duration::from_millis(1500);
+/// 面板与框之间的间距。过小会被读成框的一部分。
+const SUGGEST_GAP: f32 = 4.0;
 
-#[derive(Clone, Copy, Debug)]
+/// 艺术家与专辑各给几条候选。再多会让「直接搜索」落到面板之外。
+const SUGGEST_GROUPS: usize = 3;
+
+/// 空框时列几条最近搜索。
+const SUGGEST_HISTORY: usize = 5;
+
+/// 搜索框向外发的事件。查询与候选都在这里决定，宿主只负责切页与进入作用域。
+#[derive(Clone, Debug)]
 pub enum SearchBoxEvent {
-    /// 用户开始打字。主区可能停在任意一页，靠这个事件把用户带到能看见结果的那页。
-    /// 不带载荷，查询词只存在 `LibraryEntity::query` 里。
-    Typing,
-    /// 框获得焦点。点它就该切到搜索页，否则点击没有反馈。
+    /// 框获得焦点。点框、`/` 与 `Ctrl+K` 都会触发，宿主据此切到搜索页。
     Focused,
+    /// 查询已提交，来源是回车或选中的候选。宿主据此切到搜索页。
+    Submitted,
+    /// 选中艺术家或专辑。收窄作用域需要 shell，本组件无法独立完成。
+    OpenScope(Scope),
+}
+
+/// 候选面板里的一行。
+#[derive(Clone, Debug)]
+enum Candidate {
+    /// 以框内文字直接搜索。面板第一条，回车默认落在它上面。
+    Query(String),
+    /// 一条最近搜索。点击后回填并提交。
+    Recent(String),
+    /// 艺术家或专辑。点击进入对应作用域。
+    Group {
+        scope: Scope,
+        name: String,
+        artist: bool,
+    },
+}
+
+impl Candidate {
+    fn label(&self) -> &str {
+        match self {
+            Self::Query(text) | Self::Recent(text) => text,
+            Self::Group { name, .. } => name,
+        }
+    }
+
+    /// 行尾的类型标签。只写类别不写数量，候选用于辨认名字。
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Query(_) => "搜索",
+            Self::Recent(_) => "最近",
+            Self::Group { artist: true, .. } => "艺术家",
+            Self::Group { artist: false, .. } => "专辑",
+        }
+    }
+
+    fn glyph(&self) -> Glyph {
+        match self {
+            Self::Query(_) => Glyph::Search,
+            Self::Recent(_) => Glyph::Clock,
+            Self::Group { artist: true, .. } => Glyph::Artist,
+            Self::Group { artist: false, .. } => Glyph::Album,
+        }
+    }
 }
 
 pub struct SearchBox {
     input: Entity<InputState>,
     library: Entity<LibraryEntity>,
-    /// 每次提交递增；防抖任务只在仍是当前代时才提交，避免把中间态提交上去。
-    generation: u64,
-    /// 最后一次由这个框提交给曲库的文字。
+    /// 最后一次提交给曲库的文字。镜像外部改动时以它为基准。
     submitted: String,
+    /// 候选面板是否展开。仅在框持有焦点时可能为真。
+    open: bool,
+    /// 当前候选。打字、聚焦与曲库变化时重算，渲染路径只读。
+    candidates: Vec<Candidate>,
+    /// 键盘选中的候选行。为 `None` 时回车提交框内原文。
+    selected: Option<usize>,
     _sub: Subscription,
     _mirror: Subscription,
 }
@@ -50,27 +107,32 @@ impl SearchBox {
         let sub = cx.subscribe_in(&input, window, on_input_event);
         let mirror = cx.observe_in(&library, window, |this, _, window, cx| {
             this.mirror_query(window, cx);
+            // 曲库在面板展开期间可能变化，例如导入或删除，候选需要同步重算。
+            if this.open {
+                this.refresh_candidates(cx);
+                cx.notify();
+            }
         });
 
         Self {
             input,
             library,
-            generation: 0,
             submitted: String::new(),
+            open: false,
+            candidates: Vec::new(),
+            selected: None,
             _sub: sub,
             _mirror: mirror,
         }
     }
 
     /// 别处清除查询词后输入框需要同步，否则会保留一个已不存在的过滤条件。
-    /// 只镜像非本组件提交的值。防抖的 120ms 内用户可能继续输入，旧值覆盖新值会导致按键丢失。
+    /// 只镜像非本组件提交的值。提交时框内文字与查询词一致。
     fn mirror_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.library.read(cx).query().to_string();
         if query == self.submitted {
             return;
         }
-        // 进行中的防抖任务要作废，否则它会把刚镜像进去的文字当成旧值再提交一次。
-        self.generation = self.generation.wrapping_add(1);
         query.clone_into(&mut self.submitted);
         // `set_value` 刻意不发 `InputEvent::Change`，所以这里不会被当成「用户在打字」。
         self.input.update(cx, |input, cx| {
@@ -78,7 +140,7 @@ impl SearchBox {
         });
     }
 
-    /// 聚焦搜索框。`/` 与 `Ctrl+K` 快捷键、以及点框都走这里。
+    /// 聚焦搜索框。`/`、`Ctrl+K` 与点框均由此进入。
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         self.input.read(cx).focus_handle(cx).focus(window, cx);
     }
@@ -88,64 +150,133 @@ impl SearchBox {
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
-        self.generation = self.generation.wrapping_add(1);
         self.submitted.clear();
+        self.candidates.clear();
+        self.open = false;
+        self.selected = None;
         self.library.update(cx, LibraryEntity::clear_query);
         cx.notify();
     }
 
-    fn schedule_submit(&mut self, cx: &mut Context<Self>) {
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
-        let executor = cx.background_executor().clone();
+    /// 按框内文字重算候选。只在打字、聚焦与曲库变化时调用，渲染路径不做计算。
+    fn refresh_candidates(&mut self, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().to_string();
+        let terms = filter::parse_query(&text);
+        let mut rows = Vec::new();
 
-        cx.spawn(async move |this, cx| {
-            executor.timer(DEBOUNCE).await;
-            this.update(cx, |this, cx| {
-                if this.generation == generation {
-                    let query = this.input.read(cx).value().to_string();
-                    query.clone_into(&mut this.submitted);
-                    this.library
-                        .update(cx, |library, cx| library.set_query(query, cx));
-                    this.schedule_history(cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
+        if terms.is_empty() {
+            // 空框时没有可搜的内容，最近搜索词是最有用的候选。
+            let recent = App::update_entity(cx, &self.library, |library, _| {
+                library
+                    .search_history()
+                    .iter()
+                    .take(SUGGEST_HISTORY)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            });
+            rows.extend(recent.into_iter().map(Candidate::Recent));
+        } else {
+            rows.push(Candidate::Query(text.trim().to_owned()));
+            // 分组按名字匹配，与搜索页的分区块同口径，见 `filter::matches_name`。
+            let (artists, albums) = App::update_entity(cx, &self.library, |library, _| {
+                let artists: Vec<ArtistGroup> = library
+                    .artists()
+                    .iter()
+                    .filter(|group| filter::matches_name(&group.name, &terms))
+                    .take(SUGGEST_GROUPS)
+                    .cloned()
+                    .collect();
+                let albums: Vec<AlbumGroup> = library
+                    .albums()
+                    .iter()
+                    .filter(|group| filter::matches_name(&group.title, &terms))
+                    .take(SUGGEST_GROUPS)
+                    .cloned()
+                    .collect();
+                (artists, albums)
+            });
+            rows.extend(artists.iter().map(|group| Candidate::Group {
+                scope: Scope::Artist(group.name.clone()),
+                name: group.name.clone(),
+                artist: true,
+            }));
+            rows.extend(albums.iter().map(|group| Candidate::Group {
+                scope: Scope::Album(group.title.clone()),
+                name: group.title.clone(),
+                artist: false,
+            }));
+        }
+
+        self.candidates = rows;
+        self.selected = None;
     }
 
-    /// 停下来之后把这次的查询词记进历史。任何后续输入都会推进代次，使进行中的任务作废。
-    fn schedule_history(&mut self, cx: &mut Context<Self>) {
-        let generation = self.generation;
-        let executor = cx.background_executor().clone();
-
-        cx.spawn(async move |this, cx| {
-            executor.timer(SETTLE).await;
-            this.update(cx, |this, cx| {
-                if this.generation != generation {
-                    return;
-                }
-                let query = this.library.read(cx).query().to_string();
-                this.library
-                    .update(cx, |library, cx| library.record_search(&query, cx));
-            })
-            .ok();
-        })
-        .detach();
+    /// 重算候选并展开面板。没有候选时不展开，避免出现空面板。
+    fn open_panel(&mut self, cx: &mut Context<Self>) {
+        self.refresh_candidates(cx);
+        self.open = !self.candidates.is_empty();
+        cx.notify();
     }
 
+    fn close_panel(&mut self, cx: &mut Context<Self>) {
+        if self.open || self.selected.is_some() {
+            self.open = false;
+            self.selected = None;
+            cx.notify();
+        }
+    }
+
+    /// 上下键在候选间移动。面板未展开或只有一条时不处理；尚未选中时，
+    /// 向下从第一条开始，向上从最后一条开始。
+    fn move_selection(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if !self.open || self.candidates.is_empty() {
+            return;
+        }
+        let last = self.candidates.len() - 1;
+        let next = match self.selected {
+            Some(index) if forward => (index + 1).min(last),
+            Some(index) => index.saturating_sub(1),
+            None if forward => 0,
+            None => last,
+        };
+        self.selected = Some(next);
+        cx.notify();
+    }
+
+    /// 选中一条候选。查询类先回填再提交，分组类交由宿主收窄作用域。
+    fn choose(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(candidate) = self.candidates.get(index).cloned() else {
+            return;
+        };
+        match candidate {
+            Candidate::Query(text) | Candidate::Recent(text) => {
+                self.input
+                    .update(cx, |input, cx| input.set_value(text.as_str(), window, cx));
+                self.submit(window, cx);
+            }
+            Candidate::Group { scope, .. } => {
+                self.close_panel(cx);
+                // 进入作用域后这段输入不再生效，框内文字同时清空。否则下一屏仍带着
+                // 一段与本屏无关的查询，回车只会得到空结果。
+                self.input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.submitted.clear();
+                cx.emit(SearchBoxEvent::OpenScope(scope));
+            }
+        }
+    }
+
+    /// 提交框内文字。回车与点选候选是两个仅有的查询入口。
     fn submit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        // 作废旧的防抖代，否则它随后会把旧值再提交一次。
-        self.generation = self.generation.wrapping_add(1);
         let query = self.input.read(cx).value().to_string();
+        self.close_panel(cx);
         query.clone_into(&mut self.submitted);
         self.library
             .update(cx, |library, cx| library.set_query(query.clone(), cx));
-        // 回车是明确的「就搜这个」，不必等停顿。
+        // 回车是明确的「就搜这个」，直接记进历史。
         self.library
             .update(cx, |library, cx| library.record_search(&query, cx));
-        cx.notify();
+        cx.emit(SearchBoxEvent::Submitted);
     }
 }
 
@@ -158,19 +289,26 @@ fn on_input_event(
 ) {
     match event {
         InputEvent::Change => {
-            // 顺序有意义。切页要立刻发生，查询提交走 120ms 防抖；反过来切页会晚 120ms。
-            cx.emit(SearchBoxEvent::Typing);
-            this.schedule_submit(cx);
+            // 输入被清空等同撤销本次搜索。否则页面仍显示上一次的结果，而框内已无对应文字。
+            if this.input.read(cx).value().trim().is_empty() && !this.submitted.is_empty() {
+                this.submitted.clear();
+                this.library.update(cx, LibraryEntity::clear_query);
+            }
+            this.open_panel(cx);
         }
-        InputEvent::PressEnter { .. } => {
-            this.submit(window, cx);
-        }
+        InputEvent::PressEnter { .. } => match this.selected {
+            Some(index) => this.choose(index, window, cx),
+            None => this.submit(window, cx),
+        },
         InputEvent::Focus => {
-            // 聚焦要同时重绘与切页，两个通知都发。
-            cx.notify();
+            this.open_panel(cx);
             cx.emit(SearchBoxEvent::Focused);
         }
-        InputEvent::Blur => cx.notify(),
+        InputEvent::Blur => {
+            this.open = false;
+            this.selected = None;
+            cx.notify();
+        }
     }
 }
 
@@ -178,18 +316,19 @@ impl Render for SearchBox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_text = !self.input.read(cx).value().is_empty();
         let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
+        let show_panel = self.open && focused && !self.candidates.is_empty();
 
-        let yesplay = theme::is_yesplay();
+        let plain = theme::is_default();
         let shittim = theme::is_shittim();
         let border_color = if focused {
-            if yesplay {
+            if plain {
                 theme::transparent()
             } else if shittim {
                 theme::cyan()
             } else {
                 theme::text()
             }
-        } else if yesplay {
+        } else if plain {
             theme::transparent()
         } else {
             theme::border()
@@ -203,9 +342,9 @@ impl Render for SearchBox {
             theme::GAP_SM
         };
 
-        let prefix = if yesplay || shittim {
+        let prefix = if plain || shittim {
             let icon_color = if focused {
-                if yesplay {
+                if plain {
                     theme::active_row_fg()
                 } else {
                     theme::accent()
@@ -234,7 +373,7 @@ impl Render for SearchBox {
         let dark = theme::mode().is_dark();
         let pill_bg = if shittim {
             theme::transparent()
-        } else if yesplay {
+        } else if plain {
             if focused {
                 theme::active_row_bg()
             } else {
@@ -267,7 +406,7 @@ impl Render for SearchBox {
             } else {
                 border_color
             })
-            .when(!shittim && !yesplay, |el| {
+            .when(!shittim && !plain, |el| {
                 el.hover(|style| style.border_color(theme::border_strong()))
             })
             // `Input` 只有 32px 高且左右各留 12px 内边距，点击这些空白不会聚焦；
@@ -279,6 +418,15 @@ impl Render for SearchBox {
                     input.update(cx, |input, cx| input.focus(window, cx));
                 }
             })
+            // 上下键在候选间移动。`Input` 已处理的按键不会到达这里，能收到时即按此处理。
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                match event.keystroke.key.as_str() {
+                    "up" => this.move_selection(false, cx),
+                    "down" => this.move_selection(true, cx),
+                    "escape" => this.close_panel(cx),
+                    _ => {}
+                }
+            }))
             .child(prefix)
             .child(
                 div()
@@ -320,7 +468,99 @@ impl Render for SearchBox {
             );
         }
 
+        if show_panel {
+            root = root.child(self.suggest_panel(cx));
+        }
+
         root
+    }
+}
+
+impl SearchBox {
+    /// 候选面板。置于框的子树内并由 `deferred` 延后绘制，否则会被主区覆盖。
+    fn suggest_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut rows = div().flex().flex_col().gap(px(1.)).p(px(theme::GAP_XS));
+        for (index, candidate) in self.candidates.iter().enumerate() {
+            rows = rows.child(self.candidate_row(index, candidate, cx));
+        }
+
+        let panel = div()
+            .id("search-suggest")
+            .w(px(SUGGEST_W))
+            .flex()
+            .flex_col()
+            .rounded(px(theme::radius_md()))
+            .bg(if theme::is_shittim() {
+                theme::panel()
+            } else {
+                theme::elevated()
+            })
+            .border_1()
+            .border_color(theme::border_strong())
+            .shadow(theme::card_shadow())
+            // 面板覆盖在结果之上，点击不得穿透到下方行。
+            .occlude()
+            .child(rows);
+
+        // 绝对定位相对框本身。`SEARCH_H` 即框高，`top` 加上间距后正好贴在框下沿。
+        // `deferred` 只延后绘制并保留布局位置，因此位置相对框、层级按绘制顺序。
+        deferred(
+            div()
+                .absolute()
+                .top(px(theme::SEARCH_H + SUGGEST_GAP))
+                .left(px(0.))
+                .w(px(SUGGEST_W))
+                .child(panel),
+        )
+        .with_priority(1)
+    }
+
+    fn candidate_row(
+        &self,
+        index: usize,
+        candidate: &Candidate,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = self.selected == Some(index);
+        let label = candidate.label().to_owned();
+        div()
+            .id(("search-candidate", index))
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(theme::GAP_SM))
+            .px(px(theme::GAP_SM))
+            .py(px(5.))
+            .rounded(px(theme::radius_sm()))
+            .cursor_pointer()
+            .when(active, |row| row.bg(theme::hover()))
+            .hover(|style| style.bg(theme::hover()))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.choose(index, window, cx);
+            }))
+            .child(crate::icon::icon(
+                candidate.glyph(),
+                13.,
+                theme::text_faint(),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(theme::FONT_BODY))
+                    .text_color(theme::text())
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(theme::FONT_CAPTION))
+                    .text_color(theme::text_faint())
+                    .child(candidate.kind()),
+            )
+            .into_any_element()
     }
 }
 

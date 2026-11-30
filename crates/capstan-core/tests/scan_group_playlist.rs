@@ -1,5 +1,5 @@
 //! `capstan-core` 端到端测试，扫描 → 读标签 → 入队 → 分组 → 排序与撤销。
-//! 钉跨模块契约。扫描路径进 `Playlist::push`，`tracks()` 供分组，移出再回插可复原。
+//! 验证跨模块契约。扫描路径进 `Playlist::push`，`tracks()` 供分组，移出再回插可复原。
 //! `clippy.toml` 的 `allow-*-in-tests` 不覆盖独立集成测试 crate，故此处显式允许。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

@@ -84,7 +84,7 @@ fn shows_actions(scoped: bool, in_search: bool) -> bool {
 }
 
 pub(super) fn toolbar(
-    library: Entity<LibraryEntity>,
+    library: &Entity<LibraryEntity>,
     shell: &Entity<ShellEntity>,
     list: WeakEntity<TrackList>,
     state: ToolbarState,
@@ -124,143 +124,109 @@ pub(super) fn toolbar(
     let title = header_title(filtering, scope.as_deref());
     let meta = header_meta(filtering, count, total);
     let eyebrow = header_eyebrow(filtering, kind, from_list);
-    let yesplay = theme::is_yesplay();
+    let plain = theme::is_default();
 
-    let mut bar = div()
+    let library_actions = shows_actions(scoped, in_search);
+    let bar = div()
         .flex_none()
-        .flex()
-        .items_end()
-        .gap(px(theme::GAP_MD))
+        .flex_col()
+        .gap(px(theme::GAP_SM))
         .pt(px(if headed_elsewhere { 0.0 } else { top_pad }))
         .pb(px(theme::GAP_MD))
         .pl(px(back_inset))
         .pr(px(theme::GAP_XL))
-        .when(!headed_elsewhere && !yesplay, |bar| {
+        .when(!headed_elsewhere && !plain, |bar| {
             bar.border_b_1().border_color(theme::border())
-        })
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap(px(6.))
-                // 扫描指示与页头归属无关，`headed_elsewhere` 时仍要画。
-                .when(!headed_elsewhere, |col| {
-                    col.when(!yesplay, |col| {
-                        col.child(crate::common::section::eyebrow(eyebrow))
-                    })
-                    .child(crate::common::section::page_title(title).flex_shrink_1())
-                    .child(crate::common::section::field_band(meta))
-                })
-                .children(scanning.map(scan_indicator)),
-        );
+        });
 
-    if shows_actions(scoped, in_search) {
-        bar = bar
-            .child(view_switch(&library, shell))
-            .child(div().flex_none().w(px(1.)).h(px(16.)).bg(theme::border()));
-
+    let mut actions = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap(px(theme::GAP_MD));
+    if library_actions {
         let import_lib = library.clone();
-        bar = bar.child(
-            button_shell_animated("header-import", ButtonKind::Primary, window, cx)
-                .tooltip(crate::common::tooltip::builder("导入音乐"))
-                .child(icon_inherit(Glyph::Import, 14.))
-                .child("导入")
-                .on_click(move |_, _, cx| {
-                    import_lib.update(cx, LibraryEntity::open_dialog);
-                }),
-        );
-        bar = bar.child(sort_menu(library.clone(), total, sort_key, window, cx));
+        actions = actions
+            .child(
+                button_shell_animated("header-import", ButtonKind::Primary, window, cx)
+                    .tooltip(crate::common::tooltip::builder("导入音乐"))
+                    .child(icon_inherit(Glyph::Import, 14.))
+                    .child("导入")
+                    .on_click(move |_, _, cx| {
+                        import_lib.update(cx, LibraryEntity::open_dialog);
+                    }),
+            )
+            .child(sort_menu(library.clone(), total, sort_key, window, cx));
     }
 
     // 两个视图级开关都只留在曲库页工具条里。详情页走头图的「更多操作」，搜索页不提供多选。
     if !headed_elsewhere && count > 0 {
-        bar = bar
+        actions = actions
             .child(follow_toggle(library.clone(), follow))
             .child(selection_toggle(list.clone(), selecting));
     }
 
-    if shows_actions(scoped, in_search) && total > 0 {
-        bar = bar.child(clear_button(library, list));
+    if library_actions && total > 0 {
+        actions = actions.child(clear_button(library.clone(), list));
     }
 
-    bar
-}
-
-/// 曲目 / 专辑 / 艺术家 的一体化分段胶囊。当前页（曲目）用抬升滑块，其余是纯文字入口。
-fn view_switch(library: &Entity<LibraryEntity>, shell: &Entity<ShellEntity>) -> Div {
-    let labels = NavSection::LIBRARY;
-    let max_chars = labels
-        .iter()
-        .map(|section| section.label().chars().count())
-        .max()
-        .unwrap_or(1);
-    let seg_w = max_chars as f32 * theme::FONT_BODY + 2.0 * theme::GAP_MD;
-
-    let mut track = div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(2.))
-        .p(px(3.))
-        .h(px(32.))
-        .rounded(px(theme::radius_controls()))
-        .bg(theme::sunken())
-        .border_1()
-        .border_color(theme::border());
-
-    for target in labels.iter().copied() {
-        let active = target == NavSection::Tracks;
-        let nav_shell = shell.clone();
-        let nav_library = library.clone();
-        track = track.child(
-            div()
-                .id(SharedString::from(format!("tracks-tab-{target:?}")))
-                .w(px(seg_w))
-                .h(px(24.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(theme::radius_controls()))
-                .cursor_pointer()
-                .text_size(px(theme::FONT_BODY))
-                .font_weight(if active {
-                    theme::WEIGHT_TITLE
-                } else {
-                    theme::WEIGHT_TRACK
-                })
-                .text_color(if active {
-                    theme::trace()
-                } else {
-                    theme::text_muted()
-                })
-                .when(active, |el| el.bg(theme::raised()).shadow(seg_shadow()))
-                .when(!active, |el| {
-                    el.hover(|style| style.text_color(theme::text()))
-                })
-                .on_click(move |_, _, cx| {
-                    if !active {
-                        crate::shell::go_to(target, &nav_shell, &nav_library, cx);
-                    }
-                })
-                .child(target.label()),
-        );
+    if library_actions || (!headed_elsewhere && count > 0) {
+        let mut title_row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(theme::GAP_MD))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(6.))
+                    .when(!headed_elsewhere, |col| {
+                        col.child(crate::common::section::eyebrow(eyebrow))
+                            .child(crate::common::section::page_title(title).flex_shrink_1())
+                    })
+                    .children(scanning.map(scan_indicator)),
+            );
+        if library_actions {
+            title_row = title_row.child(crate::components::library_tabs::library_tabs(
+                NavSection::Tracks,
+                "tracks-tab",
+                library,
+                shell,
+            ));
+        }
+        let mut meta_row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(theme::GAP_MD));
+        if !headed_elsewhere {
+            meta_row = meta_row.child(crate::common::section::field_band(meta));
+        }
+        return bar.child(title_row).child(meta_row.child(actions));
     }
 
-    track
-}
-
-/// 滑块的一层很轻的投影，让它在凹槽里像浮起来一点点。
-fn seg_shadow() -> Vec<BoxShadow> {
-    vec![BoxShadow {
-        color: rgba(0x0000_0022).into(),
-        offset: point(px(0.0), px(1.0)),
-        blur_radius: px(3.0),
-        spread_radius: px(0.0),
-        inset: false,
-    }]
+    bar.child(
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(6.))
+            .when(!headed_elsewhere, |col| {
+                col.child(crate::common::section::eyebrow(eyebrow))
+                    .child(crate::common::section::page_title(title).flex_shrink_1())
+                    .child(crate::common::section::field_band(meta))
+            })
+            .children(scanning.map(scan_indicator)),
+    )
 }
 
 /// 轻量 Toggle Pill：关闭态透明底、悬停浮现；开启态学院色柔底 + 描边 + 文字，右侧一点圆灯。
@@ -340,7 +306,7 @@ pub(super) fn selection_toggle(list: WeakEntity<TrackList>, selecting: bool) -> 
     )
 }
 
-/// 清空：低调的危险 Ghost，只有悬停才露出柔和警示红。
+/// 清空按钮采用低强调的危险操作样式，悬停时显示柔和警示红。
 fn clear_button(library: Entity<LibraryEntity>, list: WeakEntity<TrackList>) -> impl IntoElement {
     div()
         .id("header-clear")

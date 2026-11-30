@@ -58,7 +58,7 @@ impl Render for TopBar {
         };
 
         let shittim = theme::is_shittim();
-        // 窄窗口下页签不再居中：居中会被左右两组固定控件夹住，右侧的搜索与窗口控件
+        // 窄窗口下页签须避让左右固定控件，右侧搜索与窗口控件会压缩居中空间。
         // 几乎没有余量。左对齐后，中间整段都能用来拖窗口。
         let compact_nav = width < COMPACT_NAV_MIN_W;
 
@@ -373,12 +373,12 @@ fn settings_button(
     library: Entity<LibraryEntity>,
     active: bool,
 ) -> AnyElement {
-    let active_bg = if theme::is_yesplay() {
+    let active_bg = if theme::is_default() {
         theme::active_row_bg()
     } else {
         theme::accent()
     };
-    let active_text = if theme::is_yesplay() {
+    let active_text = if theme::is_default() {
         theme::active_row_fg()
     } else {
         theme::text_on_accent()

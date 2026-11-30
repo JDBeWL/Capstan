@@ -21,9 +21,31 @@ const COVER_SIZE: f32 = theme::MINI_COVER;
 const COMPACT_COVER: f32 = 32.0;
 
 /// 用户点了迷你信息区，想去看完整信息。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MiniPlayerEvent {
     OpenNowPlaying,
+    OpenArtist(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MiniMeta {
+    artists: Vec<String>,
+    album: Option<String>,
+}
+
+fn mini_meta(track: Option<&Track>) -> MiniMeta {
+    MiniMeta {
+        artists: crate::components::artist_links::clickable_artists(
+            track.and_then(|track| track.artist.as_deref()),
+        )
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+        album: track
+            .and_then(|track| track.album.as_deref())
+            .map(str::trim)
+            .filter(|album| !album.is_empty())
+            .map(str::to_owned),
+    }
 }
 
 pub struct MiniNowPlaying {
@@ -79,7 +101,7 @@ impl MiniNowPlaying {
         Self::build(true, true, playback, covers, library, analysis, cx)
     }
 
-    /// 精简底栏用：小封面、单行文案，且不画爱心（收藏在「更多」里）。
+    /// 精简底栏使用小封面与单行文案，收藏操作仅保留在「更多」菜单中。
     pub fn compact_plain(
         playback: Entity<PlaybackEntity>,
         covers: Entity<CoverCache>,
@@ -219,7 +241,7 @@ impl Render for MiniNowPlaying {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let reduce = cx.reduce_motion();
         // 暂停时不展示双轨融合：合成画面会停在半透明中间态，读作「卡住了」。
-        // 曲目信息不受这条约束——混音进度停住，展示曲目也就停在前曲。
+        // 曲目信息不受此约束；混音暂停时，展示曲目保持为前曲。
         let (display, current, mixing, prev_track) = {
             let playback = self.playback.read(cx);
             (
@@ -363,6 +385,37 @@ impl Render for MiniNowPlaying {
             ));
         }
 
+        let MiniMeta { artists, album } = mini_meta(display.as_ref());
+        let mini_view = cx.weak_entity();
+        let mut subtitle_line = div()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .overflow_hidden()
+            .text_size(px(theme::FONT_CAPTION))
+            .text_color(theme::text_muted());
+        if artists.is_empty() {
+            subtitle_line = subtitle_line.child(match album {
+                Some(album) => album,
+                None => subtitle,
+            });
+        } else {
+            let artist = artists.join("/");
+            subtitle_line = subtitle_line.child(crate::components::artist_links::artist_links(
+                "mini-artist",
+                Some(&artist),
+                " / ",
+                move |name, _, _, cx| {
+                    mini_view
+                        .update(cx, |_, cx| cx.emit(MiniPlayerEvent::OpenArtist(name)))
+                        .ok();
+                },
+            ));
+            if let Some(album) = album {
+                subtitle_line = subtitle_line.child(" · ").child(album);
+            }
+        }
+
         // 左侧可点区域。点它展开「正在播放」。爱心在这个区域之外，以免点击冒泡到这里。
         let info = div()
             .id("mini-info")
@@ -396,13 +449,7 @@ impl Render for MiniNowPlaying {
                     .min_w_0()
                     .gap(px(1.))
                     .child(title_row)
-                    .child(
-                        div()
-                            .text_size(px(theme::FONT_CAPTION))
-                            .text_color(theme::text_muted())
-                            .truncate()
-                            .child(subtitle),
-                    ),
+                    .child(subtitle_line),
             ));
 
         div()
@@ -573,9 +620,39 @@ fn quality_detail(rows: Vec<(&'static str, String)>) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    // 不写 `use super::*;`，`crate::platform::*` 里的 gpui `test` 过程宏会遮蔽内置 `#[test]`。
-    use super::{badge_label, badge_tip};
-    use capstan_core::{AudioInfo, Quality};
+    // 显式导入成员，避免 `crate::platform::*` 中的 gpui `test` 宏遮蔽内置 `#[test]`。
+    use super::{badge_label, badge_tip, mini_meta};
+    use capstan_core::{AudioInfo, Quality, Track};
+
+    #[test]
+    fn mini_meta_separates_each_artist_from_the_album() {
+        let mut track = Track::fallback(std::path::Path::new("music/song.flac"));
+        track.artist = Some("picco/どーばみん,KMNZ".into());
+        track.album = Some("BE a mASTTR".into());
+
+        assert_eq!(
+            mini_meta(Some(&track)),
+            super::MiniMeta {
+                artists: vec!["picco".into(), "どーばみん".into(), "KMNZ".into()],
+                album: Some("BE a mASTTR".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn mini_meta_keeps_album_without_inventing_an_artist_link() {
+        let mut track = Track::fallback(std::path::Path::new("music/song.flac"));
+        track.artist = Some("   ".into());
+        track.album = Some("Album".into());
+
+        assert_eq!(
+            mini_meta(Some(&track)),
+            super::MiniMeta {
+                artists: Vec::new(),
+                album: Some("Album".into()),
+            }
+        );
+    }
 
     #[test]
     fn 徽章字样只有两档() {

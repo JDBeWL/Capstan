@@ -6,6 +6,7 @@ use std::rc::Rc;
 use capstan_core::{AlbumGroup, ArtistGroup, TrackId, format_duration};
 
 use crate::common::thousands;
+use crate::components::{artist_links::artist_links, library_tabs::library_tabs};
 use crate::cover::CoverCache;
 use crate::entities::LibraryEntity;
 use crate::platform::*;
@@ -39,6 +40,8 @@ pub struct Card {
     title: String,
     /// 副标题。艺术家卡留空，否则恒等于其标题。
     subtitle: String,
+    /// 专辑页逐位可点的艺术家；艺术家卡为空。
+    artists: Vec<String>,
     /// 「12 首 │ 42:15」这类说明。
     meta: String,
     initial: Option<char>,
@@ -52,10 +55,19 @@ impl Card {
             Some(total) => format!("{} 首 │ {}", thousands(tracks), format_duration(total)),
             None => format!("{} 首", thousands(tracks)),
         };
+        let mut artists = Vec::new();
+        for field in &group.artists {
+            for name in crate::components::artist_links::clickable_artists(Some(field)) {
+                if !artists.iter().any(|existing| existing == name) {
+                    artists.push(name.to_owned());
+                }
+            }
+        }
         Self {
             id: group.representative,
             title: group.title.clone(),
             subtitle: group.display_artist(),
+            artists,
             meta,
             initial: crate::common::cover::initial_of(&group.title),
             kind: NavSection::Albums,
@@ -77,6 +89,7 @@ impl Card {
             id: group.representative,
             title: group.name.clone(),
             subtitle: String::new(),
+            artists: Vec::new(),
             meta,
             initial: crate::common::cover::initial_of(&group.name),
             kind: NavSection::Artists,
@@ -290,47 +303,7 @@ fn grid_header(
     let hint = format!("每行 {columns} 个 │ 共 {} {noun}", thousands(count));
     let endfield = theme::is_endfield();
 
-    let mut tabs = div().flex().items_center().gap(px(theme::GAP_SM));
-    for target in NavSection::LIBRARY {
-        let active = target == section;
-        let shell = shell.clone();
-        let library = library.clone();
-        tabs = tabs.child(
-            div()
-                .id(SharedString::from(format!("grid-tab-{target:?}")))
-                .px(px(14.))
-                .py(px(6.))
-                .rounded(px(theme::radius_sm()))
-                .cursor_pointer()
-                .text_size(px(theme::FONT_BODY))
-                .font_weight(theme::WEIGHT_BUTTON)
-                .bg(if active {
-                    if endfield {
-                        theme::accent()
-                    } else {
-                        theme::active_row_bg()
-                    }
-                } else {
-                    theme::elevated()
-                })
-                .text_color(if active {
-                    if endfield {
-                        theme::text_on_accent()
-                    } else {
-                        theme::active_row_fg()
-                    }
-                } else {
-                    theme::text_muted()
-                })
-                .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
-                .on_click(move |_, _, cx| {
-                    if !active {
-                        crate::shell::go_to(target, &shell, &library, cx);
-                    }
-                })
-                .child(target.label()),
-        );
-    }
+    let tabs = library_tabs(section, "grid-tab", library, shell);
 
     div()
         .flex_none()
@@ -342,9 +315,8 @@ fn grid_header(
         .pb(px(theme::GAP_MD))
         .px(px(theme::PAGE_PAD))
         .when(endfield, |el| el.border_b_1().border_color(theme::border()))
-        .when(endfield, |el| {
-            el.child(crate::common::section::eyebrow(eyebrow))
-        })
+        // 眉标与大标题合成一列，标签组按整列居中。这样它的纵向位置与曲目页工具条里的
+        // 同一组标签完全一致；只按大标题行居中会低下去一截。
         .child(
             div()
                 .w_full()
@@ -352,7 +324,17 @@ fn grid_header(
                 .items_center()
                 .justify_between()
                 .gap(px(theme::GAP_MD))
-                .child(crate::common::section::page_title(title_for(section)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(6.))
+                        .child(crate::common::section::eyebrow(eyebrow))
+                        .child(crate::common::section::page_title(title_for(section))),
+                )
                 .child(tabs),
         )
         .child(crate::common::section::field_band(hint))
@@ -432,10 +414,14 @@ fn card_item(
     let group = SharedString::from(format!("card-{}", card.title));
     let title_for_play = card.title.clone();
     let track_id = card.id;
-    let tip = if card.subtitle.is_empty() {
-        card.title.clone()
+    let tip = if card.artists.is_empty() {
+        if card.subtitle.is_empty() {
+            card.title.clone()
+        } else {
+            format!("{} │ {}", card.title, card.subtitle)
+        }
     } else {
-        format!("{} │ {}", card.title, card.subtitle)
+        format!("{} │ {}", card.title, card.artists.join(" / "))
     };
 
     let artist_round = card.kind == NavSection::Artists && !theme::is_endfield();
@@ -477,8 +463,8 @@ fn card_item(
                 )),
         )
         .child(
-            // `w_full` + `min_w_0` + `truncate` 缺一不可。flex 子项默认 `min-width: auto`，
-            // 会按文字固有宽度撑满整格，`truncate` 本身不会停止索取宽度。
+            // flex 子项默认 `min-width: auto`，会按文字固有宽度撑满整格。
+            // `w_full`、`min_w_0` 与 `truncate` 须同时使用，单靠截断无法限制宽度。
             div()
                 .w_full()
                 .min_w_0()
@@ -490,7 +476,7 @@ fn card_item(
                 .group_hover(group, |style| style.text_color(theme::text()))
                 .child(card.title.clone()),
         )
-        .child(card_meta(card, artist_round))
+        .child(card_meta(card, artist_round, &grid))
         .on_click({
             let grid = grid.clone();
             let event = event.clone();
@@ -521,7 +507,7 @@ fn group_kind(section: NavSection) -> crate::common::menu::GroupKind {
     }
 }
 
-fn card_meta(card: &Card, centered: bool) -> impl IntoElement {
+fn card_meta(card: &Card, centered: bool, grid: &WeakEntity<AlbumGrid>) -> impl IntoElement {
     let mut meta = div()
         .w_full()
         .min_w_0()
@@ -529,7 +515,28 @@ fn card_meta(card: &Card, centered: bool) -> impl IntoElement {
         .flex_col()
         .gap(px(1.))
         .when(centered, Styled::text_center);
-    if !card.subtitle.is_empty() {
+    if card.kind == NavSection::Albums && !card.artists.is_empty() {
+        let artist = card.artists.join("/");
+        let grid = grid.clone();
+        let links = artist_links(
+            format!("card-artist-{}", card.title),
+            Some(&artist),
+            " / ",
+            move |name, _, _, cx| {
+                grid.update(cx, |_, cx| cx.emit(GridEvent::OpenArtist(name)))
+                    .ok();
+            },
+        )
+        .when(centered, Styled::justify_center);
+        meta = meta.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(px(theme::FONT_CAPTION))
+                .text_color(theme::text_muted())
+                .child(links),
+        );
+    } else if !card.subtitle.is_empty() {
         meta = meta.child(
             div()
                 .w_full()
@@ -607,7 +614,7 @@ fn cover_cell(
     }
 }
 
-/// 没有封面时的占位统一走 [`crate::common::cover::monogram`]，此文件不再自行绘制。
+/// 无封面网格使用共用的首字块 [`crate::common::cover::monogram`]。
 fn empty_grid() -> impl IntoElement {
     div()
         .size_full()
@@ -647,11 +654,23 @@ mod tests {
                 id: capstan_core::TrackId(i as u64),
                 title: format!("t{i}"),
                 subtitle: String::new(),
+                artists: Vec::new(),
                 meta: String::new(),
                 initial: None,
                 kind: crate::shell::NavSection::Albums,
             })
             .collect()
+    }
+
+    #[test]
+    fn album_cards_keep_each_artist_for_individual_navigation() {
+        let mut track = capstan_core::Track::fallback(std::path::Path::new("music/song.flac"));
+        track.artist = Some("picco/どーばみん,KMNZ".into());
+        track.album = Some("Album".into());
+        let card = super::Card::from_album(&capstan_core::group_by_album(&[track])[0]);
+
+        assert_eq!(card.artists, vec!["picco", "どーばみん", "KMNZ"]);
+        assert_eq!(card.subtitle, "picco/どーばみん,KMNZ");
     }
 
     #[test]

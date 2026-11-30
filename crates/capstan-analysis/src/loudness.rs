@@ -28,7 +28,7 @@ impl Biquad {
         }
     }
 
-    /// Stage 1：头模声学高搁架预滤波（+4 dB，转折约 1682 Hz）。
+    /// Stage 1 头模声学高搁架预滤波，增益 +4 dB，转折约 1682 Hz。
     fn pre_filter(sample_rate: f64) -> Self {
         let db = 3.999_843_853_973_347;
         let f0 = 1_681.974_450_955_533;
@@ -45,7 +45,7 @@ impl Biquad {
         Self::new(b0, b1, b2, a1, a2)
     }
 
-    /// Stage 2：RLB 高通滤波（约 38 Hz）。
+    /// Stage 2 RLB 高通滤波，转折约 38 Hz。
     fn rlb_filter(sample_rate: f64) -> Self {
         let f0 = 38.135_470_876_024_44;
         let q = 0.500_327_037_323_877_3;

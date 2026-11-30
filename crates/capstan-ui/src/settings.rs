@@ -3,6 +3,7 @@
 
 use capstan_analysis::AutoMixPrefs;
 use capstan_core::SortKey;
+use capstan_lyrics::LyricProvider;
 use serde::{Deserialize, Serialize};
 
 use crate::components::sidebar::Listing;
@@ -144,6 +145,14 @@ pub struct Settings {
     pub default_sidebar: Option<SidebarState>,
     /// 歌词正文的字号档位。改动立即作用于正在显示的歌词页。
     pub lyric_size: LyricSize,
+    /// 本地缺失时是否自动从已选来源查找严格匹配的歌词。
+    pub lyrics_auto_fetch: bool,
+    /// 自动/手动搜索的来源，顺序也是自动查找的优先级。
+    pub lyrics_providers: Vec<LyricProvider>,
+    /// 下载的歌词是否保存为音频旁的侧文件。
+    pub lyrics_save_to_disk: bool,
+    /// 是否显示可用时的罗马音。
+    pub lyrics_show_romaji: bool,
     /// 记住上次播放的位置，下次启动装回同一首的同一秒（落盘见 [`crate::resume`]）。
     pub resume_position: bool,
     /// 用户要的音量，取值 0..=1。静音时这里存的仍是静音前的值，见 [`Settings::muted`]。
@@ -153,8 +162,8 @@ pub struct Settings {
     /// 输出设备的稳定标识（见 `capstan_audio::AudioDeviceInfo::id`）；`None` 表示跟随系统默认。
     /// 标识是机器绑定的，换机器或重装驱动后可能失效，那时静默回退默认设备。
     pub preferred_device: Option<String>,
-    /// 换设备时让旧输出流淡出、新流淡入，把重建链路的空窗盖掉。
-    /// 默认关。两路短暂并存时可能有轻微的相位抵消，听感不合就还是硬切干净。
+    /// 换设备时交叉淡化新旧输出流，掩盖链路重建造成的短暂静音。
+    /// 默认关。两路短暂并存时可能产生相位抵消，此时直接切换更合适。
     pub smooth_device_switch: bool,
     /// 用 WASAPI 独占输出。默认关。独占会占住设备，其它程序一起听不到声音。
     pub exclusive_output: bool,
@@ -182,7 +191,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             appearance: Appearance::Light,
-            ui_style: UiStyle::YesPlay,
+            ui_style: UiStyle::Default,
             shittim_school: ShittimSchool::Schale,
             density: Density::Comfortable,
             default_view: NavSection::Home,
@@ -190,6 +199,10 @@ impl Default for Settings {
             default_panel: None,
             default_sidebar: None,
             lyric_size: LyricSize::Normal,
+            lyrics_auto_fetch: false,
+            lyrics_providers: LyricProvider::all().to_vec(),
+            lyrics_save_to_disk: true,
+            lyrics_show_romaji: false,
             resume_position: true,
             volume: 1.0,
             muted: false,
@@ -214,7 +227,39 @@ impl Settings {
     pub fn load() -> Self {
         let mut settings: Self = persist::load_or_default(FILE);
         settings.default_view = settings.default_view.as_default_view();
+        settings.normalize_lyrics();
         settings
+    }
+
+    /// 设置变更与旧配置兼容共用同一套约束：来源去重保序，自动获取不能没有来源。
+    pub(crate) fn normalize_lyrics(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        self.lyrics_providers
+            .retain(|provider| seen.insert(*provider));
+        if self.lyrics_auto_fetch && self.lyrics_providers.is_empty() {
+            self.lyrics_auto_fetch = false;
+        }
+    }
+
+    pub(crate) fn set_lyric_providers(&mut self, providers: Vec<LyricProvider>) {
+        self.lyrics_providers = providers;
+        self.normalize_lyrics();
+    }
+
+    pub(crate) fn rotate_lyric_provider(&mut self, provider: LyricProvider, up: bool) {
+        let Some(index) = self
+            .lyrics_providers
+            .iter()
+            .position(|item| *item == provider)
+        else {
+            return;
+        };
+        let target = if up {
+            index.saturating_sub(1)
+        } else {
+            (index + 1).min(self.lyrics_providers.len() - 1)
+        };
+        self.lyrics_providers.swap(index, target);
     }
 
     pub fn save(&self) {
@@ -229,12 +274,94 @@ mod tests {
     use crate::shell::{Density, NavSection, PanelTab, SidebarState};
     use crate::theme::{Appearance, ShittimSchool, UiStyle};
     use capstan_core::SortKey;
+    use capstan_lyrics::LyricProvider;
+
+    #[test]
+    fn old_settings_gain_lyrics_defaults_without_losing_other_values() {
+        let old = r#"{"volume":0.37,"lyric_size":"Large"}"#;
+        let settings: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(settings.volume, 0.37);
+        assert!(!settings.lyrics_auto_fetch);
+        assert!(settings.lyrics_save_to_disk);
+        assert!(!settings.lyrics_show_romaji);
+        assert_eq!(
+            settings.lyrics_providers,
+            vec![
+                LyricProvider::QqMusic,
+                LyricProvider::Netease,
+                LyricProvider::Kugou
+            ]
+        );
+    }
+
+    #[test]
+    fn lyrics_provider_changes_deduplicate_preserve_order_and_guard_auto() {
+        let mut settings = Settings {
+            lyrics_auto_fetch: true,
+            ..Settings::default()
+        };
+        settings.set_lyric_providers(vec![
+            LyricProvider::Kugou,
+            LyricProvider::QqMusic,
+            LyricProvider::Kugou,
+        ]);
+        assert_eq!(
+            settings.lyrics_providers,
+            vec![LyricProvider::Kugou, LyricProvider::QqMusic]
+        );
+        settings.set_lyric_providers(Vec::new());
+        assert!(!settings.lyrics_auto_fetch);
+        assert!(settings.lyrics_providers.is_empty());
+    }
+
+    #[test]
+    fn lyrics_source_rotation_is_bounded() {
+        let mut settings = Settings::default();
+        settings.set_lyric_providers(vec![LyricProvider::QqMusic, LyricProvider::Netease]);
+        settings.rotate_lyric_provider(LyricProvider::QqMusic, true);
+        assert_eq!(
+            settings.lyrics_providers,
+            vec![LyricProvider::QqMusic, LyricProvider::Netease]
+        );
+        settings.rotate_lyric_provider(LyricProvider::Netease, true);
+        assert_eq!(
+            settings.lyrics_providers,
+            vec![LyricProvider::Netease, LyricProvider::QqMusic]
+        );
+        settings.rotate_lyric_provider(LyricProvider::Netease, true);
+        assert_eq!(
+            settings.lyrics_providers,
+            vec![LyricProvider::Netease, LyricProvider::QqMusic]
+        );
+        settings.rotate_lyric_provider(LyricProvider::QqMusic, false);
+        assert_eq!(
+            settings.lyrics_providers,
+            vec![LyricProvider::Netease, LyricProvider::QqMusic]
+        );
+    }
+
+    #[test]
+    fn loaded_lyrics_settings_reject_duplicates_and_invalid_auto() {
+        let mut settings: Settings = serde_json::from_str(
+            r#"{"lyrics_auto_fetch":true,"lyrics_providers":["kugou","kugou","qq_music"]}"#,
+        )
+        .unwrap();
+        settings.normalize_lyrics();
+        assert_eq!(
+            settings.lyrics_providers,
+            vec![LyricProvider::Kugou, LyricProvider::QqMusic]
+        );
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"lyrics_auto_fetch":true,"lyrics_providers":[]}"#).unwrap();
+        settings.normalize_lyrics();
+        assert!(!settings.lyrics_auto_fetch);
+    }
 
     #[test]
     fn defaults_are_the_conservative_choice() {
         let settings = Settings::default();
         assert_eq!(settings.appearance, Appearance::Light, "默认浅色");
-        assert_eq!(settings.ui_style, UiStyle::YesPlay, "默认 YesPlay 风格");
+        assert_eq!(settings.ui_style, UiStyle::Default, "默认风格");
         assert_eq!(
             settings.shittim_school,
             ShittimSchool::Schale,
@@ -328,6 +455,10 @@ mod tests {
             default_panel: Some(PanelTab::Queue),
             default_sidebar: Some(SidebarState::Icons),
             lyric_size: LyricSize::Large,
+            lyrics_auto_fetch: true,
+            lyrics_providers: vec![LyricProvider::Kugou, LyricProvider::QqMusic],
+            lyrics_save_to_disk: false,
+            lyrics_show_romaji: true,
             resume_position: false,
             volume: 0.35,
             muted: true,
@@ -370,7 +501,7 @@ mod tests {
         assert_eq!(back.density, Density::Compact);
         assert_eq!(back.default_view, NavSection::Tracks);
         assert!(back.recursive_import);
-        assert_eq!(back.ui_style, UiStyle::YesPlay);
+        assert_eq!(back.ui_style, UiStyle::Default);
     }
 
     #[test]

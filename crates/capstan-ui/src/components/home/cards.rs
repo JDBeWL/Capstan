@@ -25,9 +25,8 @@ pub fn recent_cards(tracks: &[Track], limit: usize) -> Vec<RecentCard> {
             .unwrap_or_else(|| capstan_core::UNKNOWN_ALBUM.to_string());
 
         if let Some(existing) = out.iter_mut().find(|card| card.album == album) {
-            // 同一张专辑又出现。只累加曲目数，卡片留在原地。位置由这张专辑最近一次播放决定，
-            // 而那次就是它被推进来的那一趟；挪到最前会把旧专辑顶到「最近播放」第一位，
-            // 压住真正刚播过的那张。代表曲目同理，保留最近那次。
+            // 重复专辑仅累加曲目数，位置与代表曲目均保留首次出现时的值。
+            // 若将较早出现的专辑前移，会挤占最近播放专辑的位置。
             existing.meta = bump(existing.meta.as_str());
             continue;
         }
@@ -66,7 +65,7 @@ fn album_card(group: &AlbumGroup) -> RecentCard {
     }
 }
 
-/// 「为你推荐」。按固定步长采样，结果可复现。
+/// 生成「为你推荐」卡片，按固定步长采样以获得可复现的结果。
 pub fn recommend_cards(groups: &[AlbumGroup], limit: usize) -> Vec<RecentCard> {
     let groups = recommendable(groups);
     if groups.is_empty() || limit == 0 {

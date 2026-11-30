@@ -21,8 +21,8 @@ pub fn save(collections: Collections) {
 mod tests {
     use capstan_core::{CollectionId, Collections, TrackId};
 
-    /// 落盘形状是 `{ next, items }` 而不是裸数组。`next` 那个计数器必须活下来，
-    /// 否则重启后第一个新歌单会顶用老 id，把导航历史里还没退出的条目指到别处去。
+    /// 落盘形状是 `{ next, items }` 而不是裸数组。`next` 计数器必须持久化，
+    /// 否则重启后新歌单会复用旧 id，使未退出的导航历史指向错误条目。
     #[test]
     fn 计数器跟着一起往返() {
         let mut lists = Collections::default();

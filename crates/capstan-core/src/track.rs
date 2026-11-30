@@ -139,7 +139,7 @@ pub struct Track {
 
 impl Track {
     /// 什么都读不到时的兜底。文件名当标题，其余留空。不因一个坏 ID3 标签丢掉整个文件。
-    /// 这一版不做任何推断（它就是「什么都不知道」的构造器），带目录上下文的推断走
+    /// 该构造器不作任何推断，即返回「什么都不知道」的结果；目录推断见
     /// [`crate::metadata::read_track`]。
     pub fn fallback(path: &Path) -> Self {
         let title = path.file_stem().map_or_else(
@@ -218,8 +218,8 @@ impl Track {
             .is_some_and(|f| LOSSLESS_FORMATS.contains(&f.as_str()))
     }
 
-    /// 当前引擎能不能把这一首放出声音。判据是扩展名对应的编码有没有解码实现，
-    /// 见 [`crate::scanner::UNSUPPORTED_EXTENSIONS`]。与 [`Self::is_lossless`] 是两件事：
+    /// 当前引擎能否播放该曲目，取决于扩展名对应编码是否有解码实现，
+    /// 见 [`crate::scanner::UNSUPPORTED_EXTENSIONS`]；与 [`Self::is_lossless`] 不同。
     /// WMA 有损且引擎解不了，APE 无损且能播。
     pub fn is_playable(&self) -> bool {
         self.format()
@@ -232,8 +232,8 @@ impl Track {
             return None;
         }
         Some(match self.format() {
-            Some(ext) => format!("《{}》是 {} 格式，当前引擎不支持播放", self.title, ext),
-            None => format!("《{}》的格式当前引擎不支持播放", self.title),
+            Some(ext) => format!("《{}》格式不支持（{}）", self.title, ext),
+            None => format!("《{}》格式不支持", self.title),
         })
     }
 

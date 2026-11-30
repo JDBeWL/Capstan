@@ -192,8 +192,17 @@ pub fn enter_scope(
     shell.update(cx, |shell, cx| shell.set_nav(NavSection::Tracks, cx));
 }
 
+/// 换页时要不要顺手清掉搜索词。搜索框是搜索页的输入，离开那一屏它就作废；
+/// 进搜索页当然不清，那里正要接着用框里这个词。
+pub(crate) fn drops_query_on(section: NavSection) -> bool {
+    section != NavSection::Search
+}
+
 /// 跳到某个区段（首页、曲库、专辑与艺术家）并退出作用域，先记下当前位置供顶栏 ← 退回。
 /// 记的是离开前的 (区段, 作用域)。退出作用域后 `scope()` 已是 `All`，那时再记就记错。
+///
+/// 一并清掉搜索词：带着它换页，落点会先被上一次搜索过滤一遍，列表内容与搜索页一模一样，
+/// 读起来就是「点了导航又被弹回搜索」。
 pub fn go_to(
     section: NavSection,
     shell: &Entity<ShellEntity>,
@@ -205,6 +214,9 @@ pub fn go_to(
         library.read(cx).scope().clone(),
     );
     library.update(cx, |library, cx| {
+        if drops_query_on(section) && library.has_query() {
+            library.clear_query(cx);
+        }
         if library.scope().is_scoped() {
             library.exit_scope(cx);
         }
@@ -232,9 +244,32 @@ pub fn enter_scope_from_here(
 
 #[cfg(test)]
 mod tests {
-    use super::{NavSection, ShellEntity};
+    use super::{NavSection, ShellEntity, drops_query_on};
     use crate::entities::Scope;
     use crate::shell::{Breakpoint, Density};
+
+    /// 搜索词只属于搜索页。带着它跳去别的页，落点会被上一次搜索过滤，看起来像被弹回搜索页。
+    #[test]
+    fn leaving_the_search_page_drops_the_query() {
+        for section in [
+            NavSection::Home,
+            NavSection::Tracks,
+            NavSection::Albums,
+            NavSection::Artists,
+            NavSection::Library,
+            NavSection::Settings,
+        ] {
+            assert!(
+                drops_query_on(section),
+                "{} 不是搜索页，落点不该带着上一次的搜索词",
+                section.label()
+            );
+        }
+        assert!(
+            !drops_query_on(NavSection::Search),
+            "点搜索图标就是回去接着搜，框里的词要留着"
+        );
+    }
 
     /// 设置里的「默认视图」直接铺这张表，漏一个区段就是设置项少一格。
     #[test]

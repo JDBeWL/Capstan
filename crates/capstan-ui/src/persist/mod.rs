@@ -75,7 +75,7 @@ fn adopt_legacy(from: &Path, to: &Path) {
         Ok(()) => log::info!("数据目录已复制到 {}", to.display()),
         Err(err) => {
             let _ = fs::remove_dir_all(to);
-            log::warn!("迁移 {} 失败，下次启动重试：{err}", from.display());
+            log::warn!("迁移 {} 失败（下次重试）：{err}", from.display());
         }
     }
 }
@@ -95,7 +95,7 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// 先写同名 `.tmp` 再 `rename` 覆盖。`fs::write` 是原地截断，写到一半崩溃会留下半份 JSON，
-/// 而加载器把读不懂的文件当空状态，下一次落盘就把真数据覆盖掉。
+/// 而加载器把读不懂的文件当空状态，下一次落盘就会覆盖原有数据。
 pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     let name = path
         .file_name()
@@ -129,7 +129,7 @@ pub fn load_or_default<T: DeserializeOwned + Default>(file: &str) -> T {
         Ok(Some(value)) => value,
         Ok(None) => T::default(),
         Err(err) => {
-            log::warn!("读取 {file} 失败，退回默认值：{err}");
+            log::warn!("读取 {file} 失败，使用默认值：{err}");
             T::default()
         }
     }
@@ -140,7 +140,7 @@ pub fn load_or_none<T: DeserializeOwned>(file: &str) -> Option<T> {
     match load::<T>(file) {
         Ok(value) => value,
         Err(err) => {
-            log::warn!("读取 {file} 失败，当作没有：{err}");
+            log::warn!("读取 {file} 失败，已忽略：{err}");
             None
         }
     }
@@ -222,7 +222,7 @@ impl Writer {
             .name("capstan-persist".to_owned())
             .spawn(move || run_writer(&rx, worker_root.as_deref(), &worker_stats));
         if let Err(err) = spawned {
-            log::error!("持久化线程起不来，改为同步写入：{err}");
+            log::error!("持久化线程启动失败，改用同步写入：{err}");
             return Self {
                 tx: None,
                 root,
@@ -268,7 +268,7 @@ impl Writer {
                     self.stats.writes.fetch_add(1, Ordering::Relaxed);
                     self.stats.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
                 }
-                Err(err) => log::warn!("写入 {file} 失败（本次不持久化）：{err}"),
+                Err(err) => log::warn!("写入 {file} 失败：{err}"),
             },
         }
     }

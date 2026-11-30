@@ -28,7 +28,8 @@ const PAGE_HEADER: usize = 27;
 const WAV_ORDER: [(usize, &[usize]); 2] = [
     // 5.1 时 Vorbis 的 FL FC FR RL RR LFE 映射到 WAV 的 FL FR FC LFE BL BR。
     (6, &[0, 2, 1, 5, 3, 4]),
-    // 7.1 时 Vorbis 的 FL FC FR RL RR SL SR LFE 映射到 WAV 的 FL FR FC LFE BL BR SL SR。
+    // 7.1 声道时，Vorbis 的 FL FC FR RL RR SL SR LFE 映射为
+    // WAV 的 FL FR FC LFE BL BR SL SR。
     (8, &[0, 2, 1, 7, 3, 4, 5, 6]),
 ];
 

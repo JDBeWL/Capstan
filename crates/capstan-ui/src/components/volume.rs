@@ -329,7 +329,7 @@ impl Render for VolumeControl {
                 .child(format!("{}%", (value * 100.0).round() as i32))
         });
 
-        // `Option::into_iter` 就是「有就加、没有就不加」，这个版本没有 `maybe_child`。
+        // 当前 GPUI 版本无 `maybe_child`，使用 `Option::into_iter` 按需添加元素。
         let bar = bar.children(bubble.map(IntoElement::into_any_element));
 
         div()

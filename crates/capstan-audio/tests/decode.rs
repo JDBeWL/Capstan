@@ -289,7 +289,7 @@ fn missing_file_reports_an_error_instead_of_panicking() {
         panic!("不存在的文件居然打开成功了");
     };
     assert!(
-        error.to_string().contains("无法打开文件"),
+        error.to_string().contains("打开文件失败"),
         "实际错误：{error}"
     );
 }

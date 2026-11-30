@@ -226,7 +226,7 @@ fn rgb_band_color(lo: f32, mid: f32, hi: f32) -> Rgba {
     rgb(hex).opacity(0.74)
 }
 
-/// 曲线预览的采样数。框内宽约 124px，64 段每段不到 2px，转折看不出折线。
+/// 曲线预览采样数。框内宽约 124px，64 段每段不足 2px，可呈现连续折线。
 const CURVE_SAMPLES: usize = 64;
 
 /// 把自动化曲线采成像素点，y 轴向下。

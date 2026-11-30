@@ -1,7 +1,6 @@
-//! 音频链路集成测试。`AudioHandle::spawn_with` 注入假后端，不需要声卡。
-//! 覆盖「命令 → 线程 → 事件与快照」全链路，包括真机上偶发的切歌瞬间误报结束。
-//! `clippy.toml` 的 `allow-*-in-tests` 覆盖不到 `tests/` 下的集成测试 crate，
-//! 故在顶部显式允许 `unwrap` 与 `expect`。
+//! 音频链路集成测试，通过假后端覆盖命令、线程、事件与快照，无需声卡。
+//! 重点验证切歌瞬间不会误报播放结束。
+//! `clippy.toml` 不适用于独立测试 crate，故显式允许 `unwrap` 与 `expect`。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
@@ -336,12 +335,12 @@ fn undecodable_device_does_not_prevent_commands_from_returning() {
         wait_for(&rx, |e| matches!(e, PlayerEvent::Error(_))).expect("设备打不开应当上报错误");
     match event {
         PlayerEvent::Error(message) => {
-            assert_eq!(message, "无法打开音频输出设备：no audio device");
+            assert_eq!(message, "打开输出设备失败：no audio device");
         }
         _ => unreachable!(),
     }
 
-    // 关键。设备不可用时后续命令不能 panic，程序要能继续跑。
+    // 设备不可用时后续命令不得 panic，程序应继续运行。
     handle.send(PlayerCommand::SetVolume(0.5));
     handle.send(PlayerCommand::Seek(Duration::from_secs(10)));
     handle.send(PlayerCommand::Pause);
@@ -429,7 +428,7 @@ fn smooth_switch_setting_does_not_disturb_playback() {
     });
     wait_for(&rx, |e| matches!(e, PlayerEvent::Loaded { .. }));
 
-    // 假后端走 trait 的默认空实现，这里要的是「这个开关既不改状态也不挡后面的命令」
+    // 假后端采用 trait 默认空实现，该开关应保持状态不变且不阻断后续命令。
     handle.send(PlayerCommand::SetSmoothSwitch(true));
     handle.send(PlayerCommand::SetSmoothSwitch(false));
     handle.send(PlayerCommand::SetVolume(0.5));
@@ -474,7 +473,7 @@ fn asking_for_exclusive_without_a_backend_falls_back_and_says_so() {
         _ => unreachable!(),
     }
 
-    // 关键点在于，正在播的那条流不能因为一次失败的切换就断掉。
+    // 切换失败不得中断正在播放的流。
     assert_eq!(handle.snapshot().state(), PlaybackState::Playing);
 }
 
@@ -490,7 +489,7 @@ fn dropping_one_clone_keeps_the_audio_thread_running() {
     let clone = handle.clone();
     drop(handle);
 
-    // 克隆还在。命令必须照常被处理，不能被析构时顺带发的 Shutdown 提前关掉。
+    // 克隆仍存在时命令必须正常处理，不得被句柄析构发出的 Shutdown 提前终止。
     clone.send(PlayerCommand::Pause);
     wait_for(&rx, |e| {
         matches!(e, PlayerEvent::State(PlaybackState::Paused))
@@ -581,7 +580,7 @@ fn a_device_that_is_not_present_falls_back_instead_of_pretending() {
 fn the_backend_output_detail_is_announced_after_every_load() {
     let (handle, rx, state) = harness();
 
-    // 第一条 Load 会把后端建起来，创建时报一次口径（假后端此刻报的是空串）
+    // 首个 Load 创建后端并上报一次口径，假后端此时返回空串。
     handle.send(PlayerCommand::Load {
         path: PathBuf::from("/music/夢我夢中.flac"),
         autoplay: true,

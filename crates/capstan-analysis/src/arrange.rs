@@ -152,7 +152,7 @@ pub fn arrange_queue(items: &[ArrangeItem], anchor: Option<TrackId>, seed: u64) 
     result
 }
 
-/// 评估两首曲目相邻混音的对称亲和度（值越高过渡越顺滑）。
+/// 对称评估两首曲目的相邻混音亲和度，值越高表示过渡越顺滑。
 /// 函数满足 `pair_score(a, b) == pair_score(b, a)`，以保证 2-opt 反转子段时增量计算精确。
 pub fn pair_score(first: &ArrangeItem, second: &ArrangeItem) -> f32 {
     let tempo = match (first.bpm, second.bpm) {

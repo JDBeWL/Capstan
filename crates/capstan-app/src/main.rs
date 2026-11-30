@@ -18,7 +18,8 @@ fn main() {
         capstan_ui::platform::init(cx);
         keymap::bind(cx);
 
-        // 窗口几何要在这里定，`RootView::new` 读设置时窗口已经开好了。存档落在屏幕外时退回居中。
+        // 窗口几何必须在开窗前设置；`RootView::new` 读取设置时窗口已经创建。
+        // 存档落在屏幕外时退回居中。
         let stored = Settings::load();
         let bounds = stored
             .window
@@ -47,7 +48,8 @@ fn main() {
             // 底栏左右两栏各 240px、进度条两端时间标签各 52px。
             window_min_size: Some(size(px(settings::MIN_WINDOW_W), px(settings::MIN_WINDOW_H))),
             titlebar: Some(TitlebarOptions {
-                // `appears_transparent: true` 关闭系统标题栏，仅 macOS 与 Windows 支持；拖拽与窗口控件仍由 GPUI 应答。
+                // `appears_transparent: true` 关闭系统标题栏，仅 macOS 与 Windows 支持。
+                // 拖拽与窗口控件仍由 GPUI 应答。
                 // `title` 进任务栏 tooltip 与无障碍树的窗口名，留空会报出匿名窗口。
                 title: Some(SharedString::from("Capstan")),
                 appears_transparent: true,

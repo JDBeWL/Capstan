@@ -145,8 +145,7 @@ mod hardware {
         drop(backend);
     }
 
-    /// 独占的核心特征是这台设备被别人拿不走。独占期间用 cpal 再要一条共享流去碰同一台设备，
-    /// 要不到才说明声音绕开了系统混音器。
+    /// 独占期间用 cpal 尝试打开同一台设备的共享流，失败才说明声音绕开了系统混音器。
     /// 共享流打不开 ⟹ 音量合成器里看见的进程条目是系统保留的历史会话，不是我们的流。
     #[test]
     #[ignore = "需要真实声卡，会独占默认输出设备"]
@@ -190,7 +189,8 @@ mod hardware {
     }
 
     /// WASAPI 独占流自身也会注册音频会话。音量合成器列出这个应用，不能证明独占没生效。
-    /// 独占的证据是这条流开着时别的共享流打不开设备（见 [`an_exclusive_stream_keeps_shared_streams_out`]）。
+    /// 独占的判定依据是流开启时其他共享流无法打开该设备，
+    /// 见 [`an_exclusive_stream_keeps_shared_streams_out`]。
     #[test]
     #[ignore = "需要真实声卡，会独占默认输出设备"]
     fn exclusive_playback_registers_a_session_of_its_own() {

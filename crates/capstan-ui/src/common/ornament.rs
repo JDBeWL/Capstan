@@ -106,10 +106,10 @@ pub fn cut_tl(size: f32, backdrop: Rgba) -> AnyElement {
     .into_any_element()
 }
 
-/// 斜线纹（`/` 方向），铺满所在容器。`Endfield` 为 45° 工业细纹，`Shittim` 为 37° 斜纹，`YesPlay` 不绘制。
+/// 斜线纹（`/` 方向），铺满所在容器。`Endfield` 为 45° 工业细纹，`Shittim` 为 37° 斜纹，`默认` 不绘制。
 /// 容器要 `relative`；作为背景层时放在第一个子元素。
 pub fn hatch_fill(color: Rgba) -> AnyElement {
-    if theme::is_yesplay() {
+    if theme::is_default() {
         return div().into_any_element();
     }
     if theme::is_shittim() {
@@ -402,9 +402,9 @@ fn stamp(
     }
 }
 
-/// 页面背景。`YesPlay` 保持纯净底色，`Endfield` 为双角等高线，`Shittim` 为轻量角饰。
+/// 页面背景。`默认` 保持纯净底色，`Endfield` 为双角等高线，`Shittim` 为轻量角饰。
 pub fn page_backdrop() -> AnyElement {
-    if theme::is_yesplay() {
+    if theme::is_default() {
         return div().into_any_element();
     }
     if theme::is_shittim() {

@@ -22,7 +22,7 @@ const FALLBACK_RATES: [u32; 11] = [
     384_000, 352_800, 192_000, 176_400, 96_000, 88_200, 48_000, 44_100, 32_000, 22_050, 16_000,
 ];
 
-/// 初始化失败时的重试次数。设备刚被别的程序放开、驱动还在收尾，重试几次常常就成了。
+/// 初始化失败时的重试次数。设备刚被其他程序释放、驱动仍在收尾时，重试可能成功。
 const INIT_RETRIES: usize = 3;
 
 /// 单次协商的总时限。候选格式有几十种、每种重试三次，不设上限会让用户长时间等待。
@@ -100,7 +100,7 @@ impl ExclusiveStream {
     pub fn open(device_id: Option<&str>, preferred: Option<(u32, u16)>) -> Result<Self> {
         // COM 必须先在这个线程上初始化成 MTA，否则后面每个调用都会失败。
         if !initialize_mta().is_ok() {
-            log::warn!("独占输出：COM 多线程单元初始化未成功，继续尝试");
+            log::warn!("独占输出：COM 初始化失败，继续尝试");
         }
 
         let enumerator = DeviceEnumerator::new()
@@ -277,7 +277,7 @@ fn find_device(
         return Ok((device, name, endpoint));
     }
 
-    log::warn!("选定的输出设备已不可用，独占输出回退到系统默认设备");
+    log::warn!("输出设备不可用，独占回退默认设备");
     let device = enumerator
         .get_default_device(&Direction::Render)
         .map_err(|err| ExclusiveError::Initialize(format!("取默认输出设备失败：{err:?}")))?;

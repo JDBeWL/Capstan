@@ -16,6 +16,7 @@ use crate::theme;
 use capstan_analysis::{AutoMixPrefs, StylePreference, TransitionLength, TrimLevel};
 use capstan_audio::{CurvePreset, OutputMode};
 use capstan_core::SortKey;
+use capstan_lyrics::LyricProvider;
 
 pub struct SettingsPanel {
     settings: Entity<SettingsEntity>,
@@ -95,6 +96,11 @@ impl Render for SettingsPanel {
         let (for_panel, for_resume) = (self.settings.clone(), self.settings.clone());
         let (for_smooth, for_output) = (self.settings.clone(), self.settings.clone());
         let for_lyric_size = self.settings.clone();
+        let (for_lyrics_auto, for_lyrics_save, for_lyrics_romaji) = (
+            self.settings.clone(),
+            self.settings.clone(),
+            self.settings.clone(),
+        );
         let (smooth_player, output_player) = (self.playback.clone(), self.playback.clone());
         let (
             for_mix_enable,
@@ -129,7 +135,7 @@ impl Render for SettingsPanel {
             let value = match index {
                 1 => theme::UiStyle::Endfield,
                 2 => theme::UiStyle::Shittim,
-                _ => theme::UiStyle::YesPlay,
+                _ => theme::UiStyle::Default,
             };
             for_ui_style.update(cx, |this, cx| this.set_ui_style(value, cx));
         });
@@ -154,10 +160,19 @@ impl Render for SettingsPanel {
             shell.update(cx, |shell, cx| shell.set_density(value, cx));
         });
 
-        // 歌词字号：只落盘，歌词页自己 observe 设置实体，改完立刻按新基准重排。
+        // 歌词字号仅持久化；歌词页观察设置实体，并在变更后按新基准重排。
         let lyric_size: Picker = Rc::new(move |index: usize, cx: &mut App| {
             let value = LyricSize::ALL.get(index).copied().unwrap_or_default();
             for_lyric_size.update(cx, |this, cx| this.set_lyric_size(value, cx));
+        });
+        let lyrics_auto: Picker = Rc::new(move |index: usize, cx: &mut App| {
+            for_lyrics_auto.update(cx, |this, cx| this.set_lyrics_auto_fetch(index == 0, cx));
+        });
+        let lyrics_save: Picker = Rc::new(move |index: usize, cx: &mut App| {
+            for_lyrics_save.update(cx, |this, cx| this.set_lyrics_save_to_disk(index == 0, cx));
+        });
+        let lyrics_romaji: Picker = Rc::new(move |index: usize, cx: &mut App| {
+            for_lyrics_romaji.update(cx, |this, cx| this.set_lyrics_show_romaji(index == 0, cx));
         });
 
         let view: Picker = Rc::new(move |index: usize, cx: &mut App| {
@@ -291,7 +306,7 @@ impl Render for SettingsPanel {
                 Glyph::Appearance,
                 "界面风格",
                 &[
-                    ("默认", settings.ui_style == theme::UiStyle::YesPlay),
+                    ("默认", settings.ui_style == theme::UiStyle::Default),
                     ("终末地", settings.ui_style == theme::UiStyle::Endfield),
                     ("蔚蓝档案", settings.ui_style == theme::UiStyle::Shittim),
                 ],
@@ -335,7 +350,7 @@ impl Render for SettingsPanel {
             &density,
         ));
         // 字号只影响歌词页。整列不再按窗口宽度自动降档，窄窗口靠折行消化。
-        let lyrics_section = section("Lyrics", "歌词").child(choice_row(
+        let mut lyrics_section = section("Lyrics", "歌词").child(choice_row(
             window,
             cx,
             Glyph::Lyrics,
@@ -343,6 +358,43 @@ impl Render for SettingsPanel {
             &LyricSize::ALL.map(|size| (size.label(), settings.lyric_size == size)),
             &lyric_size,
         ));
+        lyrics_section = lyrics_section
+            .child(choice_row(
+                window,
+                cx,
+                Glyph::Search,
+                "自动获取歌词",
+                &[("开启", settings.lyrics_auto_fetch), ("关闭", !settings.lyrics_auto_fetch)],
+                &lyrics_auto,
+            ))
+            .child(lyrics_providers_row(
+                window,
+                cx,
+                &self.settings,
+                &settings.lyrics_providers,
+            ))
+            .child(choice_row(
+                window,
+                cx,
+                Glyph::Folder,
+                "保存到音频旁",
+                &[("开启", settings.lyrics_save_to_disk), ("关闭", !settings.lyrics_save_to_disk)],
+                &lyrics_save,
+            ))
+            .child(choice_row(
+                window,
+                cx,
+                Glyph::Lyrics,
+                "显示罗马音",
+                &[("开启", settings.lyrics_show_romaji), ("关闭", !settings.lyrics_show_romaji)],
+                &lyrics_romaji,
+            ))
+            .child(block_row(
+                div()
+                    .text_size(px(theme::FONT_CAPTION))
+                    .text_color(theme::text_muted())
+                    .child("仅在本地没有歌词时联网搜索。搜索只发送曲名、艺术家、专辑和时长，不会上传音频文件或本地路径。"),
+            ));
         let startup_section = section("Startup", "启动")
             .child(choice_row(
                 window,
@@ -735,6 +787,149 @@ fn choice_row(
                 .flex()
                 .child(segmented(window, cx, title, options, on_pick)),
         )
+}
+
+fn provider_chip_colors(active: bool, shittim: bool) -> (Rgba, Rgba, Rgba) {
+    if active {
+        if shittim {
+            (theme::raised(), theme::accent(), theme::border())
+        } else {
+            (theme::control(), theme::text_on_control(), theme::border())
+        }
+    } else {
+        (theme::raised(), theme::text_muted(), theme::border())
+    }
+}
+
+fn provider_display_order(selected: &[LyricProvider]) -> Vec<LyricProvider> {
+    selected
+        .iter()
+        .copied()
+        .chain(
+            LyricProvider::all()
+                .into_iter()
+                .filter(|provider| !selected.contains(provider)),
+        )
+        .collect()
+}
+
+/// 来源选择与优先级同处一行。勾选和上下移动都直接落盘，最后一项移除会自动关闭自动获取。
+fn lyrics_providers_row(
+    window: &mut Window,
+    cx: &mut Context<SettingsPanel>,
+    settings: &Entity<SettingsEntity>,
+    selected: &[LyricProvider],
+) -> impl IntoElement {
+    let mut controls = div()
+        .flex_none()
+        .flex()
+        .flex_wrap()
+        .justify_end()
+        .gap(px(theme::GAP_SM));
+    for provider in provider_display_order(selected) {
+        let active = selected.contains(&provider);
+        let (background, foreground, border) = provider_chip_colors(active, theme::is_shittim());
+        let for_toggle = settings.clone();
+        let chip = div()
+            .id(SharedString::from(format!("lyrics-provider-{provider:?}")))
+            .h(px(30.))
+            .px(px(theme::GAP_MD))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .rounded(px(theme::radius_controls()))
+            .border_1()
+            .border_color(border)
+            .bg(background)
+            .text_color(foreground)
+            .text_size(px(theme::FONT_CAPTION))
+            .cursor_pointer()
+            .tab_index(TAB_STOP)
+            .focus_visible(theme::focus_ring)
+            .role(Role::Button)
+            .aria_selected(active)
+            .tooltip(crate::common::tooltip::builder(format!(
+                "{}歌词来源",
+                if active { "取消" } else { "选择" }
+            )))
+            .when(active, |el| el.child(icon(Glyph::Check, 12., foreground)))
+            .child(provider.label())
+            .on_click(move |_, _, cx| {
+                for_toggle.update(cx, |this, cx| this.toggle_lyric_provider(provider, cx));
+            });
+        let mut group = div().flex().items_center().gap(px(1.)).child(chip);
+        if active {
+            group = group
+                .child(
+                    crate::common::button::IconButton::new(
+                        ("lyrics-provider-up", provider as usize),
+                        Glyph::ChevronRight,
+                    )
+                    .box_size(20.)
+                    .glyph_size(12.)
+                    .label("提高来源优先级")
+                    .enabled(selected.first() != Some(&provider))
+                    .on_click({
+                        let settings = settings.clone();
+                        move |_, _, cx| {
+                            cx.stop_propagation();
+                            settings.update(cx, |this, cx| {
+                                this.move_lyric_provider(provider, true, cx);
+                            });
+                        }
+                    })
+                    .hover_progress(window, cx)
+                    .render(),
+                )
+                .child(
+                    crate::common::button::IconButton::new(
+                        ("lyrics-provider-down", provider as usize),
+                        Glyph::ChevronDown,
+                    )
+                    .box_size(20.)
+                    .glyph_size(12.)
+                    .label("降低来源优先级")
+                    .enabled(selected.last() != Some(&provider))
+                    .on_click({
+                        let settings = settings.clone();
+                        move |_, _, cx| {
+                            cx.stop_propagation();
+                            settings.update(cx, |this, cx| {
+                                this.move_lyric_provider(provider, false, cx);
+                            });
+                        }
+                    })
+                    .hover_progress(window, cx)
+                    .render(),
+                );
+        }
+        controls = controls.child(group);
+    }
+    row()
+        .flex_wrap()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(theme::GAP_SM))
+                .child(icon(Glyph::Music, 15., theme::text_muted()))
+                .child(
+                    div()
+                        .text_size(px(theme::FONT_BODY))
+                        .text_color(theme::text())
+                        .child("歌词来源"),
+                ),
+        )
+        .child(controls)
+        .children(selected.is_empty().then(|| {
+            div()
+                .w_full()
+                .text_size(px(theme::FONT_CAPTION))
+                .text_color(theme::text_muted())
+                .child("请选择至少一个来源")
+        }))
 }
 
 /// 无障碍状态由 `aria_selected` 与提示里的「（已选中）」表达。
@@ -1248,7 +1443,7 @@ fn roots_block(
                                 .text_color(theme::text())
                                 .child(root.display().to_string()),
                         )
-                        // 移动硬盘没插、共享盘没挂载都会走到这里。不是错误，只是现在扫不到。
+                        // 移动硬盘未连接或共享盘未挂载时目录不可用，此状态不视为错误。
                         .when(!root.is_dir(), |column| {
                             column.child(
                                 div()
@@ -1431,6 +1626,61 @@ impl SettingsEntity {
         self.update_and_save(cx, |settings| settings.lyric_size = size);
     }
 
+    pub const fn lyrics_auto_fetch(&self) -> bool {
+        self.settings.lyrics_auto_fetch
+    }
+
+    pub fn lyrics_providers(&self) -> Vec<LyricProvider> {
+        self.settings.lyrics_providers.clone()
+    }
+
+    pub const fn lyrics_save_to_disk(&self) -> bool {
+        self.settings.lyrics_save_to_disk
+    }
+
+    pub const fn lyrics_show_romaji(&self) -> bool {
+        self.settings.lyrics_show_romaji
+    }
+
+    pub fn set_lyrics_auto_fetch(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.update_and_save(cx, |settings| {
+            settings.lyrics_auto_fetch = enabled;
+            settings.normalize_lyrics();
+        });
+    }
+
+    pub fn set_lyric_providers(&mut self, providers: Vec<LyricProvider>, cx: &mut Context<Self>) {
+        self.update_and_save(cx, |settings| settings.set_lyric_providers(providers));
+    }
+
+    pub fn toggle_lyric_provider(&mut self, provider: LyricProvider, cx: &mut Context<Self>) {
+        self.update_and_save(cx, |settings| {
+            if settings.lyrics_providers.contains(&provider) {
+                settings.lyrics_providers.retain(|item| *item != provider);
+            } else {
+                settings.lyrics_providers.push(provider);
+            }
+            settings.normalize_lyrics();
+        });
+    }
+
+    pub fn move_lyric_provider(
+        &mut self,
+        provider: LyricProvider,
+        up: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_and_save(cx, |settings| settings.rotate_lyric_provider(provider, up));
+    }
+
+    pub fn set_lyrics_save_to_disk(&mut self, save: bool, cx: &mut Context<Self>) {
+        self.update_and_save(cx, |settings| settings.lyrics_save_to_disk = save);
+    }
+
+    pub fn set_lyrics_show_romaji(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.update_and_save(cx, |settings| settings.lyrics_show_romaji = show);
+    }
+
     pub fn set_default_view(&mut self, view: NavSection, cx: &mut Context<Self>) {
         self.update_and_save(cx, |settings| settings.default_view = view);
     }
@@ -1517,7 +1767,9 @@ impl SettingsEntity {
 
 #[cfg(test)]
 mod tests {
-    use super::pretty_keys;
+    use super::{pretty_keys, provider_chip_colors, provider_display_order};
+    use crate::theme;
+    use capstan_lyrics::LyricProvider;
 
     #[test]
     fn modifier_and_arrow_keys_read_as_ui_text() {
@@ -1534,5 +1786,40 @@ mod tests {
         assert_eq!(pretty_keys("ctrl-,"), "Ctrl + ,");
         assert_eq!(pretty_keys("/"), "/");
         assert_eq!(pretty_keys("m"), "M");
+    }
+
+    #[test]
+    fn lyric_source_chip_colors_match_the_settings_control_language() {
+        let (selected_bg, selected_ink, selected_line) = provider_chip_colors(true, true);
+        assert_eq!(selected_bg, theme::raised());
+        assert_eq!(selected_ink, theme::accent());
+        assert_eq!(selected_line, theme::border());
+
+        let (filled_bg, filled_ink, filled_line) = provider_chip_colors(true, false);
+        assert_eq!(filled_bg, theme::control());
+        assert_eq!(filled_ink, theme::text_on_control());
+        assert_eq!(filled_line, theme::border());
+
+        let (idle_bg, idle_ink, idle_line) = provider_chip_colors(false, true);
+        assert_eq!(idle_bg, theme::raised());
+        assert_eq!(idle_ink, theme::text_muted());
+        assert_eq!(idle_line, theme::border());
+    }
+
+    #[test]
+    fn source_row_displays_configured_priority_then_unselected_sources() {
+        use LyricProvider::{Kugou, Netease, QqMusic};
+        assert_eq!(
+            provider_display_order(&[QqMusic, Netease, Kugou]),
+            [QqMusic, Netease, Kugou]
+        );
+        assert_eq!(
+            provider_display_order(&[Kugou, QqMusic, Netease]),
+            [Kugou, QqMusic, Netease]
+        );
+        assert_eq!(
+            provider_display_order(&[Netease, Kugou]),
+            [Netease, Kugou, QqMusic]
+        );
     }
 }

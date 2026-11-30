@@ -241,7 +241,7 @@ impl CoverCache {
                 if evicted_any {
                     cx.emit(CoverCacheEvent::Evicted);
                 }
-                // 仍保留整体通知。列表与侧栏等轻量视图照旧 observe，重活由首页与搜索页自行过滤。
+                // 仍保留整体通知；列表与侧栏等轻量视图继续 observe，重活由首页与搜索页过滤。
                 cx.notify();
             })
             .ok();

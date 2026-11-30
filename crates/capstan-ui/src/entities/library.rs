@@ -270,7 +270,7 @@ impl LibraryEntity {
         self.playlist = merge_tracks(loaded, pending);
         self.playlist.set_analyzed_bpms(existing_bpms);
         // 合并用的是新建的 `Playlist`，它自带的排序键是默认值；用户上次选的那一档要从实体上补回去，
-        // 否则工具栏会显示「导入顺序」而列表其实是按标题排的。
+        // 否则工具栏会显示「导入顺序」，而列表实际按标题排序。
         self.playlist.sort_by(self.sort);
         self.loading = false;
 
@@ -283,6 +283,11 @@ impl LibraryEntity {
         // 队列先复位，`Loaded` 之后的续播才能在这条队列里找到上次那首；随后补回已持久化的播放模式。
         self.restore_queue();
         self.apply_mode(false, cx);
+        // 智能混排开着时，启动不重排，直接把上次退出前的顺序铺回来。
+        // 队列此时已按 `queue.json` 复位为混排前的原顺序，关掉混排可以随时恢复。
+        if self.smart_mix {
+            self.restore_arranged_order(cx);
+        }
         cx.emit(LibraryEvent::Loaded);
         cx.notify();
         // 缓存先当真画出来，核对文件还在不在放到后台单独跑。慢盘上几千次 stat 是启动路径
@@ -364,6 +369,46 @@ impl LibraryEntity {
                 .collect::<Vec<_>>()
         });
         crate::queue_store::save(paths);
+    }
+
+    /// 把智能混排产出的**播放顺序**写盘。`order` 是混排后实际走的那一份，`queue` 只是它的来源。
+    /// 混排改动的正是 `order`，不落盘时下次启动只能按 `queue` 排列。
+    /// 写入独立文件，`queue.json` 保留混排前的原队列，供关掉混排时恢复。
+    fn persist_order(&self) {
+        if self.loading {
+            return;
+        }
+        let paths = self
+            .playlist
+            .order()
+            .iter()
+            .filter_map(|id| self.playlist.by_id(*id).map(|track| track.path.clone()))
+            .collect::<Vec<_>>();
+        crate::queue_store::save_arranged(Some(paths));
+    }
+
+    /// 启动时把上次混排的顺序铺回 `order`。队列本身仍是 `queue.json` 里的原顺序，
+    /// 因此关掉混排时 `rebuild_order` 会恢复到该顺序。
+    fn restore_arranged_order(&mut self, cx: &mut Context<Self>) {
+        let Some(paths) = crate::queue_store::load_arranged() else {
+            return;
+        };
+        if paths.is_empty() {
+            return;
+        }
+        let ids: Vec<capstan_core::TrackId> = paths
+            .iter()
+            .map(|path| capstan_core::TrackId::from_path(path))
+            .collect();
+        self.playlist.apply_arranged_order(ids);
+        cx.notify();
+    }
+
+    /// 关掉混排后顺序快照作废，否则下次打开混排会先被上一版覆盖。
+    /// 同时重写原队列，修正 `queue.json` 中可能残留的混排顺序。
+    fn forget_smart_mix_order(&self) {
+        crate::queue_store::save_arranged(None);
+        self.persist_queue();
     }
 
     /// 接回上次的显式队列。一首都对不上（整库换过、路径改过）时退回「跟着曲库走」，
@@ -489,7 +534,7 @@ mod tests {
             .collect()
     }
 
-    /// 漫游必须把队列换回整库，并顺手打开智能混排、发出 `Play` 与 `SmartMixRequested`。
+    /// 漫游必须将队列恢复为整库，同时开启智能混排并发出 `Play` 与 `SmartMixRequested`。
     #[ui_test]
     fn personal_fm_uses_the_whole_library_and_turns_on_smart_mix(cx: &mut TestAppContext) {
         use std::cell::RefCell;

@@ -4,7 +4,7 @@
 use crate::entities::{LibraryEntity, Scope};
 use crate::icon::{Glyph, icon_inherit};
 use crate::platform::*;
-use crate::shell::{NavSection, ShellEntity};
+use crate::shell::{NavSection, ShellEntity, drops_query_on};
 use crate::theme;
 
 use super::RootView;
@@ -15,6 +15,23 @@ impl RootView {
         let from = self.shell.read(cx).nav_section();
         self.shell
             .update(cx, |shell, cx| shell.push_history(from, Scope::All, cx));
+    }
+
+    /// 切到搜索页，并把来源记进历史，顶栏 ← 才能退回来处。已经在搜索页时不处理。
+    /// 作用域保持不变。搜索在当前这一屏内筛选，回车只是把结果画出来。
+    pub(super) fn enter_search_page(&mut self, cx: &mut Context<Self>) {
+        if self.shell.read(cx).nav_section() == NavSection::Search {
+            return;
+        }
+        // 记录离开前的区段与作用域。先记再切，切换后 `scope()` 可能已被清空。
+        let here = (
+            self.shell.read(cx).nav_section(),
+            self.library.read(cx).scope().clone(),
+        );
+        self.shell.update(cx, |shell, cx| {
+            shell.push_history(here.0, here.1, cx);
+            shell.set_nav(NavSection::Search, cx);
+        });
     }
 
     /// 返回 `false` 表示历史栈为空、什么都没做，调用方据此试下一优先级。
@@ -28,8 +45,15 @@ impl RootView {
 
     // 前进没有对称的方法。鼠标回调只拿得到 &mut App，只能走自由函数 `nav_click`。
 
-    /// Esc 一次只退一步，优先级，过渡编辑器 → 歌词遮罩 → 返回 → 收起右面板 → 清空搜索词。
+    /// Esc 一次只退一步，优先级，歌词选择器 → 过渡编辑器 → 歌词遮罩 → 返回 → 收起右面板 → 清空搜索词。
     pub(super) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lyric_picker.read(cx).is_open() {
+            if !self.lyrics_entity.read(cx).is_applying() {
+                self.lyric_picker
+                    .update(cx, crate::components::LyricPicker::close);
+            }
+            return;
+        }
         if self.mix_editor.read(cx).is_open() {
             self.mix_editor
                 .update(cx, crate::components::MixEditor::close);
@@ -37,7 +61,7 @@ impl RootView {
         }
         // 遮罩在最上层，必须先关，否则这次 Esc 会去退导航。
         if self.shell.read(cx).shows_lyrics() {
-            self.shell.update(cx, ShellEntity::toggle_lyrics);
+            self.close_lyrics(cx);
             return;
         }
 
@@ -195,7 +219,14 @@ pub fn navigate(
     let Some((section, scope)) = popped else {
         return;
     };
-    library.update(cx, |library, cx| library.restore_scope(scope, cx));
+    library.update(cx, |library, cx| {
+        // 与 `go_to` 同一条规则：搜索词只属于搜索页，退到别处就别再拿它过滤落点。
+        // 少了这一步，从搜索页按下 ← 会回到一个仍被上次搜索过滤的列表，像没退出去。
+        if drops_query_on(section) && library.has_query() {
+            library.clear_query(cx);
+        }
+        library.restore_scope(scope, cx);
+    });
     shell.update(cx, |shell, cx| shell.set_nav(section, cx));
 }
 
@@ -234,7 +265,7 @@ pub fn back_btn() -> f32 {
 /// 按钮离主区卡片顶端的距离，与页头标题行同高。
 pub const BACK_INSET_TOP: f32 = theme::GAP_MD;
 /// 按下时下沉一像素的落点。按钮是绝对定位，`top` 就是落点本身而不是偏移量，
-/// 写成裸的 `1.0` 会把整颗钮吸到卡片顶边——按下的瞬间向上跳，松手再弹回来。
+/// 写成裸的 `1.0` 会把整颗钮吸到卡片顶边，按下时向上跳，松手再弹回来。
 pub const BACK_PRESS_TOP: f32 = BACK_INSET_TOP + 1.0;
 const _: () = assert!(BACK_PRESS_TOP > BACK_INSET_TOP);
 /// 页头为了让开返回按钮额外增加的左内边距。

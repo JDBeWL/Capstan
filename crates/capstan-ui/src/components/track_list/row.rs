@@ -22,7 +22,7 @@ pub(super) fn show_album_column(breakpoint_allows: bool, kind: ScopeKind) -> boo
 /// 列头。三处分隔线可拖，每根线管它左边那一列（NO.、标题与专辑）。
 /// 主区多余宽度落在时长右侧的空白里，拖一列不会牵动别的列。
 pub(super) fn column_header(env: &RowEnv, list: WeakEntity<TrackList>) -> impl IntoElement {
-    let yesplay = theme::is_yesplay();
+    let plain = theme::is_default();
     let mut row = div()
         .flex_none()
         .h(px(theme::COLUMN_HEADER_H))
@@ -31,7 +31,7 @@ pub(super) fn column_header(env: &RowEnv, list: WeakEntity<TrackList>) -> impl I
         .pl(px(theme::ROW_PAD_LEFT))
         .pr(px(theme::GAP_MD))
         .border_b_1()
-        .border_color(if yesplay {
+        .border_color(if plain {
             theme::border_soft()
         } else {
             theme::text()
@@ -178,7 +178,7 @@ impl RowState {
     }
 
     fn background(self) -> Rgba {
-        // `YesPlay` 与 `Shittim` 整行采用主题柔色底标记播放行，`Endfield` 保持透明配首列黄块。
+        // `默认` 与 `Shittim` 整行采用主题柔色底标记播放行，`Endfield` 保持透明配首列黄块。
         match self {
             Self::Focused => theme::cursor(),
             Self::Playing | Self::PlayingFocused if !theme::is_endfield() => theme::active_row_bg(),
@@ -244,9 +244,9 @@ pub(super) fn row(
     let idle = matches!(state, RowState::Idle);
     let liked = library.read(cx).is_liked(track_id);
 
-    let yesplay = theme::is_yesplay();
+    let plain = theme::is_default();
     let endfield = theme::is_endfield();
-    let row_radius = if yesplay { theme::radius_md() } else { 0.0 };
+    let row_radius = if plain { theme::radius_md() } else { 0.0 };
 
     let mut element = div()
         .id(hover_id.clone())
@@ -263,8 +263,8 @@ pub(super) fn row(
             theme::ROW_PAD_LEFT + if idle && endfield { 6.0 * hover } else { 0.0 }
         ))
         .pr(px(theme::GAP_MD))
-        .when(yesplay, |el| el.rounded(px(row_radius)))
-        .when(!yesplay, |el| {
+        .when(plain, |el| el.rounded(px(row_radius)))
+        .when(!plain, |el| {
             el.border_b_1().border_color(theme::border_soft())
         })
         .bg(state.background())
@@ -276,7 +276,7 @@ pub(super) fn row(
             div()
                 .absolute()
                 .inset_0()
-                .when(yesplay, |el| el.rounded(px(row_radius)))
+                .when(plain, |el| el.rounded(px(row_radius)))
                 .bg(theme::hover())
                 .opacity(hover),
         );
@@ -318,7 +318,7 @@ pub(super) fn row(
     }
 
     let index_cell: AnyElement = if state.is_playing() {
-        let badge = if yesplay {
+        let badge = if plain {
             div()
                 .font(theme::field_font())
                 .text_size(px(theme::FONT_BODY))

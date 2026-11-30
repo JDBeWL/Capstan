@@ -140,10 +140,10 @@ impl AudioThread {
                 }
                 Some(Err(err)) => {
                     let reason = err.to_string();
-                    log::warn!("独占输出不可用，退回共享输出：{reason}");
+                    log::warn!("独占不可用，退回共享：{reason}");
                     // 退回共享后声音照出，这是降级，不是故障。发 Error 会让界面把状态打回 Idle。
                     let _ = events.send(PlayerEvent::Notice(format!(
-                        "独占输出不可用，已退回共享输出：{reason}"
+                        "独占不可用，已切回共享：{reason}"
                     )));
                     self.output_mode = OutputMode::Shared;
                     let _ = events.send(PlayerEvent::OutputModeChanged {
@@ -175,7 +175,7 @@ impl AudioThread {
         if wanted == OutputMode::Exclusive && self.open_exclusive.is_none() {
             // 本次运行没有注入独占后端。不动正在播的那条流，但也不能让开关看起来生效了。
             let _ = self.events.send(PlayerEvent::Notice(
-                AudioError::Exclusive("本次运行没有可用的独占后端".to_owned()).to_string(),
+                AudioError::Exclusive("当前不支持独占输出".to_owned()).to_string(),
             ));
             let _ = self.events.send(PlayerEvent::OutputModeChanged {
                 mode: OutputMode::Shared,
@@ -376,9 +376,9 @@ impl AudioThread {
         if target_moved || follows_default {
             // 顶替只在目标真的换掉这一刻播报。设备一直没插回来时，往后的拓扑变化不再重复提示。
             if unplugged {
-                log::info!("选定的输出设备已断开，暂用系统默认设备");
+                log::info!("输出设备已断开，切回默认设备");
                 let _ = self.events.send(PlayerEvent::Notice(
-                    "选定的输出设备已断开，暂用系统默认设备".to_owned(),
+                    "输出设备已断开，已切回默认设备".to_owned(),
                 ));
             }
             self.open_failed = false;

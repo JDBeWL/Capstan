@@ -1,6 +1,6 @@
 //! 行内各格，含勾选框、标题与副标题、专辑，以及行尾收藏。
 
-use capstan_core::{Track, TrackId, UNKNOWN_ALBUM, UNKNOWN_ARTIST};
+use capstan_core::{Track, TrackId, UNKNOWN_ALBUM};
 
 use crate::cover::CoverCache;
 use crate::entities::{LibraryEntity, ScopeKind};
@@ -157,14 +157,28 @@ pub(super) fn title_cell(
         // 紧凑密度只有一行。标题与艺术家挤在同一段宽度里，两边都必须能收缩，
         // 否则长艺术家名会画到专辑列上。艺术家 shrink 更大，先让位。
         if !artist.is_empty() && env.kind != ScopeKind::Artist {
+            let nav_list = list.clone();
+            let nav_library = library.clone();
             title_line = title_line.child(
                 div()
                     .min_w_0()
                     .flex_shrink(2.0)
-                    .truncate()
+                    .overflow_hidden()
                     .text_size(px(theme::FONT_CAPTION))
                     .text_color(theme::text_muted())
-                    .child(artist),
+                    .child(crate::components::artist_links::artist_links(
+                        format!("track-artist-{index}"),
+                        Some(&artist),
+                        " / ",
+                        move |name, _, _, cx| {
+                            nav_list
+                                .update(cx, |_, cx| cx.emit(TrackListEvent::RecordFromTrack))
+                                .ok();
+                            nav_library.update(cx, |library, cx| {
+                                library.enter_artist(name, cx);
+                            });
+                        },
+                    )),
             );
         }
         cell = cell.child(title_line);
@@ -181,11 +195,7 @@ pub(super) fn title_cell(
         .child(cell)
 }
 
-/// 超过这么多字符就不再拆成链接、整行当一段文字排。
-/// 一排可点的名字各自 truncate，只会把每个名字都切成两三个字，反而无法辨认。
-const SUBTITLE_PLAIN_CHARS: usize = 40;
-
-/// 副标题，即艺术家。短名单拆成可点的人名，长名单（合唱曲目的 CV 墙）整行一句。
+/// 副标题，即艺术家。每一位都是独立入口，长名单在行内截断。
 fn subtitle_line(
     index: usize,
     artist: Option<String>,
@@ -193,71 +203,29 @@ fn subtitle_line(
     list: &WeakEntity<TrackList>,
     width: f32,
 ) -> AnyElement {
-    let base = div()
+    let name = artist.unwrap_or_default();
+    let nav_list = list.clone();
+    let nav_library = library.clone();
+    div()
+        .id(SharedString::from(format!("subtitle-name-{index}")))
         .w(px(width))
         .min_w_0()
         .text_size(px(theme::FONT_CAPTION))
-        .text_color(theme::text_muted());
-
-    // 「未知艺术家」不可点，点进去是空作用域。
-    let Some(name) = artist.filter(|a| capstan_core::artist_key_str(Some(a)) != UNKNOWN_ARTIST)
-    else {
-        return base.into_any_element();
-    };
-    let parts = capstan_core::artist_keys_str(Some(&name));
-    // 只有名单本身太长时才退回整行一句。人数多但名字短（「甲、乙、丙」）时逐个可点，
-    // 每一位都跳得过去，行宽也放得下。
-    if name.chars().count() > SUBTITLE_PLAIN_CHARS {
-        return base
-            .id(SharedString::from(format!("subtitle-name-{index}")))
-            .truncate()
-            .tooltip(crate::common::tooltip::builder(name.clone()))
-            .child(name)
-            .into_any_element();
-    }
-
-    let mut out = Vec::new();
-    for (position, part) in parts.iter().enumerate() {
-        if position > 0 {
-            out.push(artist_sep());
-        }
-        // 元素 id 必须逐行、逐人唯一，重复的 id 会让 gpui 复用前一个元素的命中区域。
-        out.push(artist_link(
-            format!("subtitle-artist-{index}-{position}"),
-            (*part).to_owned(),
-            library.clone(),
-            list.clone(),
-        ));
-    }
-    base.flex().items_center().children(out).into_any_element()
-}
-
-/// gpui 的鼠标事件会冒泡到标题格的 `on_click`，必须 `stop_propagation`，
-/// 否则一次点击既进详情又把这首送进播放器。
-fn artist_link(
-    id: String,
-    name: String,
-    library: Entity<LibraryEntity>,
-    list: WeakEntity<TrackList>,
-) -> AnyElement {
-    let target = name.clone();
-    div()
-        .id(SharedString::from(id))
-        .min_w_0()
-        // gpui 的 flex 项默认不收缩，光有 `truncate` 只会被父级裁掉、没有省略号。
-        .flex_shrink(1.0)
-        .truncate()
-        .cursor_pointer()
-        .hover(|style| style.text_color(theme::text()).underline())
-        .tooltip(crate::common::tooltip::builder(name.clone()))
-        .on_click(move |_, _, cx| {
-            cx.stop_propagation();
-            // 先记落点再收窄作用域，顺序不能反。
-            list.update(cx, |_, cx| cx.emit(TrackListEvent::RecordFromTrack))
-                .ok();
-            library.update(cx, |library, cx| library.enter_artist(target.clone(), cx));
+        .text_color(theme::text_muted())
+        .when(!name.is_empty(), |row| {
+            row.tooltip(crate::common::tooltip::builder(name.clone()))
         })
-        .child(name)
+        .child(crate::components::artist_links::artist_links(
+            format!("subtitle-artist-{index}"),
+            Some(&name),
+            " / ",
+            move |name, _, _, cx| {
+                nav_list
+                    .update(cx, |_, cx| cx.emit(TrackListEvent::RecordFromTrack))
+                    .ok();
+                nav_library.update(cx, |library, cx| library.enter_artist(name, cx));
+            },
+        ))
         .into_any_element()
 }
 
@@ -305,12 +273,8 @@ pub(super) fn album_cell(
     cell.into_any_element()
 }
 
-fn artist_sep() -> AnyElement {
-    div().flex_none().child(" / ").into_any_element()
-}
-
 /// 收藏键。已收藏或正在播放时常显，其余悬停才浮现。
-/// 删除等操作留在右键菜单里，行内不再放会误触的按钮。
+/// 删除等操作置于右键菜单，行内仅保留收藏按钮以降低误触风险。
 pub(super) fn like_cell(
     index: usize,
     state: RowState,

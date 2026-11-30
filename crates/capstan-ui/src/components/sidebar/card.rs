@@ -596,8 +596,8 @@ fn empty_hint(library: Entity<LibraryEntity>) -> AnyElement {
             div()
                 .id("side-lib-empty-import")
                 .cursor_pointer()
-                // 悬停给一块 chip 底。黄只做填充。浅色下黄字与纸色对比度只有 1.05:1，
-                // 鼠标悬停时文字将不可见。
+                // 悬停时增加 chip 底色，文字保持可辨识的墨色。
+                // 浅色主题中黄字与纸色对比度仅 1.05:1。
                 .mx(px(-4.))
                 .px(px(4.))
                 .text_size(px(theme::FONT_CAPTION))

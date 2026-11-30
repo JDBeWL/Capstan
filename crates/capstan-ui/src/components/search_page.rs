@@ -303,7 +303,7 @@ impl Render for SearchPage {
                 )
             });
 
-        // 搜索结果保留这层页头，与浏览页、详情页共用顶部结构，便于确认仍处于搜索页。
+        // 搜索结果沿用浏览页与详情页的顶部结构，用于标明当前处于搜索页。
         let mut page = div()
             .id("search-page")
             .flex_none()
@@ -686,7 +686,7 @@ impl SearchPage {
             .hover(|style| style.bg(theme::hover()))
             .tooltip(crate::common::tooltip::builder(tip))
             .on_click(move |_, _, cx| {
-                // 搜索词由 `enter_scope` 清掉；`enter_scope_from_here` 先记历史，顶栏 ← 能退回搜索页。
+                // 跳转前记录历史，使顶栏返回键可回到搜索结果；新作用域会清除搜索词。
                 crate::shell::enter_scope_from_here(scope.clone(), &shell, &library, cx);
             })
             .child(cover)

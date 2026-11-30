@@ -6,6 +6,7 @@ members = [
     "crates/capstan-audio-simd",
     "crates/capstan-audio-exclusive",
     "crates/capstan-analysis",
+    "crates/capstan-lyrics",
     "crates/capstan-ui",
     "crates/capstan-taskbar",
     "crates/capstan-app",
@@ -17,12 +18,13 @@ rust-version = "1.99.1"
 license = "MIT OR Apache-2.0"
 
 [workspace.metadata.product]
-version = "0.7.0"
+version = "0.7.1"
 
 [workspace.dependencies]
 capstan-core = { path = "crates/capstan-core" }
 capstan-audio = { path = "crates/capstan-audio" }
 capstan-analysis = { path = "crates/capstan-analysis" }
+capstan-lyrics = { path = "crates/capstan-lyrics" }
 capstan-ui = { path = "crates/capstan-ui" }
 capstan-taskbar = { path = "crates/capstan-taskbar" }
 

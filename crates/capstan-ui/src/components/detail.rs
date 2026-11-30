@@ -15,7 +15,7 @@ use crate::shell::{PanelTab, ShellEntity};
 use crate::theme;
 
 fn cover_size() -> f32 {
-    if theme::is_yesplay() { 210.0 } else { 180.0 }
+    if theme::is_default() { 210.0 } else { 180.0 }
 }
 
 const PLAY_BTN: f32 = 52.0;
@@ -101,11 +101,9 @@ impl HeroInfo {
         }
     }
 
-    /// 副标题里可以点进艺术家页的名字。
-    /// 专辑页副标题取标签中的艺术家字段，多人时形如「甲 / 乙」。
-    /// 字段以 `/` 或 `,` 分隔时每位各是一个艺术家页，整串无法匹配，
-    /// 因此按 [`capstan_core::artist_keys_str`] 拆开。
-    /// 艺术家页副标题为「N 张专辑」，歌单页为一句说明，都不指向任何人。
+    /// 返回副标题中可跳转至艺术家页的名字。
+    /// 专辑的多人艺术家字段须按 [`capstan_core::artist_keys_str`] 拆分；
+    /// 整串无法匹配艺术家页。艺术家与歌单副标题不指向具体艺术家。
     pub fn artist_names(&self) -> Vec<&str> {
         if self.kind != HeroKind::Album {
             return Vec::new();
@@ -153,7 +151,8 @@ pub fn hero_for(library: &mut LibraryEntity, scope: &Scope) -> Option<HeroInfo> 
     }
 }
 
-/// 每日推荐头图：标题、日期与今日曲目数。封面取今天第一首有内嵌封面的曲目。
+/// 生成每日推荐头图，包含标题、日期与曲目数。
+/// 封面取当日第一首带内嵌封面的曲目。
 fn daily_hero(library: &LibraryEntity) -> HeroInfo {
     let ids = library.daily_mix_ids();
     let mut count = 0usize;
@@ -197,8 +196,8 @@ fn daily_hero(library: &LibraryEntity) -> HeroInfo {
     }
 }
 
-/// 拼一个歌单类头图。计数只算当前曲库里解析得出的成员。幽灵行进计数的话「12 首」点进去只有 9 行。
-/// 封面取第一个有内嵌封面的成员，一个都没有时用派生色块。
+/// 生成歌单类头图。计数仅包含当前曲库中可解析的成员，避免详情与列表行数不符。
+/// 封面取首个带内嵌封面的成员，缺失时使用派生色块。
 fn list_hero(
     library: &LibraryEntity,
     id: Option<CollectionId>,
@@ -272,7 +271,7 @@ pub fn hero(
         HeroKind::DailyMix => "Daily Mix",
     };
     let meta = info.meta.replace(" · ", " │ ");
-    let yesplay = theme::is_yesplay();
+    let plain = theme::is_default();
 
     div()
         .flex_none()
@@ -282,7 +281,7 @@ pub fn hero(
         // 顶行顶到与按钮同一高度；让位的量与按钮位置同源于 `root::header_back_inset`。
         .pt(px(crate::root::BACK_INSET_TOP))
         .pb(px(theme::GAP_LG))
-        .when(!yesplay, |el| el.border_b_1().border_color(theme::border()))
+        .when(!plain, |el| el.border_b_1().border_color(theme::border()))
         .child(
             div()
                 .h(px(crate::root::back_btn()))
@@ -291,7 +290,7 @@ pub fn hero(
                 .pl(px(
                     crate::root::header_back_inset() - theme::GAP_XL + theme::GAP_SM
                 ))
-                .child(if yesplay {
+                .child(if plain {
                     div()
                         .text_size(px(theme::FONT_CAPTION))
                         .font_weight(theme::WEIGHT_BUTTON)
@@ -320,7 +319,7 @@ pub fn hero(
                         .justify_end()
                         .pb(px(6.0))
                         .child(crate::common::section::page_title(info.title.clone()))
-                        .when(!yesplay, |col| {
+                        .when(!plain, |col| {
                             col.child(
                                 div()
                                     .w(px(160.))
@@ -347,53 +346,35 @@ fn subtitle_row(
         .font_weight(theme::WEIGHT_BUTTON)
         .text_color(theme::text_muted());
 
-    let names = info.artist_names();
-    if names.is_empty() {
+    if info.artist_names().is_empty() {
         return base.child(info.subtitle.clone()).into_any_element();
     }
 
-    let mut row = base.flex().items_center().min_w_0();
-    for (index, name) in names.iter().enumerate() {
-        if index > 0 {
-            row = row.child(div().flex_none().child(" / "));
-        }
-        row = row.child(artist_link(index, name, library, shell));
-    }
-    row.into_any_element()
-}
-
-/// 头图里的一个艺术家名。跳转要先记一行历史，顶栏 ← 才能退回这张专辑。
-fn artist_link(
-    index: usize,
-    name: &str,
-    library: &Entity<LibraryEntity>,
-    shell: &Entity<ShellEntity>,
-) -> AnyElement {
-    let target = name.to_owned();
-    let library = library.clone();
-    let shell = shell.clone();
-    crate::common::link::text_link(
-        SharedString::from(format!("hero-artist-{index}")),
-        name.to_owned(),
-        format!("打开 {name} 的艺术家页"),
-        move |_, _, cx| {
+    let nav_library = library.clone();
+    let nav_shell = shell.clone();
+    base.child(crate::components::artist_links::artist_links(
+        "hero-artist",
+        Some(&info.subtitle),
+        " / ",
+        move |name, _, _, cx| {
             crate::shell::enter_scope_from_here(
-                crate::entities::Scope::Artist(target.clone()),
-                &shell,
-                &library,
+                crate::entities::Scope::Artist(name),
+                &nav_shell,
+                &nav_library,
                 cx,
             );
         },
-    )
+    ))
+    .into_any_element()
 }
 
-/// 头图外框。`YesPlay` 为大圆角（艺人正圆）配柔阴影，`Endfield` 为切角配斜线阴影，`Shittim` 为双层相框。
+/// 头图外框。`默认` 为大圆角（艺人正圆）配柔阴影，`Endfield` 为切角配斜线阴影，`Shittim` 为双层相框。
 fn framed_cover(cover: AnyElement, kind: HeroKind) -> AnyElement {
     let cover_px = cover_size();
-    let yesplay = theme::is_yesplay();
+    let plain = theme::is_default();
     let shittim = theme::is_shittim();
     let radius = theme::radius_lg();
-    if yesplay {
+    if plain {
         let round = kind == HeroKind::Artist;
         return div()
             .flex_none()
@@ -546,24 +527,24 @@ fn more_button(
     collection: Option<CollectionId>,
     multi_select: Option<MultiSelectAction>,
 ) -> AnyElement {
-    let yesplay = theme::is_yesplay();
+    let plain = theme::is_default();
     let trigger = div()
         .id("hero-more")
         .relative()
         .flex_none()
-        .size(px(if yesplay { 36. } else { 34. }))
+        .size(px(if plain { 36. } else { 34. }))
         .rounded(px(theme::radius_sm()))
         .flex()
         .items_center()
         .justify_center()
-        .when(yesplay, |el| el.bg(theme::elevated()))
-        .when(!yesplay, |el| {
+        .when(plain, |el| el.bg(theme::elevated()))
+        .when(!plain, |el| {
             el.border_1().border_color(theme::border_strong())
         })
         .text_color(theme::text())
         .cursor_pointer()
         .hover(|style| {
-            style.bg(if yesplay {
+            style.bg(if plain {
                 theme::hover()
             } else {
                 theme::elevated()
@@ -639,7 +620,7 @@ fn play_button(info: &HeroInfo, library: Entity<LibraryEntity>) -> AnyElement {
         HeroKind::DailyMix => "播放今日推荐".to_owned(),
     };
 
-    if theme::is_yesplay() {
+    if theme::is_default() {
         return div()
             .id("hero-play")
             .flex_none()
@@ -721,8 +702,8 @@ fn play_button(info: &HeroInfo, library: Entity<LibraryEntity>) -> AnyElement {
         .child(icon(Glyph::Play, 20., theme::text_on_accent()))
         .on_click(move |_, _, cx| {
             library.update(cx, |library, cx| {
-                // 作用域与搜索自动生效，专辑详情里可见区第一行就是这张专辑的第一首。
-                // 第一首若是引擎解不了的格式，会顺延到下一首能播的。
+                // 作用域与搜索自动限定可见区，专辑首行即该专辑的首曲。
+                // 若该曲格式无法解码，则顺延至下一首可播放曲目。
                 library.play_first_playable(cx);
             });
         })
@@ -779,8 +760,8 @@ fn cover_slot(
     }
 }
 
-/// 专辑与艺术家头图「确实没有封面」那一格。
-/// 专辑走共用的首字块（[`crate::common::cover::monogram`]），艺术家是人，用人形图标。
+/// 绘制专辑与艺术家的无封面占位。
+/// 专辑使用共用的首字块 [`crate::common::cover::monogram`]，艺术家使用人形图标。
 fn placeholder_cell(kind: HeroKind, label: &str, radius: f32) -> AnyElement {
     let cover_px = cover_size();
     if kind == HeroKind::Artist {

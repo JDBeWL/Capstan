@@ -170,7 +170,7 @@ pub fn cover_fade_ms() -> u64 {
     match theme::style() {
         theme::UiStyle::Shittim => 200,
         theme::UiStyle::Endfield => 160,
-        theme::UiStyle::YesPlay => 240,
+        theme::UiStyle::Default => 240,
     }
 }
 
@@ -185,7 +185,7 @@ pub struct CoverSwap {
     pending_top: bool,
     /// 旧封面可释放的时刻。`None` 表示新封面尚未就绪，旧图必须继续垫着。
     release_at: Option<Instant>,
-    /// 新封面已经在屏上过（混音的三阶段动画把它放大成了整张）。下一帧直接落位，不再淡入。
+    /// 新封面已经显示过，由混音三阶段动画放大铺满。下一帧直接落位，不再淡入。
     adopted: bool,
 }
 
@@ -229,8 +229,8 @@ impl CoverSwap {
         self.adopted = false;
     }
 
-    /// 曲目已经换过，而新封面是被别的动效（混音的三阶段编排）送上屏的：下一帧直接落位。
-    /// 少了这一步，混音收尾那一帧会把同一张封面从透明再淡进来一次，看起来像闪了一下。
+    /// 新封面已由其他动效显示，例如混音三阶段编排。下一帧直接落位。
+    /// 否则混音收尾时同一张封面会从透明重新淡入，产生短暂闪烁。
     pub fn adopt_shown(&mut self) {
         self.prev = None;
         self.pending_top = false;
@@ -340,7 +340,7 @@ fn image_fill(image: Arc<RenderImage>, radius: f32) -> AnyElement {
 }
 
 /// 展示曲目的换题时刻。混音跨过一半时展示曲目从 A 换成 B，键随之推进一次，
-/// 视图拿它当选题目录动画的键——底栏与歌词页因此能在同一拍换题。
+/// 视图以它作为曲目信息动画的键；底栏与歌词页因此能在同一拍换题。
 /// 普通切歌同样会推进：那时展示曲目也真的换了。
 #[derive(Default)]
 pub struct MetaHandoff {
@@ -463,18 +463,34 @@ impl MixPresence {
         }
     }
 
-    /// 本帧是否还要挂载胶囊。`mixing` 由调用方按「真在混音且正在出声」给出。
-    pub fn visible(&mut self, mixing: bool, fade_ms: u64) -> bool {
+    /// 返回本帧显隐系数。混音时为 1，停止后在 `fade_ms` 内线性降至 0。
+    /// 调用方直接写入 `opacity`；元素动画会随落点或 id 变化重启，导致胶囊重新淡入。
+    /// `mixing` 仅在混音正在进行且音频输出时取真。
+    pub fn level(&mut self, mixing: bool, fade_ms: u64) -> f32 {
         if mixing {
             self.was_mixing = true;
             self.hide_at = None;
-            return true;
+            return 1.0;
         }
         if self.was_mixing {
             self.was_mixing = false;
             self.hide_at = Some(Instant::now() + Duration::from_millis(fade_ms));
         }
-        self.hide_at.is_some_and(|at| Instant::now() < at)
+        let Some(at) = self.hide_at else {
+            return 0.0;
+        };
+        let now = Instant::now();
+        if now >= at {
+            self.hide_at = None;
+            return 0.0;
+        }
+        let fade = Duration::from_millis(fade_ms.max(1)).as_secs_f32();
+        (at.saturating_duration_since(now).as_secs_f32() / fade).clamp(0.0, 1.0)
+    }
+
+    /// 本帧是否还要挂载胶囊。
+    pub fn visible(&mut self, mixing: bool, fade_ms: u64) -> bool {
+        self.level(mixing, fade_ms) > 0.0
     }
 }
 
@@ -903,5 +919,22 @@ mod tests {
         swap.on_track(1, None);
         assert!(swap.underlay(false, 0).is_none());
         assert!(swap.release_at.is_none());
+    }
+
+    /// 胶囊的显隐是系数，不是动画：混音中恒为 1，收尾只往下走，窗口过后彻底归零。
+    #[test]
+    fn 混音胶囊的余辉只减不增() {
+        let mut presence = super::MixPresence::new();
+        assert_eq!(presence.level(true, 200), 1.0);
+        assert_eq!(presence.level(true, 200), 1.0, "混音中不该有半亮的时候");
+
+        let first = presence.level(false, 200);
+        assert!(first > 0.9, "刚停下时还在亮着，实际 {first}");
+        let second = presence.level(false, 200);
+        assert!(second <= first, "余辉只能衰减，不能回弹");
+
+        std::thread::sleep(std::time::Duration::from_millis(210));
+        assert_eq!(presence.level(false, 200), 0.0, "窗口过后必须归零");
+        assert!(!presence.visible(false, 200));
     }
 }

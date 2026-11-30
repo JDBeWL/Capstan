@@ -1,8 +1,6 @@
-//! 从文件名推断缺失的标签。
-//!
-//! 文件名不包含「谁是歌手」的信息，`周杰伦 - 七里香` 与 `七里香 - 周杰伦` 语法同构，单条正则无法判定方向。
-//! 因此先切分、再对角色分配打分，按置信度门限采信；证据来自目录结构、库内已知艺人与同目录一致性。
-//! 三条均缺失时只剩「歌手在前」的先验 `PRIOR_ARTIST_FIRST`，恰好过门限，此即中文曲库主流写法；证据不足时由调用方保留原值。
+//! 从文件名推断缺失的标签，用目录结构与同目录重复信息判定字段方向。
+//! 单个文件名无法区分歌手与歌名；调用方仅在结果通过置信度门限时采用。
+//! 缺少外部证据时采用「歌手在前」先验，证据不足则由调用方保留原值。
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -25,8 +23,7 @@ pub struct DirHints<'a> {
     pub artist: Option<&'a str>,
 }
 
-/// 解析一个目录时共用的上下文，目录内每一个文件都要用它：
-/// 「哪一侧重复」这一信号无法由单个文件得出。
+/// 目录内每个文件共用同一份上下文；单个文件无法提供重复侧信息。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FolderContext<'a> {
     /// 库内已知艺术家，键是 [`artist_key`] 折过的形式。
@@ -51,9 +48,9 @@ pub fn artist_key(name: &str) -> String {
     normalise(name).to_lowercase()
 }
 
-/// 从路径推目录提示。`Music`、`下载`、`新建文件夹` 这类泛用目录名不作为提示，
-/// 它们只表示「此处存放音乐」而非专辑名；宁可舍弃一层信息，也不构造一批名为「Music」的专辑。
-/// 「第几张碟」这类中间层需要向上跨越，`周杰伦/七里香/Disc 1/` 中专辑为七里香、艺术家为周杰伦，`Disc 1` 两者皆非。
+/// 从路径推断目录提示，忽略 `Music` 等泛用目录，避免生成同名专辑。
+/// `Disc 1` 等多碟目录不表示专辑或艺术家，须继续向上查找。
+/// 如 `周杰伦/七里香/Disc 1/` 推断为七里香专辑、周杰伦艺术家。
 pub fn hints_for(path: &Path) -> DirHints<'_> {
     let mut found: Vec<&str> = Vec::with_capacity(2);
     let mut cursor = path.parent();
@@ -384,8 +381,6 @@ fn decorate(title: &str, suffixes: &[String]) -> String {
     out
 }
 
-// ---------------------------------------------------------------- 切分。
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Bracket {
     Round,
@@ -456,7 +451,7 @@ fn bracket_pair(ch: char) -> Option<(char, Bracket)> {
     }
 }
 
-/// 按分隔符切成正文段。「空格 - 空格」是最无歧义的分隔符，出现时只认它。
+/// 按分隔符切分正文。带空格的连字符最明确，出现时只认该分隔符。
 /// 名字与标题自带连字符很常见，如 `塞壬唱片-MSR,z1on,ReStudio`、
 /// `Secret of my heart-Hi-Res-5.1`；按裸 `-` 切会将其切断。
 fn split_parts(body: &str) -> Vec<String> {
@@ -528,8 +523,6 @@ fn is_separator(ch: char) -> bool {
         ' ' | '.' | '、' | '-' | '_' | '|' | ')' | ']' | ':' | '．'
     )
 }
-
-// ---------------------------------------------------------------- 括号含义。
 
 enum Role {
     Artist,
@@ -608,8 +601,6 @@ fn is_cjk_name(text: &str) -> bool {
             .all(|ch| !ch.is_ascii() && !ch.is_whitespace() && !ch.is_numeric())
 }
 
-// ---------------------------------------------------------------- 文本归一。
-
 /// 折成便于比较的形式，即全角转半角、各种破折号统一成 `-`、压掉多余空白。
 fn normalise(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -637,8 +628,6 @@ fn normalise(raw: &str) -> String {
     }
     out.trim().to_owned()
 }
-
-// ---------------------------------------------------------------- 标记词。
 
 /// 出现在标题侧很正常的词。出现在艺术家侧就说明切反了。
 const VERSION_MARKERS: &[&str] = &[

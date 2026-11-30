@@ -6,38 +6,38 @@
 #[derive(Debug, thiserror::Error)]
 pub enum AudioError {
     /// 打不开音频输出设备（无声卡、被占用、驱动异常）。
-    #[error("无法打开音频输出设备：{0}")]
+    #[error("打开输出设备失败：{0}")]
     DeviceOpen(String),
 
-    #[error("无法打开文件：{0}")]
+    #[error("打开文件失败：{0}")]
     FileOpen(#[source] std::io::Error),
 
-    #[error("无法识别音频格式：{0}")]
+    #[error("无法识别格式：{0}")]
     Probe(String),
 
     /// 格式已识别，但引擎没有对应的解码实现。
     /// 与 [`Self::Probe`] 的区别是失败阶段。`Probe` 表示无法识别格式，本变体要求给出格式名。
-    #[error("不支持的音频格式：{0}")]
+    #[error("不支持的格式：{0}")]
     Unsupported(String),
 
     /// 文件能打开，但解不出任何样本（只有容器外壳、或编码不受支持）。
     /// 必须当错误上报。静默视为正常结束会使该曲立即结束，列表循环时表现为无声快进。
-    #[error("文件里没有可解码的音频数据")]
+    #[error("无有效音频数据")]
     NoAudioData,
 
-    #[error("文件里没有音频轨")]
+    #[error("未找到音频轨")]
     NoAudioTrack,
 
-    #[error("缺少音频编解码参数")]
+    #[error("缺少编解码参数")]
     MissingCodecParams,
 
-    #[error("解码器尚未初始化")]
+    #[error("解码器未初始化")]
     NotInitialized,
 
-    #[error("无法创建解码器：{0}")]
+    #[error("创建解码器失败：{0}")]
     DecoderCreate(String),
 
-    #[error("读取数据包失败：{0}")]
+    #[error("读取音频数据失败：{0}")]
     ReadPacket(String),
 
     #[error("解码失败：{0}")]
@@ -46,7 +46,7 @@ pub enum AudioError {
     #[error("跳转失败：{0}")]
     Seek(String),
 
-    #[error("缓冲预填充失败：{0}")]
+    #[error("缓冲预填失败：{0}")]
     Prefill(String),
 
     #[error("音频线程创建失败：{0}")]
@@ -66,10 +66,10 @@ mod tests {
 
     #[test]
     fn display_carries_the_user_facing_text() {
-        assert_eq!(AudioError::NoAudioTrack.to_string(), "文件里没有音频轨");
+        assert_eq!(AudioError::NoAudioTrack.to_string(), "未找到音频轨");
         assert_eq!(
             AudioError::DeviceOpen("没有输出设备".to_owned()).to_string(),
-            "无法打开音频输出设备：没有输出设备"
+            "打开输出设备失败：没有输出设备"
         );
         assert_eq!(
             AudioError::Decode("位深不支持".to_owned()).to_string(),
@@ -77,12 +77,9 @@ mod tests {
         );
         assert_eq!(
             AudioError::Unsupported("WavPack".to_owned()).to_string(),
-            "不支持的音频格式：WavPack"
+            "不支持的格式：WavPack"
         );
-        assert_eq!(
-            AudioError::NoAudioData.to_string(),
-            "文件里没有可解码的音频数据"
-        );
+        assert_eq!(AudioError::NoAudioData.to_string(), "无有效音频数据");
     }
 
     #[test]

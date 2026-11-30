@@ -95,8 +95,8 @@ pub fn infer(path: &Path, folder: &FolderContext<'_>) -> Track {
         None => (dirs.album.map(ToOwned::to_owned), FieldSource::Folder),
     };
 
-    // 父目录同时被当成了艺术家和专辑，说明它就是那位歌手的文件夹而不是一张专辑
-    // （`周杰伦/周杰伦 - 七里香.flac`）。造一张叫「周杰伦」的专辑没有意义。
+    // 父目录同时被推断为艺术家和专辑，说明它是艺术家目录而非专辑目录，
+    // 如 `周杰伦/周杰伦 - 七里香.flac`。据此构造同名专辑没有意义。
     if album == artist {
         album = None;
     }

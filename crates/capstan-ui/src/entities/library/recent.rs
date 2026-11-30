@@ -78,7 +78,8 @@ impl LibraryEntity {
             .collect()
     }
 
-    /// 记过的条数，含已失效的 id。它反映 `recents.json` 里真有多少条，用 `recent_tracks(..).len()` 会少报。
+    /// 已记录的条数，含失效 id，对应 `recents.json` 的实际长度；
+    /// `recent_tracks(..).len()` 会排除失效条目。
     pub fn recent_count(&self) -> usize {
         self.recents.len()
     }

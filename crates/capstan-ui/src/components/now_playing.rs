@@ -62,8 +62,8 @@ impl NowPlaying {
         analysis: Entity<AnalysisEntity>,
         cx: &mut Context<Self>,
     ) -> Self {
-        // 用 `subscribe` 而不是 `observe`。`PlaybackEntity` 播放期间每 100ms 因进度 notify 一次，
-        // 而 gpui 的 `notify` 是全树失效；逐帧进度归 `SeekBar` / `VolumeControl`。
+        // 播放实体每 100ms 因进度通知一次，而 GPUI 通知会使整树失效。
+        // 此处仅订阅语义事件；逐帧进度由 `SeekBar` 与 `VolumeControl` 处理。
         let track_sub = cx.subscribe(&playback, |this, _, event: &PlaybackEvent, cx| {
             match event {
                 PlaybackEvent::TrackChanged => {
@@ -331,11 +331,10 @@ impl Render for NowPlaying {
             ));
         }
 
-        let (title, subtitle) = match track.as_ref() {
-            Some(track) => (track.title.clone(), track.subtitle()),
-            None => ("未在播放".to_owned(), String::new()),
+        let title = match track.as_ref() {
+            Some(track) => track.title.clone(),
+            None => "未在播放".to_owned(),
         };
-        let has_subtitle = !subtitle.is_empty();
 
         // 宽度撑满才能截断长标题。
         let mut hero = div()
@@ -375,19 +374,7 @@ impl Render for NowPlaying {
                             .tooltip(crate::common::tooltip::builder(title.clone()))
                             .child(title),
                     )
-                    .child(
-                        div()
-                            .id("np-subtitle")
-                            .w_full()
-                            .text_center()
-                            .text_size(px(theme::FONT_CAPTION))
-                            .text_color(theme::text_muted())
-                            .truncate()
-                            .when(has_subtitle, |line| {
-                                line.tooltip(crate::common::tooltip::builder(subtitle.clone()))
-                            })
-                            .child(subtitle),
-                    ),
+                    .child(hero_subtitle(track.as_ref(), &self.library, &self.shell)),
             ));
 
         if track.as_ref().is_some_and(|t| t.duration.is_some()) {
@@ -477,7 +464,8 @@ impl Render for NowPlaying {
             .flex_none()
             .relative()
             .w(px(theme::RIGHT_PANEL_W))
-            // 只写 `w()` 压不住内容。flex 默认 `min-width: auto`，长歌名会把面板撑宽；需要 `min_w` 与 `max_w` 共同约束。
+            // flex 默认 `min-width: auto`，长歌名会撑宽面板。
+            // 宽度须由 `min_w` 与 `max_w` 共同约束，单靠 `w()` 无法限制内容。
             .min_w(px(theme::RIGHT_PANEL_W))
             .max_w(px(theme::RIGHT_PANEL_W))
             .overflow_hidden()
@@ -505,6 +493,56 @@ impl Render for NowPlaying {
                 )
             })
     }
+}
+
+fn hero_subtitle(
+    track: Option<&Track>,
+    library: &Entity<LibraryEntity>,
+    shell: &Entity<ShellEntity>,
+) -> AnyElement {
+    let Some(track) = track else {
+        return div().into_any_element();
+    };
+    let full = track.subtitle();
+    let mut row = div()
+        .id("np-subtitle")
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .text_size(px(theme::FONT_CAPTION))
+        .text_color(theme::text_muted())
+        .tooltip(crate::common::tooltip::builder(full.clone()));
+    let artist = track.artist.as_deref();
+    if crate::components::artist_links::clickable_artists(artist).is_empty() {
+        return row.child(full).into_any_element();
+    }
+
+    let nav_library = library.clone();
+    let nav_shell = shell.clone();
+    row = row.child(crate::components::artist_links::artist_links(
+        "np-subtitle-artist",
+        artist,
+        " / ",
+        move |name, _, _, cx| {
+            crate::shell::enter_scope_from_here(
+                crate::entities::Scope::Artist(name),
+                &nav_shell,
+                &nav_library,
+                cx,
+            );
+        },
+    ));
+    if let Some(album) = track
+        .album
+        .as_deref()
+        .filter(|album| !album.trim().is_empty())
+    {
+        row = row.child(" · ").child(album.to_owned());
+    }
+    row.into_any_element()
 }
 
 fn card() -> Div {

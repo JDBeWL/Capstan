@@ -60,7 +60,7 @@ pub(super) fn entry_card(
             crate::shell::go_to(section, &shell, &library, cx);
         })
         .child(crate::common::ornament::cut_br(theme::CUT, theme::bg()))
-        // 顶边装饰条：Endfield 为短墨块，Shittim 为全宽 3px 学院主色条。
+        // 顶边装饰条在 Endfield 下为短墨块，在 Shittim 下为全宽学院主色条。
         .child(if shittim {
             div()
                 .absolute()

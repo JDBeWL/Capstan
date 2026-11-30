@@ -1,7 +1,6 @@
-//! 底部控制栏分三列，左列曲目身份，中列运输与进度，右列模式、音量与队列。
-//! 左右两栏是显式宽度。左 16→240 随窗口连续变化，右固定 320。
-//! 窄于 `COMPACT_BOTTOM_MIN`（760px）时用精简版：左侧曲目身份，右侧只留播控、队列与「更多」；
-//! 模式、音量、设备、收藏都收进「更多」菜单。两种排布同为 64 高，进度条贴顶。
+//! 底部控制栏分为曲目身份、播控与进度、模式与队列三列。
+//! 左右两栏为等宽弹性区，播控保持居中；窄于 `COMPACT_BOTTOM_MIN` 时使用精简布局。
+//! 两种布局高度均为 64，进度条贴顶，低频操作收进「更多」。
 
 use crate::components::mini_now_playing::MiniNowPlaying;
 use crate::components::seek_bar::SeekBar;
@@ -22,7 +21,7 @@ pub struct BottomBar {
     mini: Entity<MiniNowPlaying>,
     /// 单行布局在 760–860 这段用的小尺寸副本。
     mini_compact: Entity<MiniNowPlaying>,
-    /// 精简底栏专用：小尺寸且不画爱心（收藏在「更多」里）。
+    /// 精简底栏使用小尺寸信息区，收藏操作仅保留在「更多」菜单中。
     mini_plain: Entity<MiniNowPlaying>,
     transport: Entity<Transport>,
     seek: Entity<SeekBar>,
@@ -44,10 +43,10 @@ impl BottomBar {
         volume: Entity<VolumeControl>,
         cx: &mut Context<Self>,
     ) -> Self {
-        // 模式按钮的图标跟着模式变，所以要 observe 曲库（低频，可接受）
+        // 模式按钮的图标随模式变化，因此须观察曲库；曲库通知频率较低。
         let library_sub = cx.observe(&library, |_, _, cx| cx.notify());
         let shell_sub = cx.observe(&shell, |_, _, cx| cx.notify());
-        // 设备列表只在插拔或切换时变；subscribe 而不是 observe，免得被 10Hz 的进度通知带着重绘。
+        // 设备列表仅在插拔或切换时变化；订阅语义事件可避免 10Hz 进度通知触发重绘。
         let device_sub = cx.subscribe(&playback, |_, _, event: &PlaybackEvent, cx| {
             if matches!(event, PlaybackEvent::DevicesChanged) {
                 cx.notify();
@@ -106,7 +105,7 @@ fn device_menu(
     }
 
     for device in devices {
-        // 跟随默认时那一台就是当前生效的设备；显式选定过则只勾选中的那台。
+        // 跟随系统默认时勾选默认设备；显式指定设备时仅勾选指定项。
         let selected = match &current {
             Some(id) => *id == device.id,
             None => device.is_default,
@@ -324,8 +323,7 @@ impl Render for BottomBar {
         let center_transport =
             center_transport_group(self.transport.clone(), &self.library, modes, show_smart_mix);
 
-        // 歌词页上下都已经有歌名，底栏不再重复一份（分栏与非分栏都算）；
-        // 其余情况单行左栏一定有信息：够宽用完整版，760–860 用紧凑版，别让左侧空着。
+        // 歌词页已显示歌名，底栏无需重复；其余布局按宽度显示完整版或紧凑版信息。
         let mini: Option<AnyElement> = if lyrics_open {
             None
         } else if width >= MEDIUM_MIN {
@@ -659,7 +657,7 @@ fn more_menu(
         )
         .item(PopupMenuItem::separator());
 
-    // 输出设备沿用原来自菜单，插拔后列表仍然实时。
+    // 输出设备复用设备菜单，插拔后列表随之更新。
     let devices = PopupMenu::build(window, cx, |menu, _window, cx| {
         device_menu(menu, playback, settings, cx)
     });

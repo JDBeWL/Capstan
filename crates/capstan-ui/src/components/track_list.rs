@@ -729,7 +729,7 @@ fn chrome(
     let mut column = div().flex_none().flex().flex_col();
     if toolbar_visible {
         column = column.child(toolbar::toolbar(
-            library.clone(),
+            library,
             shell,
             list.clone(),
             state.clone(),

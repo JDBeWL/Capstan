@@ -55,7 +55,8 @@ fn greeting_hint(empty: bool, has_recents: bool) -> &'static str {
     }
 }
 
-/// 私人漫游未开始时的预览曲：优先收藏里一首可播、且不是今日首曲的歌。
+/// 私人漫游尚未开始时展示的预览曲。
+/// 优先选择已收藏、可播放且非当日首曲的曲目。
 fn fm_preview(library: &LibraryEntity, daily: &[TrackId]) -> Option<TrackId> {
     let daily_first = daily.first().copied();
     let tracks = library.tracks();
@@ -804,7 +805,7 @@ impl HomeView {
                     library.playlist().by_id(id).cloned()
                 })
             });
-            // 只有漫游语境下「当前这首就是卡片这首」才切成暂停；否则这枚键负责起漫游。
+            // 仅当漫游正在播放卡片曲目时，按钮才表示暂停；其余情况下用于启动漫游。
             let playing_this =
                 fm_active && self.playing && display.is_some() && self.current == display;
 

@@ -21,7 +21,7 @@ pub fn eyebrow(text: impl Into<SharedString>) -> Div {
 /// 可指定前景色与前导竖条色的眉标，用于深色导航选中块等高对比容器。
 pub fn eyebrow_colored(text: impl Into<SharedString>, fg: Rgba, bar: Rgba) -> Div {
     let text: SharedString = text.into();
-    if theme::is_yesplay() {
+    if theme::is_default() {
         return div()
             .min_w_0()
             .truncate()
@@ -116,7 +116,7 @@ pub fn field_band(text: impl Into<SharedString>) -> Div {
         .items_center()
         .gap(px(theme::GAP_MD))
         .child(field(text));
-    if theme::is_yesplay() {
+    if theme::is_default() {
         return row;
     }
     row.child(

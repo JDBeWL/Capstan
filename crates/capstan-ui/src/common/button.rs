@@ -76,10 +76,10 @@ impl IconButton {
         self
     }
 
-    /// 选中态。`YesPlay` 用柔和主题蓝高亮，`Shittim` 与 `Endfield` 用强调色底板。
+    /// 选中态。`默认` 用柔和主题蓝高亮，`Shittim` 与 `Endfield` 用强调色底板。
     pub fn active(mut self, active: bool) -> Self {
         if active {
-            if theme::is_yesplay() {
+            if theme::is_default() {
                 self.base_bg = theme::active_row_bg();
                 self.hover_fill = theme::active_row_bg();
                 self.color = theme::active_row_fg();
@@ -246,7 +246,7 @@ impl ButtonKind {
 
     /// 常态底色、常态文字色、悬停底色与悬停文字色。
     fn colors(self) -> (Rgba, Rgba, Rgba, Rgba) {
-        if theme::is_yesplay() {
+        if theme::is_default() {
             return match self {
                 Self::Primary => (
                     theme::active_row_bg(),
@@ -321,7 +321,7 @@ fn button_shell_with_hover(
 
     let (base_bg, base_color, hover_fill, hover_color) = kind.colors();
     let id = id.into();
-    let yesplay = theme::is_yesplay();
+    let plain = theme::is_default();
 
     let mut shell = div()
         .id(id.clone())
@@ -331,9 +331,9 @@ fn button_shell_with_hover(
         .items_center()
         .gap(px(theme::GAP_XS))
         .pl(px(BTN_PX))
-        .pr(px(BTN_PX + if yesplay { 0.0 } else { theme::CUT }))
+        .pr(px(BTN_PX + if plain { 0.0 } else { theme::CUT }))
         .py(px(kind.pad_y()))
-        .when(yesplay, |el| el.rounded(px(theme::radius_sm())))
+        .when(plain, |el| el.rounded(px(theme::radius_sm())))
         .text_size(px(BTN_FONT))
         .font_weight(theme::WEIGHT_BUTTON)
         .text_color(base_color)
@@ -345,7 +345,7 @@ fn button_shell_with_hover(
 
     shell = match hover {
         Some(progress) => {
-            if yesplay {
+            if plain {
                 shell
                     .on_hover(crate::common::hover::bind(id))
                     .hover(move |style| style.text_color(hover_color))
@@ -464,7 +464,7 @@ fn shittim_button_shell(
 
 pub fn chip_colors(active: bool) -> (Rgba, Rgba) {
     if active {
-        if theme::is_yesplay() {
+        if theme::is_default() {
             (theme::active_row_bg(), theme::active_row_fg())
         } else {
             (theme::accent(), theme::text_on_accent())
@@ -474,7 +474,7 @@ pub fn chip_colors(active: bool) -> (Rgba, Rgba) {
     }
 }
 
-/// 「开关」小块。图标 + 文字，`YesPlay` 为圆角柔和胶囊，`Endfield` 为切角块，`Shittim` 为渐变胶囊。
+/// 「开关」小块。图标 + 文字，`默认` 为圆角柔和胶囊，`Endfield` 为切角块，`Shittim` 为渐变胶囊。
 pub fn toggle_chip(
     id: impl Into<ElementId>,
     glyph: Glyph,
@@ -486,9 +486,9 @@ pub fn toggle_chip(
     }
 
     let label: SharedString = label.into();
-    let yesplay = theme::is_yesplay();
+    let plain = theme::is_default();
     let (base_bg, base_color) = chip_colors(active);
-    let (hover_fill, hover_ink) = if yesplay {
+    let (hover_fill, hover_ink) = if plain {
         (theme::active_row_bg(), theme::active_row_fg())
     } else {
         (theme::accent(), theme::text_on_accent())
@@ -504,9 +504,9 @@ pub fn toggle_chip(
         .items_center()
         .gap(px(theme::GAP_SM))
         .pl(px(theme::GAP_MD))
-        .pr(px(theme::GAP_MD + if yesplay { 0.0 } else { theme::CUT }))
-        .py(px(if yesplay { 8. } else { 6. }))
-        .when(yesplay, |el| el.rounded(px(theme::radius_sm())))
+        .pr(px(theme::GAP_MD + if plain { 0.0 } else { theme::CUT }))
+        .py(px(if plain { 8. } else { 6. }))
+        .when(plain, |el| el.rounded(px(theme::radius_sm())))
         .tab_index(TAB_STOP)
         .focus_visible(theme::focus_ring)
         .role(Role::Button)

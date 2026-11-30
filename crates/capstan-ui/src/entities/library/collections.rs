@@ -338,7 +338,7 @@ impl LibraryEntity {
             .map_or_else(|| ".img".to_owned(), |ext| format!(".{ext}"));
 
         let Ok(bytes) = fs::read(source) else {
-            log::warn!("歌单封面读不出来：{}", source.display());
+            log::warn!("读取歌单封面失败：{}", source.display());
             return;
         };
         let target_dir = match crate::persist::data_dir() {
@@ -346,12 +346,12 @@ impl LibraryEntity {
             None => return,
         };
         if let Err(err) = fs::create_dir_all(&target_dir) {
-            log::warn!("歌单封面目录建不出来：{err}");
+            log::warn!("创建歌单封面目录失败：{err}");
             return;
         }
         let target = target_dir.join(format!("{}-{}{extension}", id.0, fnv1a(&bytes)));
         if let Err(err) = fs::write(&target, &bytes) {
-            log::warn!("歌单封面写不进去：{err}");
+            log::warn!("写入歌单封面失败：{err}");
             return;
         }
 

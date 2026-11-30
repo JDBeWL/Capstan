@@ -1,5 +1,5 @@
 //! 键盘动作。`KeyBinding` 定「哪个键」，元素树上的 `on_action` 定「谁响应」。
-//! `↑`/`↓` 归列表光标且只移动、不自动播放；音量在 `Ctrl + ↑/↓`。
+//! `↑`/`↓` 仅移动列表光标，不自动播放；音量绑定到 `Ctrl + ↑/↓`。
 
 use crate::platform::*;
 
@@ -18,7 +18,7 @@ actions!(
         VolumeUp,
         VolumeDown,
         ToggleMute,
-        /// 播放模式四态循环，顺序 → 随机 → 列表循环 → 单曲循环。
+        /// 在顺序、随机、智能混排与两种循环模式间切换。
         CyclePlayMode,
         /// 列表光标上移一格（不播放）
         SelectPrev,

@@ -84,7 +84,7 @@ impl ChromaCollector {
         self.acc_count = 0;
     }
 
-    /// 结束采集，返回 `(调性估计, 降采样色度轨迹)`。
+    /// 结束采集，返回调性估计与降采样色度轨迹。
     pub fn finish(mut self) -> (Option<KeyInfo>, Vec<[f32; 12]>) {
         self.flush_acc();
         let total: f64 = self.global.iter().sum();

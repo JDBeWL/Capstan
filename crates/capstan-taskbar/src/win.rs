@@ -139,8 +139,8 @@ impl Taskbar {
             return None;
         }
 
-        // 强制标志性表示，任务栏悬停缩略图才会用封面而不是实时窗口；
-        // 速览预览另给一张实时窗口截图，避免拿封面去铺窗口比例。
+        // 启用 DWM 标志性表示，使任务栏悬停缩略图显示封面而非实时窗口。
+        // 速览预览单独使用实时窗口位图，避免按窗口比例拉伸封面。
         unsafe {
             let on = BOOL(1);
             for attribute in [DWMWA_HAS_ICONIC_BITMAP, DWMWA_FORCE_ICONIC_REPRESENTATION] {
@@ -328,8 +328,8 @@ unsafe extern "system" fn taskbar_proc(
         WM_DWMSENDICONICTHUMBNAIL => {
             let raw = lparam.0 as u32;
             let (max_width, max_height) = clamp_request((raw >> 16) & 0xFFFF, raw & 0xFFFF);
-            // 任务栏按位图的长宽比排预览区。用窗口比例会得到一条宽幅，方形位图才让封面区保持正方形；
-            // 取两个上限里的短边，保证不越过 DWM 给的最大尺寸。
+            // 任务栏按位图的长宽比排预览区。窗口比例会形成宽幅预览，
+            // 方形位图才能保持封面区为正方形。取两个上限的短边以符合 DWM 限制。
             let side = max_width.min(max_height).max(1);
             let art = lock(&shared.art).clone();
             if let Some(art) = art

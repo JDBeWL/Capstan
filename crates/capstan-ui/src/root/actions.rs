@@ -215,7 +215,7 @@ impl RootView {
         }
     }
 
-    /// 磁盘分析缓存批量恢复完成，一次性写入 BPM、同步当前排序与智能混排，并补派未分析曲目。
+    /// 磁盘分析缓存批量恢复完成，一次性写入 BPM、同步当前排序，并补派未分析曲目。
     pub(super) fn on_analysis_hydrated(&mut self, bpms: &[(TrackId, f32)], cx: &mut Context<Self>) {
         if !bpms.is_empty() {
             let changed = self.library.update(cx, |library, cx| {
@@ -225,9 +225,9 @@ impl RootView {
                 self.library.update(cx, LibraryEntity::apply_current_sort);
             }
         }
-        if self.library.read(cx).is_smart_mix() {
-            self.arrange_smart_mix(false, cx);
-        }
+        // 启动时不重排智能混排。队列按 `queue.json` 原样恢复，即用户退出前看到的顺序；
+        // 此处若按刚恢复的分析结果再编排一遍，等于每次启动都改动一次队列。
+        // 需要新顺序时可点队列面板的重排按钮（`reroll_smart_mix`），播放中也会自动刷新待播尾部。
         self.sync_analysis_demand(cx);
         self.refresh_preload(cx);
     }
@@ -244,7 +244,7 @@ impl RootView {
         analysis.set_background_enabled(want_background);
 
         if smart_mix {
-            // 智能混排优先高快分析当前播放队列中的未分析曲目。
+            // 智能混排优先分析当前播放队列中的未分析曲目。
             let queue_tracks: Vec<_> = {
                 let library = self.library.read(cx);
                 let playlist = library.playlist();
@@ -399,11 +399,9 @@ impl RootView {
         }
 
         let message = if missing_count == 0 {
-            format!("已按 BPM 与调性智能重排歌单「{name}」")
+            format!("已智能重排歌单「{name}」")
         } else {
-            format!(
-                "已重排歌单「{name}」（{missing_count} 首曲目正在后台补齐分析，完成后可再次重排）"
-            )
+            format!("已重排歌单「{name}」（{missing_count} 首分析中，稍后可再排）")
         };
         self.toast
             .update(cx, |toast, cx| toast.show_plain(message, cx));
@@ -484,7 +482,7 @@ impl RootView {
 
         self.toast.update(cx, |toast, cx| {
             toast.show_undo(
-                format!("已从曲库移除《{title}》"),
+                format!("已移除《{title}》"),
                 move |_window, cx| {
                     // 撤销只动曲库，正在播的音频不受影响。
                     library.update(cx, |library, cx| library.restore(&track, index, cx));

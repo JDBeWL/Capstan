@@ -37,9 +37,9 @@ pub enum BakeMode {
     Tint { color: u32, alpha: u8 },
     /// 保留晶格明暗层次并将其重映射到学院主色的深调版，确保纯白前景字清晰可读。
     CrystalTint { color: u32 },
-    /// 面板/按钮/选项卡的明暗自适应；深色自动重映射到 `Plana` 深靛蓝晶格。
+    /// 面板、按钮与选项卡的明暗自适应；深色自动重映射到 `Plana` 深靛蓝晶格。
     SurfaceAdaptive { dark: bool },
-    /// 浅粉晶格底纹平铺：在阿罗娜浅色与普拉娜深色下自动控制对比度与不透明度。
+    /// 浅粉晶格底纹平铺，在阿罗娜浅色与普拉娜深色下自动控制对比度与不透明度。
     MosaicAdaptive { dark: bool },
 }
 

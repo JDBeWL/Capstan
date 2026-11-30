@@ -7,16 +7,17 @@ use std::time::Duration;
 
 use crate::common::toast::ToastEntity;
 use crate::components::{
-    AlbumGrid, BottomBar, GridEvent, HomeView, LibraryHub, LyricsView, MiniNowPlaying,
-    MiniPlayerEvent, MixEditor, MixEditorEvent, NowPlaying, NowPlayingEvent, QueuePanel,
-    QueuePanelEvent, SearchBox, SearchBoxEvent, SearchPage, SeekBar, SettingsEntity, SettingsPanel,
-    Sidebar, TopBar, TrackList, TrackListEvent, Transport, TransportEvent, VolumeControl,
+    AlbumGrid, BottomBar, GridEvent, HomeView, LibraryHub, LyricPicker, LyricPickerEvent,
+    LyricsView, MiniNowPlaying, MiniPlayerEvent, MixEditor, MixEditorEvent, NowPlaying,
+    NowPlayingEvent, QueuePanel, QueuePanelEvent, SearchBox, SearchBoxEvent, SearchPage, SeekBar,
+    SettingsEntity, SettingsPanel, Sidebar, TopBar, TrackList, TrackListEvent, Transport,
+    TransportEvent, VolumeControl,
 };
 use crate::cover::{CoverCache, CoverCacheEvent};
 // `Scope` 必须显式导入。`platform::*` 里带着 `gpui::Scope<'_>`，靠 glob 引进来会撞名。
 use crate::entities::{
-    AnalysisEntity, AnalysisEvent, LibraryEntity, LibraryEvent, PlaybackEntity, PlaybackEvent,
-    Scope,
+    AnalysisEntity, AnalysisEvent, LibraryEntity, LibraryEvent, LyricsEntity, PlaybackEntity,
+    PlaybackEvent, Scope,
 };
 use crate::mix_overrides::{MixOverrides, MixOverridesEntity};
 use crate::platform::*;
@@ -57,6 +58,9 @@ pub struct RootView {
     settings_panel: Entity<SettingsPanel>,
     /// 只在落盘前读「恢复播放位置」开关，不 observe。
     settings: Entity<SettingsEntity>,
+    /// 歌词加载、搜索与写盘任务的唯一所有者。
+    lyrics_entity: Entity<LyricsEntity>,
+    lyric_picker: Entity<LyricPicker>,
     analysis: Entity<AnalysisEntity>,
     overrides: Entity<MixOverridesEntity>,
     mix_editor: Entity<MixEditor>,
@@ -118,6 +122,9 @@ impl RootView {
         let shell = cx.new(|cx| ShellEntity::new(window, cx));
         let covers = cx.new(|_| CoverCache::default());
         let settings = cx.new(|cx| SettingsEntity::new(stored.clone(), cx));
+        let lyrics_entity = cx.new(|cx| LyricsEntity::new(playback.clone(), settings.clone(), cx));
+        let lyric_picker =
+            cx.new(|cx| LyricPicker::new(lyrics_entity.clone(), settings.clone(), window, cx));
         let analysis = cx.new(AnalysisEntity::new);
         analysis
             .read(cx)
@@ -243,6 +250,8 @@ impl RootView {
                 covers.clone(),
                 library.clone(),
                 analysis.clone(),
+                lyrics_entity.clone(),
+                lyric_picker.clone(),
                 &settings,
                 cx,
             )
@@ -374,7 +383,7 @@ impl RootView {
                 LibraryEvent::FollowChanged => cx.notify(),
                 // 换作用域后遮罩会把新内容整个盖住。
                 LibraryEvent::ScopeChanged => {
-                    this.shell.update(cx, ShellEntity::close_lyrics);
+                    this.close_lyrics_on_scope_change(cx);
                 }
                 // FocusMoved 由 TrackList 自行处理（滚动跟随）
                 LibraryEvent::FocusMoved(_) => {}
@@ -390,10 +399,10 @@ impl RootView {
                         return;
                     }
                     let message = match (scanned, added, refreshed) {
-                        (0, _, _) => "这里没有找到音频文件".to_owned(),
+                        (0, _, _) => "未找到音频文件".to_owned(),
                         // 扫到了、也重读了标签，但没有一首是新的，这次是刷新标签。
-                        (_, 0, read) if *read > 0 => format!("这 {read} 首已在曲库里，刷新了标签"),
-                        (found, 0, _) => format!("扫到 {found} 首，都已在曲库里"),
+                        (_, 0, read) if *read > 0 => format!("已刷新 {read} 首标签"),
+                        (found, 0, _) => format!("扫描 {found} 首，均已在曲库"),
                         (_, a, _) => format!("已导入 {a} 首"),
                     };
                     this.toast
@@ -402,9 +411,9 @@ impl RootView {
                 // 用户主动点的「重读全部标签」跑完了。
                 LibraryEvent::Refreshed { count } => {
                     let message = if *count == 0 {
-                        "没有可刷新的曲目".to_owned()
+                        "无可刷新曲目".to_owned()
                     } else {
-                        format!("刷新了 {count} 首的标签")
+                        format!("已刷新 {count} 首标签")
                     };
                     this.toast
                         .update(cx, |toast, cx| toast.show_plain(message, cx));
@@ -481,26 +490,26 @@ impl RootView {
                 // 必须在列表收窄作用域之前到达，所以列表是在 emit 之后才调 `enter_album`。
                 TrackListEvent::RecordFromTrack => {
                     this.record_return_point(cx);
+                    // 列表可能出现在搜索页，也可能出现在带顶栏过滤词的曲库页。详情属于另一屏。
+                    // 词留着会让落点先被上一次搜索筛一遍，表现为点艺术家仍停在搜索结果里。
+                    // 这一支只收窄作用域，因此必须同时切页，否则详情头会叠在搜索页上。
+                    this.library.update(cx, LibraryEntity::clear_query);
+                    this.shell
+                        .update(cx, |shell, cx| shell.set_nav(NavSection::Tracks, cx));
                 }
             }
         });
 
-        // 三份迷你信息都可能是当前栏面上那一份，点击语义一致：进歌词页。
+        // 三份迷你信息都可能是当前栏面上那一份，点击语义一致。
         let on_mini = cx.subscribe(&mini, |this, _, event: &MiniPlayerEvent, cx| {
-            if matches!(event, MiniPlayerEvent::OpenNowPlaying) {
-                open_lyrics(this, cx);
-            }
+            handle_mini_player_event(this, event, cx);
         });
         let on_mini_compact =
             cx.subscribe(&mini_compact, |this, _, event: &MiniPlayerEvent, cx| {
-                if matches!(event, MiniPlayerEvent::OpenNowPlaying) {
-                    open_lyrics(this, cx);
-                }
+                handle_mini_player_event(this, event, cx);
             });
         let on_mini_plain = cx.subscribe(&mini_plain, |this, _, event: &MiniPlayerEvent, cx| {
-            if matches!(event, MiniPlayerEvent::OpenNowPlaying) {
-                open_lyrics(this, cx);
-            }
+            handle_mini_player_event(this, event, cx);
         });
 
         // 顺序有意义。历史必须在收窄作用域之前记，否则记下的是「已经进了这张专辑」
@@ -523,21 +532,21 @@ impl RootView {
                 .update(cx, |shell, cx| shell.set_nav(NavSection::Tracks, cx));
         });
 
-        // 查询词的提交与防抖在 `SearchBox` 里；这里只切到搜索页，作用域保持不变。
-        let on_search = cx.subscribe(&search, |this, _, event: &SearchBoxEvent, cx| {
-            if !matches!(event, SearchBoxEvent::Typing | SearchBoxEvent::Focused) {
-                return;
+        // 查询与候选都在 `SearchBox` 内决定，这里只负责切页与进入作用域。
+        let on_search = cx.subscribe(&search, |this, _, event: &SearchBoxEvent, cx| match event {
+            // 点框、`/` 与 `Ctrl+K` 都进入搜索页。
+            // 上一次的查询只属于上一屏，进入前先撤掉。否则点一下框就等于重搜旧结果。
+            SearchBoxEvent::Focused => {
+                if this.shell.read(cx).nav_section() == NavSection::Search {
+                    return;
+                }
+                this.library.update(cx, LibraryEntity::clear_query);
+                this.enter_search_page(cx);
             }
-            if this.shell.read(cx).nav_section() != NavSection::Search {
-                // 记一条历史，顶栏 ← 才能从搜索页退回来源页；沿用当前作用域。
-                let here = (
-                    this.shell.read(cx).nav_section(),
-                    this.library.read(cx).scope().clone(),
-                );
-                this.shell.update(cx, |shell, cx| {
-                    shell.push_history(here.0, here.1, cx);
-                    shell.set_nav(NavSection::Search, cx);
-                });
+            // 回车或选中候选才产生查询，此时切页才有内容可看。
+            SearchBoxEvent::Submitted => this.enter_search_page(cx),
+            SearchBoxEvent::OpenScope(scope) => {
+                crate::shell::enter_scope_from_here(scope.clone(), &this.shell, &this.library, cx);
             }
         });
 
@@ -571,7 +580,7 @@ impl RootView {
             let flushed = Rc::clone(&quit_flushed);
             cx.on_app_quit(move |this, cx| {
                 if !flushed.replace(true) {
-                    log::info!("正在退出，刷写持久化队列");
+                    log::info!("退出中，正在刷写持久化队列");
                     resume::save_resume(&this.playback, &this.settings, cx);
                     // 窗口一直没被拖动过就不会有防抖写入，关窗前补记一次。
                     if let Some(rect) = this.window_rect {
@@ -581,7 +590,7 @@ impl RootView {
                     // 后台写线程是异步的，关窗前同步等它把最后一格落盘。
                     crate::persist::flush();
                     let (writes, bytes) = crate::persist::write_stats();
-                    log::info!("本次运行持久化写入 {writes} 次，共 {bytes} 字节");
+                    log::info!("持久化写入 {writes} 次（{bytes} B）");
                 }
                 async {}
             })
@@ -601,11 +610,11 @@ impl RootView {
                     })
                     .is_err()
                 {
-                    log::warn!("关窗时根视图已销毁，跳过续播位置保存");
+                    log::warn!("关窗时根视图已销毁，跳过保存续播位置");
                 }
                 crate::persist::flush();
                 let (writes, bytes) = crate::persist::write_stats();
-                log::info!("关窗：本次运行持久化写入 {writes} 次，共 {bytes} 字节");
+                log::info!("关窗持久化写入 {writes} 次（{bytes} B）");
                 // GPUI 的调试态关窗清理可能卡住；续播与设置已刷盘。
                 #[cfg(target_os = "windows")]
                 std::process::exit(0);
@@ -679,18 +688,24 @@ impl RootView {
                     MixEditorEvent::Closed => cx.notify(),
                     MixEditorEvent::Saved => {
                         this.toast.update(cx, |toast, cx| {
-                            toast.show_plain("已保存此对曲目的混音设置".to_owned(), cx);
+                            toast.show_plain("已保存混音设置".to_owned(), cx);
                         });
                         cx.notify();
                     }
                     MixEditorEvent::Reset => {
                         this.toast.update(cx, |toast, cx| {
-                            toast.show_plain("已恢复自动混音规划".to_owned(), cx);
+                            toast.show_plain("已恢复自动混音".to_owned(), cx);
                         });
                         cx.notify();
                     }
                 },
             );
+
+        let on_lyric_picker = cx.subscribe(&lyric_picker, |_, _, event: &LyricPickerEvent, cx| {
+            if matches!(event, LyricPickerEvent::Opened | LyricPickerEvent::Closed) {
+                cx.notify();
+            }
+        });
 
         let mut view = Self {
             playback,
@@ -712,6 +727,8 @@ impl RootView {
             top_bar,
             settings_panel,
             settings,
+            lyrics_entity,
+            lyric_picker,
             analysis,
             overrides,
             mix_editor,
@@ -756,6 +773,7 @@ impl RootView {
                 on_now_playing,
                 on_queue,
                 on_mix_editor,
+                on_lyric_picker,
                 on_quit,
                 on_window_closed,
             ],
@@ -763,6 +781,52 @@ impl RootView {
 
         view.attach_taskbar(window, cx);
         view
+    }
+
+    /// 换作用域只收起已经可见的歌词，不能像切换开关那样把隐藏的歌词打开。
+    fn close_lyrics_on_scope_change(&mut self, cx: &mut Context<Self>) {
+        let action = scope_close_action(
+            self.lyric_picker.read(cx).is_open(),
+            self.shell.read(cx).shows_lyrics(),
+            self.lyrics_entity.read(cx).is_applying(),
+        );
+        if matches!(
+            action,
+            RootLyricsAction::ClosePicker | RootLyricsAction::ClosePickerAndLyrics
+        ) {
+            self.lyric_picker.update(cx, LyricPicker::close);
+        }
+        if action == RootLyricsAction::ClosePickerAndLyrics {
+            self.shell.update(cx, ShellEntity::close_lyrics);
+        }
+    }
+
+    /// 全局歌词快捷键先关闭选择器；持久写完成前不能切换歌词外壳。
+    fn toggle_lyrics(&mut self, cx: &mut Context<Self>) {
+        match toggle_lyrics_action(
+            self.lyric_picker.read(cx).is_open(),
+            self.lyrics_entity.read(cx).is_applying(),
+        ) {
+            RootLyricsAction::ClosePicker => {
+                self.lyric_picker.update(cx, LyricPicker::close);
+            }
+            RootLyricsAction::ToggleLyrics => {
+                self.shell.update(cx, ShellEntity::toggle_lyrics);
+            }
+            RootLyricsAction::None
+            | RootLyricsAction::CloseLyrics
+            | RootLyricsAction::ClosePickerAndLyrics => {}
+        }
+    }
+
+    /// 歌词页的关闭必须先处理手动选择器；持久写完成前两层都不关闭。
+    fn close_lyrics(&mut self, cx: &mut Context<Self>) {
+        crate::components::lyrics::close_lyrics_or_picker(
+            &self.shell,
+            &self.lyric_picker,
+            &self.lyrics_entity,
+            cx,
+        );
     }
 
     /// 关面板与关歌词时外壳会立刻把状态置空，退出动画需由根视图把旧内容多保留一段时间。
@@ -892,9 +956,102 @@ const WINDOW_SAVE_DELAY_MS: u64 = 600;
 
 /// 窗口在窗口态下的位置与尺寸。最大化与全屏时 gpui 报的是还原尺寸，存下来会让下次
 /// 以窗口态开局，与用户关窗时的状态不符，因此只认窗口态。
-/// 副标题里的一份迷你信息被点了一下：它想去看完整歌词。
+/// 副标题里的一份迷你信息被点了一下：封面与歌名进歌词，艺术家名进对应详情。
+fn handle_mini_player_event(this: &mut RootView, event: &MiniPlayerEvent, cx: &mut App) {
+    match event {
+        MiniPlayerEvent::OpenNowPlaying => open_lyrics(this, cx),
+        MiniPlayerEvent::OpenArtist(name) => {
+            this.shell.update(cx, ShellEntity::close_lyrics);
+            crate::shell::enter_scope_from_here(
+                Scope::Artist(name.clone()),
+                &this.shell,
+                &this.library,
+                cx,
+            );
+        }
+    }
+}
+
 fn open_lyrics(this: &mut RootView, cx: &mut App) {
     this.shell.update(cx, ShellEntity::toggle_lyrics);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RootLyricsAction, scope_close_action, toggle_lyrics_action};
+
+    #[test]
+    fn global_toggle_lyrics_is_picker_and_apply_aware() {
+        assert_eq!(
+            toggle_lyrics_action(true, false),
+            RootLyricsAction::ClosePicker
+        );
+        assert_eq!(
+            toggle_lyrics_action(true, true),
+            RootLyricsAction::ClosePicker
+        );
+        assert_eq!(toggle_lyrics_action(false, true), RootLyricsAction::None);
+        assert_eq!(
+            toggle_lyrics_action(false, false),
+            RootLyricsAction::ToggleLyrics
+        );
+    }
+
+    #[test]
+    fn scope_changes_force_close_without_opening_hidden_lyrics() {
+        assert_eq!(
+            scope_close_action(false, false, false),
+            RootLyricsAction::None
+        );
+        assert_eq!(
+            scope_close_action(false, true, false),
+            RootLyricsAction::CloseLyrics
+        );
+        assert_eq!(
+            scope_close_action(false, true, true),
+            RootLyricsAction::None
+        );
+        assert_eq!(
+            scope_close_action(true, false, false),
+            RootLyricsAction::ClosePicker
+        );
+        assert_eq!(
+            scope_close_action(true, true, false),
+            RootLyricsAction::ClosePickerAndLyrics
+        );
+        assert_eq!(
+            scope_close_action(true, true, true),
+            RootLyricsAction::ClosePicker
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootLyricsAction {
+    None,
+    ClosePicker,
+    CloseLyrics,
+    ClosePickerAndLyrics,
+    ToggleLyrics,
+}
+
+fn toggle_lyrics_action(picker_open: bool, applying: bool) -> RootLyricsAction {
+    if picker_open {
+        RootLyricsAction::ClosePicker
+    } else if applying {
+        RootLyricsAction::None
+    } else {
+        RootLyricsAction::ToggleLyrics
+    }
+}
+
+fn scope_close_action(picker_open: bool, lyrics_open: bool, applying: bool) -> RootLyricsAction {
+    match (picker_open, lyrics_open, applying) {
+        (true, true, false) => RootLyricsAction::ClosePickerAndLyrics,
+        (true, _, _) => RootLyricsAction::ClosePicker,
+        (false, true, false) => RootLyricsAction::CloseLyrics,
+        _ => RootLyricsAction::None,
+    }
 }
 
 fn windowed_rect(window: &Window) -> Option<crate::settings::WindowRect> {

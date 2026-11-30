@@ -88,7 +88,7 @@ impl SampleRing {
         self.stale.load(Ordering::Relaxed)
     }
 
-    /// 锁中毒只说明某个持有者 panic 过，环本身没坏，照常取用。
+    /// 锁中毒仅表示某个持有者 panic 过，环本身仍可正常使用。
     fn lock(&self) -> MutexGuard<'_, Producer<f32>> {
         self.producer.lock().unwrap_or_else(PoisonError::into_inner)
     }
