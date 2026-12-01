@@ -215,6 +215,13 @@ fn compact(text: &str) -> String {
         .collect()
 }
 
+/// 「这一句没有译文」的占位符。QQ 音乐的翻译文件里，不需要翻译的行写的是 `/`、`//`，
+/// 直接当成译文显示会在歌词下面多出一条斜杠。
+fn is_placeholder(text: &str) -> bool {
+    text.chars()
+        .all(|character| character.is_whitespace() || matches!(character, '/' | '／' | '\\' | '＼'))
+}
+
 fn align_impl(original: &mut Lyrics, auxiliary: &Lyrics, role: AuxiliaryRole, overwrite: bool) {
     let mut claimed = vec![false; original.lines.len()];
     for source in &auxiliary.lines {
@@ -276,7 +283,7 @@ fn assign(
     overwrite: bool,
 ) {
     let text = text.trim();
-    if text.is_empty() {
+    if text.is_empty() || is_placeholder(text) {
         return;
     }
     let present = match role {
@@ -306,6 +313,28 @@ mod tests {
             romaji: None,
             words: Vec::new(),
         }
+    }
+
+    /// 真实载荷（QQ 音乐《散り散り》）：不需要翻译的行写的是 `//`。
+    /// 当成译文显示，歌词下面就会多出一条斜杠。
+    #[test]
+    fn slash_placeholder_is_not_a_translation() {
+        let mut original = Lyrics {
+            lines: vec![line(1_000, "原唱：SPYAIR"), line(2_000, "本当の気持ち")],
+            ..Default::default()
+        };
+        let auxiliary = Lyrics {
+            lines: vec![line(1_000, "//"), line(2_000, "真正的心情")],
+            ..Default::default()
+        };
+        align(&mut original, &auxiliary, AuxiliaryRole::Translation);
+
+        assert_eq!(original.lines[0].translation, None, "占位符不能写成译文");
+        assert_eq!(original.lines[1].translation.as_deref(), Some("真正的心情"));
+        // 全角斜杠与反斜杠同样是占位符。
+        assert!(super::is_placeholder("／／"));
+        assert!(super::is_placeholder(r" \ "));
+        assert!(!super::is_placeholder("A/B 测试"));
     }
 
     #[test]

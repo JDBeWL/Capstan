@@ -12,8 +12,8 @@ use capstan_core::lyrics::load_for_audio_with_path;
 use capstan_core::{Track, TrackId, artist_keys_str, sidecar_path};
 use capstan_lyrics::{
     DocumentMetadata, LyricCandidate, LyricDocument, LyricProvider, LyricsError, LyricsService,
-    RequestControl, SearchQuery, SearchResults, SourceFormat, auto_candidates, auto_eligible,
-    write_sidecar,
+    ReplaceMode, RequestControl, SearchQuery, SearchResults, SourceFormat, auto_candidates,
+    auto_eligible, write_sidecar, write_sidecar_with,
 };
 
 const AUTO_BUDGET: Duration = Duration::from_secs(20);
@@ -245,8 +245,10 @@ fn validated_search_query(mut query: SearchQuery) -> Result<SearchQuery, LyricsE
     }
 }
 
-fn replacement_path(track: &Track, replace_confirmed: bool) -> Option<PathBuf> {
-    (!replace_confirmed)
+/// 还没确认怎么处理旧侧文件时，返回会被顶掉的那一个，交给界面去问。
+fn replacement_path(track: &Track, replace: Option<ReplaceMode>) -> Option<PathBuf> {
+    replace
+        .is_none()
         .then(|| sidecar_path(&track.path))
         .flatten()
 }
@@ -267,16 +269,17 @@ enum ManualWriteOutcome {
 fn manual_write_under_lock(
     track: &Track,
     document: &LyricDocument,
-    replace_confirmed: bool,
+    replace: Option<ReplaceMode>,
     write_lock: &Mutex<()>,
 ) -> Result<ManualWriteOutcome, LyricsError> {
     let _write = write_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(path) = replacement_path(track, replace_confirmed) {
+    if let Some(path) = replacement_path(track, replace) {
         return Ok(ManualWriteOutcome::ConfirmReplace(path));
     }
-    write_sidecar(&track.path, document).map(ManualWriteOutcome::Written)
+    write_sidecar_with(&track.path, document, replace.unwrap_or_default())
+        .map(ManualWriteOutcome::Written)
 }
 
 fn invalid_local() -> LyricsError {
@@ -925,7 +928,7 @@ impl LyricsEntity {
         track: Track,
         provider: LyricProvider,
         save_to_disk: bool,
-        replace_confirmed: bool,
+        replace: Option<ReplaceMode>,
         cx: &mut Context<Self>,
     ) {
         // 只有当前曲的显式选择才能作废自动任务；旧 Picker 曲目的写入不得影响当前播放。
@@ -957,7 +960,7 @@ impl LyricsEntity {
         self.apply_task = Some(cx.spawn(async move |this, cx| {
             let outcome = executor
                 .spawn(async move {
-                    manual_write_under_lock(&write_track, &document, replace_confirmed, &write_lock)
+                    manual_write_under_lock(&write_track, &document, replace, &write_lock)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -1012,6 +1015,7 @@ pub fn error_message(error: &LyricsError) -> &'static str {
         LyricsError::NoLyrics => "暂无可用歌词",
         LyricsError::InvalidPayload(_) => "歌词格式无效",
         LyricsError::ResponseTooLarge => "歌词过大，已取消",
+        LyricsError::InvalidDocument(_) => "歌词时间轴异常，未能写入",
         LyricsError::WriteFailed(_) => "歌词保存失败，请检查权限",
     }
 }
@@ -1028,7 +1032,9 @@ mod tests {
     use crate::entities::PlaybackEvent;
     use crate::platform::{AppContext as _, TestAppContext, test as ui_test};
     use capstan_core::{Track, TrackId, lyrics::load_for_audio_with_path};
-    use capstan_lyrics::{LyricDocument, LyricProvider, LyricsError, SearchQuery, SearchResults};
+    use capstan_lyrics::{
+        LyricDocument, LyricProvider, LyricsError, ReplaceMode, SearchQuery, SearchResults,
+    };
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1291,8 +1297,9 @@ mod tests {
     #[test]
     fn manual_apply_confirmation_depends_on_existing_sidecar_and_track() {
         let track = Track::fallback(Path::new("does-not-exist.flac"));
-        assert_eq!(replacement_path(&track, true), None);
-        assert_eq!(replacement_path(&track, false), None);
+        assert_eq!(replacement_path(&track, Some(ReplaceMode::Backup)), None);
+        assert_eq!(replacement_path(&track, Some(ReplaceMode::Overwrite)), None);
+        assert_eq!(replacement_path(&track, None), None);
         let candidate = candidate(LyricProvider::QqMusic, "1");
         assert_eq!(candidate.provider, LyricProvider::QqMusic);
     }
@@ -1471,6 +1478,31 @@ mod tests {
         ));
     }
 
+    /// 「直接替换」按用户在确认框里的选择走：旧侧文件当场删掉，不留备份。
+    #[test]
+    fn manual_write_can_replace_without_backup() {
+        let dir = TempDir::new("manual-overwrite");
+        let track = track_at(dir.0.join("song.flac"));
+        std::fs::write(&track.path, b"audio").unwrap();
+        std::fs::write(dir.0.join("song.lrc"), "[00:01.00]旧歌词").unwrap();
+        let lock = Mutex::new(());
+
+        let outcome = manual_write_under_lock(
+            &track,
+            &document("manual"),
+            Some(ReplaceMode::Overwrite),
+            &lock,
+        )
+        .unwrap();
+        assert!(matches!(outcome, ManualWriteOutcome::Written(_)));
+        assert!(
+            !dir.0.join("song.lrc.capstan-backup").exists(),
+            "选了直接替换就不该留下备份"
+        );
+        let saved = std::fs::read_to_string(dir.0.join("song.lrc")).unwrap();
+        assert!(saved.contains("manual"), "旧内容应当被顶掉：{saved}");
+    }
+
     #[test]
     fn sidecar_created_while_manual_write_waits_requires_confirmation() {
         let dir = TempDir::new("manual-race");
@@ -1485,7 +1517,7 @@ mod tests {
             let worker_document = &manual;
             let worker_lock = &lock;
             let worker = scope.spawn(move || {
-                manual_write_under_lock(worker_track, worker_document, false, worker_lock)
+                manual_write_under_lock(worker_track, worker_document, None, worker_lock)
             });
             // 工作线程尚未取得互斥锁，先模拟自动写入完成。
             let automatic_path = capstan_lyrics::write_sidecar(&track.path, &automatic).unwrap();

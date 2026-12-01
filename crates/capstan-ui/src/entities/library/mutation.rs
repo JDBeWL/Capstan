@@ -21,6 +21,9 @@ impl LibraryEntity {
         }
         self.invalidate();
         self.persist();
+        // 曲目走了，它的分析结果留在内存里没有意义。撤销回插时分析线程会先命中磁盘缓存，
+        // 不会重新解码，所以这里只丢内存、不动缓存文件。
+        cx.emit(LibraryEvent::AnalysisDropped(vec![id]));
 
         // 投影基于曲库下标，不重算可见行就会指向错位的曲目。
         self.recompute_visible(cx);
@@ -49,6 +52,11 @@ impl LibraryEntity {
         self.playlist.clear();
         self.invalidate();
         self.persist();
+        if !previous.is_empty() {
+            // 整库清空后这些分析结果没人要了。撤销回插时会命中磁盘缓存，不必重新解码。
+            let ids: Vec<TrackId> = previous.iter().map(|track| track.id).collect();
+            cx.emit(LibraryEvent::AnalysisDropped(ids));
+        }
         self.scope = Scope::All;
         self.focus = None;
         self.recompute_visible(cx);

@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Sender, TryRecvError};
 use std::time::Duration;
 
 use capstan_core::{
-    FileStamp, ScanContext, Track, TrackId, artist_key, collect_audio_paths_with,
+    FileStamp, Playlist, ScanContext, Track, TrackId, artist_key, collect_audio_paths_with,
     scan_into_tracks_with, sibling_index,
 };
 
@@ -231,6 +231,13 @@ impl LibraryEntity {
         } else {
             HashSet::new()
         };
+        // 「重读全部标签」的输入就是曲库里的每一首，读完要拿这份名单对账：
+        // 一首都没读回来的路径说明文件已经改名或删除，那几行是幽灵，必须连带清掉。
+        let expected: HashSet<TrackId> = if request.force {
+            cached.keys().copied().collect()
+        } else {
+            HashSet::new()
+        };
         // 「重读全部标签」故意不带指纹，带了就等于什么都没做。
         let cached = (!request.force).then_some(cached);
 
@@ -273,13 +280,19 @@ impl LibraryEntity {
 
         let quiet = request.quiet;
         let refresh = request.force;
+        // 用户点的补扫（不是开机的静默补扫，也不是单首导入）走完了目录的全貌，
+        // 收尾时顺手核对一遍幽灵行：改名之后旧路径不会自己从库里消失。
+        let verify_after = request.fresh_only && !request.quiet;
         let task = cx.spawn(async move |this, cx| {
             // 三个计数各有用处。`scanned` 是扫到的文件数（含已在库的），`added` 是新入库的，
             // `refreshed` 是重读过标签的。只报 `added` 的话，空文件夹和「全都已在库」都是 0。
             let mut scanned = 0usize;
             let mut added = 0usize;
             let mut refreshed = 0usize;
+            let mut dropped = 0usize;
             let mut to_read: Option<usize> = None;
+            // 这一轮真正读回来了哪些 id。与 `expected` 对账就知道哪些文件已经不在了。
+            let mut seen: HashSet<TrackId> = HashSet::new();
             loop {
                 executor.timer(SCAN_FLUSH_INTERVAL).await;
 
@@ -313,8 +326,16 @@ impl LibraryEntity {
                         if !batch.is_empty() {
                             let read = batch.len();
                             refreshed += read;
+                            // 同一个 id 这回拿到了不同的指纹，说明磁盘上那份音频被换过。
+                            // 旧的分析结果属于上一份文件，不丢掉的话它会被当成「已分析」一直留着。
+                            let stale = replaced_tracks(&this.playlist, &batch);
+                            seen.extend(batch.iter().map(|track| track.id));
                             let batch_added = this.playlist.push(batch);
                             added += batch_added;
+                            if !stale.is_empty() {
+                                this.playlist.forget_analyzed_bpms(&stale);
+                                cx.emit(LibraryEvent::AnalysisDropped(stale));
+                            }
                             if let Some(progress) = this.scanning.as_mut() {
                                 progress.found += read;
                             }
@@ -330,19 +351,37 @@ impl LibraryEntity {
                             }
                         }
                         if done {
+                            // 与 `expected` 对账：请它读却一首都没读回来的，就是已经改名或删掉的文件。
+                            // 留着它们，重新扫到的新条目会和这些幽灵并排显示成同一首歌的两份。
+                            let vanished = vanished_tracks(&expected, &seen);
+                            if !vanished.is_empty() {
+                                dropped = this.forget_tracks(&vanished, cx).len();
+                            }
                             // 节流的兜底。结束时必须让分组、检索与派生视图看到最终集合。
-                            if added > 0 || refreshed > 0 {
+                            if added > 0 || refreshed > 0 || dropped > 0 {
                                 this.invalidate();
                             }
+                            // 剔过行就得重算投影，否则可见行号指向的曲目已经错位。
+                            if dropped > 0 && this.is_filtering() {
+                                this.recompute_visible(cx);
+                            }
                             this.scanning = None;
-                            // 有新增才写盘。整库重写一遍不便宜，启动补扫天天跑。
-                            if added > 0 || !quiet {
+                            // 有新增或剔除才写盘。整库重写一遍不便宜，启动补扫天天跑。
+                            if added > 0 || dropped > 0 || !quiet {
                                 this.persist();
+                            }
+                            // 补扫看过了目录的完整现状，顺手核对库里有没有已经消失的行：
+                            // 改名留下的旧行不会自己走掉。
+                            if verify_after {
+                                this.verify_files(cx);
                             }
                             // 进度条消失是唯一的结束信号，空文件夹时更是全程无反馈，所以这里必须发事件。
                             if refresh {
                                 // 用户主动点的一次刷新，文案不该说「已在曲库里」
-                                cx.emit(LibraryEvent::Refreshed { count: refreshed });
+                                cx.emit(LibraryEvent::Refreshed {
+                                    count: refreshed,
+                                    dropped,
+                                });
                             } else {
                                 cx.emit(LibraryEvent::Imported {
                                     scanned,
@@ -432,6 +471,34 @@ fn fresh_paths(files: Vec<PathBuf>, known: &HashSet<TrackId>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// 这一批里换了文件的曲目：同一个 id，指纹却对不上，说明磁盘上那份音频已经被替换。
+/// 它们原有的分析结果属于上一份文件，必须一并作废。
+fn replaced_tracks(playlist: &Playlist, batch: &[Track]) -> Vec<TrackId> {
+    batch
+        .iter()
+        .filter(|track| {
+            playlist
+                .by_id(track.id)
+                .is_some_and(|old| old.stamp.replaced_by(&track.stamp))
+        })
+        .map(|track| track.id)
+        .collect()
+}
+
+/// 「请它读了却没读回来」的 id，就是这一轮发现已经不在磁盘上的曲目。
+/// 一首都没读回来是盘没挂载或整个目录不可访问，这时一条都不报，
+/// 与首屏核对 [`crate::library_store::gone`] 的判据一致：宁可留几行幽灵，也不能清空曲库。
+fn vanished_tracks(expected: &HashSet<TrackId>, seen: &HashSet<TrackId>) -> Vec<TrackId> {
+    if expected.is_empty() {
+        return Vec::new();
+    }
+    let vanished: Vec<TrackId> = expected.difference(seen).copied().collect();
+    if vanished.len() == expected.len() {
+        return Vec::new();
+    }
+    vanished
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -467,5 +534,70 @@ mod tests {
     fn 没有已知集合时原样返回() {
         let files = paths(&["/m/a.flac", "/m/b.flac"]);
         assert_eq!(fresh_paths(files.clone(), &HashSet::new()), files);
+    }
+
+    /// 重读全部标签时，「请它读了却没读回来」的路径就是改名或删除之后的幽灵行。
+    /// 留着它们，重新扫到的新条目会和它们并排显示成同一首歌的两份。
+    #[test]
+    fn 读不回来的路径才算幽灵() {
+        let a = TrackId::from_path(Path::new("/m/a.flac"));
+        let b = TrackId::from_path(Path::new("/m/c.flac"));
+        let expected: HashSet<TrackId> = [a, b].into_iter().collect();
+        let seen: HashSet<TrackId> = [b].into_iter().collect();
+
+        assert_eq!(super::vanished_tracks(&expected, &seen), vec![a]);
+        assert!(
+            super::vanished_tracks(&expected, &expected).is_empty(),
+            "全读回来了就没有幽灵"
+        );
+    }
+
+    /// 一首都没读回来是盘没挂载，这时剔掉等于清空曲库。
+    #[test]
+    fn 全都读不回来时一条都不剔() {
+        let expected: HashSet<TrackId> = ["/m/a.flac", "/m/b.flac"]
+            .iter()
+            .map(|path| TrackId::from_path(Path::new(path)))
+            .collect();
+        assert!(super::vanished_tracks(&expected, &HashSet::new()).is_empty());
+        assert!(
+            super::vanished_tracks(&HashSet::new(), &HashSet::new()).is_empty(),
+            "补扫本来就没有名单可对"
+        );
+    }
+
+    /// 指纹对不上才算换了一份文件；缺指纹（老存档）只说明拿不准，不该把分析结果全作废。
+    #[test]
+    fn 只有指纹变了才算换了文件() {
+        use capstan_core::{FileStamp, Playlist, Track};
+
+        fn stamped(path: &str, modified: u64, size: u64) -> Track {
+            let mut track = Track::fallback(Path::new(path));
+            track.stamp = FileStamp {
+                modified: Some(modified),
+                size: Some(size),
+            };
+            track
+        }
+
+        let old = stamped("/m/a.flac", 1_000, 10);
+        let id = old.id;
+        let mut playlist = Playlist::new();
+        playlist.push([old]);
+
+        assert!(super::replaced_tracks(&playlist, &[stamped("/m/a.flac", 1_000, 10)]).is_empty());
+        assert_eq!(
+            super::replaced_tracks(&playlist, &[stamped("/m/a.flac", 2_000, 20)]),
+            vec![id]
+        );
+        assert!(
+            super::replaced_tracks(&playlist, &[Track::fallback(Path::new("/m/a.flac"))])
+                .is_empty(),
+            "读不到指纹时保守处理，不动已有分析结果"
+        );
+        assert!(
+            super::replaced_tracks(&playlist, &[stamped("/m/x.flac", 5, 5)]).is_empty(),
+            "库里没有的曲目谈不上替换"
+        );
     }
 }

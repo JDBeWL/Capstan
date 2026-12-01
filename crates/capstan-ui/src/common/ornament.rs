@@ -59,7 +59,9 @@ pub fn tri_strip_sweep() -> AnyElement {
 /// 右下角切角。`backdrop` 是块所在容器的底色，用来盖掉三角区域；仅 `Endfield` 绘制。
 pub fn cut_br(size: f32, backdrop: Rgba) -> AnyElement {
     if !theme::is_endfield() {
-        return div().into_any_element();
+        // 不画的时候也必须离流：这个空 div 会作为 flex 子项参与排布，父级设了 `gap` 的话
+        // 就会在末尾多出一格，把前面的内容整体推偏（按钮里正好是 4px）。
+        return div().absolute().into_any_element();
     }
 
     canvas(
@@ -84,7 +86,8 @@ pub fn cut_br(size: f32, backdrop: Rgba) -> AnyElement {
 /// 左上角切角，仅 `Endfield` 风格绘制。
 pub fn cut_tl(size: f32, backdrop: Rgba) -> AnyElement {
     if !theme::is_endfield() {
-        return div().into_any_element();
+        // 同 `cut_br`：不画时也要离流，别给父级的 `gap` 留下一个空位。
+        return div().absolute().into_any_element();
     }
 
     canvas(

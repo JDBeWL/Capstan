@@ -126,10 +126,9 @@ pub(super) fn batch_bar(bar: BatchBar) -> impl IntoElement {
                 let mut menu = menu;
                 for (id, name, inside) in lists {
                     let target = in_list.clone();
-                    let mark = if inside { "✓ " } else { "" };
                     menu = menu.item(
-                        crate::common::menu::long_item(format!("{mark}加入「{name}」")).on_click(
-                            move |_, _, cx| {
+                        crate::common::menu::long_item_marked(format!("加入「{name}」"), inside)
+                            .on_click(move |_, _, cx| {
                                 target
                                     .update(cx, |list, cx| {
                                         if inside {
@@ -139,8 +138,7 @@ pub(super) fn batch_bar(bar: BatchBar) -> impl IntoElement {
                                         }
                                     })
                                     .ok();
-                            },
-                        ),
+                            }),
                     );
                 }
                 let fresh = in_list.clone();

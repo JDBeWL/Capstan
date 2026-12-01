@@ -56,6 +56,8 @@ pub enum LibraryEvent {
     Refreshed {
         /// 真正重读了几首。
         count: usize,
+        /// 顺手剔掉了几首已经不在磁盘上的曲目（改名、删除、换盘符）。
+        dropped: usize,
     },
     /// 一次操作未能完成，附带的文案直接展示给用户，即底部提示。
     Failed(String),
@@ -66,6 +68,9 @@ pub enum LibraryEvent {
     SmartMixRequested,
     /// 需要由上层结合离线分析结果对指定自建歌单执行一次性智能重排。
     SmartReorderCollection(CollectionId),
+    /// 这些曲目的离线分析结果作废了：文件内容被换过，或者这几行已经被剔出曲库。
+    /// 分析结果按 id 缓存，上层不丢掉它们，同一首歌的旧 BPM 与调性会一直跟着新文件走。
+    AnalysisDropped(Vec<TrackId>),
 }
 
 pub struct LibraryEntity {
@@ -329,24 +334,43 @@ impl LibraryEntity {
     /// 批量剔掉已经不在磁盘上的曲目。整趟只落盘一次、只重算一次投影。
     /// 逐条走 [`Self::remove`] 会把库重写 N 遍。
     fn drop_vanished(&mut self, ids: &[TrackId], cx: &mut Context<Self>) {
-        let mut removed = 0usize;
-        for id in ids {
-            removed += usize::from(self.playlist.remove(*id));
-        }
-        if removed == 0 {
+        let removed = self.forget_tracks(ids, cx);
+        if removed.is_empty() {
             return;
         }
-        // 光标不能悬空，它指着的那一行可能刚被剔掉。
+        self.invalidate();
+        self.persist();
+        self.recompute_visible(cx);
+        cx.notify();
+    }
+
+    /// 把这几首从曲库里剔掉，连带作废它们的分析结果，返回真正删掉的 id。
+    /// 不落盘也不重算投影：调用方通常在一次更大的事务里，自己知道该在什么时候收尾。
+    pub(super) fn forget_tracks(
+        &mut self,
+        ids: &[TrackId],
+        cx: &mut Context<Self>,
+    ) -> Vec<TrackId> {
+        let mut removed = Vec::new();
+        for id in ids {
+            if self.playlist.remove(*id) {
+                removed.push(*id);
+            }
+        }
+        if removed.is_empty() {
+            return removed;
+        }
+        // 光标不能悬空。由调用方决定要不要挪到相邻行，这里只保证它不指向不存在的曲目。
         if self
             .focus
             .is_some_and(|id| self.playlist.by_id(id).is_none())
         {
             self.focus = None;
         }
-        self.invalidate();
-        self.persist();
-        self.recompute_visible(cx);
-        cx.notify();
+        // 曲目没了，它的 BPM 与调性也没有意义。分析缓存里的 JSON 由分析实体自己按这份名单清。
+        self.playlist.forget_analyzed_bpms(&removed);
+        cx.emit(LibraryEvent::AnalysisDropped(removed.clone()));
+        removed
     }
 
     /// 把曲库按导入顺序写盘。曲目集合变化的每个出口都要调一次；排序与播放模式不落盘。
@@ -521,6 +545,63 @@ mod tests {
             merged.tracks()[0].id,
             TrackId::from_path(Path::new("/music/a.flac"))
         );
+    }
+
+    /// 行被剔掉时它的分析 BPM 也必须走：BPM 排序不能按一首不存在的曲目排，
+    /// 重新导入同名文件更不该继承上一份音频的节奏。
+    #[ui_test]
+    fn 剔掉消失的曲目会连带作废分析结果(cx: &mut TestAppContext) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use super::{LibraryEntity, LibraryEvent};
+
+        let tracks = fm_library(3);
+        let gone = tracks[0].id;
+        let kept = tracks[1].id;
+        let library = cx.update(|cx| cx.new(|_| LibraryEntity::for_test(tracks)));
+
+        cx.update(|app| {
+            library.update(app, |library, cx| {
+                library.set_analyzed_bpm(gone, 128.0, cx);
+                library.set_analyzed_bpm(kept, 92.0, cx);
+            });
+        });
+
+        let events: Rc<RefCell<Vec<LibraryEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&events);
+        let subscription = cx.update(|app| {
+            app.subscribe(&library, move |_, event: &LibraryEvent, _| {
+                sink.borrow_mut().push(event.clone());
+            })
+        });
+
+        let removed =
+            cx.update(|app| library.update(app, |library, cx| library.forget_tracks(&[gone], cx)));
+        assert_eq!(removed, vec![gone]);
+
+        cx.update(|app| {
+            let library = library.read(app);
+            assert!(library.playlist().by_id(gone).is_none(), "幽灵行要剔掉");
+            assert!(
+                !library.playlist().analyzed_bpm_map().contains_key(&gone),
+                "它的 BPM 不能留在排序里"
+            );
+            assert_eq!(
+                library.playlist().analyzed_bpm_map().get(&kept).copied(),
+                Some(92.0),
+                "别的曲目不受影响"
+            );
+        });
+
+        let seen = events.borrow();
+        assert!(
+            seen.iter().any(
+                |event| matches!(event, LibraryEvent::AnalysisDropped(ids) if ids == &vec![gone])
+            ),
+            "要让分析实体丢掉这首的内存结果"
+        );
+        drop(subscription);
     }
 
     fn fm_library(count: usize) -> Vec<Track> {

@@ -339,6 +339,17 @@ impl Playlist {
         &self.analyzed_bpm
     }
 
+    /// 丢掉这些曲目的离线分析 BPM，返回是否真的删掉了东西。
+    /// 文件内容被替换或曲目被移出曲库时调用：旧 BPM 属于上一份音频，
+    /// 留着会让 BPM 排序与混排把这首歌放在错的位置。
+    pub fn forget_analyzed_bpms(&mut self, ids: &[TrackId]) -> bool {
+        let mut changed = false;
+        for id in ids {
+            changed |= self.analyzed_bpm.remove(id).is_some();
+        }
+        changed
+    }
+
     /// 按当前排序键重新排序 `tracks` 与 `order`（供批量注入 BPM 后刷新顺序）。
     pub fn apply_current_sort(&mut self) {
         self.apply_sort();
@@ -1617,6 +1628,26 @@ mod tests {
             ordered,
             vec![t3.id, t2.id, t0.id, t1.id],
             "按 BPM 排序应优先取分析值、次取标签，并将未知 BPM 置于末尾"
+        );
+    }
+
+    /// 文件被换掉之后，上一份音频的分析 BPM 必须能整条丢掉，
+    /// 否则 BPM 排序会按一首已经不存在的节奏排位置。
+    #[test]
+    fn forget_analyzed_bpms_drops_only_the_named_tracks() {
+        let mut p = playlist(3);
+        let ids: Vec<TrackId> = p.tracks().iter().map(|t| t.id).collect();
+        p.set_analyzed_bpms([(ids[0], 128.0), (ids[1], 90.0)]);
+
+        assert!(p.forget_analyzed_bpms(&[ids[0]]));
+        assert!(
+            !p.analyzed_bpm_map().contains_key(&ids[0]),
+            "被点名的那首要走"
+        );
+        assert_eq!(p.analyzed_bpm_map().get(&ids[1]).copied(), Some(90.0));
+        assert!(
+            !p.forget_analyzed_bpms(&[ids[2]]),
+            "本来就没有的不算变化，调用方据此决定要不要重绘"
         );
     }
 

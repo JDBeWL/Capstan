@@ -43,20 +43,7 @@ fn main() {
                 },
             );
 
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            // 底栏左右两栏各 240px、进度条两端时间标签各 52px。
-            window_min_size: Some(size(px(settings::MIN_WINDOW_W), px(settings::MIN_WINDOW_H))),
-            titlebar: Some(TitlebarOptions {
-                // `appears_transparent: true` 关闭系统标题栏，仅 macOS 与 Windows 支持。
-                // 拖拽与窗口控件仍由 GPUI 应答。
-                // `title` 进任务栏 tooltip 与无障碍树的窗口名，留空会报出匿名窗口。
-                title: Some(SharedString::from("Capstan")),
-                appears_transparent: true,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        let options = window_options(bounds);
 
         // 开窗失败只记日志退出，不 panic，release 下没有控制台。
         if let Err(err) = cx.open_window(options, |window, cx| {
@@ -80,6 +67,28 @@ fn main() {
     });
 }
 
+/// 主窗口的创建参数。
+fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        // 底栏左右两栏各 240px、进度条两端时间标签各 52px。
+        window_min_size: Some(size(px(settings::MIN_WINDOW_W), px(settings::MIN_WINDOW_H))),
+        // GPUI 默认把非激活窗口的动画帧压到 30 fps（33.3 ms）。歌词页常被当第二块屏用，
+        // 焦点在别处时混音过渡与滚动会掉到 30 fps，与「歌词页开着就满帧」不符，故关掉这条限制。
+        // 绘制仍由脏标记与逐帧回调驱动，窗口没有变化时不会凭空出帧，关掉限流不等于空转。
+        inactive_frame_interval: None,
+        titlebar: Some(TitlebarOptions {
+            // `appears_transparent: true` 关闭系统标题栏，仅 macOS 与 Windows 支持。
+            // 拖拽与窗口控件仍由 GPUI 应答。
+            // `title` 进任务栏 tooltip 与无障碍树的窗口名，留空会报出匿名窗口。
+            title: Some(SharedString::from("Capstan")),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
 /// 每块屏幕的可见区域（已扣掉任务栏），逻辑像素。存档里的窗口要落进其中一块才算可用。
 fn visible_areas(cx: &App) -> Vec<(f32, f32, f32, f32)> {
     cx.displays()
@@ -94,4 +103,25 @@ fn visible_areas(cx: &App) -> Vec<(f32, f32, f32, f32)> {
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    // 不用 `use super::*`：`platform::*` 里带进来的 gpui `test` 宏会遮蔽内置 `#[test]`。
+    use super::window_options;
+    use capstan_ui::platform::{Bounds, point, px, size};
+
+    /// 歌词页常常待在失焦的窗口里播放。GPUI 默认把非激活窗口的动画帧压到 30 fps，
+    /// 混音过渡与滚动会跟着掉帧，所以这条限制必须一直关着。
+    #[test]
+    fn 非激活窗口也要满帧() {
+        let options = window_options(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(1200.), px(800.)),
+        ));
+        assert!(
+            options.inactive_frame_interval.is_none(),
+            "失焦不能成为降帧的理由"
+        );
+    }
 }

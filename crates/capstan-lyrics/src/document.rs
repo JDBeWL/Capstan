@@ -157,28 +157,39 @@ fn render_ass(lyrics: &Lyrics, source_label: &str) -> String {
     out
 }
 
+/// 原文行按 `{\kf}` 逐字写出。`{\kf}` 的单位是厘秒，和 ASS 时间戳同一精度。
+///
+/// 每个字的时长不能单独向上取整：15 个字各多算不到 9 ms，累积起来能把行尾顶出去，
+/// 而 `Dialogue` 的结束时刻是向下取整的绝对时间。读回时落在行尾之后的尾字会被丢掉，
+/// 于是「写出去再读回来」少一个字。这里改成按绝对厘秒定位，并一律夹在行内。
 fn original_ass_text(line: &LyricLine) -> String {
     let spelled: String = line.words.iter().map(|word| word.text.as_str()).collect();
     if line.words.len() <= 1 || spelled != line.text {
         return escape_ass(&line.text);
     }
+    let start_centis = ass_centis(line.start);
+    // 与 `ass_time` 同源：行尾向下取整，这就是 `Dialogue` 真实的长度。
+    let span = ass_centis(line.end.max(line.start)).saturating_sub(start_centis);
+    let offset = |time: Duration| ass_centis(time).saturating_sub(start_centis).min(span);
+
     let mut out = String::new();
-    let mut cursor = line.start;
+    let mut cursor = 0u64;
     for word in &line.words {
-        let gap = word.start.saturating_sub(cursor).as_millis().div_ceil(10);
-        if gap > 0 {
-            out.push_str("{\\kf");
-            out.push_str(&gap.to_string());
-            out.push('}');
+        let begin = offset(word.start).max(cursor);
+        let end = offset(word.end).max(begin);
+        if begin > cursor {
+            let _ = write!(out, "{{\\kf{}}}", begin - cursor);
         }
-        let centis = word.end.saturating_sub(word.start).as_millis().div_ceil(10);
-        out.push_str("{\\kf");
-        out.push_str(&centis.to_string());
-        out.push('}');
+        let _ = write!(out, "{{\\kf{}}}", end - begin);
         out.push_str(&escape_ass(&word.text));
-        cursor = word.end;
+        cursor = end;
     }
     out
+}
+
+/// 时间戳的厘秒数，向下取整。与 [`ass_time`] 的写法保持一致，`{\kf}` 才能对上时间轴。
+fn ass_centis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis() / 10).unwrap_or(u64::MAX)
 }
 
 fn push_dialogue(out: &mut String, start: &str, end: &str, style: &str, text: &str) {
@@ -298,6 +309,60 @@ mod tests {
             capstan_core::lyrics::parse_document(&document.lrc_preview).lines[0].text,
             "あいう"
         );
+    }
+
+    #[test]
+    fn 尾字不会因为厘秒取整被顶出行尾() {
+        // 真实载荷（QQ 音乐《散り散り》）。逐字是毫秒，ASS 的 `{\kf}` 是厘秒：
+        // 每个字单独向上取整，这一行累积多出 7 厘秒，尾字 `く` 正好被推到行尾上，
+        // 读回来时整句少一个字。
+        let spans: [(&str, u64, u64); 15] = [
+            ("お", 61_339, 61_507),
+            ("ぼ", 61_507, 61_630),
+            ("ろ", 61_630, 61_751),
+            ("雲", 61_751, 61_843),
+            ("の", 61_843, 61_941),
+            ("よ", 61_941, 61_984),
+            ("う", 61_985, 62_028),
+            ("に", 62_028, 62_123),
+            ("通", 62_123, 62_203),
+            ("り", 62_203, 62_279),
+            ("過", 62_279, 62_375),
+            ("ぎ", 62_375, 62_454),
+            ("て", 62_454, 62_555),
+            ("ゆ", 62_555, 62_742),
+            ("く", 62_742, 62_805),
+        ];
+        let mut line = sample_lyrics().lines.remove(0);
+        line.start = Duration::from_millis(61_339);
+        line.end = Duration::from_millis(62_805);
+        line.text = spans.iter().map(|(text, _, _)| *text).collect();
+        line.translation = None;
+        line.romaji = None;
+        line.words = spans
+            .iter()
+            .map(|(text, start, end)| LyricWord {
+                start: Duration::from_millis(*start),
+                end: Duration::from_millis(*end),
+                text: (*text).to_owned(),
+            })
+            .collect();
+        let lyrics = Lyrics {
+            lines: vec![line.clone()],
+            ..Lyrics::default()
+        };
+
+        let document = super::build(&lyrics, SourceFormat::Qrc, "QQ 音乐", &metadata());
+        let parsed = capstan_core::lyrics::parse_document(&document.ass_preview);
+        let round = &parsed.lines[0];
+
+        assert_eq!(round.words.len(), line.words.len(), "尾字不能被丢掉");
+        let spelled: String = round.words.iter().map(|word| word.text.as_str()).collect();
+        assert_eq!(spelled, line.text, "逐字拼起来必须还是整句");
+        for word in &round.words {
+            assert!(word.start < line.end, "逐字不能越过行尾：{:?}", word.text);
+            assert!(word.end <= line.end && word.end >= word.start);
+        }
     }
 
     #[test]

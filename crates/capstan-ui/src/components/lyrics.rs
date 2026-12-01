@@ -58,6 +58,15 @@ const SCROLL_SECONDS: f32 = 0.26;
 /// 缓动结束后的补帧额度。渲染前已检查 `is_animating`，需包含到达终点的那一帧。
 const SCROLL_SETTLE: Duration = Duration::from_millis(24);
 
+/// 滚轮一格折算的像素。平台给的是「行数」，按三行左右的高度换算，
+/// 与常见列表的手感一致。
+const WHEEL_LINE_HEIGHT: f32 = 56.0;
+
+/// 手动浏览的保留时长。滚过之后先按用户的意思停住，但只停这么久：
+/// 再往后播放翻到下一句，视线就该交还给当前句，否则歌词会一直停在半空，
+/// 还得用户自己去点「回到当前」。
+const MANUAL_HOLD: Duration = Duration::from_secs(3);
+
 /// 空状态眉标字号，比正文的 `// ...` 大一档以保持视觉层级。
 const NOTICE_EYEBROW: f32 = 15.0;
 /// 入场位移时长，晚于遮罩淡入开始。
@@ -211,6 +220,12 @@ pub struct LyricsView {
     split: bool,
     /// 本帧的滚动偏移。本视图据此平移整列，当前句据此把行定位到同一条锚线上。
     shown_offset: f32,
+    /// 用户手动滚过之后的偏移。`Some` 表示暂停跟随播放，画面停在用户正在看的位置；
+    /// 换曲、点歌词跳转或点「回到当前」时归零，重新跟着唱到的那句走。
+    manual_offset: Option<f32>,
+    /// 最后一次手动滚动或点击「回到当前」的时刻，用于 [`MANUAL_HOLD`] 的计时。
+    /// 与 `manual_offset` 同生同灭。
+    manual_at: Option<Instant>,
     /// 下一帧把滚动直接落到目标而不是缓动。换曲时置位，见 [`Scroll::jump_to`]。
     scroll_snap: bool,
     /// 歌词屏开着还是关着。关闭瞬间要显式刷新当前句层，见 [`Self::sync_active`]。
@@ -436,6 +451,16 @@ impl LyricsView {
         // 混音起止各点燃一帧：开始这一帧之后由 `render` 里的 `on_next_frame` 逐帧接力，
         // 结束这一帧负责把胶囊与其音柱动画从树里摘掉。
         let mix_sub = cx.subscribe(&playback, |this, _, event: &PlaybackEvent, cx| {
+            // 用户跳转（点歌词行、拖进度条、快进快退）就是把注意力放回这一句，
+            // 手动浏览到此结束，画面重新跟着播放走。
+            if matches!(event, PlaybackEvent::Sought) {
+                if this.manual_offset.take().is_some() {
+                    this.manual_at = None;
+                    this.scroll_snap = false;
+                    cx.notify();
+                }
+                return;
+            }
             if !matches!(event, PlaybackEvent::MixingChanged) {
                 return;
             }
@@ -520,6 +545,8 @@ impl LyricsView {
             base,
             split: false,
             shown_offset: 0.0,
+            manual_offset: None,
+            manual_at: None,
             scroll_snap: false,
             active_visible: false,
             was_open: false,
@@ -571,6 +598,24 @@ impl LyricsView {
             Loaded::Ready(lyrics) => Some(lyrics),
             Loaded::Idle | Loaded::Loading | Loaded::Missing | Loaded::Failed(_) => None,
         }
+    }
+
+    /// 当前偏移下真正落在正文框里的行范围，供手动浏览时扩大绘制窗口。
+    /// 首帧还没有正文矩形，返回空范围（`first > last`），由当前句附近那一段兜底。
+    fn rows_in_view(&self) -> (usize, usize) {
+        let Some(body) = self.body_rect.get() else {
+            return (usize::MAX, 0);
+        };
+        if self.heights.is_empty() {
+            return (usize::MAX, 0);
+        }
+        // 列顶 = 正文框中线 - 偏移，所以内容坐标 [偏移 - 半高, 偏移 + 半高] 就是可见带。
+        let half = f32::from(body.size.height) / 2.0;
+        rows_in_band(
+            &self.heights,
+            self.shown_offset - half,
+            self.shown_offset + half,
+        )
     }
 
     /// 推进混音进度并返回展示值，混音结束时归零。
@@ -651,6 +696,8 @@ impl LyricsView {
         // 丢弃旧歌的滚动进度，新歌词出现时按自己的高度表直接定位。
         self.scroll.jump_to(0.0);
         self.shown_offset = 0.0;
+        self.manual_offset = None;
+        self.manual_at = None;
         self.scroll_snap = true;
         self.refresh_active_row(cx);
     }
@@ -725,6 +772,12 @@ impl LyricsView {
         self.active_row.update(cx, |_, cx| cx.notify());
     }
 
+    /// 结束手动浏览，画面重新跟着唱到的那一句走。偏移与计时必须同进同退。
+    fn resume_follow(&mut self) {
+        self.manual_offset = None;
+        self.manual_at = None;
+    }
+
     /// 重算当前行与当前字。遮罩关着就不动，两者都没变也不重绘。
     fn sync_active(&mut self, cx: &mut Context<Self>) {
         let showing = self.shell.read(cx).shows_lyrics();
@@ -753,6 +806,11 @@ impl LyricsView {
             self.word = next_word;
             // 仅当前行高度变化，邻行高度表保持不变。
             self.heights_stale = true;
+            // 手动浏览有保质期：停够 `MANUAL_HOLD` 之后播放翻到下一句，视线就该交还。
+            // 只认换行做触发点，不按时间强行拉回，免得用户正读到一半画面被抽走。
+            if self.manual_offset.is_some() && manual_expired(self.manual_at, Instant::now()) {
+                self.resume_follow();
+            }
             // 换行影响整列的字号与透明度，两处视图均需重绘。
             self.refresh_active_row(cx);
             cx.notify();
@@ -1155,6 +1213,20 @@ fn mix_rail(stage: f32, p: f32, alpha: f32) -> AnyElement {
 impl LyricsView {
     fn lyrics_tools(&self, has_romaji: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut tools = div().flex().items_center().gap(px(theme::GAP_SM));
+        if self.manual_offset.is_some() {
+            // 手动浏览中。给一个明确的出口：否则只能靠点歌词行（会跳转）或拖进度条回去。
+            tools = tools.child(
+                crate::common::button::button_shell(
+                    "lyrics-follow-now",
+                    crate::common::button::ButtonKind::Secondary,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.resume_follow();
+                    cx.notify();
+                }))
+                .child("回到当前"),
+            );
+        }
         if has_romaji {
             let settings = self.settings.clone();
             tools = tools.child(
@@ -1279,14 +1351,11 @@ impl Render for LyricsView {
         // 每帧请求下一次绘制，使动画节奏与显示器刷新率一致。
         if (mixing && playing) || self.scroll.is_animating() {
             let view = self.frame_tick.clone();
-            // 混音期预览亮度逐帧变化，独立缓存的当前句也须同步重绘。
-            // 否则换行后会保留旧亮度，直至下一次换行。
-            let active = mixing.then(|| self.active_row.clone());
+            // 当前句是独立缓存的兄弟视图，偏移每帧都在变，不同步通知它就会停在旧位置。
+            let active = self.active_row.clone();
             window.on_next_frame(move |_, cx| {
                 view.update(cx, |_, cx| cx.notify()).ok();
-                if let Some(active) = active.as_ref() {
-                    active.update(cx, |_, cx| cx.notify());
-                }
+                active.update(cx, |_, cx| cx.notify());
             });
         }
         let info_seq = self.meta.key(display.as_ref().map(|t| t.id));
@@ -1331,7 +1400,15 @@ impl Render for LyricsView {
 
         let anchor = self.active.unwrap_or(0);
         let offset = active_center_from_top(&self.heights, anchor);
-        if self.scroll_snap {
+        if let Some(manual) = self.manual_offset {
+            // 手动浏览期间不做补间，也不跟着换行跑；画面停在用户放下的位置。
+            // 改字号、改宽之后高度表会换一套，旧偏移要重新夹一次，否则会停在内容外面。
+            let (min, max) = scroll_bounds(&self.heights);
+            let manual = manual.clamp(min, max);
+            self.manual_offset = Some(manual);
+            self.scroll.jump_to(manual);
+            self.scroll_snap = false;
+        } else if self.scroll_snap {
             self.scroll.jump_to(offset);
             self.scroll_snap = false;
         } else {
@@ -1343,9 +1420,31 @@ impl Render for LyricsView {
         let tools = self.lyrics_tools(has_romaji, window, cx);
         let reduce = cx.reduce_motion();
         let closing = !self.shell.read(cx).shows_lyrics();
+        // 滚轮浏览歌词：滚轮向上看更早的句子。手动滚过之后暂停跟随播放，
+        // 否则每换一行画面都会被拽回当前句，根本看不了前后文。
+        let wheel = cx.listener(|this, event: &ScrollEvent, _window, cx| {
+            let delta = match event.delta {
+                ScrollDelta::Pixels(delta) => f32::from(delta.y),
+                ScrollDelta::Lines(delta) => delta.y * WHEEL_LINE_HEIGHT,
+            };
+            if delta == 0.0 || this.heights.is_empty() {
+                return;
+            }
+            let (min, max) = scroll_bounds(&this.heights);
+            let from = this.manual_offset.unwrap_or(this.shown_offset);
+            let next = (from - delta).clamp(min, max);
+            if this.manual_offset != Some(next) {
+                this.manual_offset = Some(next);
+                // 每次滚轮都把保质期重新起算：手一直没停就是还在读。
+                this.manual_at = Some(Instant::now());
+                // 当前句挂在兄弟视图上，手动滚动是瞬时的，要单独通知它跟到新位置。
+                this.refresh_active_row(cx);
+                cx.notify();
+            }
+        });
         let body = match (&self.state, track.as_ref()) {
             (Loaded::Ready(lyrics), Some(_)) => {
-                self.lyrics_body(lyrics, closing, self.lyrics_preview(mixing))
+                self.lyrics_body(lyrics, closing, self.lyrics_preview(mixing), wheel)
             }
             (Loaded::Loading, _) => notice(
                 "Loading",
@@ -2018,9 +2117,20 @@ impl LyricsView {
     /// 按 [`row_height`] 排布歌词正文，并通过滚动偏移将当前句置于容器中央。
     /// 当前句由兄弟视图绘制，正文仅留等高槽位；`closing` 为真时当前句层已清空，
     /// 改由正文静态绘制，使整屏随遮罩一起淡出。
-    fn lyrics_body(&self, lyrics: &Rc<Lyrics>, closing: bool, preview: f32) -> AnyElement {
+    fn lyrics_body(
+        &self,
+        lyrics: &Rc<Lyrics>,
+        closing: bool,
+        preview: f32,
+        wheel: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
         let anchor = self.active.unwrap_or(0);
-        let (first, last) = visible_window(self.active, lyrics.lines.len());
+        // 当前句附近这一段的必须画：当前句由兄弟视图叠在上面，静态列要给它留出等高占位。
+        let (active_first, active_last) = visible_window(self.active, lyrics.lines.len());
+        // 手动浏览时视口可能已经离开当前句很远，把偏移对应的那一段也算进来。
+        let (view_first, view_last) = self.rows_in_view();
+        let first = active_first.min(view_first);
+        let last = active_last.max(view_last);
         let above: f32 = self.heights[..first].iter().sum();
         let below: f32 = self.heights[last + 1..].iter().sum();
 
@@ -2096,11 +2206,13 @@ impl LyricsView {
         };
 
         div()
+            .id("lyrics-scroll")
             .flex_1()
             .min_w_0()
             .min_h_0()
             .relative()
             .overflow_hidden()
+            .on_scroll(wheel)
             // 预览亮度置于内容过渡内部，避免其动画值覆盖外层透明度。
             .opacity(preview)
             .child(
@@ -2418,6 +2530,44 @@ fn row_top(heights: &[f32], offset: f32, index: usize) -> f32 {
     heights[..index].iter().sum::<f32>() - offset
 }
 
+/// 内容坐标 `band_top..band_bottom` 覆盖到的行范围，闭区间。
+/// 偏移始终在内容范围内，所以至少能命中一行；高度表为空时返回 `(0, 0)`。
+fn rows_in_band(heights: &[f32], band_top: f32, band_bottom: f32) -> (usize, usize) {
+    let Some(last_index) = heights.len().checked_sub(1) else {
+        return (0, 0);
+    };
+    let mut first = None;
+    let mut last = last_index;
+    let mut top = 0.0;
+    for (index, height) in heights.iter().enumerate() {
+        let bottom = top + height;
+        if bottom > band_top && top < band_bottom {
+            first.get_or_insert(index);
+            last = index;
+        }
+        top = bottom;
+        if top > band_bottom {
+            break;
+        }
+    }
+    (first.unwrap_or(last_index), last)
+}
+
+/// 手动滚动的可用范围：首行居中到末行居中。再往外没有内容可看。
+fn scroll_bounds(heights: &[f32]) -> (f32, f32) {
+    let Some(last) = heights.last() else {
+        return (0.0, 0.0);
+    };
+    let content: f32 = heights.iter().sum();
+    (0.0, (content - last / 2.0).max(0.0))
+}
+
+/// 手动浏览是否已经过期。没有计时记录（理论上不会出现）按过期处理，
+/// 宁可跟回去，也不要一直卡在一个没人认领的偏移上。
+fn manual_expired(since: Option<Instant>, now: Instant) -> bool {
+    since.is_none_or(|at| now.saturating_duration_since(at) >= MANUAL_HOLD)
+}
+
 /// 绘制歌词行。`is_active` 决定字号与逐字上色，否则按普通文本绘制。
 #[allow(clippy::too_many_arguments)]
 fn lyric_row(
@@ -2482,8 +2632,10 @@ fn lyric_row(
             .child(wrap_text(&line.text, size, is_active, text_w))
     };
 
-    let group = SharedString::from(format!("lyric-row-{index}"));
+    // 可悬停、可点击的区域就是这块药丸本身。整行铺满正文列，但短句右边并没有字，
+    // 那片空白以前跟着高亮、点一下还会跳行，看起来像整条横带被选中。
     let mut pill = div()
+        .id(SharedString::from(format!("lyric-pill-{index}")))
         .flex_none()
         .flex()
         .flex_col()
@@ -2492,7 +2644,9 @@ fn lyric_row(
         .px(px(theme::GAP_LG))
         .py(px(PILL_PAD_Y))
         .rounded(px(theme::radius_lg()))
-        .group_hover(group.clone(), |style| style.bg(theme::hover()));
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .on_click(seek_handler(playback, line.start));
 
     // 罗马音紧邻原文上方，译文置于原文下方。
     for part in romaji_rows(line, show_romaji) {
@@ -2532,6 +2686,8 @@ fn lyric_row(
         );
     }
 
+    // 竖条只表示「唱到这一句」。以前非当前行悬停也会让它淡入，整条空白带都跟着亮，
+    // 和当前行几乎分不出来。
     let marker = div()
         .absolute()
         .left_0()
@@ -2539,10 +2695,7 @@ fn lyric_row(
         .bottom_0()
         .w(px(if is_active { 3. } else { 2. }))
         .bg(theme::trace())
-        .when(!is_active, |bar| {
-            bar.opacity(0.0)
-                .group_hover(group.clone(), |style| style.opacity(0.45))
-        });
+        .when(!is_active, |bar| bar.opacity(0.0));
 
     let inner = div()
         .relative()
@@ -2558,7 +2711,6 @@ fn lyric_row(
 
     div()
         .id(SharedString::from(format!("lyric-{index}")))
-        .group(group)
         .flex_none()
         .w_full()
         .h(px(height))
@@ -2570,8 +2722,6 @@ fn lyric_row(
         .justify_center()
         .when(!split, Styled::text_center)
         .when(split, Styled::text_left)
-        .cursor_pointer()
-        .on_click(seek_handler(playback, line.start))
         .child(inner)
 }
 
@@ -2844,7 +2994,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::rc::Rc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::{
         CAPSULE_OUT, CoverFrame, HANDOFF_BEGIN, LINE_BOX_RATIO, Loaded, MixRamp, PAIR_GAP,
@@ -3221,6 +3371,55 @@ mod tests {
         assert!(
             (0.2..=0.6).contains(&band),
             "带太窄和硬切没区别，太宽整个字都泡在渐变里：{band}"
+        );
+    }
+
+    /// 手动滚动的范围：首行居中到末行居中。再往外没有内容，硬滚只会露出空白。
+    #[test]
+    fn 手动滚动被夹在内容范围内() {
+        let heights = vec![H; 3];
+        assert_eq!(super::scroll_bounds(&heights), (0.0, 2.5 * H));
+        assert_eq!(super::scroll_bounds(&[]), (0.0, 0.0), "空列不能 panic");
+    }
+
+    /// 手动浏览时视口可能离当前句很远，绘制窗口要按偏移算，否则那片区域是空白。
+    #[test]
+    fn 可见窗口跟着滚动偏移走() {
+        let heights = vec![H; 5];
+        // 可见带覆盖第 1、2 行，边界上的第 3 行不算。
+        assert_eq!(
+            super::rows_in_band(&heights, H, 3.0 * H),
+            (1, 2),
+            "带内首尾都算，边界外不算"
+        );
+        assert_eq!(super::rows_in_band(&heights, -H, H), (0, 0), "顶部只露首行");
+        assert_eq!(
+            super::rows_in_band(&heights, 4.0 * H, 6.0 * H),
+            (4, 4),
+            "滚到底也要画出末行"
+        );
+        assert_eq!(super::rows_in_band(&[], 0.0, H), (0, 0), "空列不能 panic");
+    }
+
+    /// 手动浏览有 3 秒保质期：期内换行不抢画面，过期后换行就交还跟随。
+    #[test]
+    fn 手动浏览过三秒后换行就重新跟随() {
+        let now = Instant::now();
+        assert!(
+            !super::manual_expired(Some(now), now),
+            "刚滚完就换行，用户还在读，不能抢画面"
+        );
+        assert!(
+            !super::manual_expired(Some(now), now + Duration::from_millis(2_900)),
+            "差一点点也算还没过期"
+        );
+        assert!(
+            super::manual_expired(Some(now), now + super::MANUAL_HOLD),
+            "正好满 3 秒就该交还"
+        );
+        assert!(
+            super::manual_expired(None, now),
+            "没有计时记录时宁可跟回去，也别卡在无主偏移上"
         );
     }
 

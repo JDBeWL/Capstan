@@ -5,15 +5,15 @@ use std::sync::Arc;
 
 use capstan_core::{Track, TrackId, artist_keys_str, format_duration};
 use capstan_lyrics::{
-    LyricCandidate, LyricDocument, LyricProvider, LyricsError, SearchQuery, SearchResults,
-    SourceFormat,
+    LyricCandidate, LyricDocument, LyricProvider, LyricsError, ReplaceMode, SearchQuery,
+    SearchResults, SourceFormat,
 };
 
 use crate::common::button::{ButtonKind, TAB_STOP, button_shell, text_button};
 use crate::common::scroll::scrollbar;
 use crate::components::SettingsEntity;
 use crate::entities::{LyricsEntity, LyricsEvent, error_message};
-use crate::icon::{Glyph, icon_inherit};
+use crate::icon::Glyph;
 use crate::platform::*;
 use crate::settings::Settings;
 use crate::theme;
@@ -391,7 +391,7 @@ impl LyricPicker {
         cx.notify();
     }
 
-    fn apply_selected(&mut self, replace_confirmed: bool, cx: &mut Context<Self>) {
+    fn apply_selected(&mut self, replace: Option<ReplaceMode>, cx: &mut Context<Self>) {
         if self.is_applying(cx) {
             return;
         }
@@ -402,7 +402,8 @@ impl LyricPicker {
         ) else {
             return;
         };
-        if !replace_confirmed && self.replace_path.is_some() {
+        // 还没问过用户旧侧文件怎么办，就不能偷偷写盘。
+        if replace.is_none() && self.replace_path.is_some() {
             return;
         }
         self.apply_error = None;
@@ -413,7 +414,7 @@ impl LyricPicker {
                 track,
                 candidate.provider,
                 self.save_to_disk,
-                replace_confirmed,
+                replace,
                 cx,
             );
         });
@@ -634,7 +635,9 @@ impl Render for LyricPicker {
                 },
             )
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_provider(provider, cx)))
-            .when(selected, |el| el.child(icon_inherit(Glyph::Check, 12.)))
+            // 选中标记是贴着左内缘的一根细竖条，和歌词当前行、侧栏选中项同一套语言。
+            // 勾号在这么小的字号上更像数学符号，和整体气质对不上。
+            .when(selected, |el| el.child(crate::common::mark::edge(6., 8.)))
             .child(provider.label());
             sources = sources.child(source);
         }
@@ -1013,7 +1016,7 @@ impl Render for LyricPicker {
                 "应用歌词"
             },
             ButtonKind::Primary,
-            cx.listener(|this, _, _, cx| this.apply_selected(false, cx)),
+            cx.listener(|this, _, _, cx| this.apply_selected(None, cx)),
         );
         let mut footer = div()
             .flex()
@@ -1053,7 +1056,7 @@ impl Render for LyricPicker {
                     .child(
                         div()
                             .text_color(theme::text())
-                            .child("已有侧文件，是否备份后替换？"),
+                            .child("已有侧文件，要替换它吗？"),
                     )
                     .child(
                         div()
@@ -1064,12 +1067,24 @@ impl Render for LyricPicker {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap(px(theme::GAP_SM))
                             .child(text_button(
                                 "lyric-confirm-replace",
                                 "备份并替换",
                                 ButtonKind::Primary,
-                                cx.listener(|this, _, _, cx| this.apply_selected(true, cx)),
+                                cx.listener(|this, _, _, cx| {
+                                    this.apply_selected(Some(ReplaceMode::Backup), cx);
+                                }),
+                            ))
+                            // 旧侧文件不要了就直接覆盖。不可回退，所以不设成主按钮。
+                            .child(text_button(
+                                "lyric-confirm-overwrite",
+                                "直接替换（不备份）",
+                                ButtonKind::Secondary,
+                                cx.listener(|this, _, _, cx| {
+                                    this.apply_selected(Some(ReplaceMode::Overwrite), cx);
+                                }),
                             ))
                             .child(text_button(
                                 "lyric-cancel-replace",

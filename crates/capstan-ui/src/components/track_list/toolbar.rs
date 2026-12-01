@@ -297,7 +297,8 @@ fn follow_toggle(library: Entity<LibraryEntity>, on: bool) -> impl IntoElement {
 pub(super) fn selection_toggle(list: WeakEntity<TrackList>, selecting: bool) -> impl IntoElement {
     toggle_pill(
         "header-select",
-        Glyph::Check,
+        // 列表图标表示「逐行挑选」这个动作。勾号留给选中态，工具条上不再出现两副勾。
+        Glyph::List,
         if selecting { "退出多选" } else { "多选" },
         selecting,
         move |_, _, cx| {
@@ -407,9 +408,8 @@ fn sort_menu(
         let mut menu = menu;
         for key in SortKey::ALL {
             let library = library.clone();
-            let checked = if key == current { "✓ " } else { "" };
             menu = menu.item(
-                PopupMenuItem::new(format!("{checked}{}", key.label())).on_click(
+                crate::common::menu::long_item_marked(key.label(), key == current).on_click(
                     move |_, _, cx| {
                         library.update(cx, |library, cx| library.sort_by(key, cx));
                     },

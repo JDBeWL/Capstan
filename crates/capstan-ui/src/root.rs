@@ -409,14 +409,27 @@ impl RootView {
                         .update(cx, |toast, cx| toast.show_plain(message, cx));
                 }
                 // 用户主动点的「重读全部标签」跑完了。
-                LibraryEvent::Refreshed { count } => {
-                    let message = if *count == 0 {
-                        "无可刷新曲目".to_owned()
-                    } else {
-                        format!("已刷新 {count} 首标签")
+                LibraryEvent::Refreshed { count, dropped } => {
+                    let message = match (*count, *dropped) {
+                        (0, 0) => "无可刷新曲目".to_owned(),
+                        (count, 0) => format!("已刷新 {count} 首标签"),
+                        (0, dropped) => format!("已移除 {dropped} 首已不在磁盘的曲目"),
+                        (count, dropped) => {
+                            format!("已刷新 {count} 首标签，移除 {dropped} 首已不在磁盘的曲目")
+                        }
                     };
                     this.toast
                         .update(cx, |toast, cx| toast.show_plain(message, cx));
+                }
+                // 这些曲目的分析结果过期了：文件被换过，或者行已经被剔出曲库。
+                // 内存结果按 id 缓存，不丢掉的话同一首歌会一直显示上一份音频的 BPM 与调性。
+                LibraryEvent::AnalysisDropped(ids) => {
+                    let ids = ids.clone();
+                    this.analysis
+                        .update(cx, |analysis, cx| analysis.forget(&ids, cx));
+                    this.sync_analysis_demand(cx);
+                    // 混音预载里存的是按旧 BPM 与调性算出来的方案，失效之后要重新算。
+                    this.refresh_preload(cx);
                 }
                 // 导入链路的失败，如对话框开不了、扫描线程起不来。
                 LibraryEvent::Failed(message) => {

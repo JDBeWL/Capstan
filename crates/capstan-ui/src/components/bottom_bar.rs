@@ -69,12 +69,9 @@ impl BottomBar {
     }
 }
 
-fn mark_if(selected: bool, text: &str) -> String {
-    if selected {
-        format!("✓ {text}")
-    } else {
-        text.to_owned()
-    }
+/// 设备菜单里的选中标记。竖条而非勾号，见 [`crate::common::mark`]。
+fn mark_if(selected: bool, text: &str) -> PopupMenuItem {
+    crate::common::menu::long_item_marked(text.to_owned(), selected)
 }
 
 /// 设备菜单。列表在展开这一刻才读。插拔随时会改它，预造一份只会显示过期数据。
@@ -91,12 +88,10 @@ fn device_menu(
         let playback = playback.clone();
         let settings = settings.clone();
         menu = menu.item(
-            PopupMenuItem::new(mark_if(current.is_none(), "跟随系统默认")).on_click(
-                move |_, _, cx| {
-                    playback.update(cx, |playback, cx| playback.set_device(None, cx));
-                    settings.update(cx, |settings, cx| settings.set_preferred_device(None, cx));
-                },
-            ),
+            mark_if(current.is_none(), "跟随系统默认").on_click(move |_, _, cx| {
+                playback.update(cx, |playback, cx| playback.set_device(None, cx));
+                settings.update(cx, |settings, cx| settings.set_preferred_device(None, cx));
+            }),
         );
     }
 
@@ -113,19 +108,15 @@ fn device_menu(
         let playback = playback.clone();
         let settings = settings.clone();
         let id = device.id.clone();
-        menu = menu.item(
-            crate::common::menu::long_item(mark_if(selected, &device.name)).on_click(
-                move |_, _, cx| {
-                    let chosen = id.clone();
-                    playback.update(cx, |playback, cx| {
-                        playback.set_device(Some(chosen.clone()), cx);
-                    });
-                    settings.update(cx, |settings, cx| {
-                        settings.set_preferred_device(Some(chosen), cx);
-                    });
-                },
-            ),
-        );
+        menu = menu.item(mark_if(selected, &device.name).on_click(move |_, _, cx| {
+            let chosen = id.clone();
+            playback.update(cx, |playback, cx| {
+                playback.set_device(Some(chosen.clone()), cx);
+            });
+            settings.update(cx, |settings, cx| {
+                settings.set_preferred_device(Some(chosen), cx);
+            });
+        }));
     }
 
     menu

@@ -84,9 +84,19 @@ const LABEL_MAX_W: f32 = 320.0;
 /// 一条文字可能很长的菜单项。限最宽 + 省略号，不是固定宽。
 /// 不加 tooltip。`.tooltip()` 要求元素有 id，而重名歌单与专辑会让两项撞同一个 id。
 pub fn long_item(text: impl Into<SharedString>) -> PopupMenuItem {
+    long_item_marked(text, false)
+}
+
+/// 带选中标记的长条目。标记是挂在内容左缘外侧的一根细竖条，绝对定位不占布局，
+/// 所以同一份菜单里带标记与不带标记的条目标签左缘仍然对齐。
+pub fn long_item_marked(text: impl Into<SharedString>, marked: bool) -> PopupMenuItem {
     let text = text.into();
     PopupMenuItem::element(move |_window, _cx| {
-        div().max_w(px(LABEL_MAX_W)).truncate().child(text.clone())
+        div()
+            .relative()
+            .max_w(px(LABEL_MAX_W))
+            .when(marked, |el| el.child(crate::common::mark::menu()))
+            .child(div().truncate().child(text.clone()))
     })
 }
 
@@ -275,9 +285,8 @@ pub fn track_context_menu(
         }
         for (id, name, inside) in lists {
             let library = library.clone();
-            let mark = if inside { "✓ " } else { "" };
-            menu = menu.item(long_item(format!("{mark}加入「{name}」")).on_click(
-                move |_, _, cx| {
+            menu = menu.item(
+                long_item_marked(format!("加入「{name}」"), inside).on_click(move |_, _, cx| {
                     library.update(cx, |library, cx| {
                         if inside {
                             library.remove_from_collection(id, track_id, cx);
@@ -285,8 +294,8 @@ pub fn track_context_menu(
                             library.add_to_collection(id, track_id, cx);
                         }
                     });
-                },
-            ));
+                }),
+            );
         }
         {
             let library = library.clone();

@@ -110,6 +110,13 @@ impl FileStamp {
     pub fn matches(&self, other: &Self) -> bool {
         self.modified.is_some() && self.modified == other.modified && self.size == other.size
     }
+
+    /// 确定的「换了一份文件」：两边都读到了时间戳且对不上。与 [`Self::matches`] 的 `false`
+    /// 不同，这里不把「拿不准」算成变化——旧存档没有指纹，重读一遍不该把整库分析结果作废，
+    /// 而那些结果在下次启动读缓存时会因指纹不符被自然丢弃。
+    pub fn replaced_by(&self, other: &Self) -> bool {
+        self.modified.is_some() && other.modified.is_some() && !self.matches(other)
+    }
 }
 
 /// 一首曲目的元信息。封面字节不在里面，只记 `has_cover`，按需走 [`crate::metadata::read_cover`]。
@@ -527,5 +534,32 @@ mod tests {
         assert!(!FileStamp::default().matches(&FileStamp::default()));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 「换了一份文件」只在两边都有指纹时才成立。拿不准的一律不算变化，
+    /// 否则升级后第一次重读标签会把整库的分析结果推倒重算。
+    #[test]
+    fn 换文件要两边都有指纹才算() {
+        let old = FileStamp {
+            modified: Some(1_000),
+            size: Some(3),
+        };
+        let same = FileStamp {
+            modified: Some(1_000),
+            size: Some(3),
+        };
+        let retagged = FileStamp {
+            modified: Some(2_000),
+            size: Some(5),
+        };
+        let no_stamp = FileStamp::default();
+
+        assert!(!old.replaced_by(&same), "同一份文件不算换");
+        assert!(old.replaced_by(&retagged), "时间与大小都变了，确实换了");
+        assert!(
+            !old.replaced_by(&no_stamp),
+            "缺指纹只是拿不准，不能当变化处理"
+        );
+        assert!(!no_stamp.replaced_by(&old), "老条目没有指纹，同样不算");
     }
 }

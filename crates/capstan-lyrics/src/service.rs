@@ -713,6 +713,12 @@ mod tests {
             "/api/search/get/web",
             test_fixtures::samples()["netease_search"].clone(),
         );
+        // 酷狗先查曲库拿音源 hash，再回落到关键词入口，所以这里两个端点都要就位。
+        mount_get_json(
+            &server,
+            "/api/v3/search/song",
+            serde_json::json!({"status": 1, "data": {"info": []}}),
+        );
         mount_get_json(
             &server,
             "/search",
@@ -722,7 +728,7 @@ mod tests {
         let results = service.search(&query(), &LyricProvider::all());
         assert!(results.errors.is_empty());
         let requests = server.requests();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4, "曲库探一次，三家各搜一次");
         for request in requests {
             assert!(!request.headers.contains_key("cookie"));
             let body = String::from_utf8_lossy(&request.body);

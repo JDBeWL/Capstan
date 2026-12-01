@@ -22,6 +22,10 @@ pub enum LyricsError {
     InvalidPayload(String),
     #[error("provider response exceeded the size limit")]
     ResponseTooLarge,
+    /// 生成的歌词文档没有通过回读校验。与 [`Self::WriteFailed`] 分开：那是磁盘没写成，
+    /// 这里是数据本身有问题，提示用户去查权限只会把人引偏。
+    #[error("generated lyrics document is invalid: {0}")]
+    InvalidDocument(String),
     #[error("failed to write lyrics sidecar: {0}")]
     WriteFailed(String),
 }
@@ -48,4 +52,4 @@ pub use http::{Endpoints, HttpClient, Limits, RequestControl};
 pub use r#match::{auto_candidates, auto_eligible, score};
 pub use provider::{LyricCandidate, LyricProvider, SearchQuery, SourceFormat};
 pub use service::{LyricsService, SearchResults};
-pub use sidecar::write_sidecar;
+pub use sidecar::{ReplaceMode, write_sidecar, write_sidecar_with};

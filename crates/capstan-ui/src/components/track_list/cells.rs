@@ -4,12 +4,12 @@ use capstan_core::{Track, TrackId, UNKNOWN_ALBUM};
 
 use crate::cover::CoverCache;
 use crate::entities::{LibraryEntity, ScopeKind};
-use crate::icon::{Glyph, icon, icon_inherit};
+use crate::icon::{Glyph, icon_inherit};
 use crate::platform::*;
 use crate::theme;
 
 use super::row::RowState;
-use super::{CHECK_BOX, CHECK_W, LIKE_W, RowEnv, TrackList, TrackListEvent};
+use super::{CHECK_BOX, CHECK_DOT, CHECK_W, LIKE_W, RowEnv, TrackList, TrackListEvent};
 use crate::components::track_drag::{DragGhost, DragTrack};
 
 pub(super) fn check_cell(
@@ -55,8 +55,15 @@ pub(super) fn check_cell(
                 } else {
                     theme::transparent()
                 })
+                // 选中态用圆点而不是勾号：勾在这套细字重的界面里像数学符号，
+                // 圆点与界面别处的标记语言一致。方框本身仍然是「可勾选」的形状。
                 .when(picked, |frame| {
-                    frame.child(icon(Glyph::Check, 12., theme::text_on_control()))
+                    frame.child(
+                        div()
+                            .size(px(CHECK_DOT))
+                            .rounded_full()
+                            .bg(theme::text_on_control()),
+                    )
                 }),
         )
         .into_any_element()

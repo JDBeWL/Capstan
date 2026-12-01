@@ -95,6 +95,7 @@ pub struct Endpoints {
     pub netease_search: String,
     pub netease_lyric: String,
     pub kugou_search: String,
+    pub kugou_song_search: String,
     pub kugou_download: String,
 }
 
@@ -108,6 +109,8 @@ impl Default for Endpoints {
             netease_search: "https://music.163.com/api/search/get/web".into(),
             netease_lyric: "https://music.163.com/api/song/lyric/v1".into(),
             kugou_search: "https://lyrics.kugou.com/search".into(),
+            // 曲库检索。歌词接口只按音源 hash 索引，得先来这里把 hash 找出来。
+            kugou_song_search: "https://mobiles.kugou.com/api/v3/search/song".into(),
             kugou_download: "https://lyrics.kugou.com/download".into(),
         }
     }
@@ -124,11 +127,12 @@ impl Endpoints {
             netease_search: format!("{base}/api/search/get/web"),
             netease_lyric: format!("{base}/api/song/lyric/v1"),
             kugou_search: format!("{base}/search"),
+            kugou_song_search: format!("{base}/api/v3/search/song"),
             kugou_download: format!("{base}/download"),
         }
     }
 
-    pub fn urls(&self) -> [&str; 8] {
+    pub fn urls(&self) -> [&str; 9] {
         [
             &self.qq_music_search,
             &self.qq_search_fallback,
@@ -137,6 +141,7 @@ impl Endpoints {
             &self.netease_search,
             &self.netease_lyric,
             &self.kugou_search,
+            &self.kugou_song_search,
             &self.kugou_download,
         ]
     }
@@ -996,7 +1001,7 @@ mod tests {
             "http://127.0.0.1:1234/lyric/fcgi-bin/fcg_query_lyric_new.fcg"
         );
         assert_eq!(test.kugou_download, "http://127.0.0.1:1234/download");
-        assert_eq!(endpoints.urls().len(), 8);
+        assert_eq!(endpoints.urls().len(), 9);
         assert_eq!(
             endpoints.qq_search_fallback,
             "https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp"

@@ -54,4 +54,51 @@ impl AnalysisCache {
         fs::rename(&tmp, &path)?;
         Ok(())
     }
+
+    /// 删除单首曲目的缓存文件。曲目已经不在曲库里时调用，否则这份 JSON 没人认领，
+    /// 只会跟着目录一起长大。文件本来就不在不算失败。
+    pub fn remove(&self, id: TrackId) {
+        let path = self.path_of(id);
+        if let Err(err) = fs::remove_file(&path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            log::debug!("删除分析缓存 {} 失败：{err}", path.display());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("capstan-cache-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 曲目被移出曲库后，它的缓存文件没有人认领。删除只该动这一份，且重复删除不算错。
+    #[test]
+    fn remove_deletes_one_entry_and_tolerates_a_second_call() {
+        let dir = temp_dir("remove");
+        let cache = AnalysisCache::new(dir.clone());
+        let kept = TrackId(0x1234);
+        let gone = TrackId(0x5678);
+        for id in [kept, gone] {
+            fs::write(cache.dir().join(format!("{id}.json")), "{}").unwrap();
+        }
+
+        cache.remove(gone);
+        assert!(
+            !cache.dir().join(format!("{gone}.json")).exists(),
+            "该删的删掉"
+        );
+        assert!(
+            cache.dir().join(format!("{kept}.json")).exists(),
+            "别的曲目不受影响"
+        );
+        cache.remove(gone);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

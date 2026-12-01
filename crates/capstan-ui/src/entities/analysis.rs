@@ -223,6 +223,21 @@ impl AnalysisEntity {
         self.results.contains_key(&id)
     }
 
+    /// 丢掉这些曲目的内存分析结果，让它们重新可被排队分析。
+    /// 文件内容被替换（重读标签发现指纹对不上）或曲目被移出曲库时都要走这里：
+    /// 结果按 id 缓存，不丢的话 [`Self::request`] 会认为「已经分析过」，旧 BPM 永远跟着这个 id。
+    /// 磁盘缓存故意保留，撤销删除或再次导入时能从缓存直接恢复，不必重新解码。
+    pub fn forget(&mut self, ids: &[TrackId], cx: &mut Context<Self>) {
+        let mut changed = false;
+        for id in ids {
+            changed |= self.results.remove(id).is_some();
+            changed |= self.failed.remove(id);
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     /// 取内存缓存中的调性估计结果；未分析或无调性时返回 `None`。
     pub fn key(&self, id: TrackId) -> Option<capstan_analysis::KeyInfo> {
         self.results.get(&id).and_then(|analysis| analysis.key)
@@ -354,6 +369,8 @@ fn run_worker(
 }
 
 /// 扫描磁盘缓存目录，只读取确实存在且文件指纹匹配的 JSON 缓存，避免对未分析文件发起解码。
+/// 顺带删掉曲库里已经没有的条目：改名、换目录、删曲之后这些 JSON 不会再被读到，
+/// 留着只会让缓存目录无限长大。曲库还没读回来时不清理，否则空曲库会把缓存全删掉。
 fn load_cached_batch(tracks: Vec<(TrackId, FileStamp)>) -> Vec<(TrackId, Arc<TrackAnalysis>)> {
     let Some(dir) = data_dir().map(|base| base.join("analysis")) else {
         return Vec::new();
@@ -362,6 +379,9 @@ fn load_cached_batch(tracks: Vec<(TrackId, FileStamp)>) -> Vec<(TrackId, Arc<Tra
         return Vec::new();
     };
     let stamp_by_id: HashMap<TrackId, FileStamp> = tracks.into_iter().collect();
+    if stamp_by_id.is_empty() {
+        return Vec::new();
+    }
     let cache = AnalysisCache::new(dir);
     let mut loaded = Vec::new();
 
@@ -378,6 +398,7 @@ fn load_cached_batch(tracks: Vec<(TrackId, FileStamp)>) -> Vec<(TrackId, Arc<Tra
         };
         let id = TrackId(raw_id);
         let Some(&stamp) = stamp_by_id.get(&id) else {
+            cache.remove(id);
             continue;
         };
         if let Some(analysis) = cache.load(id, stamp) {

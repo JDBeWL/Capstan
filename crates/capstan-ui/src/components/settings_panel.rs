@@ -3,11 +3,11 @@
 use std::rc::Rc;
 
 use crate::common::anim;
-use crate::common::button::{ButtonKind, TAB_STOP, text_button, text_button_animated};
+use crate::common::button::{ButtonKind, TAB_STOP, button_shell, text_button_animated};
 use crate::common::thousands;
 use crate::components::sidebar::Listing;
 use crate::entities::{LibraryEntity, PlaybackEntity, PlaybackEvent, RepeatState};
-use crate::icon::{Glyph, icon, icon_inherit};
+use crate::icon::{Glyph, icon};
 use crate::persist::data_dir;
 use crate::platform::*;
 use crate::settings::{LyricSize, Settings, TrackColumns, WindowRect};
@@ -638,6 +638,11 @@ impl Render for SettingsPanel {
 }
 
 const CONTENT_MAX_W: f32 = 860.0;
+/// 版本号相对「关闭」按钮的基线下沉量。
+/// 前者是 12px 的字段字，后者是 14px 的半粗正文，两者都按盒子中心对齐；但中文的字面
+/// 压在基线之下（约 2px），数字正好坐在基线上，看上去就是「关闭」往下掉了半格。
+/// 把版本号压下去 1px 之后，两处的字面视觉中心才对得上。
+const VERSION_DROP: f32 = 1.0;
 /// 一栏宽过这个数才把快捷键表分成三栏并排。
 const WIDE_MIN: f32 = 700.0;
 
@@ -686,19 +691,17 @@ fn block_row(body: impl IntoElement) -> Div {
 fn header(shell: &Entity<ShellEntity>, library: &Entity<LibraryEntity>) -> impl IntoElement {
     let nav_shell = shell.clone();
     let nav_library = library.clone();
-    let close = text_button(
-        "settings-close",
-        "关闭",
-        ButtonKind::Ghost,
-        move |_, _, cx| {
+    let close = button_shell("settings-close", ButtonKind::Ghost)
+        // 按钮壳现在三套风格同一套几何，这里不再需要单独钉尺寸。
+        .on_click(move |_, _, cx| {
             // 栈里没有上一步（例如启动即停在设置页）时，退回曲目列表而不是静默无响应。
             if nav_shell.read(cx).can_go_back() {
                 crate::root::toggle_settings(&nav_shell, &nav_library, cx);
             } else {
                 nav_shell.update(cx, |shell, cx| shell.set_nav(NavSection::Tracks, cx));
             }
-        },
-    );
+        })
+        .child("关闭");
 
     div()
         .flex_none()
@@ -730,10 +733,12 @@ fn header(shell: &Entity<ShellEntity>, library: &Entity<LibraryEntity>) -> impl 
                         .flex()
                         .items_center()
                         .gap(px(theme::GAP_MD))
-                        .child(crate::common::section::field(concat!(
-                            "v",
-                            env!("CARGO_PKG_VERSION")
-                        )))
+                        .child(
+                            crate::common::section::field(concat!("v", env!("CARGO_PKG_VERSION")))
+                                // 只动位置，不跟着按钮一起改字号：版本号仍是页头里最轻的一档。
+                                .relative()
+                                .top(px(VERSION_DROP)),
+                        )
                         .child(close),
                 ),
         )
@@ -832,6 +837,7 @@ fn lyrics_providers_row(
         let for_toggle = settings.clone();
         let chip = div()
             .id(SharedString::from(format!("lyrics-provider-{provider:?}")))
+            .relative()
             .h(px(30.))
             .px(px(theme::GAP_MD))
             .flex()
@@ -852,7 +858,7 @@ fn lyrics_providers_row(
                 "{}歌词来源",
                 if active { "取消" } else { "选择" }
             )))
-            .when(active, |el| el.child(icon(Glyph::Check, 12., foreground)))
+            .when(active, |el| el.child(crate::common::mark::edge(6., 7.)))
             .child(provider.label())
             .on_click(move |_, _, cx| {
                 for_toggle.update(cx, |this, cx| this.toggle_lyric_provider(provider, cx));
@@ -1138,7 +1144,7 @@ fn school_picker(
                             .text_color(if active { accent } else { theme::text() })
                             .child(school.label_zh()),
                     )
-                    .when(active, |el| el.child(icon_inherit(Glyph::Check, 13.))),
+                    .when(active, |el| el.child(crate::common::mark::edge(5., 9.))),
             );
         }
         // 末行不足一整行时补空白占位，保证所有学院胶囊等宽对齐。

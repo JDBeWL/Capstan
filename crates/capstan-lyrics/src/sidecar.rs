@@ -4,8 +4,28 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// 覆盖已有侧文件时，旧文件怎么处理。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReplaceMode {
+    /// 旧文件改名成 `<名字>.capstan-backup` 留着，写坏了还能拿回来。
+    #[default]
+    Backup,
+    /// 直接删掉旧文件再写入。用户在确认框里明确选过才走这条路，
+    /// 因为它不可回退：旧内容就此消失。
+    Overwrite,
+}
+
 /// Transactionally replace all sidecars for an audio file with one canonical `.ass` or `.lrc`.
 pub fn write_sidecar(audio: &Path, document: &LyricDocument) -> Result<PathBuf, LyricsError> {
+    write_sidecar_with(audio, document, ReplaceMode::Backup)
+}
+
+/// 同 [`write_sidecar`]，由调用方决定覆盖旧侧文件时是否留备份。
+pub fn write_sidecar_with(
+    audio: &Path,
+    document: &LyricDocument,
+    mode: ReplaceMode,
+) -> Result<PathBuf, LyricsError> {
     if !audio.is_file() {
         return Err(write_error("audio file does not exist"));
     }
@@ -28,7 +48,9 @@ pub fn write_sidecar(audio: &Path, document: &LyricDocument) -> Result<PathBuf, 
 
     let existing = existing_sidecars(audio)?;
     let temporary = create_temporary(directory, body)?;
-    replace_sidecars(&temporary, &target, &existing, &|old| allocate_backup(old))?;
+    replace_sidecars(&temporary, &target, &existing, mode, &|old| {
+        allocate_backup(old)
+    })?;
     Ok(target)
 }
 
@@ -36,9 +58,10 @@ fn replace_sidecars(
     temporary: &Path,
     target: &Path,
     existing: &[PathBuf],
+    mode: ReplaceMode,
     allocate: &dyn Fn(&Path) -> Result<PathBuf, LyricsError>,
 ) -> Result<(), LyricsError> {
-    replace_sidecars_with_rename(temporary, target, existing, allocate, &|from, to| {
+    replace_sidecars_with_rename(temporary, target, existing, mode, allocate, &|from, to| {
         std::fs::rename(from, to)
     })
 }
@@ -47,9 +70,13 @@ fn replace_sidecars_with_rename(
     temporary: &Path,
     target: &Path,
     existing: &[PathBuf],
+    mode: ReplaceMode,
     allocate: &dyn Fn(&Path) -> Result<PathBuf, LyricsError>,
     rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), LyricsError> {
+    if mode == ReplaceMode::Overwrite {
+        return overwrite_sidecars(temporary, target, existing, rename);
+    }
     let backups = match existing
         .iter()
         .map(|old| allocate(old).map(|backup| (old.clone(), backup)))
@@ -85,10 +112,44 @@ fn replace_sidecars_with_rename(
     Ok(())
 }
 
+/// 不留备份的替换：先删掉旧侧文件，再把临时文件改名就位。
+/// 留着备份必须先把旧文件改名走，而 Windows 上 `rename` 的目标存在就会失败——
+/// 所以「不备份」只能是删。旧内容就此消失，调用方必须在界面上问过用户。
+fn overwrite_sidecars(
+    temporary: &Path,
+    target: &Path,
+    existing: &[PathBuf],
+    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), LyricsError> {
+    for old in existing {
+        if let Err(error) = std::fs::remove_file(old) {
+            let _ = std::fs::remove_file(temporary);
+            return Err(write_error(format!(
+                "could not remove {}: {error}",
+                old.display()
+            )));
+        }
+    }
+    // `sidecar_candidates` 漏掉的写法在这里兜一次底，免得 rename 因目标存在而失败。
+    let _ = std::fs::remove_file(target);
+    if let Err(error) = rename(temporary, target) {
+        let _ = std::fs::remove_file(temporary);
+        return Err(write_error(format!(
+            "could not install {}: {error}",
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
+/// 回读校验：写出去的东西必须还能被自己读回来。
+///
+/// 逐字区间允许零时长——QQ 把 `(`、`”`、`・` 这类不发声的符号标成 `(t,0)`，导出时就是
+/// `{\kf0}`，读回来正好是起点等于终点的字。要求严格正时长会把整首歌判成坏时间轴。
 fn validate_body(body: &str) -> Result<(), LyricsError> {
     let parsed = capstan_core::lyrics::parse_document(body);
     if parsed.lines.is_empty() {
-        return Err(write_error("generated lyrics document is empty"));
+        return Err(invalid_document("generated lyrics document is empty"));
     }
     let valid = parsed.lines.iter().all(|line| {
         !line.text.trim().is_empty()
@@ -97,7 +158,7 @@ fn validate_body(body: &str) -> Result<(), LyricsError> {
                 !word.text.is_empty()
                     && word.start >= line.start
                     && word.end <= line.end
-                    && word.end > word.start
+                    && word.end >= word.start
             })
     }) && parsed
         .lines
@@ -105,7 +166,7 @@ fn validate_body(body: &str) -> Result<(), LyricsError> {
         .all(|pair| pair[0].start < pair[1].start);
     valid
         .then_some(())
-        .ok_or_else(|| write_error("generated lyrics timeline is invalid"))
+        .ok_or_else(|| invalid_document("generated lyrics timeline is invalid"))
 }
 
 fn existing_sidecars(audio: &Path) -> Result<Vec<PathBuf>, LyricsError> {
@@ -203,6 +264,10 @@ fn restore(moved: &[(PathBuf, PathBuf)]) -> String {
 
 fn write_error(message: impl Into<String>) -> LyricsError {
     LyricsError::WriteFailed(message.into())
+}
+
+fn invalid_document(message: impl Into<String>) -> LyricsError {
+    LyricsError::InvalidDocument(message.into())
 }
 
 #[cfg(test)]
@@ -362,6 +427,7 @@ mod tests {
             &temporary,
             &target,
             &existing,
+            ReplaceMode::Backup,
             &allocate_backup,
             &|from, to| {
                 if from == temporary && to == target {
@@ -393,14 +459,20 @@ mod tests {
         let temporary = create_temporary(&dir, "new").unwrap();
         let existing = vec![dir.join("song.lrc"), dir.join("song.ass")];
         let allocations = std::cell::Cell::new(0);
-        let error = replace_sidecars(&temporary, &dir.join("song.lrc"), &existing, &|old| {
-            allocations.set(allocations.get() + 1);
-            if allocations.get() == 2 {
-                Err(write_error("injected allocation failure"))
-            } else {
-                allocate_backup(old)
-            }
-        })
+        let error = replace_sidecars(
+            &temporary,
+            &dir.join("song.lrc"),
+            &existing,
+            ReplaceMode::Backup,
+            &|old| {
+                allocations.set(allocations.get() + 1);
+                if allocations.get() == 2 {
+                    Err(write_error("injected allocation failure"))
+                } else {
+                    allocate_backup(old)
+                }
+            },
+        )
         .unwrap_err();
         assert!(matches!(error, crate::LyricsError::WriteFailed(_)));
         assert_eq!(std::fs::read(dir.join("song.lrc")).unwrap(), b"old lrc");
@@ -422,15 +494,100 @@ mod tests {
             "test",
             &DocumentMetadata::default(),
         );
+        // 数据本身有问题与磁盘写不进去要分开报：前者查权限没用。
         assert!(matches!(
             super::write_sidecar(&audio, &empty),
-            Err(crate::LyricsError::WriteFailed(_))
+            Err(crate::LyricsError::InvalidDocument(_))
         ));
         assert!(matches!(
             super::write_sidecar(&dir.join("missing.flac"), &document(false)),
             Err(crate::LyricsError::WriteFailed(_))
         ));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 「直接替换」不留下备份：旧侧文件（哪怕是别的写法）删干净，目录里只剩新的那一个。
+    #[test]
+    fn overwrite_leaves_no_backup() {
+        let dir = temp_dir("overwrite");
+        let audio = dir.join("song.flac");
+        std::fs::write(&audio, b"audio").unwrap();
+        std::fs::write(dir.join("song.lrc"), b"old lrc").unwrap();
+        std::fs::write(dir.join("song.ssa"), b"old ssa").unwrap();
+
+        let path = super::write_sidecar_with(&audio, &document(true), ReplaceMode::Overwrite)
+            .expect("直接替换应当成功");
+        assert_eq!(path, dir.join("song.ass"));
+        assert!(!dir.join("song.lrc").exists(), "旧 lrc 要删掉");
+        assert!(!dir.join("song.ssa").exists(), "旧 ssa 也要删掉");
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names.iter().any(|name| name.contains("capstan-backup")),
+            "不该留下备份：{names:?}"
+        );
+        assert!(capstan_core::lyrics::load_for_audio(&audio).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 真实载荷（QQ 音乐《散り散り》）：空格与 `・` 的逐字标签是 0 时长。
+    /// 它们导出成 `{\kf0}`，回读后起点等于终点。要求严格正时长会把整首歌判成坏时间轴，
+    /// 用户看到的是「歌词保存失败，请检查权限」，而文件根本没问题。
+    #[test]
+    fn zero_duration_punctuation_still_writes() {
+        let dir = temp_dir("zero-duration");
+        let audio = dir.join("song.flac");
+        std::fs::write(&audio, b"audio").unwrap();
+        let timed = |text: &str, start: u64| LyricWord {
+            start: Duration::from_millis(start),
+            end: Duration::from_millis(start),
+            text: text.to_owned(),
+        };
+        let lyrics = Lyrics {
+            lines: vec![LyricLine {
+                start: Duration::from_secs(1),
+                end: Duration::from_millis(3_000),
+                text: "ダム・ゼル イン".into(),
+                translation: None,
+                romaji: None,
+                words: vec![
+                    LyricWord {
+                        start: Duration::from_millis(1_000),
+                        end: Duration::from_millis(1_400),
+                        text: "ダム".into(),
+                    },
+                    timed("・", 1_400),
+                    LyricWord {
+                        start: Duration::from_millis(1_400),
+                        end: Duration::from_millis(2_600),
+                        text: "ゼル".into(),
+                    },
+                    timed(" ", 2_600),
+                    LyricWord {
+                        start: Duration::from_millis(2_600),
+                        end: Duration::from_millis(3_000),
+                        text: "イン".into(),
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        let doc = build(
+            &lyrics,
+            SourceFormat::Qrc,
+            "test",
+            &DocumentMetadata::default(),
+        );
+        let path = super::write_sidecar(&audio, &doc).expect("零时长标点不该挡住写盘");
+        assert_eq!(path, dir.join("song.ass"));
+
+        // 读回来的逐字必须和写出去的一模一样，零时长也要在。
+        let loaded = capstan_core::lyrics::load_for_audio(&audio).expect("侧文件应能读回");
+        assert_eq!(loaded.lines[0].words, lyrics.lines[0].words);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -80,13 +80,15 @@ fn normalize_line(line: &LineInfo) -> Option<(Duration, Option<Duration>, LyricL
     if let Some(syllables) = line.syllables() {
         for syllable in syllables {
             for part in syllable.parts() {
-                if part.start_time < 0 || part.end_time <= part.start_time || part.text.is_empty() {
+                // 零时长音节是真实文本的一部分。
+                if part.start_time < 0 || part.end_time < part.start_time || part.text.is_empty() {
                     continue;
                 }
                 let word_start = Duration::from_millis(u64::try_from(part.start_time).ok()?);
                 let word_end = Duration::from_millis(u64::try_from(part.end_time).ok()?);
+                // 整段落在行外的丢掉；零时长音节按起点判，正好压在行首也算行内。
                 if let Some(end) = explicit_end
-                    && (word_start >= end || word_end <= start)
+                    && (word_start >= end || (word_end <= start && word_start < start))
                 {
                     continue;
                 }
@@ -130,7 +132,10 @@ fn normalize_line(line: &LineInfo) -> Option<(Duration, Option<Duration>, LyricL
 }
 
 fn fit_words(mut words: Vec<LyricWord>, start: Duration, end: Duration) -> Vec<LyricWord> {
-    words.retain(|word| !word.text.is_empty() && word.start < end && word.end > start);
+    // 零时长音节（`(`、`”` 等标点）起点在行内就保留，否则逐字渲染会吞掉它。
+    words.retain(|word| {
+        !word.text.is_empty() && word.start < end && (word.end > start || word.start >= start)
+    });
     for word in &mut words {
         word.start = word.start.max(start);
         word.end = word.end.max(word.start).min(end);
@@ -168,6 +173,25 @@ mod tests {
             lyrics.lines.iter().any(|line| line.words.len() > 1),
             "plaintext: {text}"
         );
+    }
+
+    #[test]
+    fn zero_duration_punctuation_survives_into_words() {
+        let text = "[98142,1915]気(98142,337)の(98479,303)せ(98782,172)い(98954,172)\
+                    だ(99126,224)ね(99350,199)((99549,0)笑(99549,217))(99766,291)";
+        let parsed = lyrics_helper::parse(text, LyricsRawTypes::Qrc).unwrap();
+        let lyrics = super::from_helper(&parsed);
+        let line = &lyrics.lines[0];
+
+        assert_eq!(line.text, "気のせいだね(笑)");
+        let spelled: String = line.words.iter().map(|word| word.text.as_str()).collect();
+        assert_eq!(spelled, line.text, "逐字拼起来必须等于整行");
+        let paren = line
+            .words
+            .iter()
+            .find(|word| word.text == "(")
+            .expect("零时长的 `(` 不该被丢掉");
+        assert_eq!(paren.start, paren.end, "它本来就该是零时长");
     }
 
     #[test]
