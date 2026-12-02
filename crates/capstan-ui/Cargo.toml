@@ -35,6 +35,7 @@ image = { version = "0.25", default-features = false, features = [
     "gif",
     "bmp",
 ] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 [lints]
 workspace = true

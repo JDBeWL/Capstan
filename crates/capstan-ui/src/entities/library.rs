@@ -207,7 +207,8 @@ impl LibraryEntity {
 
 impl LibraryEntity {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        // 窗口先出来。读盘、解析 JSON 与逐首核对文件都在后台线程做，完成后再合并。
+        // 窗口先出来。先建库建表；曲库、分析缓存与收藏的读取都在后台线程或只读连接里完成。
+        crate::store::init();
         let mut this = Self {
             playlist: Playlist::new(),
             content_revision: 0,

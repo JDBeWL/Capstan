@@ -9,11 +9,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use capstan_analysis::{AnalysisCache, Cancel, TrackAnalysis, analyze_file};
+use capstan_analysis::{Cancel, TrackAnalysis, analyze_file};
 use capstan_core::{FileStamp, Track, TrackId};
 
-use crate::persist::data_dir;
 use crate::platform::*;
+use crate::store::Store;
 
 /// 轮询分析结果的间隔。只在队列有返回时才发出事件，空转零重绘。
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -153,7 +153,7 @@ impl AnalysisEntity {
         let queue = Arc::new(SharedQueue::new());
         let (tx, rx) = mpsc::channel::<WorkerOutcome>();
 
-        let cache = data_dir().map(|dir| AnalysisCache::new(dir.join("analysis")));
+        let cache = crate::store::open_reader();
         let worker_queue = Arc::clone(&queue);
         let worker = thread::Builder::new()
             .name("capstan-analysis".to_owned())
@@ -254,7 +254,7 @@ impl AnalysisEntity {
         let executor = cx.background_executor().clone();
         self._hydrate = Some(cx.spawn(async move |this, cx| {
             let loaded = executor
-                .spawn(async move { load_cached_batch(tracks) })
+                .spawn(async move { load_cached_batch(&tracks) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let mut bpms = Vec::with_capacity(loaded.len());
@@ -324,18 +324,14 @@ impl Drop for AnalysisEntity {
     }
 }
 
-fn run_worker(
-    queue: &SharedQueue,
-    cache: Option<&AnalysisCache>,
-    tx: &mpsc::Sender<WorkerOutcome>,
-) {
+fn run_worker(queue: &SharedQueue, cache: Option<&Store>, tx: &mpsc::Sender<WorkerOutcome>) {
     while let Some(job) = queue.pop() {
         if queue.shutdown.load(Ordering::Acquire) {
             break;
         }
 
         if let Some(cache) = cache
-            && let Some(hit) = cache.load(job.id, job.stamp)
+            && let Some(hit) = cache.load_analysis(job.id, job.stamp)
         {
             let _ = tx.send(WorkerOutcome {
                 id: job.id,
@@ -346,14 +342,11 @@ fn run_worker(
 
         match analyze_file(&job.path, job.bpm_tag, &queue.cancel_current) {
             Ok(analysis) => {
-                if let Some(cache) = cache
-                    && let Err(err) = cache.save(job.id, &analysis)
-                {
-                    log::warn!("保存曲目分析缓存失败：{err}");
-                }
+                let analysis = Arc::new(analysis);
+                crate::persist::save_analysis(job.id, Arc::clone(&analysis));
                 let _ = tx.send(WorkerOutcome {
                     id: job.id,
-                    result: Some(Arc::new(analysis)),
+                    result: Some(analysis),
                 });
             }
             Err(capstan_analysis::AnalysisError::Cancelled) => break,
@@ -368,77 +361,14 @@ fn run_worker(
     }
 }
 
-/// 扫描磁盘缓存目录，只读取确实存在且文件指纹匹配的 JSON 缓存，避免对未分析文件发起解码。
-/// 顺带删掉曲库里已经没有的条目：改名、换目录、删曲之后这些 JSON 不会再被读到，
-/// 留着只会让缓存目录无限长大。曲库还没读回来时不清理，否则空曲库会把缓存全删掉。
-fn load_cached_batch(tracks: Vec<(TrackId, FileStamp)>) -> Vec<(TrackId, Arc<TrackAnalysis>)> {
-    let Some(dir) = data_dir().map(|base| base.join("analysis")) else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let stamp_by_id: HashMap<TrackId, FileStamp> = tracks.into_iter().collect();
-    if stamp_by_id.is_empty() {
+/// 从 SQLite 一次取回仍匹配当前曲库的分析结果，并清掉已经没有曲目认领的行。
+/// 曲库还没读回来时（`tracks` 为空）不清理，否则空曲库会把整张分析表误删。
+fn load_cached_batch(tracks: &[(TrackId, FileStamp)]) -> Vec<(TrackId, Arc<TrackAnalysis>)> {
+    let known: HashSet<TrackId> = tracks.iter().map(|(id, _)| *id).collect();
+    if known.is_empty() {
         return Vec::new();
     }
-    let mut jobs: Vec<(TrackId, FileStamp)> = Vec::new();
-    let mut stale: Vec<TrackId> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        let Some(stem) = name_str.strip_suffix(".json") else {
-            continue;
-        };
-        let Ok(raw_id) = u64::from_str_radix(stem, 16) else {
-            continue;
-        };
-        let id = TrackId(raw_id);
-        match stamp_by_id.get(&id) {
-            Some(&stamp) => jobs.push((id, stamp)),
-            None => stale.push(id),
-        }
-    }
-
-    // 清理曲库里已经没有的条目。放在并行读之前，避免并发删同一目录。
-    if !stale.is_empty() {
-        let cache = AnalysisCache::new(dir.clone());
-        for id in stale {
-            cache.remove(id);
-        }
-    }
-
-    // 几万个小 JSON 串行读会成为启动后最慢的一段；按文件独立、无共享状态，
-    // 分给少量线程即可把墙钟时间压下来，同时不给磁盘制造过多并发寻道。
-    let workers = std::thread::available_parallelism()
-        .map_or(4, std::num::NonZero::get)
-        .clamp(2, 8);
-    if jobs.is_empty() {
-        return Vec::new();
-    }
-    let chunk = jobs.len().div_ceil(workers).max(1);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = jobs
-            .chunks(chunk)
-            .map(|part| {
-                let dir = dir.clone();
-                scope.spawn(move || {
-                    let cache = AnalysisCache::new(dir);
-                    part.iter()
-                        .filter_map(|(id, stamp)| {
-                            cache
-                                .load(*id, *stamp)
-                                .map(|analysis| (*id, Arc::new(analysis)))
-                        })
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|handle| handle.join().unwrap_or_default())
-            .collect()
-    })
+    let loaded = crate::store::load_analysis_batch(tracks);
+    crate::persist::prune_analysis(known);
+    loaded
 }

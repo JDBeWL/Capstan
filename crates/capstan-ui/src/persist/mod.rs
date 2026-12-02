@@ -3,7 +3,7 @@
 
 mod error;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,8 +13,13 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use capstan_analysis::TrackAnalysis;
+use capstan_core::{Collections, Track, TrackId};
+use rusqlite::Connection;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+
+use crate::store::{self, StoreError};
 
 pub use error::PersistError;
 
@@ -157,6 +162,60 @@ pub fn save_compact_lossy<T: Serialize + Send + 'static>(file: &'static str, val
     writer().enqueue_save(file, value, render_compact);
 }
 
+/// 曲库快照入 SQLite。排序在写线程按 `import_seq` 完成，UI 线程只传 Arc 与 id 列表。
+pub fn save_library(tracks: Arc<Vec<Track>>, import_seq: Vec<TrackId>) {
+    writer().enqueue_db(
+        DbKey::Tracks,
+        Box::new(move |conn| store::write_tracks(conn, &tracks, &import_seq)),
+    );
+}
+
+pub fn save_likes(ids: Vec<TrackId>) {
+    writer().enqueue_db(
+        DbKey::Likes,
+        Box::new(move |conn| store::write_likes(conn, &ids)),
+    );
+}
+
+pub fn save_follows(names: Vec<String>) {
+    writer().enqueue_db(
+        DbKey::Follows,
+        Box::new(move |conn| store::write_follows(conn, &names)),
+    );
+}
+
+pub fn save_recents(ids: Vec<TrackId>) {
+    writer().enqueue_db(
+        DbKey::Recents,
+        Box::new(move |conn| store::write_recents(conn, &ids)),
+    );
+}
+
+pub fn save_collections(collections: Collections) {
+    writer().enqueue_db(
+        DbKey::Collections,
+        Box::new(move |conn| store::write_collections(conn, &collections)),
+    );
+}
+
+pub fn save_analysis(id: TrackId, analysis: Arc<TrackAnalysis>) {
+    writer().enqueue_db(
+        DbKey::Analysis(id),
+        Box::new(move |conn| store::write_analysis(conn, id, &analysis)),
+    );
+}
+
+/// 清掉曲库里已经没有的分析行。曲库为空时不调用，避免把整表误删。
+pub fn prune_analysis<S: std::hash::BuildHasher + Send + 'static>(known: HashSet<TrackId, S>) {
+    if known.is_empty() {
+        return;
+    }
+    writer().enqueue_db(
+        DbKey::PruneAnalysis,
+        Box::new(move |conn| store::prune_analysis(conn, &known)),
+    );
+}
+
 /// 等后台线程把已入队的写入落盘。退出前调用；平时不阻塞 UI。
 pub fn flush() {
     if let Some(writer) = WRITER.get() {
@@ -195,6 +254,7 @@ pub(crate) struct Writer {
 
 enum Command {
     Save(SaveJob),
+    Db(DbJob),
     Remove(&'static str),
     Flush(Sender<()>),
 }
@@ -210,6 +270,25 @@ impl SaveJob {
     fn file(&self) -> &'static str {
         self.file
     }
+}
+
+/// 同一个键的后一次写入覆盖前一次，避免短时间内的连续操作把同一批数据重复落盘。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum DbKey {
+    Tracks,
+    Analysis(TrackId),
+    Likes,
+    Follows,
+    Collections,
+    Recents,
+    PruneAnalysis,
+}
+
+type DbTask = Box<dyn FnOnce(&Connection) -> Result<usize, StoreError> + Send>;
+
+struct DbJob {
+    key: DbKey,
+    apply: DbTask,
 }
 
 impl Writer {
@@ -273,6 +352,28 @@ impl Writer {
         }
     }
 
+    fn enqueue_db(&self, key: DbKey, apply: DbTask) {
+        let job = DbJob { key, apply };
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Command::Db(job));
+        } else {
+            let Some(path) = db_path_for(self.root.as_deref()) else {
+                log::warn!("没有可用的数据目录，数据库写入被丢弃");
+                return;
+            };
+            match store::Store::open(&path) {
+                Ok(store) => match (job.apply)(store.connection()) {
+                    Ok(bytes) => {
+                        self.stats.writes.fetch_add(1, Ordering::Relaxed);
+                        self.stats.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+                    }
+                    Err(err) => log::warn!("写入数据库失败：{err}"),
+                },
+                Err(err) => log::warn!("打开数据库失败：{err}"),
+            }
+        }
+    }
+
     fn remove(&self, file: &'static str) {
         match &self.tx {
             Some(tx) => {
@@ -293,52 +394,70 @@ impl Writer {
     }
 }
 
-/// 后台单写线程。同一文件的连续保存合并成一次，窗口结束统一落盘。
+/// 后台单写线程。JSON 按文件、SQLite 按逻辑键合并，窗口结束统一落盘。
 fn run_writer(rx: &Receiver<Command>, root: Option<&Path>, stats: &Stats) {
     let mut pending: HashMap<&'static str, SaveJob> = HashMap::new();
+    let mut pending_db: HashMap<DbKey, DbJob> = HashMap::new();
+    let mut db: Option<store::Store> = None;
 
-    loop {
-        match rx.recv() {
-            Ok(Command::Save(job)) => {
+    'writer: loop {
+        let Ok(first) = rx.recv() else {
+            apply_pending(&mut pending, root, stats);
+            apply_pending_db(&mut db, root, &mut pending_db, stats);
+            return;
+        };
+        match first {
+            Command::Save(job) => {
                 pending.insert(job.file(), job);
-
-                let deadline = Instant::now() + COALESCE_WINDOW;
-                loop {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    match rx.recv_timeout(deadline - now) {
-                        Ok(Command::Save(job)) => {
-                            pending.insert(job.file(), job);
-                        }
-                        Ok(Command::Remove(file)) => {
-                            pending.remove(file);
-                            remove_at(root, file);
-                        }
-                        Ok(Command::Flush(done)) => {
-                            apply_pending(&mut pending, root, stats);
-                            let _ = done.send(());
-                        }
-                        Err(RecvTimeoutError::Timeout) => break,
-                        Err(RecvTimeoutError::Disconnected) => {
-                            apply_pending(&mut pending, root, stats);
-                            return;
-                        }
-                    }
-                }
-                apply_pending(&mut pending, root, stats);
             }
-            Ok(Command::Remove(file)) => remove_at(root, file),
-            Ok(Command::Flush(done)) => {
+            Command::Db(job) => {
+                pending_db.insert(job.key, job);
+            }
+            Command::Remove(file) => {
+                remove_at(root, file);
+                continue;
+            }
+            Command::Flush(done) => {
                 apply_pending(&mut pending, root, stats);
+                apply_pending_db(&mut db, root, &mut pending_db, stats);
                 let _ = done.send(());
-            }
-            Err(_) => {
-                apply_pending(&mut pending, root, stats);
-                return;
+                continue;
             }
         }
+
+        let deadline = Instant::now() + COALESCE_WINDOW;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match rx.recv_timeout(deadline - now) {
+                Ok(Command::Save(job)) => {
+                    pending.insert(job.file(), job);
+                }
+                Ok(Command::Db(job)) => {
+                    pending_db.insert(job.key, job);
+                }
+                Ok(Command::Remove(file)) => {
+                    pending.remove(file);
+                    remove_at(root, file);
+                }
+                Ok(Command::Flush(done)) => {
+                    apply_pending(&mut pending, root, stats);
+                    apply_pending_db(&mut db, root, &mut pending_db, stats);
+                    let _ = done.send(());
+                    continue 'writer;
+                }
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    apply_pending(&mut pending, root, stats);
+                    apply_pending_db(&mut db, root, &mut pending_db, stats);
+                    return;
+                }
+            }
+        }
+        apply_pending(&mut pending, root, stats);
+        apply_pending_db(&mut db, root, &mut pending_db, stats);
     }
 }
 
@@ -351,6 +470,59 @@ fn apply_pending(pending: &mut HashMap<&'static str, SaveJob>, root: Option<&Pat
             }
             Err(err) => log::warn!("写入 {file} 失败（本次不持久化）：{err}"),
         }
+    }
+}
+
+fn apply_pending_db(
+    slot: &mut Option<store::Store>,
+    root: Option<&Path>,
+    pending: &mut HashMap<DbKey, DbJob>,
+    stats: &Stats,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    if slot.is_none() {
+        let Some(path) = db_path_for(root) else {
+            log::warn!("没有可用的数据目录，数据库写入被丢弃");
+            pending.clear();
+            return;
+        };
+        match store::Store::open(&path) {
+            Ok(store) => *slot = Some(store),
+            Err(err) => {
+                log::warn!("打开数据库失败，本次数据库写入被丢弃：{err}");
+                pending.clear();
+                return;
+            }
+        }
+    }
+    let Some(db) = slot.as_ref() else {
+        return;
+    };
+    if let Err(err) = db.connection().execute_batch("BEGIN IMMEDIATE") {
+        log::warn!("数据库事务开启失败：{err}");
+        pending.clear();
+        return;
+    }
+
+    let mut writes = 0u64;
+    let mut bytes = 0u64;
+    for (key, job) in pending.drain() {
+        match (job.apply)(db.connection()) {
+            Ok(size) => {
+                writes += 1;
+                bytes += size as u64;
+            }
+            Err(err) => log::warn!("写入数据库 {key:?} 失败：{err}"),
+        }
+    }
+    if let Err(err) = db.connection().execute_batch("COMMIT") {
+        log::warn!("数据库事务提交失败，已回滚：{err}");
+        let _ = db.connection().execute_batch("ROLLBACK");
+    } else {
+        stats.writes.fetch_add(writes, Ordering::Relaxed);
+        stats.bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 }
 
@@ -383,6 +555,13 @@ fn path_for(root: Option<&Path>, file: &str) -> Option<PathBuf> {
     match root {
         Some(root) => Some(root.join(file)),
         None => path_of(file),
+    }
+}
+
+fn db_path_for(root: Option<&Path>) -> Option<PathBuf> {
+    match root {
+        Some(root) => Some(root.join(store::DB_FILE)),
+        None => store::db_path(),
     }
 }
 

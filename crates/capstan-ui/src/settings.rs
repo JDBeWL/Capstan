@@ -18,8 +18,8 @@ const FILE: &str = "settings.json";
 pub const MIN_WINDOW_W: f32 = 560.0;
 pub const MIN_WINDOW_H: f32 = 400.0;
 /// 首次启动的窗口尺寸。
-pub const DEFAULT_WINDOW_W: f32 = 1160.0;
-pub const DEFAULT_WINDOW_H: f32 = 750.0;
+pub const DEFAULT_WINDOW_W: f32 = 1280.0;
+pub const DEFAULT_WINDOW_H: f32 = 720.0;
 /// 存档里的窗口至少要在某块屏幕上露出这么宽、这么高的一条，否则当作位置已失效。
 const KEEP_VISIBLE: f32 = 120.0;
 

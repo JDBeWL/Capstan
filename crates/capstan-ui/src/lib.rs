@@ -36,6 +36,8 @@ pub mod settings;
 pub mod shell;
 /// 键位与步进量的唯一来源，`capstan-app` 的绑定和设置页的展示都读它。
 pub mod shortcuts;
+/// SQLite 持久化：曲库、分析缓存、收藏、关注、最近播放与歌单。
+pub mod store;
 pub mod theme;
 
 pub use actions::*;

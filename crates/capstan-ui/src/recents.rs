@@ -1,12 +1,9 @@
-//! 「最近播放」列表，落盘到 `recents.json`。读不到退回空表，写不进只记日志。
+//! 「最近播放」列表，落盘到 SQLite 的 `recents` 表。读不到退回空表，写不进只记日志。
 //! 与队列面板的「已播放」（`LibraryEntity::just_played`）是两回事，这一份跨重启留着给首页。
 
 use capstan_core::TrackId;
 
 use crate::persist;
-
-/// 落盘文件名。
-const FILE: &str = "recents.json";
 
 /// 留多少首。首页一次最多要 8 张快捷卡 + 12 张横排卡，60 条够翻，文件也只有几 KB。
 pub const RECENT_CAP: usize = 60;
@@ -21,12 +18,12 @@ impl Recents {
     /// 读不到（首次启动、文件损坏、目录不可读）就退回空表。
     pub fn load() -> Self {
         Self {
-            ids: persist::load_or_default(FILE),
+            ids: crate::store::load_recents(),
         }
     }
 
     pub fn save(&self) {
-        persist::save_lossy(FILE, self.ids.clone());
+        persist::save_recents(self.ids.clone());
     }
 
     /// 记录一条。同一首反复播放只移到最前，不占两格。
@@ -90,25 +87,5 @@ mod tests {
         recents.record(id(7));
         assert_eq!(recents.newest(50).len(), 1, "要得比有的多时不该 panic");
         assert!(Recents::default().newest(8).is_empty());
-    }
-
-    #[test]
-    fn round_trips_through_json() {
-        // 落盘形状是 `Vec<TrackId>`；形状一变，老用户的文件就读不回来了。
-        let mut recents = Recents::default();
-        recents.record(id(2));
-        recents.record(id(1));
-
-        let text = serde_json::to_string(&recents.ids).expect("序列化不该失败");
-        assert_eq!(text, format!("[{},{}]", 1u64, 2u64));
-
-        let parsed: Vec<TrackId> = serde_json::from_str(&text).expect("反序列化不该失败");
-        assert_eq!(Recents { ids: parsed }, recents);
-    }
-
-    #[test]
-    fn corrupt_file_yields_empty_list() {
-        let parsed: Vec<TrackId> = serde_json::from_str("这不是 JSON").unwrap_or_default();
-        assert!(parsed.is_empty());
     }
 }
