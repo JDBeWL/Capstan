@@ -1,6 +1,6 @@
 [package]
 name = "capstan-ui"
-version = "0.7.5"
+version = "0.7.6"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -13,6 +13,7 @@ capstan-audio = { workspace = true }
 capstan-analysis = { workspace = true }
 capstan-lyrics = { workspace = true }
 capstan-taskbar = { workspace = true }
+capstan-store = { workspace = true }
 # 独占后端依赖 capstan-audio（复用解码链），所以装配它只能在这一层：由这里把工厂注入音频线程。
 capstan-audio-exclusive = { path = "../capstan-audio-exclusive" }
 # 任务栏集成只认 Win32 句柄，HasWindowHandle 的实现在渲染层。
@@ -25,7 +26,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # release 下没有控制台（windows_subsystem="windows"），日志必须落文件，见 src/logging.rs
 log = "0.4"
-# 持久化层要给出可区分的错误，见 src/persist/error.rs
+# 持久化边界：SQLite 与 JSON 数据目录都在 capstan-store，视图层不直接依赖 rusqlite。
 thiserror = { workspace = true }
 # 只为「按时间问候」取本地小时数；gpui 已依赖 chrono，不新增依赖树。
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -36,7 +37,6 @@ image = { version = "0.25", default-features = false, features = [
     "gif",
     "bmp",
 ] }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 [lints]
 workspace = true

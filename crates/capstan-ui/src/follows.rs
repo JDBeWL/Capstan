@@ -19,6 +19,18 @@ impl Follows {
         }
     }
 
+    /// 从启动快照构造，避免二次开库。
+    pub fn from_names(names: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            names: names.into_iter().collect(),
+        }
+    }
+
+    /// 与启动加载合并：加载期间用户新点的关注不能丢。
+    pub fn merge(&mut self, other: &Self) {
+        self.names.extend(other.names.iter().cloned());
+    }
+
     pub fn save(&self) {
         // 集合无序，排序后写入让数据库在两次保存之间稳定。
         let mut names: Vec<String> = self.names.iter().cloned().collect();

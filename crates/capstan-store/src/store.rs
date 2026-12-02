@@ -81,6 +81,16 @@ pub fn init() {
     }
 }
 
+/// 启动时一次读事务取回的整库状态。避免在 UI 线程连续开关多个连接。
+#[derive(Debug, Default)]
+pub struct Bootstrap {
+    pub tracks: Vec<Track>,
+    pub likes: Vec<TrackId>,
+    pub follows: Vec<String>,
+    pub recents: Vec<TrackId>,
+    pub collections: Collections,
+}
+
 /// 写线程用的连接。建表、WAL 与 schema 版本检查都在这里完成。
 pub struct Store {
     conn: Connection,
@@ -124,68 +134,37 @@ impl Store {
     }
 
     pub fn load_tracks(&self) -> Result<Vec<Track>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT payload FROM tracks ORDER BY import_seq, id")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        let mut tracks = Vec::new();
-        for row in rows {
-            let text = row?;
-            match serde_json::from_str(&text) {
-                Ok(track) => tracks.push(track),
-                Err(err) => log::warn!("跳过损坏的曲库条目：{err}"),
-            }
-        }
-        Ok(tracks)
+        read_tracks(&self.conn)
     }
 
     pub fn load_likes(&self) -> Result<Vec<TrackId>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT track_id FROM likes ORDER BY track_id")?;
-        let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
-        let mut ids = Vec::new();
-        for row in rows {
-            ids.push(id_from_sql(row?));
-        }
-        Ok(ids)
+        read_likes(&self.conn)
     }
 
     pub fn load_follows(&self) -> Result<Vec<String>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT name FROM follows ORDER BY name")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        let mut names = Vec::new();
-        for row in rows {
-            names.push(row?);
-        }
-        Ok(names)
+        read_follows(&self.conn)
     }
 
     pub fn load_recents(&self) -> Result<Vec<TrackId>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT track_id FROM recents ORDER BY position")?;
-        let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
-        let mut ids = Vec::new();
-        for row in rows {
-            ids.push(id_from_sql(row?));
-        }
-        Ok(ids)
+        read_recents(&self.conn)
     }
 
     pub fn load_collections(&self) -> Result<Collections, StoreError> {
-        let payload: Option<String> = self
-            .conn
-            .query_row("SELECT payload FROM collections WHERE id = 1", [], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        let Some(payload) = payload else {
-            return Ok(Collections::default());
+        read_collections(&self.conn)
+    }
+
+    /// 一次只读事务取回启动所需的所有表，保证各表来自同一快照。
+    pub fn load_bootstrap(&self) -> Result<Bootstrap, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let bootstrap = Bootstrap {
+            tracks: read_tracks(&tx)?,
+            likes: read_likes(&tx)?,
+            follows: read_follows(&tx)?,
+            recents: read_recents(&tx)?,
+            collections: read_collections(&tx)?,
         };
-        Ok(serde_json::from_str(&payload)?)
+        tx.commit()?;
+        Ok(bootstrap)
     }
 
     /// 按 id 取一条分析结果，并校验算法版本与文件指纹。
@@ -306,6 +285,79 @@ pub fn open_reader() -> Option<Store> {
     }
 }
 
+fn read_tracks(conn: &Connection) -> Result<Vec<Track>, StoreError> {
+    let mut stmt = conn.prepare("SELECT payload FROM tracks ORDER BY import_seq, id")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut tracks = Vec::new();
+    for row in rows {
+        let text = row?;
+        match serde_json::from_str(&text) {
+            Ok(track) => tracks.push(track),
+            Err(err) => log::warn!("跳过损坏的曲库条目：{err}"),
+        }
+    }
+    Ok(tracks)
+}
+
+fn read_likes(conn: &Connection) -> Result<Vec<TrackId>, StoreError> {
+    let mut stmt = conn.prepare("SELECT track_id FROM likes ORDER BY track_id")?;
+    let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+    let mut ids = Vec::new();
+    for row in rows {
+        ids.push(id_from_sql(row?));
+    }
+    Ok(ids)
+}
+
+fn read_follows(conn: &Connection) -> Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare("SELECT name FROM follows ORDER BY name")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut names = Vec::new();
+    for row in rows {
+        names.push(row?);
+    }
+    Ok(names)
+}
+
+fn read_recents(conn: &Connection) -> Result<Vec<TrackId>, StoreError> {
+    let mut stmt = conn.prepare("SELECT track_id FROM recents ORDER BY position")?;
+    let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+    let mut ids = Vec::new();
+    for row in rows {
+        ids.push(id_from_sql(row?));
+    }
+    Ok(ids)
+}
+
+fn read_collections(conn: &Connection) -> Result<Collections, StoreError> {
+    let payload: Option<String> = conn
+        .query_row("SELECT payload FROM collections WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    let Some(payload) = payload else {
+        return Ok(Collections::default());
+    };
+    Ok(serde_json::from_str(&payload)?)
+}
+
+/// 启动时一次读事务加载曲库、收藏、关注、最近播放与歌单。
+pub fn load_bootstrap() -> Bootstrap {
+    let Some(path) = db_path() else {
+        return Bootstrap::default();
+    };
+    if !path.is_file() {
+        return Bootstrap::default();
+    }
+    match Store::open_read(&path).and_then(|store| store.load_bootstrap()) {
+        Ok(bootstrap) => bootstrap,
+        Err(err) => {
+            log::warn!("读取 SQLite 启动快照失败：{err}");
+            Bootstrap::default()
+        }
+    }
+}
+
 pub fn load_tracks() -> Vec<Track> {
     read_store("曲库")
         .and_then(|store| match store.load_tracks() {
@@ -390,6 +442,41 @@ fn read_store(what: &str) -> Option<Store> {
             None
         }
     }
+}
+
+/// 只写入变化、新增的曲目行与删除行。调用方已开启事务。
+pub(crate) fn write_track_delta(
+    conn: &Connection,
+    upserts: &[(Track, i64)],
+    deletes: &[TrackId],
+) -> Result<usize, StoreError> {
+    let mut bytes = 0usize;
+    if !upserts.is_empty() {
+        let mut insert = conn.prepare(
+            "INSERT INTO tracks (id, path, import_seq, payload) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+                 path = excluded.path,
+                 import_seq = excluded.import_seq,
+                 payload = excluded.payload",
+        )?;
+        for (track, seq) in upserts {
+            let payload = serde_json::to_string(track)?;
+            insert.execute(params![
+                id_to_sql(track.id),
+                track.path.to_string_lossy(),
+                seq,
+                payload
+            ])?;
+            bytes += payload.len();
+        }
+    }
+    if !deletes.is_empty() {
+        let mut delete = conn.prepare("DELETE FROM tracks WHERE id = ?1")?;
+        for id in deletes {
+            delete.execute([id_to_sql(*id)])?;
+        }
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn write_tracks(
@@ -547,13 +634,65 @@ fn id_from_sql(raw: i64) -> TrackId {
 
 #[cfg(test)]
 mod tests {
-    use super::{Store, id_from_sql, id_to_sql};
+    use super::{Store, id_from_sql, id_to_sql, write_track_delta};
     use capstan_analysis::TrackAnalysis;
     use capstan_core::{
         AudioInfo, CollectionId, Collections, FieldSources, FileStamp, Track, TrackId,
     };
     use std::path::{Path, PathBuf};
     use std::time::Duration;
+
+    #[test]
+    fn bootstrap_returns_all_tables_from_one_snapshot() {
+        let dir = temp_dir("bootstrap");
+        let path = dir.join("test.db");
+        let mut store = Store::open(&path).unwrap();
+        let tracks = vec![track("/m/a.flac"), track("/m/b.mp3")];
+        let ids = tracks.iter().map(|item| item.id).collect::<Vec<_>>();
+        store.replace_tracks(&tracks, &ids).unwrap();
+        store.replace_likes(&[tracks[0].id]).unwrap();
+        store.replace_follows(&["陈屿".to_owned()]).unwrap();
+        store.replace_recents(&[tracks[1].id]).unwrap();
+        let mut collections = Collections::default();
+        collections.create("歌单").unwrap();
+        store.replace_collections(&collections).unwrap();
+
+        let boot = store.load_bootstrap().unwrap();
+        assert_eq!(boot.tracks.len(), 2);
+        assert_eq!(boot.likes, vec![tracks[0].id]);
+        assert_eq!(boot.follows, vec!["陈屿".to_owned()]);
+        assert_eq!(boot.recents, vec![tracks[1].id]);
+        assert_eq!(boot.collections, collections);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_single_track_change_writes_only_that_row() {
+        let dir = temp_dir("delta");
+        let path = dir.join("test.db");
+        let mut store = Store::open(&path).unwrap();
+        let tracks: Vec<_> = (0..200)
+            .map(|index| track(&format!("/m/{index}.flac")))
+            .collect();
+        let ids: Vec<_> = tracks.iter().map(|item| item.id).collect();
+        store.replace_tracks(&tracks, &ids).unwrap();
+
+        let mut changed = tracks[42].clone();
+        changed.title = "改过的标题".to_owned();
+        let bytes = write_track_delta(store.connection(), &[(changed.clone(), 42)], &[]).unwrap();
+        assert!(bytes < 2048, "单曲改动应当小于 2 KB，实测 {bytes}");
+
+        let loaded = store.load_tracks().unwrap();
+        assert_eq!(loaded[42].title, "改过的标题");
+        assert_eq!(loaded.len(), 200, "增量写入不能弄丢其他行");
+
+        write_track_delta(store.connection(), &[], &[tracks[7].id]).unwrap();
+        assert_eq!(store.load_tracks().unwrap().len(), 199);
+
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn track_ids_round_trip_through_sql_integers() {

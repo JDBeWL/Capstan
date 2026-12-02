@@ -20,7 +20,7 @@ pub mod logging;
 /// 曲目对混音覆盖（`mix_overrides.json`）读写。
 pub mod mix_overrides;
 /// 统一的 JSON 持久化层，负责数据目录定位、原子替换，以及各份 store 共用的读写语义。
-pub mod persist;
+pub use capstan_store::persist;
 pub mod platform;
 /// 播放队列（`queue.json`）读写。重启后接着上次那条显式队列。
 pub mod queue_store;
@@ -37,7 +37,7 @@ pub mod shell;
 /// 键位与步进量的唯一来源，`capstan-app` 的绑定和设置页的展示都读它。
 pub mod shortcuts;
 /// SQLite 持久化：曲库、分析缓存、收藏、关注、最近播放与歌单。
-pub mod store;
+pub use capstan_store::store;
 pub mod theme;
 
 pub use actions::*;

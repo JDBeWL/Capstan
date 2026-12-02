@@ -22,6 +22,11 @@ impl Recents {
         }
     }
 
+    /// 从启动快照构造，避免二次开库。
+    pub fn from_ids(ids: Vec<TrackId>) -> Self {
+        Self { ids }
+    }
+
     pub fn save(&self) {
         persist::save_recents(self.ids.clone());
     }

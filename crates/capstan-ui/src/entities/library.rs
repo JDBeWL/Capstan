@@ -207,8 +207,7 @@ impl LibraryEntity {
 
 impl LibraryEntity {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        // 窗口先出来。先建库建表；曲库、分析缓存与收藏的读取都在后台线程或只读连接里完成。
-        crate::store::init();
+        // 建库与读取都交给后台一次性完成，UI 线程不碰 SQLite。
         let mut this = Self {
             playlist: Playlist::new(),
             content_revision: 0,
@@ -236,11 +235,11 @@ impl LibraryEntity {
             smart_mix: false,
             repeat: RepeatState::Off,
             sort: SortKey::ImportOrder,
-            liked: crate::likes::Likes::load(),
+            liked: crate::likes::Likes::default(),
             liked_fingerprint: 0,
-            followed: crate::follows::Follows::load(),
-            collections: crate::collections_store::load(),
-            recents: crate::recents::Recents::load(),
+            followed: crate::follows::Follows::default(),
+            collections: Collections::default(),
+            recents: crate::recents::Recents::default(),
             history: crate::search_history::SearchHistory::load(),
             daily_cache: std::cell::RefCell::new(None),
             fm_active: false,
@@ -254,10 +253,13 @@ impl LibraryEntity {
 
         let executor = cx.background_executor().clone();
         let load = cx.spawn(async move |this, cx| {
-            let tracks = executor
-                .spawn(async move { crate::library_store::load() })
+            let boot = executor
+                .spawn(async move {
+                    crate::store::init();
+                    crate::store::load_bootstrap()
+                })
                 .await;
-            this.update(cx, |this, cx| this.finish_initial_load(tracks, cx))
+            this.update(cx, |this, cx| this.finish_initial_load(boot, cx))
                 .ok();
         });
         this.load_task = Some(load);
@@ -270,10 +272,25 @@ impl LibraryEntity {
     }
 
     /// 合并后台读回的曲库。加载期间用户已经导入的曲目排在后面，不丢任何一边。
-    fn finish_initial_load(&mut self, loaded: Vec<capstan_core::Track>, cx: &mut Context<Self>) {
+    fn finish_initial_load(&mut self, boot: crate::store::Bootstrap, cx: &mut Context<Self>) {
         if !self.loading {
             return;
         }
+        let crate::store::Bootstrap {
+            tracks: loaded,
+            likes,
+            follows,
+            recents,
+            collections,
+        } = boot;
+        // 加载期间用户可能已经点过收藏/关注，用合并而不是覆盖。
+        self.liked.merge(&crate::likes::Likes::from_ids(likes));
+        self.followed
+            .merge(&crate::follows::Follows::from_names(follows));
+        self.recents = crate::recents::Recents::from_ids(recents);
+        self.collections = collections;
+        self.collections.normalize_next();
+        self.liked_fingerprint = self.liked.fingerprint();
         let pending: Vec<capstan_core::Track> = self.playlist.tracks().to_vec();
         let had_pending = !pending.is_empty();
         let existing_bpms: Vec<(TrackId, f32)> = self

@@ -21,6 +21,18 @@ impl Likes {
         }
     }
 
+    /// 从启动快照构造，避免二次开库。
+    pub fn from_ids(ids: impl IntoIterator<Item = TrackId>) -> Self {
+        Self {
+            ids: ids.into_iter().collect(),
+        }
+    }
+
+    /// 与启动加载合并：加载期间用户新点的收藏不能丢。
+    pub fn merge(&mut self, other: &Self) {
+        self.ids.extend(other.ids.iter().copied());
+    }
+
     pub fn save(&self) {
         // 集合无序，排序后写入让数据库在两次保存之间稳定。
         let mut ids: Vec<TrackId> = self.ids.iter().copied().collect();

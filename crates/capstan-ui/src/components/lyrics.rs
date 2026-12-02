@@ -48,6 +48,8 @@ const WIPE_FEATHER: f32 = 0.35;
 /// 逐字填充的刷新间隔。单字时长 150–400 ms，60 Hz 下每格更新 9 至 24 次，
 /// 更高频率难以分辨且只增加开销。
 const SWEEP_STEP: Duration = Duration::from_millis(16);
+/// 两次音频快照之间最多补多少时间。超过就等新快照，避免卡顿后外推过冲再回跳。
+const MAX_SMOOTH: Duration = Duration::from_millis(150);
 
 /// 换行滚动的刷新间隔。后端采用 `Present(0)`，呈现不等垂直同步，需提高绘制频率，
 /// 避免 60 Hz 合成时重复使用同一帧。
@@ -2761,6 +2763,8 @@ pub struct ActiveRow {
     view: WeakEntity<LyricsView>,
     /// 音频快照值与读取时刻。60 ms 快照需在本视图平滑，正文位置仅在换行时更新。
     pos_anchor: Option<(Duration, Instant)>,
+    /// 上一帧是否在播放。暂停→恢复必须换锚，否则会把暂停时长外推进进度。
+    was_playing: bool,
 }
 
 impl ActiveRow {
@@ -2768,21 +2772,32 @@ impl ActiveRow {
         Self {
             view,
             pos_anchor: None,
+            was_playing: false,
         }
     }
 
     /// 把 60 ms 一跳的音频快照补成连续时间。两次快照之间按单调时钟外推，
     /// 新快照一到就以它为锚重新对齐，误差不超过一次快照间隔。
+    /// 暂停时立即落锚、恢复时重新起算，不能沿用暂停前的锚点。
     fn smooth_position(&mut self, raw: Duration, playing: bool, duration: Duration) -> Duration {
         let now = Instant::now();
+        if !playing {
+            // 暂停：进度就是快照值。顺便把“上一帧在播放”清掉，恢复时强制换锚。
+            self.pos_anchor = Some((raw, now));
+            self.was_playing = false;
+            return raw.min(duration);
+        }
         let anchored_at = match self.pos_anchor {
-            Some((value, at)) if playing && value == raw => at,
+            // 同一份快照才继续外推；快照前进、后退或跳转都以新值为锚重新起算。
+            // 暂停后 `was_playing` 为假，恢复时同样会换锚，不会把暂停时长算进进度。
+            Some((value, at)) if self.was_playing && raw == value => at,
             _ => {
                 self.pos_anchor = Some((raw, now));
                 now
             }
         };
-        let elapsed = now.saturating_duration_since(anchored_at);
+        self.was_playing = true;
+        let elapsed = now.saturating_duration_since(anchored_at).min(MAX_SMOOTH);
         (raw + elapsed).min(duration)
     }
 }

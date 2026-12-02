@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -162,12 +162,67 @@ pub fn save_compact_lossy<T: Serialize + Send + 'static>(file: &'static str, val
     writer().enqueue_save(file, value, render_compact);
 }
 
-/// 曲库快照入 SQLite。排序在写线程按 `import_seq` 完成，UI 线程只传 Arc 与 id 列表。
+/// 曲库快照入 SQLite。写线程保留上一份快照，只对变化、新增与删除的曲目落库。
+/// 万首曲库改一个标签时，不再逐行 SELECT 与 JSON 序列化整库。
 pub fn save_library(tracks: Arc<Vec<Track>>, import_seq: Vec<TrackId>) {
-    writer().enqueue_db(
+    let writer = writer();
+    let cache = Arc::clone(&writer.library_cache);
+    writer.enqueue_db(
         DbKey::Tracks,
-        Box::new(move |conn| store::write_tracks(conn, &tracks, &import_seq)),
+        Box::new(move |conn| {
+            let mut previous = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let result = match previous.as_ref() {
+                // 首次写入（本次运行还没写过曲库）走完整路径：它本身会与库内行比对，未变则不写。
+                None => store::write_tracks(conn, &tracks, &import_seq),
+                Some((old_tracks, old_seq)) => {
+                    let (upserts, deletes) = track_delta(old_tracks, old_seq, &tracks, &import_seq);
+                    store::write_track_delta(conn, &upserts, &deletes)
+                }
+            };
+            if result.is_ok() {
+                *previous = Some((Arc::clone(&tracks), import_seq));
+            }
+            result
+        }),
     );
+}
+
+/// 对比两份曲库快照，返回需要 upsert 的 `(曲目, 导入序号)` 与需要删除的 id。
+fn track_delta(
+    old: &[Track],
+    old_seq: &[TrackId],
+    new: &[Track],
+    new_seq: &[TrackId],
+) -> (Vec<(Track, i64)>, Vec<TrackId>) {
+    let old_by_id: HashMap<TrackId, &Track> = old.iter().map(|track| (track.id, track)).collect();
+    let old_pos: HashMap<TrackId, usize> = old_seq
+        .iter()
+        .enumerate()
+        .map(|(pos, id)| (*id, pos))
+        .collect();
+    let new_by_id: HashMap<TrackId, &Track> = new.iter().map(|track| (track.id, track)).collect();
+
+    let mut upserts = Vec::new();
+    for (pos, id) in new_seq.iter().enumerate() {
+        let Some(track) = new_by_id.get(id).copied() else {
+            continue;
+        };
+        let content_changed = old_by_id.get(id).is_none_or(|old| *old != track);
+        let order_changed = old_pos.get(id) != Some(&pos);
+        if content_changed || order_changed {
+            let Ok(pos) = i64::try_from(pos) else {
+                continue;
+            };
+            upserts.push((track.clone(), pos));
+        }
+    }
+    let new_kept: HashSet<TrackId> = new_seq.iter().copied().collect();
+    let deletes = old
+        .iter()
+        .filter(|track| !new_kept.contains(&track.id))
+        .map(|track| track.id)
+        .collect();
+    (upserts, deletes)
 }
 
 pub fn save_likes(ids: Vec<TrackId>) {
@@ -245,11 +300,15 @@ struct Stats {
     bytes: AtomicU64,
 }
 
+type LibrarySnapshot = (Arc<Vec<Track>>, Vec<TrackId>);
+
 pub(crate) struct Writer {
     /// `None` = 写线程没起来，退化为调用线程同步写；极罕见，但比 panic 或静默丢写强。
     tx: Option<Sender<Command>>,
     root: Option<PathBuf>,
     stats: Arc<Stats>,
+    /// 上一次成功落库的曲库快照，用于 O(Δ) 增量写入。
+    library_cache: Arc<Mutex<Option<LibrarySnapshot>>>,
 }
 
 enum Command {
@@ -306,12 +365,14 @@ impl Writer {
                 tx: None,
                 root,
                 stats,
+                library_cache: Arc::new(Mutex::new(None)),
             };
         }
         Self {
             tx: Some(tx),
             root,
             stats,
+            library_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -694,19 +755,7 @@ mod tests {
     /// 各份 store 的载荷形状一变，老用户手上的文件就读不回来了。
     #[test]
     fn seven_store_payload_shapes_stay_unchanged() {
-        use crate::resume::Resume;
-        use crate::settings::Settings;
         use capstan_core::{CollectionId, Collections, TrackId};
-        use std::path::Path;
-
-        let settings = render_pretty(&Settings::default()).unwrap();
-        assert!(settings.starts_with("{\n  \"appearance\""), "{settings}");
-        assert!(settings.contains("\"density\""), "{settings}");
-        assert!(settings.contains("\"default_view\""), "{settings}");
-        assert!(
-            settings.contains("\"library_listing\""),
-            "侧栏粒度要落盘，否则每次启动都回到跟随主区：{settings}"
-        );
 
         // `TrackId` 是单字段元组结构体，落盘为裸数字。
         let ids = vec![TrackId(1), TrackId(999)];
@@ -715,13 +764,6 @@ mod tests {
 
         let names = vec!["A".to_owned(), "B".to_owned()];
         assert_eq!(render_pretty(&names).unwrap(), "[\n  \"A\",\n  \"B\"\n]");
-
-        let resume = Resume::new(Path::new("D:/音乐/a.flac"), 83_000);
-        let text = render_pretty(&resume).unwrap();
-        assert!(
-            text.contains("\"path\"") && text.contains("\"position_ms\""),
-            "{text}"
-        );
 
         // `next` 不能丢，否则重启后新歌单会复用旧 id。
         let mut collections = Collections::default();
@@ -732,8 +774,7 @@ mod tests {
 
         // 条目可能上千，`library.json` 用紧凑排版。
         let tracks: Vec<capstan_core::Track> = Vec::new();
-        let text = render_compact(&tracks).unwrap();
-        assert_eq!(text, "[]");
+        assert_eq!(render_compact(&tracks).unwrap(), "[]");
         assert!(
             !render_compact(&ids).unwrap().contains('\n'),
             "紧凑排版不该有换行"
