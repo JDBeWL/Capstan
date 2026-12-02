@@ -74,6 +74,8 @@ pub enum LibraryEvent {
 }
 
 pub struct LibraryEntity {
+    /// 持久化句柄。启动、增量写库与收藏落盘都走它，测试可指向临时目录。
+    persistence: crate::persist::PersistenceHandle,
     playlist: Playlist,
     /// 键盘光标。`↑↓` 移动、`Enter` 才播放。默认跟随播放移动，见 `follow_playback`。
     /// 不变量。要么 `None`，要么在可见行里，由 `recompute_visible` 维持。
@@ -161,7 +163,15 @@ impl LibraryEntity {
     pub(crate) fn for_test(tracks: Vec<capstan_core::Track>) -> Self {
         let mut playlist = Playlist::new();
         playlist.push(tracks);
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |value| value.as_nanos());
+        let persistence = crate::persist::PersistenceHandle::open(
+            std::env::temp_dir().join(format!("capstan-test-library-{unique}")),
+        )
+        .expect("测试持久化句柄");
         Self {
+            persistence,
             playlist,
             content_revision: 0,
             focus: None,
@@ -206,9 +216,10 @@ impl LibraryEntity {
 }
 
 impl LibraryEntity {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(persistence: &crate::persist::PersistenceHandle, cx: &mut Context<Self>) -> Self {
         // 建库与读取都交给后台一次性完成，UI 线程不碰 SQLite。
         let mut this = Self {
+            persistence: persistence.clone(),
             playlist: Playlist::new(),
             content_revision: 0,
             focus: None,
@@ -252,11 +263,12 @@ impl LibraryEntity {
         this.liked_fingerprint = this.liked.fingerprint();
 
         let executor = cx.background_executor().clone();
+        let handle = persistence.clone();
         let load = cx.spawn(async move |this, cx| {
             let boot = executor
                 .spawn(async move {
-                    crate::store::init();
-                    crate::store::load_bootstrap()
+                    handle.init();
+                    handle.load_bootstrap()
                 })
                 .await;
             this.update(cx, |this, cx| this.finish_initial_load(boot, cx))
@@ -427,7 +439,7 @@ impl LibraryEntity {
         if self.loading {
             return;
         }
-        crate::library_store::save(
+        self.persistence.save_library(
             self.playlist.tracks_arc(),
             self.playlist.import_seq().to_vec(),
         );

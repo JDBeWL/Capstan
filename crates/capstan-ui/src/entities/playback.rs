@@ -5,10 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use capstan_audio::{
-    AudioBackend, AudioDeviceInfo, AudioError, AudioHandle, MixPlan, NextTrack, OutputMode,
-    PlaybackState, PlayerCommand, PlayerEvent, Snapshot,
+    AudioDeviceInfo, AudioHandle, MixPlan, NextTrack, OutputMode, PlaybackState, PlayerCommand,
+    PlayerEvent, Snapshot,
 };
-use capstan_audio_exclusive::ExclusiveBackend;
 use capstan_core::Track;
 
 use crate::platform::*;
@@ -51,16 +50,6 @@ pub enum PlaybackEvent {
     Failed(String),
     /// 出声未中断、但偏离用户所选设备的降级（设备被拔掉、独占退回共享）。
     Notice(String),
-}
-
-/// 独占后端的构造入口，由装配层注入：
-/// `capstan-audio` 不能依赖 `capstan-audio-exclusive`（后者复用前者的解码链，反向依赖会成环）。
-fn exclusive_factory() -> capstan_audio::ExclusiveOpenFn {
-    Box::new(|device| {
-        ExclusiveBackend::open(device)
-            .map(|backend| Box::new(backend) as Box<dyn AudioBackend>)
-            .map_err(|err| AudioError::Exclusive(err.to_string()))
-    })
 }
 
 /// [`PlaybackEntity::display_track`] 的判据。抽成纯函数，边界条件不必启动音频线程就能断言。
@@ -122,20 +111,24 @@ pub struct PlaybackEntity {
 impl EventEmitter<PlaybackEvent> for PlaybackEntity {}
 
 impl PlaybackEntity {
-    pub fn new(initial_device: Option<String>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        initial_device: Option<String>,
+        exclusive_factory: capstan_audio::ExclusiveOpenFn,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (tx, rx) = capstan_audio::event_channel();
         // 线程起不来（资源耗尽）不是致命错误。退化成没声音但界面可用，原因留在 `error` 里显示。
         let mut startup_error = None;
-        let handle =
-            match AudioHandle::spawn_with_exclusive(tx, initial_device, exclusive_factory()) {
-                Ok(handle) => Some(handle),
-                Err(err) => {
-                    let message = err.to_string();
-                    log::error!("音频线程启动失败（无声模式）：{message}");
-                    startup_error = Some(message);
-                    None
-                }
-            };
+        let handle = match AudioHandle::spawn_with_exclusive(tx, initial_device, exclusive_factory)
+        {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                let message = err.to_string();
+                log::error!("音频线程启动失败（无声模式）：{message}");
+                startup_error = Some(message);
+                None
+            }
+        };
         // 设备列表不会主动推给一个还没问过的新句柄，先要一份，否则菜单在首次插拔前一直是空的。
         if let Some(handle) = &handle {
             handle.send(PlayerCommand::EnumerateDevices);

@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use capstan_analysis::TrackAnalysis;
-use capstan_core::{Collections, Track, TrackId};
+use capstan_core::{Collections, FileStamp, Track, TrackId};
 use rusqlite::Connection;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -165,26 +165,7 @@ pub fn save_compact_lossy<T: Serialize + Send + 'static>(file: &'static str, val
 /// 曲库快照入 SQLite。写线程保留上一份快照，只对变化、新增与删除的曲目落库。
 /// 万首曲库改一个标签时，不再逐行 SELECT 与 JSON 序列化整库。
 pub fn save_library(tracks: Arc<Vec<Track>>, import_seq: Vec<TrackId>) {
-    let writer = writer();
-    let cache = Arc::clone(&writer.library_cache);
-    writer.enqueue_db(
-        DbKey::Tracks,
-        Box::new(move |conn| {
-            let mut previous = cache.lock().unwrap_or_else(PoisonError::into_inner);
-            let result = match previous.as_ref() {
-                // 首次写入（本次运行还没写过曲库）走完整路径：它本身会与库内行比对，未变则不写。
-                None => store::write_tracks(conn, &tracks, &import_seq),
-                Some((old_tracks, old_seq)) => {
-                    let (upserts, deletes) = track_delta(old_tracks, old_seq, &tracks, &import_seq);
-                    store::write_track_delta(conn, &upserts, &deletes)
-                }
-            };
-            if result.is_ok() {
-                *previous = Some((Arc::clone(&tracks), import_seq));
-            }
-            result
-        }),
-    );
+    writer().save_library(tracks, import_seq);
 }
 
 /// 对比两份曲库快照，返回需要 upsert 的 `(曲目, 导入序号)` 与需要删除的 id。
@@ -311,6 +292,181 @@ pub(crate) struct Writer {
     library_cache: Arc<Mutex<Option<LibrarySnapshot>>>,
 }
 
+/// 持久化句柄：数据目录与写线程都由装配层创建后注入，不再依赖进程级单例。
+/// `Clone` 是廉价的；测试可直接指向 `TempDir`。
+#[derive(Clone)]
+pub struct PersistenceHandle {
+    root: Arc<PathBuf>,
+    writer: Arc<Writer>,
+}
+
+impl PersistenceHandle {
+    /// 在指定根目录建立句柄。不会触碰真实用户数据目录。
+    pub fn open(root: PathBuf) -> Result<Self, PersistError> {
+        fs::create_dir_all(&root).map_err(|source| PersistError::Io {
+            path: root.clone(),
+            source,
+        })?;
+        let writer = Writer::start(Some(root.clone()));
+        Ok(Self {
+            root: Arc::new(root),
+            writer: Arc::new(writer),
+        })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.root.join(store::DB_FILE)
+    }
+
+    pub fn flush(&self) {
+        self.writer.flush();
+    }
+
+    pub fn save_library(&self, tracks: Arc<Vec<Track>>, import_seq: Vec<TrackId>) {
+        self.writer.save_library(tracks, import_seq);
+    }
+
+    pub fn save_likes(&self, ids: Vec<TrackId>) {
+        self.writer.enqueue_db(
+            DbKey::Likes,
+            Box::new(move |conn| store::write_likes(conn, &ids)),
+        );
+    }
+
+    pub fn save_follows(&self, names: Vec<String>) {
+        self.writer.enqueue_db(
+            DbKey::Follows,
+            Box::new(move |conn| store::write_follows(conn, &names)),
+        );
+    }
+
+    pub fn save_recents(&self, ids: Vec<TrackId>) {
+        self.writer.enqueue_db(
+            DbKey::Recents,
+            Box::new(move |conn| store::write_recents(conn, &ids)),
+        );
+    }
+
+    pub fn save_collections(&self, collections: Collections) {
+        self.writer.enqueue_db(
+            DbKey::Collections,
+            Box::new(move |conn| store::write_collections(conn, &collections)),
+        );
+    }
+
+    pub fn save_analysis(&self, id: TrackId, analysis: Arc<TrackAnalysis>) {
+        self.writer.enqueue_db(
+            DbKey::Analysis(id),
+            Box::new(move |conn| store::write_analysis(conn, id, &analysis)),
+        );
+    }
+
+    pub fn prune_analysis<S: std::hash::BuildHasher + Send + 'static>(
+        &self,
+        known: HashSet<TrackId, S>,
+    ) {
+        if known.is_empty() {
+            return;
+        }
+        self.writer.enqueue_db(
+            DbKey::PruneAnalysis,
+            Box::new(move |conn| store::prune_analysis(conn, &known)),
+        );
+    }
+
+    /// 启动时一次读事务加载所有 SQLite 状态。
+    pub fn load_bootstrap(&self) -> store::Bootstrap {
+        let path = self.db_path();
+        if !path.is_file() {
+            return store::Bootstrap::default();
+        }
+        match store::Store::open_read(&path).and_then(|store| store.load_bootstrap()) {
+            Ok(bootstrap) => bootstrap,
+            Err(err) => {
+                log::warn!("读取 SQLite 启动快照失败：{err}");
+                store::Bootstrap::default()
+            }
+        }
+    }
+
+    /// 建库建表。失败只记日志，界面继续以内存状态运行。
+    pub fn init(&self) {
+        match store::Store::open(&self.db_path()) {
+            Ok(_) => {}
+            Err(err) => log::warn!("初始化 SQLite 曲库失败（本次运行不落盘）：{err}"),
+        }
+    }
+
+    /// 分析 worker 复用的只读连接。
+    pub fn open_reader(&self) -> Option<store::Store> {
+        let path = self.db_path();
+        if !path.is_file() {
+            return None;
+        }
+        match store::Store::open_read(&path) {
+            Ok(store) => Some(store),
+            Err(err) => {
+                log::warn!("打开 SQLite 只读连接失败：{err}");
+                None
+            }
+        }
+    }
+
+    /// 分析 worker / 启动恢复共用的批量读取。
+    pub fn load_analysis_batch(
+        &self,
+        tracks: &[(TrackId, FileStamp)],
+    ) -> Vec<(TrackId, Arc<TrackAnalysis>)> {
+        let Some(store) = self.open_reader() else {
+            return Vec::new();
+        };
+        match store.load_analysis_batch(tracks) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                log::warn!("读取 SQLite 分析缓存失败：{err}");
+                Vec::new()
+            }
+        }
+    }
+
+    pub fn cover_index_lookup(
+        &self,
+        id: TrackId,
+        modified: Option<u64>,
+        size: Option<u64>,
+    ) -> Option<u64> {
+        let path = self.db_path();
+        if !path.is_file() {
+            return None;
+        }
+        let store = store::Store::open_read(&path).ok()?;
+        store::cover_index_lookup_in(store.connection(), id, modified, size).ok()?
+    }
+
+    pub fn cover_index_record(
+        &self,
+        id: TrackId,
+        modified: Option<u64>,
+        size: Option<u64>,
+        hash: u64,
+    ) {
+        match store::Store::open(&self.db_path()) {
+            Ok(store) => {
+                if let Err(err) =
+                    store::cover_index_record_in(store.connection(), id, modified, size, hash)
+                {
+                    log::warn!("写入封面索引失败：{err}");
+                }
+            }
+            Err(err) => log::warn!("打开数据库写入封面索引失败：{err}"),
+        }
+    }
+}
+
 enum Command {
     Save(SaveJob),
     Db(DbJob),
@@ -374,6 +530,30 @@ impl Writer {
             stats,
             library_cache: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// 曲库快照入 SQLite。写线程保留上一份快照，只对变化、新增与删除的曲目落库。
+    fn save_library(&self, tracks: Arc<Vec<Track>>, import_seq: Vec<TrackId>) {
+        let cache = Arc::clone(&self.library_cache);
+        self.enqueue_db(
+            DbKey::Tracks,
+            Box::new(move |conn| {
+                let mut previous = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                let result = match previous.as_ref() {
+                    // 首次写入（本次运行还没写过曲库）走完整路径：它本身会与库内行比对，未变则不写。
+                    None => store::write_tracks(conn, &tracks, &import_seq),
+                    Some((old_tracks, old_seq)) => {
+                        let (upserts, deletes) =
+                            track_delta(old_tracks, old_seq, &tracks, &import_seq);
+                        store::write_track_delta(conn, &upserts, &deletes)
+                    }
+                };
+                if result.is_ok() {
+                    *previous = Some((Arc::clone(&tracks), import_seq));
+                }
+                result
+            }),
+        );
     }
 
     fn enqueue_save<T: Serialize + Send + 'static>(
@@ -649,6 +829,27 @@ mod tests {
     }
 
     /// 两个渲染器不能接反。小文件靠缩进可 diff，`library.json` 靠紧凑控制体积。
+    /// 句柄必须只作用于自己的根目录，测试可以完全不碰真实用户数据。
+    #[test]
+    fn a_handle_is_bound_to_its_own_root() {
+        use super::PersistenceHandle;
+        use capstan_core::TrackId;
+
+        let dir = temp_dir("handle-root");
+        let handle = PersistenceHandle::open(dir.clone()).expect("建立句柄");
+        handle.init();
+        handle.save_likes(vec![TrackId(1), TrackId(2)]);
+        handle.flush();
+
+        let boot = handle.load_bootstrap();
+        assert_eq!(boot.likes, vec![TrackId(1), TrackId(2)]);
+        assert!(handle.db_path().is_file(), "数据应落在句柄自己的根目录");
+
+        drop(handle);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn pretty_is_indented_and_compact_is_not() {
         let value = vec![1, 2];

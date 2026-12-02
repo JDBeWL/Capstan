@@ -10,6 +10,7 @@ use std::thread::{self, JoinHandle};
 use capstan_analysis::{Cancel, TrackAnalysis, analyze_file};
 use capstan_core::{FileStamp, Track, TrackId};
 
+use crate::persist::PersistenceHandle;
 use crate::platform::*;
 use crate::store::Store;
 
@@ -137,6 +138,7 @@ pub struct AnalysisEntity {
     failed: HashSet<TrackId>,
     queue: Arc<SharedQueue>,
     worker: Option<JoinHandle<()>>,
+    persistence: PersistenceHandle,
     _pump: Task<()>,
     _hydrate: Option<Task<()>>,
 }
@@ -144,15 +146,16 @@ pub struct AnalysisEntity {
 impl EventEmitter<AnalysisEvent> for AnalysisEntity {}
 
 impl AnalysisEntity {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(persistence: PersistenceHandle, cx: &mut Context<Self>) -> Self {
         let queue = Arc::new(SharedQueue::new());
         let (tx, rx) = async_channel::unbounded::<WorkerOutcome>();
 
-        let cache = crate::store::open_reader();
+        let cache = persistence.open_reader();
         let worker_queue = Arc::clone(&queue);
+        let worker_persistence = persistence.clone();
         let worker = thread::Builder::new()
             .name("capstan-analysis".to_owned())
-            .spawn(move || run_worker(&worker_queue, cache.as_ref(), &tx))
+            .spawn(move || run_worker(&worker_queue, cache.as_ref(), &tx, &worker_persistence))
             .ok();
 
         let pump = cx.spawn(async move |this, cx| {
@@ -188,6 +191,7 @@ impl AnalysisEntity {
             failed: HashSet::new(),
             queue,
             worker,
+            persistence,
             _pump: pump,
             _hydrate: None,
         }
@@ -232,9 +236,10 @@ impl AnalysisEntity {
     #[allow(clippy::used_underscore_binding)]
     pub fn hydrate_cached(&mut self, tracks: Vec<(TrackId, FileStamp)>, cx: &mut Context<Self>) {
         let executor = cx.background_executor().clone();
+        let handle = self.persistence.clone();
         self._hydrate = Some(cx.spawn(async move |this, cx| {
             let loaded = executor
-                .spawn(async move { load_cached_batch(&tracks) })
+                .spawn(async move { load_cached_batch(&handle, &tracks) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let mut bpms = Vec::with_capacity(loaded.len());
@@ -308,6 +313,7 @@ fn run_worker(
     queue: &SharedQueue,
     cache: Option<&Store>,
     tx: &async_channel::Sender<WorkerOutcome>,
+    persistence: &PersistenceHandle,
 ) {
     while let Some(job) = queue.pop() {
         if queue.shutdown.load(Ordering::Acquire) {
@@ -327,7 +333,7 @@ fn run_worker(
         match analyze_file(&job.path, job.bpm_tag, &queue.cancel_current) {
             Ok(analysis) => {
                 let analysis = Arc::new(analysis);
-                crate::persist::save_analysis(job.id, Arc::clone(&analysis));
+                persistence.save_analysis(job.id, Arc::clone(&analysis));
                 let _ = tx.send_blocking(WorkerOutcome {
                     id: job.id,
                     result: Some(analysis),
@@ -347,12 +353,15 @@ fn run_worker(
 
 /// 从 SQLite 一次取回仍匹配当前曲库的分析结果，并清掉已经没有曲目认领的行。
 /// 曲库还没读回来时（`tracks` 为空）不清理，否则空曲库会把整张分析表误删。
-fn load_cached_batch(tracks: &[(TrackId, FileStamp)]) -> Vec<(TrackId, Arc<TrackAnalysis>)> {
+fn load_cached_batch(
+    persistence: &PersistenceHandle,
+    tracks: &[(TrackId, FileStamp)],
+) -> Vec<(TrackId, Arc<TrackAnalysis>)> {
     let known: HashSet<TrackId> = tracks.iter().map(|(id, _)| *id).collect();
     if known.is_empty() {
         return Vec::new();
     }
-    let loaded = crate::store::load_analysis_batch(tracks);
-    crate::persist::prune_analysis(known);
+    let loaded = persistence.load_analysis_batch(tracks);
+    persistence.prune_analysis(known);
     loaded
 }

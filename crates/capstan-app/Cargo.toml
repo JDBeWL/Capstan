@@ -12,6 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 capstan-ui = { workspace = true }
+capstan-audio = { workspace = true }
+capstan-audio-exclusive = { path = "../capstan-audio-exclusive" }
 log = "0.4"
 
 [target.'cfg(windows)'.build-dependencies]

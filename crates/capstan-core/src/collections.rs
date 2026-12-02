@@ -186,6 +186,11 @@ impl Collections {
         self.items.iter()
     }
 
+    /// 迁移等需要就地重写曲目 id 的场景。
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Collection> {
+        self.items.iter_mut()
+    }
+
     pub fn len(&self) -> usize {
         self.items.len()
     }

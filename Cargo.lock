@@ -830,6 +830,8 @@ dependencies = [
 name = "capstan-app"
 version = "0.3.2"
 dependencies = [
+ "capstan-audio",
+ "capstan-audio-exclusive",
  "capstan-ui",
  "log",
  "toml 1.1.8+spec-1.1.0",
@@ -937,7 +939,6 @@ dependencies = [
  "async-channel",
  "capstan-analysis",
  "capstan-audio",
- "capstan-audio-exclusive",
  "capstan-core",
  "capstan-lyrics",
  "capstan-store",

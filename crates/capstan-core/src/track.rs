@@ -3,15 +3,36 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-/// 曲目的稳定标识。对路径求 FNV-1a。不使用 `DefaultHasher`，它跨 Rust 版本不保证一致，落盘会换 id。
+/// 曲目的稳定标识。对规范化后的路径求 FNV-1a。不使用 `DefaultHasher`，它跨 Rust 版本不保证一致，落盘会换 id。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 pub struct TrackId(pub u64);
+
+/// 路径规范化键：Windows 下剥离 `\\?\` verbatim 前缀、统一分隔符并折叠大小写，
+/// 其它平台只统一分隔符。键只用于生成 `TrackId`，不改变真实文件路径。
+pub fn normalize_path_key(path: &Path) -> String {
+    let mut text = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        text = text.replace('/', "\\");
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            text = format!(r"\\{rest}");
+        } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+            text = rest.to_owned();
+        }
+        text = text.to_lowercase();
+    }
+    #[cfg(not(windows))]
+    {
+        text = text.replace('\\', "/");
+    }
+    text
+}
 
 impl TrackId {
     pub fn from_path(path: &Path) -> Self {
         // FNV-1a 64 位。
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in path.to_string_lossy().as_bytes() {
+        for byte in normalize_path_key(path).as_bytes() {
             hash ^= u64::from(*byte);
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }

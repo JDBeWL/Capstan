@@ -61,7 +61,7 @@ impl LibraryEntity {
         self.recents.record(id);
         // 重播当前这首时列表没变，不该为此重写一遍盘。
         if self.recents != before {
-            self.recents.save();
+            self.recents.save(&self.persistence);
             self.touch_listening();
             cx.notify();
         }

@@ -6,6 +6,8 @@ mod keymap;
 
 use std::path::PathBuf;
 
+use capstan_audio::{AudioBackend, AudioError, ExclusiveOpenFn};
+use capstan_audio_exclusive::ExclusiveBackend;
 use capstan_ui::RootView;
 use capstan_ui::platform::*;
 use capstan_ui::settings::{self, Settings};
@@ -45,9 +47,23 @@ fn main() {
 
         let options = window_options(bounds);
 
+        // 持久化句柄由二进制装配层创建，UI 只接收。
+        let data_dir = capstan_ui::persist::data_dir();
+        let Some(data_dir) = data_dir else {
+            log::error!("找不到用户数据目录，无法启动持久化");
+            return;
+        };
+        let persistence = match capstan_ui::persist::PersistenceHandle::open(data_dir) {
+            Ok(handle) => handle,
+            Err(err) => {
+                log::error!("初始化持久化失败：{err}");
+                return;
+            }
+        };
+
         // 开窗失败只记日志退出，不 panic，release 下没有控制台。
         if let Err(err) = cx.open_window(options, |window, cx| {
-            let view = cx.new(|cx| RootView::new(window, cx));
+            let view = cx.new(|cx| RootView::new(window, exclusive_factory(), &persistence, cx));
 
             // 命令行给的路径直接导入，也是「用本应用打开」的落点。
             let initial: Vec<PathBuf> = std::env::args_os()
@@ -65,6 +81,16 @@ fn main() {
             log::error!("打开主窗口失败：{err}");
         }
     });
+}
+
+/// 独占后端的构造入口。装配只发生在二进制 crate：
+/// `capstan-ui` 只持有工厂类型，不依赖 `capstan-audio-exclusive`。
+fn exclusive_factory() -> ExclusiveOpenFn {
+    Box::new(|device| {
+        ExclusiveBackend::open(device)
+            .map(|backend| Box::new(backend) as Box<dyn AudioBackend>)
+            .map_err(|err| AudioError::Exclusive(err.to_string()))
+    })
 }
 
 /// 主窗口的创建参数。

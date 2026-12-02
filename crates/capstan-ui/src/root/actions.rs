@@ -4,8 +4,7 @@ use std::time::Duration;
 
 use capstan_analysis::{ArrangeItem, PlanContext, arrange_queue};
 use capstan_audio::rodio_backend::MIN_LEAD_SHARED;
-use capstan_audio::{NextTrack, OutputMode};
-use capstan_audio_exclusive::MIN_LEAD_EXCLUSIVE;
+use capstan_audio::{MIN_LEAD_EXCLUSIVE, NextTrack, OutputMode};
 use capstan_core::{CollectionId, SortKey, TrackId};
 
 use crate::components::mix_editor::same_album_consecutive;

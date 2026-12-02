@@ -17,19 +17,38 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use crate::persist;
 
 pub const DB_FILE: &str = "capstan.db";
+/// 尚未发布，当前结构即首版。以后真正发版时再从这里开始递增。
 const SCHEMA_VERSION: i64 = 1;
 
 const SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS tracks (
-    id         INTEGER PRIMARY KEY NOT NULL,
-    path       TEXT NOT NULL UNIQUE,
-    import_seq INTEGER NOT NULL,
-    payload    TEXT NOT NULL
+    id          INTEGER PRIMARY KEY NOT NULL,
+    path        TEXT NOT NULL UNIQUE,
+    import_seq  INTEGER NOT NULL,
+    payload     TEXT NOT NULL,
+    title       TEXT NOT NULL DEFAULT '',
+    artist      TEXT,
+    album       TEXT,
+    duration_ms INTEGER,
+    stamp_mtime INTEGER,
+    stamp_size  INTEGER,
+    bpm_tag     REAL
 );
 CREATE INDEX IF NOT EXISTS tracks_import_seq_idx ON tracks(import_seq);
-CREATE TABLE IF NOT EXISTS analysis (
+CREATE INDEX IF NOT EXISTS tracks_artist_idx ON tracks(artist);
+CREATE INDEX IF NOT EXISTS tracks_album_idx ON tracks(album);
+CREATE TABLE IF NOT EXISTS analysis_summary (
+    track_id     INTEGER PRIMARY KEY NOT NULL,
+    version      INTEGER NOT NULL,
+    bpm          REAL NOT NULL,
+    key_tonic    INTEGER,
+    key_mode     INTEGER,
+    loudness_lufs REAL,
+    stamp_mtime  INTEGER,
+    stamp_size   INTEGER
+);
+CREATE TABLE IF NOT EXISTS analysis_detail (
     track_id INTEGER PRIMARY KEY NOT NULL,
-    version  INTEGER NOT NULL,
     payload  TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS likes (
@@ -46,6 +65,12 @@ CREATE INDEX IF NOT EXISTS recents_position_idx ON recents(position);
 CREATE TABLE IF NOT EXISTS collections (
     id      INTEGER PRIMARY KEY CHECK (id = 1),
     payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cover_index (
+    track_id INTEGER PRIMARY KEY NOT NULL,
+    modified INTEGER,
+    size     INTEGER,
+    hash     INTEGER NOT NULL
 );
 ";
 
@@ -112,15 +137,14 @@ impl Store {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
 
+        // 尚未发版：结构以当前代码为准。旧测试库缺少新列时就地补齐，不背迁移链。
+        ensure_track_columns(&conn)?;
+        migrate_legacy_analysis(&conn)?;
         let found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if found == 0 {
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        } else if found != SCHEMA_VERSION {
-            return Err(StoreError::SchemaVersion {
-                found,
-                expected: SCHEMA_VERSION,
-            });
+        if found != 0 && found != SCHEMA_VERSION {
+            log::warn!("测试库结构版本 {found} 与当前 {SCHEMA_VERSION} 不同，按当前结构继续");
         }
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self { conn })
     }
 
@@ -172,7 +196,9 @@ impl Store {
         let payload: Option<String> = self
             .conn
             .query_row(
-                "SELECT payload FROM analysis WHERE track_id = ?1",
+                "SELECT d.payload FROM analysis_summary s
+                 JOIN analysis_detail d ON d.track_id = s.track_id
+                 WHERE s.track_id = ?1",
                 [id_to_sql(id)],
                 |row| row.get(0),
             )
@@ -191,9 +217,10 @@ impl Store {
         tracks: &[(TrackId, FileStamp)],
     ) -> Result<Vec<(TrackId, Arc<TrackAnalysis>)>, StoreError> {
         let known: HashMap<TrackId, FileStamp> = tracks.iter().copied().collect();
-        let mut stmt = self
-            .conn
-            .prepare("SELECT track_id, payload FROM analysis")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT s.track_id, d.payload FROM analysis_summary s
+             JOIN analysis_detail d ON d.track_id = s.track_id",
+        )?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -444,6 +471,64 @@ fn read_store(what: &str) -> Option<Store> {
     }
 }
 
+/// 曲目结构化列。JSON 仍保留为完整事实源，这些列供过滤与轻量读取。
+struct TrackColumns {
+    title: String,
+    artist: Option<String>,
+    album: Option<String>,
+    duration_ms: Option<i64>,
+    stamp_mtime: Option<i64>,
+    stamp_size: Option<i64>,
+    bpm_tag: Option<f64>,
+}
+
+fn track_columns(track: &Track) -> TrackColumns {
+    TrackColumns {
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        duration_ms: track
+            .duration
+            .and_then(|duration| i64::try_from(duration.as_millis()).ok()),
+        stamp_mtime: track
+            .stamp
+            .modified
+            .and_then(|value| i64::try_from(value).ok()),
+        stamp_size: track.stamp.size.and_then(|value| i64::try_from(value).ok()),
+        bpm_tag: track.bpm_tag.map(f64::from),
+    }
+}
+
+/// 旧的单表分析缓存拆成 summary + detail。只在测试库上跑一次，之后删除旧表。
+fn migrate_legacy_analysis(conn: &Connection) -> Result<(), StoreError> {
+    let exists: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'analysis'",
+        [],
+        |row| row.get(0),
+    )?;
+    if exists == 0 {
+        return Ok(());
+    }
+    let mut rows: Vec<(i64, String)> = Vec::new();
+    {
+        let mut stmt = conn.prepare("SELECT track_id, payload FROM analysis")?;
+        let iter = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in iter {
+            rows.push(row?);
+        }
+    }
+    for (raw_id, payload) in rows {
+        let Ok(analysis) = serde_json::from_str::<TrackAnalysis>(&payload) else {
+            continue;
+        };
+        write_analysis(conn, id_from_sql(raw_id), &analysis)?;
+    }
+    conn.execute("DROP TABLE analysis", [])?;
+    Ok(())
+}
+
 /// 只写入变化、新增的曲目行与删除行。调用方已开启事务。
 pub(crate) fn write_track_delta(
     conn: &Connection,
@@ -453,19 +538,36 @@ pub(crate) fn write_track_delta(
     let mut bytes = 0usize;
     if !upserts.is_empty() {
         let mut insert = conn.prepare(
-            "INSERT INTO tracks (id, path, import_seq, payload) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO tracks
+                 (id, path, import_seq, payload, title, artist, album, duration_ms, stamp_mtime, stamp_size, bpm_tag)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
                  path = excluded.path,
                  import_seq = excluded.import_seq,
-                 payload = excluded.payload",
+                 payload = excluded.payload,
+                 title = excluded.title,
+                 artist = excluded.artist,
+                 album = excluded.album,
+                 duration_ms = excluded.duration_ms,
+                 stamp_mtime = excluded.stamp_mtime,
+                 stamp_size = excluded.stamp_size,
+                 bpm_tag = excluded.bpm_tag",
         )?;
         for (track, seq) in upserts {
             let payload = serde_json::to_string(track)?;
+            let cols = track_columns(track);
             insert.execute(params![
                 id_to_sql(track.id),
                 track.path.to_string_lossy(),
                 seq,
-                payload
+                payload,
+                cols.title,
+                cols.artist,
+                cols.album,
+                cols.duration_ms,
+                cols.stamp_mtime,
+                cols.stamp_size,
+                cols.bpm_tag
             ])?;
             bytes += payload.len();
         }
@@ -477,6 +579,85 @@ pub(crate) fn write_track_delta(
         }
     }
     Ok(bytes)
+}
+
+/// 尚未发版：旧测试库缺少结构化列时就地补齐，并从 JSON 回填。
+fn ensure_track_columns(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let result = (|| {
+        let mut names = HashSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(tracks)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for row in rows {
+                names.insert(row?);
+            }
+        }
+        let columns = [
+            ("title", "title TEXT NOT NULL DEFAULT ''"),
+            ("artist", "artist TEXT"),
+            ("album", "album TEXT"),
+            ("duration_ms", "duration_ms INTEGER"),
+            ("stamp_mtime", "stamp_mtime INTEGER"),
+            ("stamp_size", "stamp_size INTEGER"),
+            ("bpm_tag", "bpm_tag REAL"),
+        ];
+        for (name, ddl) in columns {
+            if !names.contains(name) {
+                conn.execute(&format!("ALTER TABLE tracks ADD COLUMN {ddl}"), [])?;
+            }
+        }
+
+        let mut rows: Vec<(i64, String)> = Vec::new();
+        {
+            let mut stmt = conn.prepare("SELECT id, payload FROM tracks")?;
+            let iter = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in iter {
+                rows.push(row?);
+            }
+        }
+        {
+            let mut update = conn.prepare(
+                "UPDATE tracks SET title = ?1, artist = ?2, album = ?3, duration_ms = ?4,
+                     stamp_mtime = ?5, stamp_size = ?6, bpm_tag = ?7
+                 WHERE id = ?8",
+            )?;
+            for (raw_id, payload) in rows {
+                let Ok(track) = serde_json::from_str::<Track>(&payload) else {
+                    continue;
+                };
+                let cols = track_columns(&track);
+                update.execute(params![
+                    cols.title,
+                    cols.artist,
+                    cols.album,
+                    cols.duration_ms,
+                    cols.stamp_mtime,
+                    cols.stamp_size,
+                    cols.bpm_tag,
+                    raw_id
+                ])?;
+            }
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS tracks_artist_idx ON tracks(artist);
+             CREATE INDEX IF NOT EXISTS tracks_album_idx ON tracks(album);",
+        )?;
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
 }
 
 pub(crate) fn write_tracks(
@@ -503,11 +684,20 @@ pub(crate) fn write_tracks(
     let mut bytes = 0usize;
     {
         let mut insert = conn.prepare(
-            "INSERT INTO tracks (id, path, import_seq, payload) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO tracks
+                 (id, path, import_seq, payload, title, artist, album, duration_ms, stamp_mtime, stamp_size, bpm_tag)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
                  path = excluded.path,
                  import_seq = excluded.import_seq,
-                 payload = excluded.payload",
+                 payload = excluded.payload,
+                 title = excluded.title,
+                 artist = excluded.artist,
+                 album = excluded.album,
+                 duration_ms = excluded.duration_ms,
+                 stamp_mtime = excluded.stamp_mtime,
+                 stamp_size = excluded.stamp_size,
+                 bpm_tag = excluded.bpm_tag",
         )?;
         for (seq, id) in import_seq.iter().enumerate() {
             let Some(track) = by_id.get(id).copied() else {
@@ -523,11 +713,19 @@ pub(crate) fn write_tracks(
             {
                 continue;
             }
+            let cols = track_columns(track);
             insert.execute(params![
                 id_to_sql(*id),
                 track.path.to_string_lossy(),
                 seq,
-                payload
+                payload,
+                cols.title,
+                cols.artist,
+                cols.album,
+                cols.duration_ms,
+                cols.stamp_mtime,
+                cols.stamp_size,
+                cols.bpm_tag
             ])?;
             bytes += payload.len();
         }
@@ -596,12 +794,50 @@ pub(crate) fn write_analysis(
     analysis: &TrackAnalysis,
 ) -> Result<usize, StoreError> {
     let payload = serde_json::to_string(analysis)?;
+    let (tonic, mode) = analysis.key.map_or((None, None), |key| {
+        (
+            Some(i64::from(key.tonic)),
+            Some(match key.mode {
+                capstan_analysis::MusicalMode::Major => 0i64,
+                capstan_analysis::MusicalMode::Minor => 1i64,
+            }),
+        )
+    });
+    let modified = analysis
+        .stamp
+        .modified
+        .and_then(|value| i64::try_from(value).ok());
+    let size = analysis
+        .stamp
+        .size
+        .and_then(|value| i64::try_from(value).ok());
     conn.execute(
-        "INSERT INTO analysis (track_id, version, payload) VALUES (?1, ?2, ?3)
+        "INSERT INTO analysis_summary
+             (track_id, version, bpm, key_tonic, key_mode, loudness_lufs, stamp_mtime, stamp_size)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(track_id) DO UPDATE SET
              version = excluded.version,
-             payload = excluded.payload",
-        params![id_to_sql(id), analysis.version, payload],
+             bpm = excluded.bpm,
+             key_tonic = excluded.key_tonic,
+             key_mode = excluded.key_mode,
+             loudness_lufs = excluded.loudness_lufs,
+             stamp_mtime = excluded.stamp_mtime,
+             stamp_size = excluded.stamp_size",
+        params![
+            id_to_sql(id),
+            analysis.version,
+            f64::from(analysis.bpm),
+            tonic,
+            mode,
+            analysis.loudness_lufs,
+            modified,
+            size
+        ],
+    )?;
+    conn.execute(
+        "INSERT INTO analysis_detail (track_id, payload) VALUES (?1, ?2)
+         ON CONFLICT(track_id) DO UPDATE SET payload = excluded.payload",
+        params![id_to_sql(id), payload],
     )?;
     Ok(payload.len())
 }
@@ -610,18 +846,93 @@ pub(crate) fn prune_analysis<S: std::hash::BuildHasher>(
     conn: &Connection,
     known: &HashSet<TrackId, S>,
 ) -> Result<usize, StoreError> {
-    let mut stmt = conn.prepare("SELECT track_id FROM analysis")?;
+    let mut stmt = conn.prepare("SELECT track_id FROM analysis_summary")?;
     let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
     let stale: Vec<i64> = rows
         .filter_map(Result::ok)
         .filter(|raw| !known.contains(&id_from_sql(*raw)))
         .collect();
     drop(stmt);
-    let mut delete = conn.prepare("DELETE FROM analysis WHERE track_id = ?1")?;
     for raw in stale {
-        delete.execute([raw])?;
+        conn.execute("DELETE FROM analysis_summary WHERE track_id = ?1", [raw])?;
+        conn.execute("DELETE FROM analysis_detail WHERE track_id = ?1", [raw])?;
     }
     Ok(0)
+}
+
+/// 封面缩略图索引：按曲目指纹查内容哈希。冷启动命中时免开音频容器。
+pub fn cover_index_lookup(
+    track_id: TrackId,
+    modified: Option<u64>,
+    size: Option<u64>,
+) -> Option<u64> {
+    let path = db_path()?;
+    if !path.is_file() {
+        return None;
+    }
+    let store = Store::open_read(&path).ok()?;
+    cover_index_lookup_in(store.connection(), track_id, modified, size).ok()?
+}
+
+/// 记录一次封面内容哈希。调用方已拿到封面字节，写失败只影响下次冷启动。
+pub fn cover_index_record(track_id: TrackId, modified: Option<u64>, size: Option<u64>, hash: u64) {
+    let Some(path) = db_path() else {
+        return;
+    };
+    match Store::open(&path) {
+        Ok(store) => {
+            if let Err(err) =
+                cover_index_record_in(store.connection(), track_id, modified, size, hash)
+            {
+                log::warn!("写入封面索引失败：{err}");
+            }
+        }
+        Err(err) => log::warn!("打开数据库写入封面索引失败：{err}"),
+    }
+}
+
+pub(crate) fn cover_index_lookup_in(
+    conn: &Connection,
+    track_id: TrackId,
+    modified: Option<u64>,
+    size: Option<u64>,
+) -> Result<Option<u64>, StoreError> {
+    let modified = modified.and_then(|value| i64::try_from(value).ok());
+    let size = size.and_then(|value| i64::try_from(value).ok());
+    let raw: Option<i64> = conn
+        .query_row(
+            "SELECT hash FROM cover_index
+             WHERE track_id = ?1 AND modified IS ?2 AND size IS ?3",
+            params![id_to_sql(track_id), modified, size],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw.map(|value| u64::from_ne_bytes(value.to_ne_bytes())))
+}
+
+pub(crate) fn cover_index_record_in(
+    conn: &Connection,
+    track_id: TrackId,
+    modified: Option<u64>,
+    size: Option<u64>,
+    hash: u64,
+) -> Result<(), StoreError> {
+    let modified = modified.and_then(|value| i64::try_from(value).ok());
+    let size = size.and_then(|value| i64::try_from(value).ok());
+    conn.execute(
+        "INSERT INTO cover_index (track_id, modified, size, hash) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(track_id) DO UPDATE SET
+             modified = excluded.modified,
+             size = excluded.size,
+             hash = excluded.hash",
+        params![
+            id_to_sql(track_id),
+            modified,
+            size,
+            i64::from_ne_bytes(hash.to_ne_bytes())
+        ],
+    )?;
+    Ok(())
 }
 
 fn id_to_sql(id: TrackId) -> i64 {
@@ -672,23 +983,37 @@ mod tests {
         let dir = temp_dir("delta");
         let path = dir.join("test.db");
         let mut store = Store::open(&path).unwrap();
-        let tracks: Vec<_> = (0..200)
+        let tracks: Vec<_> = (0..10_000)
             .map(|index| track(&format!("/m/{index}.flac")))
             .collect();
         let ids: Vec<_> = tracks.iter().map(|item| item.id).collect();
         store.replace_tracks(&tracks, &ids).unwrap();
 
-        let mut changed = tracks[42].clone();
+        let mut changed = tracks[5_000].clone();
         changed.title = "改过的标题".to_owned();
-        let bytes = write_track_delta(store.connection(), &[(changed.clone(), 42)], &[]).unwrap();
-        assert!(bytes < 2048, "单曲改动应当小于 2 KB，实测 {bytes}");
+        let bytes =
+            write_track_delta(store.connection(), &[(changed.clone(), 5_000)], &[]).unwrap();
+        assert!(bytes < 2048, "万首曲库单曲改动应当小于 2 KB，实测 {bytes}");
 
         let loaded = store.load_tracks().unwrap();
-        assert_eq!(loaded[42].title, "改过的标题");
-        assert_eq!(loaded.len(), 200, "增量写入不能弄丢其他行");
+        assert_eq!(loaded[5_000].title, "改过的标题");
+        assert_eq!(loaded.len(), 10_000, "增量写入不能弄丢其他行");
+
+        // 结构化列必须随增量写入同步更新，供后续过滤/轻量读取。
+        let (title, artist, duration): (String, Option<String>, Option<i64>) = store
+            .connection()
+            .query_row(
+                "SELECT title, artist, duration_ms FROM tracks WHERE id = ?1",
+                [id_to_sql(changed.id)],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "改过的标题");
+        assert_eq!(artist.as_deref(), Some("歌手"));
+        assert_eq!(duration, Some(200_000));
 
         write_track_delta(store.connection(), &[], &[tracks[7].id]).unwrap();
-        assert_eq!(store.load_tracks().unwrap().len(), 199);
+        assert_eq!(store.load_tracks().unwrap().len(), 9_999);
 
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();

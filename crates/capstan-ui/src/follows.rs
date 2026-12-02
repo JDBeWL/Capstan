@@ -3,8 +3,6 @@
 
 use std::collections::HashSet;
 
-use crate::persist;
-
 /// 用 `HashSet`。详情页与右面板每帧都要问「这位艺术家关注了吗」，`Vec` 的线性查找可测量。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Follows {
@@ -31,11 +29,11 @@ impl Follows {
         self.names.extend(other.names.iter().cloned());
     }
 
-    pub fn save(&self) {
+    pub fn save(&self, persistence: &crate::persist::PersistenceHandle) {
         // 集合无序，排序后写入让数据库在两次保存之间稳定。
         let mut names: Vec<String> = self.names.iter().cloned().collect();
         names.sort_unstable();
-        persist::save_follows(names);
+        persistence.save_follows(names);
     }
 
     pub fn contains(&self, name: &str) -> bool {

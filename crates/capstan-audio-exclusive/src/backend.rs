@@ -14,7 +14,7 @@ use capstan_audio::decode::{
 };
 use capstan_audio::mix::{CompiledMix, MixPlan, NextTrack};
 use capstan_audio::rodio_backend::resolve_effective_plan;
-use capstan_audio::{AudioBackend, AudioError, BackendNotice};
+use capstan_audio::{AudioBackend, AudioError, BackendNotice, MIN_LEAD_EXCLUSIVE};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use rodio::{ChannelCount, SampleRate, Source};
 
@@ -32,7 +32,7 @@ const FADE: Duration = Duration::from_millis(60);
 const RETRY_INITIAL: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(2);
 /// 独占推送线程预缓冲约 2 秒，混音计划必须至少提前 4 秒送达，否则退回无缝直连。
-pub const MIN_LEAD_EXCLUSIVE: Duration = Duration::from_secs(4);
+/// 具体值统一定义在 `capstan_audio`，避免装配层依赖本 crate。
 
 #[derive(Clone)]
 struct Chain {

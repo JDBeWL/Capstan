@@ -28,6 +28,10 @@ pub use mix::{
 pub use rodio_backend::RodioBackend;
 pub use snapshot::Snapshot;
 
+/// 独占模式下混音计划必须提前送达的最小提前量。共享与独占的调度都从这里取值，
+/// 装配层不需要为了这个常量依赖具体后端 crate。
+pub const MIN_LEAD_EXCLUSIVE: Duration = Duration::from_secs(4);
+
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::Duration;

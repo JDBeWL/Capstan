@@ -369,7 +369,7 @@ impl LibraryEntity {
     }
 
     fn persist_collections(&self) {
-        crate::collections_store::save(self.collections.clone());
+        crate::collections_store::save(&self.persistence, self.collections.clone());
     }
 }
 

@@ -110,7 +110,12 @@ pub struct RootView {
 }
 
 impl RootView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        window: &mut Window,
+        exclusive_factory: capstan_audio::ExclusiveOpenFn,
+        persistence: &crate::persist::PersistenceHandle,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // 先读盘，下面的实体按它初始化。
         let stored = Settings::load();
         // 主题风格与明暗必须在建控件之前确定，组件库浮层按创建时的主题取色。
@@ -121,17 +126,18 @@ impl RootView {
             cx,
         );
 
-        let playback = cx.new(|cx| PlaybackEntity::new(stored.preferred_device.clone(), cx));
-        let library = cx.new(LibraryEntity::new);
+        let playback = cx
+            .new(|cx| PlaybackEntity::new(stored.preferred_device.clone(), exclusive_factory, cx));
+        let library = cx.new(|cx| LibraryEntity::new(persistence, cx));
         let shell = cx.new(|cx| ShellEntity::new(window, cx));
         // 封面 L2 放在独立目录，与用户自建歌单封面（covers/）隔离，可随时清空重建。
-        let cover_dir = crate::persist::data_dir().map(|dir| dir.join("cover-cache"));
-        let covers = cx.new(|_| CoverCache::new(cover_dir));
+        let cover_dir = Some(persistence.data_dir().join("cover-cache"));
+        let covers = cx.new(|_| CoverCache::new(cover_dir, Some(persistence.clone())));
         let settings = cx.new(|cx| SettingsEntity::new(stored.clone(), cx));
         let lyrics_entity = cx.new(|cx| LyricsEntity::new(playback.clone(), settings.clone(), cx));
         let lyric_picker =
             cx.new(|cx| LyricPicker::new(lyrics_entity.clone(), settings.clone(), window, cx));
-        let analysis = cx.new(AnalysisEntity::new);
+        let analysis = cx.new(|cx| AnalysisEntity::new(persistence.clone(), cx));
         analysis
             .read(cx)
             .set_background_enabled(stored.auto_mix.background_analyze);

@@ -5,8 +5,6 @@ use std::collections::HashSet;
 
 use capstan_core::TrackId;
 
-use crate::persist;
-
 /// 用 `HashSet`。「这首喜不喜欢」在每个可见行上每帧都查一次，`Vec` 的线性查找可测量。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Likes {
@@ -33,11 +31,11 @@ impl Likes {
         self.ids.extend(other.ids.iter().copied());
     }
 
-    pub fn save(&self) {
+    pub fn save(&self, persistence: &crate::persist::PersistenceHandle) {
         // 集合无序，排序后写入让数据库在两次保存之间稳定。
         let mut ids: Vec<TrackId> = self.ids.iter().copied().collect();
         ids.sort_unstable();
-        persist::save_likes(ids);
+        persistence.save_likes(ids);
     }
 
     pub fn contains(&self, id: TrackId) -> bool {

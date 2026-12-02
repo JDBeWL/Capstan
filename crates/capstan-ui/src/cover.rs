@@ -121,16 +121,19 @@ pub struct CoverCache {
 
 impl Default for CoverCache {
     fn default() -> Self {
-        Self::new(None)
+        Self::new(None, None)
     }
 }
 
 impl CoverCache {
     /// 建立缓存。`cache_dir` 指向独立目录（如数据目录下的 `cover-cache/`），
     /// 与用户自建歌单封面所在的 `covers/` 隔离，可随时安全清空。
-    pub fn new(cache_dir: Option<PathBuf>) -> Self {
+    pub fn new(
+        cache_dir: Option<PathBuf>,
+        persistence: Option<crate::persist::PersistenceHandle>,
+    ) -> Self {
         let index = Arc::new(match &cache_dir {
-            Some(dir) => CoverIndex::load(dir),
+            Some(dir) => CoverIndex::load(dir, persistence),
             None => CoverIndex::default(),
         });
         if let Some(dir) = &cache_dir {
@@ -468,6 +471,8 @@ impl Decoded {
 struct CoverIndex {
     path: Option<PathBuf>,
     entries: Mutex<HashMap<TrackId, IndexEntry>>,
+    /// 真实数据目录下同步写 SQLite `cover_index`；临时目录/测试为 `None`，只走日志。
+    persistence: Option<crate::persist::PersistenceHandle>,
 }
 
 #[derive(Clone, Copy)]
@@ -478,7 +483,7 @@ struct IndexEntry {
 }
 
 impl CoverIndex {
-    fn load(dir: &Path) -> Self {
+    fn load(dir: &Path, persistence: Option<crate::persist::PersistenceHandle>) -> Self {
         if std::fs::create_dir_all(dir).is_err() {
             return Self::default();
         }
@@ -511,10 +516,16 @@ impl CoverIndex {
         Self {
             path: Some(path),
             entries: Mutex::new(entries),
+            persistence,
         }
     }
 
     fn lookup(&self, id: TrackId, modified: Option<u64>, size: Option<u64>) -> Option<u64> {
+        if let Some(persistence) = &self.persistence
+            && let Some(hash) = persistence.cover_index_lookup(id, modified, size)
+        {
+            return Some(hash);
+        }
         let entry = *self
             .entries
             .lock()
@@ -525,6 +536,9 @@ impl CoverIndex {
     }
 
     fn record(&self, id: TrackId, modified: Option<u64>, size: Option<u64>, hash: u64) {
+        if let Some(persistence) = &self.persistence {
+            persistence.cover_index_record(id, modified, size, hash);
+        }
         {
             let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
             entries.insert(
@@ -1072,7 +1086,7 @@ mod tests {
     #[test]
     fn a_cold_start_hits_the_disk_thumbnail_without_opening_the_audio_container() {
         let dir = tempfile::tempdir().expect("临时目录");
-        let index = super::CoverIndex::load(dir.path());
+        let index = super::CoverIndex::load(dir.path(), None);
         let registry: super::SharedImages =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
 
@@ -1109,7 +1123,7 @@ mod tests {
     #[test]
     fn the_index_invalidates_when_the_file_stamp_changes() {
         let dir = tempfile::tempdir().expect("临时目录");
-        let index = super::CoverIndex::load(dir.path());
+        let index = super::CoverIndex::load(dir.path(), None);
         let id = capstan_core::TrackId(7);
         index.record(id, Some(1), Some(2), 0xabc);
 
@@ -1122,7 +1136,7 @@ mod tests {
         );
 
         // 新建实例从追加日志恢复，冷启动才有意义。
-        let reloaded = super::CoverIndex::load(dir.path());
+        let reloaded = super::CoverIndex::load(dir.path(), None);
         assert_eq!(reloaded.lookup(id, Some(1), Some(2)), Some(0xabc));
     }
 }

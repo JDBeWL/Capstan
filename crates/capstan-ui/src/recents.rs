@@ -3,8 +3,6 @@
 
 use capstan_core::TrackId;
 
-use crate::persist;
-
 /// 留多少首。首页一次最多要 8 张快捷卡 + 12 张横排卡，60 条够翻，文件也只有几 KB。
 pub const RECENT_CAP: usize = 60;
 
@@ -27,8 +25,8 @@ impl Recents {
         Self { ids }
     }
 
-    pub fn save(&self) {
-        persist::save_recents(self.ids.clone());
+    pub fn save(&self, persistence: &crate::persist::PersistenceHandle) {
+        persistence.save_recents(self.ids.clone());
     }
 
     /// 记录一条。同一首反复播放只移到最前，不占两格。
