@@ -53,8 +53,8 @@ pub enum ScopeKind {
 }
 
 impl LibraryEntity {
-    pub fn scope(&self) -> &Scope {
-        &self.scope
+    pub fn scope(&self) -> Scope {
+        self.browse_state.scope.borrow().clone()
     }
 
     pub fn enter_album(&mut self, title: impl Into<String>, cx: &mut Context<Self>) {
@@ -67,7 +67,7 @@ impl LibraryEntity {
 
     /// 进入一个歌单。id 查不到时什么都不做。点到的卡片可能已经被删掉了。
     pub fn enter_collection(&mut self, id: CollectionId, cx: &mut Context<Self>) {
-        if self.collections.get(id).is_some() {
+        if self.user.collections.get(id).is_some() {
             self.set_scope(Scope::Collection(id), cx);
         }
     }
@@ -82,7 +82,7 @@ impl LibraryEntity {
 
     /// 当前作用域的面包屑文字。
     pub fn scope_label(&self) -> Option<String> {
-        self.label_for(&self.scope)
+        self.label_for(&self.browse_state.scope.borrow())
     }
 
     /// 把任意一个作用域翻成显示文字；后退提示要问的是栈顶那个落点，不是当前。
@@ -91,7 +91,7 @@ impl LibraryEntity {
         match scope {
             Scope::All => None,
             Scope::Album(title) | Scope::Artist(title) => Some(title.clone()),
-            Scope::Collection(id) => self.collections.get(*id).map(|list| list.name.clone()),
+            Scope::Collection(id) => self.user.collections.get(*id).map(|list| list.name.clone()),
             Scope::Favorites => Some(FAVORITES_NAME.to_owned()),
             Scope::DailyMix => Some(DAILY_NAME.to_owned()),
         }
@@ -105,19 +105,19 @@ impl LibraryEntity {
     /// 把作用域恢复到导航历史里的落点。歌单可能已被删掉，id 要重新验一次，验不过就退成 `All`。
     pub fn restore_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
         let scope = match scope {
-            Scope::Collection(id) if self.collections.get(id).is_none() => Scope::All,
+            Scope::Collection(id) if self.user.collections.get(id).is_none() => Scope::All,
             other => other,
         };
         self.set_scope(scope, cx);
     }
 
     pub(super) fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
-        if self.scope == scope {
+        if *self.browse_state.scope.borrow() == scope {
             return;
         }
-        self.scope = scope;
+        *self.browse_state.scope.borrow_mut() = scope;
         self.recompute_visible(cx);
         cx.emit(LibraryEvent::ScopeChanged);
-        cx.notify();
+        self.emit_browse(cx);
     }
 }

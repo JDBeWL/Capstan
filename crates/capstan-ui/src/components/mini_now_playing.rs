@@ -159,14 +159,23 @@ impl MiniNowPlaying {
             this.refresh_cover(cx);
         });
 
-        // 收藏态可能在别处翻转，所以要 observe 曲库，但仅在实际变化时 notify；扫描期间曲库每 80ms notify 一次。
-        let like_sub = cx.observe(&library, |this, library, cx| {
-            let liked = this.shown.is_some_and(|id| library.read(cx).is_liked(id));
-            if liked != this.liked {
-                this.liked = liked;
-                cx.notify();
-            }
-        });
+        // 收藏态走独立用户数据信号；扫描/队列通知不再触发这里的重绘。
+        let user_signal = library.read(cx).user_data();
+        let mut user_subs: Vec<Subscription> = Vec::new();
+        if let Some(signal) = user_signal {
+            user_subs.push(cx.subscribe(
+                &signal,
+                |this, _, _: &crate::entities::UserDataEvent, cx| {
+                    let liked = this
+                        .shown
+                        .is_some_and(|id| this.library.read(cx).is_liked(cx, id));
+                    if liked != this.liked {
+                        this.liked = liked;
+                        cx.notify();
+                    }
+                },
+            ));
+        }
         let analysis_sub = cx.subscribe(&analysis, |this, _, event: &AnalysisEvent, cx| {
             if let AnalysisEvent::Ready(id) = event
                 && this.shown == Some(*id)
@@ -190,7 +199,11 @@ impl MiniNowPlaying {
             meta: MetaHandoff::default(),
             mix_capsule: MixPresence::new(),
             mix_hide: None,
-            _subs: vec![track_sub, cover_sub, like_sub, analysis_sub],
+            _subs: {
+                let mut subs = vec![track_sub, cover_sub, analysis_sub];
+                subs.extend(user_subs);
+                subs
+            },
         };
         this.sync(cx);
         this
@@ -263,7 +276,7 @@ impl Render for MiniNowPlaying {
 
         let cover = shown_id.and_then(|id| self.covers.read(cx).ready(id, self.cover_px));
         self.cover.clone_from(&cover);
-        self.liked = shown_id.is_some_and(|id| self.library.read(cx).is_liked(id));
+        self.liked = shown_id.is_some_and(|id| self.library.read(cx).is_liked(cx, id));
 
         let has_track = shown_id.is_some();
         let title = display

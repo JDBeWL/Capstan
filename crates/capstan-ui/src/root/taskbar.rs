@@ -120,7 +120,7 @@ impl RootView {
             .playback
             .read(cx)
             .current()
-            .is_some_and(|track| self.library.read(cx).is_liked(track.id));
+            .is_some_and(|track| self.library.read(cx).is_liked(cx, track.id));
         taskbar.set_liked(liked);
     }
 

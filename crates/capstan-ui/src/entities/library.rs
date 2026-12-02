@@ -1,17 +1,22 @@
 //! 曲库实体，管播放列表、队列顺序、作用域与导入流程。
 //! 曲目集合变了要走三件套，`persist` + `invalidate` + `recompute_visible`。
 
-use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use capstan_core::{
-    AlbumGroup, ArtistGroup, CollectionId, Collections, PlayMode, Playlist, Roots, SortKey, Track,
-    TrackId,
+    CollectionId, Collections, OrderMode, Playlist, RepeatMode, SortKey, Track, TrackId,
 };
 
 use crate::platform::*;
+
+use super::browse::BrowseState;
+pub use super::browse::{BrowseEntity, BrowseEvent};
+use super::catalog::CatalogState;
+pub use super::catalog::{CatalogEntity, CatalogEvent};
+use super::queue::QueueState;
+pub use super::queue::{QueueEntity, QueueEvent};
+pub use super::user_data::UserDataEntity;
+use super::user_data::UserDataEvent;
 
 mod collections;
 mod daily;
@@ -73,90 +78,40 @@ pub enum LibraryEvent {
     AnalysisDropped(Vec<TrackId>),
 }
 
+/// 收藏、关注、自建歌单、最近播放/搜索与每日推荐缓存。写入频繁但与其他状态解耦。
+struct UserDataState {
+    liked_fingerprint: u64,
+    collections: Collections,
+    recents: crate::recents::Recents,
+    history: crate::search_history::SearchHistory,
+    daily_cache: std::cell::RefCell<Option<daily::DailyCache>>,
+}
+
 pub struct LibraryEntity {
     /// 持久化句柄。启动、增量写库与收藏落盘都走它，测试可指向临时目录。
     persistence: crate::persist::PersistenceHandle,
+    /// 收藏/关注的状态与通知所有者。
+    user_data: Option<Entity<UserDataEntity>>,
+    /// 队列偏好、种子与切歌方向的状态所有者。
+    queue: Option<Entity<QueueEntity>>,
+    /// 供同步读写的共享队列状态。
+    queue_state: Rc<QueueState>,
+    /// 搜索/作用域/焦点变化的状态所有者。
+    browse: Option<Entity<BrowseEntity>>,
+    /// 供同步读写的共享浏览状态。
+    browse_state: Rc<BrowseState>,
+    /// 目录元数据、扫描进度与分组缓存的状态所有者。
+    catalog: Option<Entity<CatalogEntity>>,
+    /// 供同步读写的共享目录状态。
+    catalog_state: Rc<CatalogState>,
+    /// 曲目与队列结构。大量查询返回借用切片，保留直接字段。
     playlist: Playlist,
-    /// 键盘光标。`↑↓` 移动、`Enter` 才播放。默认跟随播放移动，见 `follow_playback`。
-    /// 不变量。要么 `None`，要么在可见行里，由 `recompute_visible` 维持。
-    focus: Option<TrackId>,
-    /// 底色是否绘制。光标值始终存在，`Enter` / `Delete` 依赖它；底色仅在键盘确实移动过之后绘制。
-    cursor_visible: bool,
-    /// 自动切歌时列表要不要把当前曲滚进视野。默认关，见 [`LibraryEntity::follow_playback`]。
-    list_follows_playback: bool,
-    /// 实际装入播放器的曲目，不等于 `playlist.current_id()`；后者在导入完成后即指向第一首。
-    now_playing: Option<TrackId>,
-    query: String,
-    /// 可见曲目在 `playlist.tracks()` 里的下标；`None` = 无过滤，不建恒等索引表。
-    visible: Option<Vec<usize>>,
-    /// 可见行号的 `TrackId` 反查，仅过滤生效时建立；键盘导航与选择清理靠它做到 O(1)。
-    row_by_id: Option<HashMap<TrackId, usize>>,
-    /// 预先小写化的检索字段，与 `playlist.tracks()` 同序；曲目集合变化时失效。
-    search_fields: Option<Rc<Vec<crate::entities::filter::SearchFields>>>,
-    /// 可见投影的代次。查询、作用域、删歌导致投影重算时加一，派生缓存按它失效。
-    visible_generation: u64,
-    /// 曲目、歌单、收藏等“内容”的代次，不含最近播放。搜索页、侧栏与音乐库聚合页按它缓存。
-    content_revision: u64,
-    /// 曲目、歌单、收藏、最近播放等数据内容的总代次；首页的重型派生按它缓存。
-    data_revision: u64,
-    scope: Scope,
-    scanning: Option<ScanProgress>,
-    /// 扫描期间上次失效分组与检索缓存的时刻。每批都失效会让侧栏与首页按批整库重分组，
-    /// 导入成本随曲数二次增长；节流到 [`scan::IMPORT_INVALIDATE_INTERVAL`]，结束强制失效。
-    import_invalidate_at: std::time::Instant,
-    /// 分组缓存，`None` 表示需要重算。
-    album_groups: Option<std::rc::Rc<Vec<AlbumGroup>>>,
-    artist_groups: Option<std::rc::Rc<Vec<ArtistGroup>>>,
-    /// 分组缓存的代次，[`Self::invalidate`] 每失效一次加一。
-    groups_generation: u64,
-    /// 洗牌种子。进随机时按固定乘加序列推进，决定洗牌顺序。
-    seed: u64,
-    /// 导入时是否递归子目录，来自设置。
-    recursive: bool,
-    /// 导入过的文件夹。曲库只存曲目，没有「是从哪扫来的」这层信息，
-    /// 补扫新歌与「我加过哪几个文件夹」都要靠这份根。
-    roots: Roots,
-    /// 当前这轮扫描的停止标志。换目标时先设置，后台线程才不会继续读取无效标签。
-    scan_cancel: Option<Arc<AtomicBool>>,
-    /// 随机轴，与 `smart_mix` 互斥；另一轴是 [`Self::repeat`]，
-    /// 由 [`Self::effective_mode`] 折算成 `PlayMode`。
-    shuffle: bool,
-    /// 智能混排轴，开启后按 BPM、调性与能量主动编排队列，与 `shuffle` 互斥。
-    smart_mix: bool,
-    repeat: RepeatState,
-    /// 用户选的排序键。`playlist` 自身也记录该值，但首屏合并时会被整体替换并退回默认，
-    /// 因此这里另存一份，用于在合并后重排。
-    sort: SortKey,
-    liked: crate::likes::Likes,
-    /// 收藏集合的廉价指纹，收藏增删时更新；每日推荐缓存用它判断是否重算。
-    liked_fingerprint: u64,
-    /// 已关注的艺术家，按名字键控，而非 id。
-    followed: crate::follows::Follows,
-    collections: Collections,
-    /// 最近播放，跨重启。
-    recents: crate::recents::Recents,
-    /// 最近搜索，跨重启。搜索页未输入时列它。
-    history: crate::search_history::SearchHistory,
-    /// 当日推荐缓存，键为 (日期, 数据代次)。曲库当天没变时零开销复用。
-    daily_cache: std::cell::RefCell<Option<daily::DailyCache>>,
-    /// 当前队列是否由「私人漫游」发起。切去普通专辑、歌单或列表播放时失效。
-    fm_active: bool,
-    /// 最近一次换曲的方向：`+1` 下一曲或点播，`-1` 上一曲。界面切歌过渡据此决定滑入方向。
-    switch_dir: i8,
-    /// 首屏还在等后台读 `library.json`。加载期间不落盘，避免把只有新导入项的曲库覆盖回去。
-    loading: bool,
-    /// 首屏加载任务，只写不读，留着它才能在实体销毁时取消。
-    #[allow(dead_code)]
-    load_task: Option<Task<()>>,
-    /// 后台扫描任务，只写不读，留着它是为了 Drop 时取消扫描。`Task` 一 drop 就中止。
-    _scan: Option<Task<()>>,
-    /// 启动后回后台核对文件是否还在的任务，只写不读，同样靠 drop 中止。
-    #[allow(dead_code)]
-    verify_task: Option<Task<()>>,
+    user: UserDataState,
 }
-
 impl EventEmitter<LibraryEvent> for LibraryEntity {}
 
+/// 曲目目录、标签、分组缓存或扫描进度变化。
+/// 作用域、搜索词、可见投影或键盘焦点变化。
 #[cfg(test)]
 impl LibraryEntity {
     /// 测试用构造：不读盘、不起后台任务，曲目直接装进队列。字段与 `new` 保持同步。
@@ -172,95 +127,59 @@ impl LibraryEntity {
         .expect("测试持久化句柄");
         Self {
             persistence,
+            user_data: None,
+            queue: None,
+            queue_state: Rc::new(QueueState::default()),
+            catalog: None,
+            catalog_state: Rc::new(CatalogState::default()),
             playlist,
-            content_revision: 0,
-            focus: None,
-            cursor_visible: false,
-            list_follows_playback: false,
-            now_playing: None,
-            query: String::new(),
-            visible: None,
-            row_by_id: None,
-            search_fields: None,
-            visible_generation: 0,
-            data_revision: 0,
-            scope: Scope::All,
-            scanning: None,
-            import_invalidate_at: std::time::Instant::now(),
-            album_groups: None,
-            artist_groups: None,
-            groups_generation: 0,
-            seed: 0x2545_f491_4f6c_dd1d,
-            recursive: true,
-            roots: Roots::default(),
-            scan_cancel: None,
-            shuffle: false,
-            smart_mix: false,
-            repeat: RepeatState::Off,
-            sort: SortKey::ImportOrder,
-            liked: crate::likes::Likes::default(),
-            liked_fingerprint: 0,
-            followed: crate::follows::Follows::default(),
-            collections: Collections::default(),
-            recents: crate::recents::Recents::default(),
-            history: crate::search_history::SearchHistory::default(),
-            daily_cache: std::cell::RefCell::new(None),
-            fm_active: false,
-            switch_dir: 1,
-            loading: false,
-            load_task: None,
-            _scan: None,
-            verify_task: None,
+            browse: None,
+            browse_state: Rc::new(BrowseState::default()),
+            user: UserDataState {
+                liked_fingerprint: 0,
+                collections: Collections::default(),
+                recents: crate::recents::Recents::default(),
+                history: crate::search_history::SearchHistory::default(),
+                daily_cache: std::cell::RefCell::new(None),
+            },
         }
     }
 }
 
 impl LibraryEntity {
-    pub fn new(persistence: &crate::persist::PersistenceHandle, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        persistence: &crate::persist::PersistenceHandle,
+        user_data: Entity<UserDataEntity>,
+        queue: Entity<QueueEntity>,
+        catalog: Entity<CatalogEntity>,
+        browse: Entity<BrowseEntity>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let queue_state = queue.read(cx).state();
+        let catalog_state = catalog.read(cx).state();
+        let browse_state = browse.read(cx).state();
+        catalog_state.loading.set(true);
+        *catalog_state.roots.borrow_mut() = crate::roots_store::load();
         // 建库与读取都交给后台一次性完成，UI 线程不碰 SQLite。
         let mut this = Self {
             persistence: persistence.clone(),
+            user_data: Some(user_data),
+            queue: Some(queue),
+            queue_state,
+            catalog: Some(catalog),
+            catalog_state,
             playlist: Playlist::new(),
-            content_revision: 0,
-            focus: None,
-            cursor_visible: false,
-            list_follows_playback: false,
-            now_playing: None,
-            query: String::new(),
-            visible: None,
-            row_by_id: None,
-            search_fields: None,
-            visible_generation: 0,
-            data_revision: 0,
-            scope: Scope::All,
-            scanning: None,
-            import_invalidate_at: std::time::Instant::now(),
-            album_groups: None,
-            artist_groups: None,
-            groups_generation: 0,
-            seed: 0x2545_f491_4f6c_dd1d,
-            recursive: true,
-            roots: crate::roots_store::load(),
-            scan_cancel: None,
-            shuffle: false,
-            smart_mix: false,
-            repeat: RepeatState::Off,
-            sort: SortKey::ImportOrder,
-            liked: crate::likes::Likes::default(),
-            liked_fingerprint: 0,
-            followed: crate::follows::Follows::default(),
-            collections: Collections::default(),
-            recents: crate::recents::Recents::default(),
-            history: crate::search_history::SearchHistory::load(),
-            daily_cache: std::cell::RefCell::new(None),
-            fm_active: false,
-            switch_dir: 1,
-            loading: true,
-            load_task: None,
-            _scan: None,
-            verify_task: None,
+            browse: Some(browse),
+            browse_state,
+            user: UserDataState {
+                liked_fingerprint: 0,
+                collections: Collections::default(),
+                recents: crate::recents::Recents::default(),
+                history: crate::search_history::SearchHistory::load(),
+                daily_cache: std::cell::RefCell::new(None),
+            },
         };
-        this.liked_fingerprint = this.liked.fingerprint();
+        this.user.liked_fingerprint = 0;
 
         let executor = cx.background_executor().clone();
         let handle = persistence.clone();
@@ -274,18 +193,85 @@ impl LibraryEntity {
             this.update(cx, |this, cx| this.finish_initial_load(boot, cx))
                 .ok();
         });
-        this.load_task = Some(load);
+        *this.catalog_state.load_task.borrow_mut() = Some(load);
         this
     }
 
     /// 首屏曲库是否仍在后台读取。
     pub fn loading(&self) -> bool {
-        self.loading
+        self.catalog_state.loading.get()
+    }
+
+    /// 收藏/关注组件订阅这个实体，而不是观察整个曲库。
+    pub fn user_data(&self) -> Option<Entity<UserDataEntity>> {
+        self.user_data.clone()
+    }
+
+    fn emit_user_data(&self, event: UserDataEvent, cx: &mut Context<Self>) {
+        if let Some(entity) = &self.user_data {
+            entity.update(cx, |_, cx| cx.emit(event));
+        }
+    }
+
+    pub fn queue_entity(&self) -> Option<Entity<QueueEntity>> {
+        self.queue.clone()
+    }
+
+    fn emit_queue(&self, cx: &mut Context<Self>) {
+        if let Some(queue) = &self.queue {
+            queue.update(cx, |_, cx| cx.emit(QueueEvent::Changed));
+        }
+    }
+
+    pub fn catalog_entity(&self) -> Option<Entity<CatalogEntity>> {
+        self.catalog.clone()
+    }
+
+    fn emit_catalog(&self, cx: &mut Context<Self>) {
+        if let Some(catalog) = &self.catalog {
+            catalog.update(cx, |_, cx| cx.emit(CatalogEvent::Changed));
+        }
+    }
+
+    pub fn browse_entity(&self) -> Option<Entity<BrowseEntity>> {
+        self.browse.clone()
+    }
+
+    fn emit_browse(&self, cx: &mut Context<Self>) {
+        if let Some(browse) = &self.browse {
+            browse.update(cx, |_, cx| cx.emit(BrowseEvent::Changed));
+        }
+    }
+
+    /// 订阅目录/队列/浏览三个变化信号。喜欢/关注不在这里，避免用户数据变更唤醒列表与扫描。
+    pub fn change_subscriptions<T: 'static>(
+        library: &Entity<Self>,
+        cx: &mut Context<T>,
+    ) -> Vec<Subscription> {
+        let (catalog, queue, browse) = {
+            let this = library.read(cx);
+            (
+                this.catalog_entity(),
+                this.queue_entity(),
+                this.browse_entity(),
+            )
+        };
+        let mut subs = Vec::new();
+        if let Some(signal) = catalog {
+            subs.push(cx.subscribe(&signal, |_, _, _: &CatalogEvent, cx| cx.notify()));
+        }
+        if let Some(signal) = queue {
+            subs.push(cx.subscribe(&signal, |_, _, _: &QueueEvent, cx| cx.notify()));
+        }
+        if let Some(signal) = browse {
+            subs.push(cx.subscribe(&signal, |_, _, _: &BrowseEvent, cx| cx.notify()));
+        }
+        subs
     }
 
     /// 合并后台读回的曲库。加载期间用户已经导入的曲目排在后面，不丢任何一边。
     fn finish_initial_load(&mut self, boot: crate::store::Bootstrap, cx: &mut Context<Self>) {
-        if !self.loading {
+        if !self.catalog_state.loading.get() {
             return;
         }
         let crate::store::Bootstrap {
@@ -296,13 +282,19 @@ impl LibraryEntity {
             collections,
         } = boot;
         // 加载期间用户可能已经点过收藏/关注，用合并而不是覆盖。
-        self.liked.merge(&crate::likes::Likes::from_ids(likes));
-        self.followed
-            .merge(&crate::follows::Follows::from_names(follows));
-        self.recents = crate::recents::Recents::from_ids(recents);
-        self.collections = collections;
-        self.collections.normalize_next();
-        self.liked_fingerprint = self.liked.fingerprint();
+        if let Some(user) = self.user_data.clone() {
+            user.update(cx, |user, cx| {
+                user.merge(
+                    &crate::likes::Likes::from_ids(likes),
+                    &crate::follows::Follows::from_names(follows),
+                    cx,
+                );
+            });
+            self.user.liked_fingerprint = user.read(cx).liked_fingerprint();
+        }
+        self.user.recents = crate::recents::Recents::from_ids(recents);
+        self.user.collections = collections;
+        self.user.collections.normalize_next();
         let pending: Vec<capstan_core::Track> = self.playlist.tracks().to_vec();
         let had_pending = !pending.is_empty();
         let existing_bpms: Vec<(TrackId, f32)> = self
@@ -315,8 +307,8 @@ impl LibraryEntity {
         self.playlist.set_analyzed_bpms(existing_bpms);
         // 合并用的是新建的 `Playlist`，它自带的排序键是默认值；用户上次选的那一档要从实体上补回去，
         // 否则工具栏会显示「导入顺序」，而列表实际按标题排序。
-        self.playlist.sort_by(self.sort);
-        self.loading = false;
+        self.playlist.sort_by(self.queue_state.sort.get());
+        self.catalog_state.loading.set(false);
 
         self.invalidate();
         self.recompute_visible(cx);
@@ -329,14 +321,15 @@ impl LibraryEntity {
         self.apply_mode(false, cx);
         // 智能混排开着时，启动不重排，直接把上次退出前的顺序铺回来。
         // 队列此时已按 `queue.json` 复位为混排前的原顺序，关掉混排可以随时恢复。
-        if self.smart_mix {
+        if self.queue_state.smart_mix.get() {
             self.restore_arranged_order(cx);
         }
         cx.emit(LibraryEvent::Loaded);
-        cx.notify();
+        self.emit_catalog(cx);
+        self.emit_queue(cx);
         // 有曲库根时，下面的静默补扫本来就要遍历整个目录；让它顺带核对幽灵行，
         // 不再为整库做第二趟逐条 stat。没有根（只导入过单文件）才单独核对。
-        if self.roots.is_empty() {
+        if self.catalog_state.roots.borrow().is_empty() {
             self.verify_files(cx);
         } else {
             // 根目录内的行由静默补扫的 WalkDir 顺带核对；这里只补上单独导入、
@@ -345,7 +338,7 @@ impl LibraryEntity {
         }
         // 上次退出之后新加进这些文件夹的歌，在这里补进来；
         // 排在 `Loaded` 之后，续播先按旧曲库装好位置，补扫只往后追加。
-        if !self.roots.is_empty() {
+        if !self.catalog_state.roots.borrow().is_empty() {
             self.rescan_quietly(cx);
         }
     }
@@ -363,7 +356,7 @@ impl LibraryEntity {
 
     /// 只核对不在任何曲库根下的曲目。根内的存在性由补扫的目录遍历负责。
     fn verify_files_outside_roots(&mut self, cx: &mut Context<Self>) {
-        let roots = self.roots.items().to_vec();
+        let roots = self.catalog_state.roots.borrow().items().to_vec();
         let entries: Vec<(TrackId, std::path::PathBuf)> = self
             .playlist
             .tracks()
@@ -394,7 +387,7 @@ impl LibraryEntity {
             this.update(cx, |this, cx| this.drop_vanished(&vanished, cx))
                 .ok();
         });
-        self.verify_task = Some(verify);
+        *self.catalog_state.verify_task.borrow_mut() = Some(verify);
     }
 
     /// 批量剔掉已经不在磁盘上的曲目。整趟只落盘一次、只重算一次投影。
@@ -407,7 +400,8 @@ impl LibraryEntity {
         self.invalidate();
         self.persist();
         self.recompute_visible(cx);
-        cx.notify();
+        self.emit_catalog(cx);
+        self.emit_queue(cx);
     }
 
     /// 把这几首从曲库里剔掉，连带作废它们的分析结果，返回真正删掉的 id。
@@ -423,10 +417,12 @@ impl LibraryEntity {
         }
         // 光标不能悬空。由调用方决定要不要挪到相邻行，这里只保证它不指向不存在的曲目。
         if self
+            .browse_state
             .focus
+            .get()
             .is_some_and(|id| self.playlist.by_id(id).is_none())
         {
-            self.focus = None;
+            self.browse_state.focus.set(None);
         }
         // 曲目没了，它的 BPM 与调性也没有意义。分析缓存里的 JSON 由分析实体自己按这份名单清。
         self.playlist.forget_analyzed_bpms(&removed);
@@ -436,7 +432,7 @@ impl LibraryEntity {
 
     /// 把曲库按导入顺序写盘。曲目集合变化的每个出口都要调一次；排序与播放模式不落盘。
     fn persist(&self) {
-        if self.loading {
+        if self.catalog_state.loading.get() {
             return;
         }
         self.persistence.save_library(
@@ -448,7 +444,7 @@ impl LibraryEntity {
     /// 把当前显式队列写盘。`queue()` 为 `None`（跟着曲库走）时写 `null`。
     /// 队列变化的每个出口都要调一次，重启后接回这条队列。
     fn persist_queue(&self) {
-        if self.loading {
+        if self.catalog_state.loading.get() {
             return;
         }
         let paths = self.playlist.queue().map(|ids| {
@@ -463,7 +459,7 @@ impl LibraryEntity {
     /// 混排改动的正是 `order`，不落盘时下次启动只能按 `queue` 排列。
     /// 写入独立文件，`queue.json` 保留混排前的原队列，供关掉混排时恢复。
     fn persist_order(&self) {
-        if self.loading {
+        if self.catalog_state.loading.get() {
             return;
         }
         let paths = self
@@ -489,7 +485,7 @@ impl LibraryEntity {
             .map(|path| capstan_core::TrackId::from_path(path))
             .collect();
         self.playlist.apply_arranged_order(ids);
-        cx.notify();
+        self.emit_queue(cx);
     }
 
     /// 关掉混排后顺序快照作废，否则下次打开混排会先被上一版覆盖。
@@ -509,13 +505,14 @@ impl LibraryEntity {
             .iter()
             .map(|path| capstan_core::TrackId::from_path(path))
             .collect();
-        self.playlist.set_queue(Some(ids), self.seed);
+        self.playlist
+            .set_queue(Some(ids), self.queue_state.seed.get());
         if self
             .playlist
             .queue()
             .is_some_and(<[capstan_core::TrackId]>::is_empty)
         {
-            self.playlist.set_queue(None, self.seed);
+            self.playlist.set_queue(None, self.queue_state.seed.get());
         }
     }
 
@@ -537,13 +534,17 @@ impl LibraryEntity {
         self.playlist.is_empty()
     }
 
-    pub fn mode(&self) -> PlayMode {
-        self.playlist.mode()
+    pub fn order_mode(&self) -> OrderMode {
+        self.playlist.order_mode()
+    }
+
+    pub fn repeat_mode(&self) -> RepeatMode {
+        self.playlist.repeat_mode()
     }
 
     /// 当前排序键。读的是实体自身保存的那份，首屏合并前后都要给出用户选的那一档。
     pub fn sort_key(&self) -> SortKey {
-        self.sort
+        self.queue_state.sort.get()
     }
 
     /// 取曲目当前生效的 BPM，优先返回离线分析结果，缺失时退回音频标签。
@@ -552,27 +553,33 @@ impl LibraryEntity {
     }
 
     pub fn seed(&self) -> u64 {
-        self.seed
+        self.queue_state.seed.get()
     }
 
     /// 不随播放史变化的代次。搜索页、侧栏、音乐库聚合页用它，避免听一首歌就整页重算。
     pub fn content_revision(&self) -> u64 {
-        self.content_revision
+        self.catalog_state.content_revision.get()
     }
 
     pub fn data_revision(&self) -> u64 {
-        self.data_revision
+        self.catalog_state.data_revision.get()
     }
 
     /// 内容变化：曲目集合、歌单、收藏、关注。同时推进总代次。
     pub(super) fn touch_data(&mut self) {
-        self.content_revision = self.content_revision.wrapping_add(1);
-        self.data_revision = self.data_revision.wrapping_add(1);
+        self.catalog_state
+            .content_revision
+            .set(self.catalog_state.content_revision.get().wrapping_add(1));
+        self.catalog_state
+            .data_revision
+            .set(self.catalog_state.data_revision.get().wrapping_add(1));
     }
 
     /// 只推进播放史代次，不使搜索与侧栏缓存失效。
     pub(super) fn touch_listening(&mut self) {
-        self.data_revision = self.data_revision.wrapping_add(1);
+        self.catalog_state
+            .data_revision
+            .set(self.catalog_state.data_revision.get().wrapping_add(1));
     }
 }
 
@@ -585,263 +592,4 @@ fn merge_tracks(loaded: Vec<Track>, pending: Vec<Track>) -> Playlist {
 }
 
 #[cfg(test)]
-mod tests {
-    // 不写 `use super::*`，`crate::platform::*` 带的 gpui `test` 宏会遮蔽内置 `#[test]`，
-    // 这里把该宏改名为 `ui_test`，两种测试才能并存。
-    use std::path::{Path, PathBuf};
-
-    use capstan_core::{Track, TrackId};
-
-    use super::merge_tracks;
-    use crate::platform::{AppContext as _, TestAppContext, test as ui_test};
-
-    fn track(name: &str, title: &str) -> Track {
-        let path = PathBuf::from(format!("/music/{name}.flac"));
-        let mut track = Track::fallback(&path);
-        track.title = title.to_owned();
-        track
-    }
-
-    #[test]
-    fn loaded_tracks_stay_before_anything_imported_while_loading() {
-        let merged = merge_tracks(
-            vec![track("a", "旧 A"), track("b", "旧 B")],
-            vec![track("c", "新 C")],
-        );
-        let titles: Vec<&str> = merged.tracks().iter().map(|t| t.title.as_str()).collect();
-        assert_eq!(titles, ["旧 A", "旧 B", "新 C"]);
-    }
-
-    #[test]
-    fn a_track_imported_while_loading_refreshes_the_loaded_label() {
-        let merged = merge_tracks(vec![track("a", "旧标题")], vec![track("a", "重导后的标题")]);
-        assert_eq!(merged.len(), 1, "同路径不该变成两首");
-        assert_eq!(merged.tracks()[0].title, "重导后的标题");
-        assert_eq!(
-            merged.tracks()[0].id,
-            TrackId::from_path(Path::new("/music/a.flac"))
-        );
-    }
-
-    /// 行被剔掉时它的分析 BPM 也必须走：BPM 排序不能按一首不存在的曲目排，
-    /// 重新导入同名文件更不该继承上一份音频的节奏。
-    #[ui_test]
-    fn 剔掉消失的曲目会连带作废分析结果(cx: &mut TestAppContext) {
-        use std::cell::RefCell;
-        use std::rc::Rc;
-
-        use super::{LibraryEntity, LibraryEvent};
-
-        let tracks = fm_library(3);
-        let gone = tracks[0].id;
-        let kept = tracks[1].id;
-        let library = cx.update(|cx| cx.new(|_| LibraryEntity::for_test(tracks)));
-
-        cx.update(|app| {
-            library.update(app, |library, cx| {
-                library.set_analyzed_bpm(gone, 128.0, cx);
-                library.set_analyzed_bpm(kept, 92.0, cx);
-            });
-        });
-
-        let events: Rc<RefCell<Vec<LibraryEvent>>> = Rc::new(RefCell::new(Vec::new()));
-        let sink = Rc::clone(&events);
-        let subscription = cx.update(|app| {
-            app.subscribe(&library, move |_, event: &LibraryEvent, _| {
-                sink.borrow_mut().push(event.clone());
-            })
-        });
-
-        let removed =
-            cx.update(|app| library.update(app, |library, cx| library.forget_tracks(&[gone], cx)));
-        assert_eq!(removed, vec![gone]);
-
-        cx.update(|app| {
-            let library = library.read(app);
-            assert!(library.playlist().by_id(gone).is_none(), "幽灵行要剔掉");
-            assert!(
-                !library.playlist().analyzed_bpm_map().contains_key(&gone),
-                "它的 BPM 不能留在排序里"
-            );
-            assert_eq!(
-                library.playlist().analyzed_bpm_map().get(&kept).copied(),
-                Some(92.0),
-                "别的曲目不受影响"
-            );
-        });
-
-        let seen = events.borrow();
-        assert!(
-            seen.iter().any(
-                |event| matches!(event, LibraryEvent::AnalysisDropped(ids) if ids == &vec![gone])
-            ),
-            "要让分析实体丢掉这首的内存结果"
-        );
-        drop(subscription);
-    }
-
-    fn fm_library(count: usize) -> Vec<Track> {
-        (0..count)
-            .map(|index| {
-                let mut track = track(&format!("fm-{index}"), &format!("曲目 {index}"));
-                track.artist = Some(format!("艺术家 {index}"));
-                track.album = Some(format!("专辑 {}", index / 2));
-                track
-            })
-            .collect()
-    }
-
-    /// 漫游必须将队列恢复为整库，同时开启智能混排并发出 `Play` 与 `SmartMixRequested`。
-    #[ui_test]
-    fn personal_fm_uses_the_whole_library_and_turns_on_smart_mix(cx: &mut TestAppContext) {
-        use std::cell::RefCell;
-        use std::rc::Rc;
-
-        use super::{LibraryEntity, LibraryEvent};
-
-        let tracks = fm_library(5);
-        let first = tracks[0].id;
-        let library = cx.update(|cx| cx.new(|_| LibraryEntity::for_test(tracks)));
-
-        // 先锁进只有一首的显式队列，模拟「从单张专辑开始播」。
-        cx.update(|app| {
-            library.update(app, |library, cx| {
-                let seed = library.seed;
-                library.playlist.set_queue(Some(vec![first]), seed);
-                library.activate(first, cx);
-            });
-        });
-        let events: Rc<RefCell<Vec<LibraryEvent>>> = Rc::new(RefCell::new(Vec::new()));
-        let sink = std::rc::Rc::clone(&events);
-        let subscription = cx.update(|app| {
-            app.subscribe(&library, move |_, event: &LibraryEvent, _| {
-                sink.borrow_mut().push(event.clone());
-            })
-        });
-
-        let played =
-            cx.update(|app| library.update(app, |library, cx| library.start_personal_fm(None, cx)));
-        assert!(played.is_some(), "有可播曲目时漫游应当起手成功");
-
-        cx.update(|app| {
-            let library = library.read(app);
-            assert!(
-                library.playlist().queue().is_none(),
-                "漫游队列必须是整库，不能还锁在原来那张专辑上"
-            );
-            assert!(library.is_smart_mix(), "漫游应自动开启智能混排");
-            assert!(library.is_personal_fm_active());
-            assert!(library.now_playing().is_some());
-        });
-
-        let seen = events.borrow();
-        assert!(
-            seen.iter()
-                .any(|event| matches!(event, LibraryEvent::Play(_))),
-            "起手曲要发 Play 事件"
-        );
-        assert!(
-            seen.iter()
-                .any(|event| matches!(event, LibraryEvent::SmartMixRequested)),
-            "队列要请求上层按智能混排重新编排"
-        );
-        drop(subscription);
-    }
-
-    #[ui_test]
-    fn personal_fm_honours_the_seed_hint(cx: &mut TestAppContext) {
-        use super::LibraryEntity;
-
-        let tracks = fm_library(6);
-        let hint = tracks[3].id;
-        let library = cx.update(|cx| cx.new(|_| LibraryEntity::for_test(tracks)));
-        cx.update(|app| {
-            library.update(app, |library, cx| {
-                library.start_personal_fm(Some(hint), cx);
-            });
-        });
-        cx.update(|app| {
-            assert_eq!(library.read(app).now_playing(), Some(hint));
-        });
-    }
-
-    #[ui_test]
-    fn next_personal_fm_advances_the_queue(cx: &mut TestAppContext) {
-        use super::LibraryEntity;
-
-        let tracks = fm_library(6);
-        let library = cx.update(|cx| cx.new(|_| LibraryEntity::for_test(tracks)));
-        let first =
-            cx.update(|app| library.update(app, |library, cx| library.start_personal_fm(None, cx)));
-        let first = first.expect("应当起手成功").id;
-        let next = cx.update(|app| library.update(app, LibraryEntity::next_personal_fm));
-        let next = next.expect("队列里还有下一首");
-        assert_ne!(next.id, first, "下一首要换一首");
-        cx.update(|app| {
-            assert_eq!(library.read(app).now_playing(), Some(next.id));
-            assert!(library.read(app).is_personal_fm_active());
-        });
-    }
-
-    #[ui_test]
-    fn playing_from_a_list_leaves_personal_fm(cx: &mut TestAppContext) {
-        use super::LibraryEntity;
-
-        let tracks = fm_library(4);
-        let ids: Vec<TrackId> = tracks.iter().map(|track| track.id).collect();
-        let library = cx.update(|cx| cx.new(|_| LibraryEntity::for_test(tracks)));
-        cx.update(|app| {
-            library.update(app, |library, cx| {
-                library.start_personal_fm(None, cx);
-                library.activate_in_view(ids[1], cx);
-            });
-        });
-        cx.update(|app| {
-            let library = library.read(app);
-            assert!(
-                !library.is_personal_fm_active(),
-                "从列表点播就不再是漫游语境，首页应回到预览曲"
-            );
-        });
-    }
-
-    #[ui_test]
-    fn play_daily_mix_queues_exactly_todays_list(cx: &mut TestAppContext) {
-        use super::LibraryEntity;
-
-        let tracks = fm_library(30);
-        let library = cx.update(|cx| cx.new(|_| LibraryEntity::for_test(tracks)));
-        let (daily_len, queued) = cx.update(|app| {
-            library.update(app, |library, cx| {
-                let daily = library.daily_mix_ids();
-                let played = library.play_daily_mix(cx);
-                assert!(played.is_some());
-                (
-                    daily.len(),
-                    library.playlist().queue().map(<[TrackId]>::len),
-                )
-            })
-        });
-        assert_eq!(queued, Some(daily_len));
-        assert_eq!(daily_len, crate::entities::DAILY_LIMIT);
-    }
-
-    /// 听歌会推进数据代次，但不该让当天的推荐重排。这里只改内存里的播放史，绕开落盘。
-    #[ui_test]
-    fn daily_mix_survives_new_listening_history_within_the_day(cx: &mut TestAppContext) {
-        use super::LibraryEntity;
-
-        let tracks = fm_library(40);
-        let listened = tracks[0].id;
-        let library = cx.update(|cx| cx.new(|_| LibraryEntity::for_test(tracks)));
-        let before = cx.update(|app| library.read(app).daily_mix_ids());
-        cx.update(|app| {
-            library.update(app, |library, _| {
-                library.recents.record(listened);
-                library.touch_data();
-            });
-        });
-        let after = cx.update(|app| library.read(app).daily_mix_ids());
-        assert_eq!(before, after, "同一天内听了一首，不该把整份推荐打乱");
-    }
-}
+mod tests;

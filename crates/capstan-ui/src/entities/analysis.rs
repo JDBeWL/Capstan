@@ -257,6 +257,14 @@ impl AnalysisEntity {
         }));
     }
 
+    /// 通知工作线程停止并取消当前解码。关窗时先调用它，再等短暂超时后退出进程，
+    /// 避免 `process::exit` 把仍在上传分析结果的线程直接截断。
+    pub fn shutdown(&mut self) {
+        self.queue.shutdown.store(true, Ordering::Release);
+        self.queue.cancel_current.cancel();
+        self.queue.wake.notify_all();
+    }
+
     /// 请求分析一首曲目；已有内存结果或此前失败过时跳过。
     pub fn request(&self, track: &Track, priority: AnalysisPriority) {
         if !track.is_playable()
@@ -300,9 +308,7 @@ impl AnalysisEntity {
 
 impl Drop for AnalysisEntity {
     fn drop(&mut self) {
-        self.queue.shutdown.store(true, Ordering::Release);
-        self.queue.cancel_current.cancel();
-        self.queue.wake.notify_all();
+        self.shutdown();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }

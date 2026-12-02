@@ -50,6 +50,7 @@ impl Sidebar {
     ) -> Self {
         let observe_shell = cx.observe(&shell, |_, _, cx| cx.notify());
         let observe_library = cx.observe(&library, |_, _, cx| cx.notify());
+        let change_subs = LibraryEntity::change_subscriptions(&library, cx);
         // 封面解码完成时要重绘，否则缩略图一直停在占位图上。
         let observe_covers = cx.observe(&covers, |_, _, cx| cx.notify());
 
@@ -66,7 +67,11 @@ impl Sidebar {
             last_nav,
             count_epoch: 0,
             entries_cache: None,
-            _subs: vec![observe_shell, observe_library, observe_covers],
+            _subs: {
+                let mut subs = vec![observe_shell, observe_library, observe_covers];
+                subs.extend(change_subs);
+                subs
+            },
         }
     }
 

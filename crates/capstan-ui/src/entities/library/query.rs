@@ -23,23 +23,23 @@ pub fn searching(query: &str) -> bool {
 }
 
 impl LibraryEntity {
-    pub fn query(&self) -> &str {
-        &self.query
+    pub fn query(&self) -> String {
+        self.browse_state.query.borrow().clone()
     }
 
     /// 投影是否生效（作用域收窄或有搜索词）。名字易误读成「用户在搜索吗」，那个语义用 [`Self::has_query`]。
     pub fn is_filtering(&self) -> bool {
-        self.visible.is_some()
+        self.browse_state.visible.borrow().is_some()
     }
 
     /// 用户是否输入了搜索词。判据是 `query` 而非 `visible`，只进了一张专辑时为 `false`。
     pub fn has_query(&self) -> bool {
-        searching(&self.query)
+        searching(&self.browse_state.query.borrow())
     }
 
     /// 可见行数；无投影时等于曲库长度。列表用它作 `uniform_list` 的 `item_count`。
     pub fn visible_len(&self) -> usize {
-        match &self.visible {
+        match &*self.browse_state.visible.borrow() {
             Some(rows) => rows.len(),
             None => self.playlist.len(),
         }
@@ -48,7 +48,7 @@ impl LibraryEntity {
     /// 取可见区间的曲目，只克隆这一段。
     pub fn visible_tracks(&self, range: std::ops::Range<usize>) -> Vec<Track> {
         let std::ops::Range { start, end } = clamp_rows(range, self.visible_len());
-        match &self.visible {
+        match &*self.browse_state.visible.borrow() {
             Some(rows) => {
                 let tracks = self.playlist.tracks();
                 rows[start..end]
@@ -63,7 +63,7 @@ impl LibraryEntity {
     /// 取可见区间的曲目 id（不 clone `Track`）。
     pub fn visible_ids(&self, range: std::ops::Range<usize>) -> Vec<TrackId> {
         let std::ops::Range { start, end } = clamp_rows(range, self.visible_len());
-        match &self.visible {
+        match &*self.browse_state.visible.borrow() {
             Some(rows) => {
                 let tracks = self.playlist.tracks();
                 rows[start..end]
@@ -81,27 +81,35 @@ impl LibraryEntity {
 
     /// 可见投影的代次。只在投影重算时前进，渲染路径用它判断要不要清理失效选择。
     pub fn visible_generation(&self) -> u64 {
-        self.visible_generation
+        self.browse_state.visible_generation.get()
     }
 
     /// 光标所在的可见行号。
     pub fn focus_row(&self) -> Option<usize> {
-        self.focus.and_then(|id| self.row_of(id))
+        self.browse_state.focus.get().and_then(|id| self.row_of(id))
     }
 
     /// 某首曲目落在第几行（可见投影内）。无投影时就是曲库下标。
     pub fn row_of(&self, id: TrackId) -> Option<usize> {
-        match &self.visible {
-            Some(_) => self.row_by_id.as_ref()?.get(&id).copied(),
+        match &*self.browse_state.visible.borrow() {
+            Some(_) => self
+                .browse_state
+                .row_by_id
+                .borrow()
+                .as_ref()?
+                .get(&id)
+                .copied(),
             None => self.playlist.index_of(id),
         }
     }
 
     /// 这首曲目是否在当前可见投影里。无投影时只判断它还在不在曲库。
     pub fn is_visible(&self, id: TrackId) -> bool {
-        match &self.visible {
+        match &*self.browse_state.visible.borrow() {
             Some(_) => self
+                .browse_state
                 .row_by_id
+                .borrow()
                 .as_ref()
                 .is_some_and(|rows| rows.contains_key(&id)),
             None => self.playlist.by_id(id).is_some(),
@@ -112,34 +120,40 @@ impl LibraryEntity {
     /// 追加输入时只在上一批结果里继续收窄，开销跟结果数而不是整库走。
     pub fn set_query(&mut self, query: impl Into<String>, cx: &mut Context<Self>) {
         let query = query.into();
-        if self.query == query {
+        let current = self.browse_state.query.borrow().clone();
+        if current == query {
             return;
         }
-        let old_terms = filter::parse_query(&self.query);
+        let old_terms = filter::parse_query(&current);
         let new_terms = filter::parse_query(&query);
-        let can_narrow = self.visible.is_some() && filter::narrows(&old_terms, &new_terms);
-        self.query = query;
+        let can_narrow =
+            self.browse_state.visible.borrow().is_some() && filter::narrows(&old_terms, &new_terms);
+        *self.browse_state.query.borrow_mut() = query;
 
         if can_narrow {
             let fields = self.search_fields();
             let narrowed = filter::narrow_in(
                 &fields,
-                self.visible.as_deref().unwrap_or_default(),
+                self.browse_state
+                    .visible
+                    .borrow()
+                    .as_deref()
+                    .unwrap_or_default(),
                 &new_terms,
             );
             self.install_visible(Some(narrowed), cx);
         } else {
             self.recompute_visible(cx);
         }
-        cx.notify();
+        self.emit_browse(cx);
     }
 
     /// 重算投影（作用域 ∩ 搜索词），并把光标修正到仍然可见的位置。
     /// 没有搜索词时直接复用作用域，不构建整库小写字段。删除、排序、清空都会走到这里，
     /// 而它们绝大多数时候并没有在搜索。
     pub(super) fn recompute_visible(&mut self, cx: &mut Context<Self>) {
-        let terms = filter::parse_query(&self.query);
-        let scope = self.scope_rows();
+        let terms = filter::parse_query(&self.browse_state.query.borrow());
+        let scope = self.scope_rows(cx);
         let visible = if terms.is_empty() {
             scope
         } else {
@@ -151,8 +165,8 @@ impl LibraryEntity {
 
     /// 缓存的小写检索字段；曲目集合变化由 [`Self::invalidate`] 置空。
     fn search_fields(&mut self) -> Rc<Vec<filter::SearchFields>> {
-        if let Some(fields) = &self.search_fields {
-            return Rc::clone(fields);
+        if let Some(fields) = self.browse_state.search_fields.borrow().clone() {
+            return fields;
         }
         let fields = Rc::new(
             self.playlist
@@ -161,7 +175,7 @@ impl LibraryEntity {
                 .map(filter::SearchFields::new)
                 .collect(),
         );
-        self.search_fields = Some(Rc::clone(&fields));
+        *self.browse_state.search_fields.borrow_mut() = Some(Rc::clone(&fields));
         fields
     }
 
@@ -178,32 +192,38 @@ impl LibraryEntity {
                 })
                 .collect()
         });
-        self.visible = visible;
-        self.row_by_id = row_by_id;
-        self.visible_generation = self.visible_generation.wrapping_add(1);
+        *self.browse_state.visible.borrow_mut() = visible;
+        *self.browse_state.row_by_id.borrow_mut() = row_by_id;
+        self.browse_state
+            .visible_generation
+            .set(self.browse_state.visible_generation.get().wrapping_add(1));
 
-        let still_visible = self.focus.is_some_and(|id| self.row_of(id).is_some());
+        let still_visible = self
+            .browse_state
+            .focus
+            .get()
+            .is_some_and(|id| self.row_of(id).is_some());
         if !still_visible {
-            let next = match &self.visible {
+            let next = match &*self.browse_state.visible.borrow() {
                 Some(rows) => rows
                     .first()
                     .and_then(|index| self.playlist.tracks().get(*index))
                     .map(|t| t.id),
                 None => self.playlist.tracks().first().map(|t| t.id),
             };
-            self.focus = None; // 先清掉，否则 `set_focus` 会认为「没变化」而跳过
+            self.browse_state.focus.set(None); // 先清掉，否则 `set_focus` 会认为「没变化」而跳过
             if let Some(id) = next {
                 self.set_focus(id, cx);
             }
             // 换作用域与改过滤引起的焦点移动由系统决定，并非键盘操作。
-            self.cursor_visible = false;
+            self.browse_state.cursor_visible.set(false);
         }
     }
 
     /// 作用域圈定的曲目下标，`All` 返回 `None`。专辑按分组缓存里排好的音轨号顺序出下标；
     /// 艺术家判定仍与分组共用 `artist_keys`。
-    fn scope_rows(&mut self) -> Option<Vec<usize>> {
-        let scope = self.scope.clone();
+    fn scope_rows(&mut self, cx: &App) -> Option<Vec<usize>> {
+        let scope = self.browse_state.scope.borrow().clone();
         match scope {
             Scope::All => None,
             Scope::Album(title) => {
@@ -233,7 +253,8 @@ impl LibraryEntity {
             // 歌单按成员顺序出下标，`project_in` 保持传入顺序，拖拽排序的结果就是这里的顺序；
             // 解析不出的成员跳过。
             Scope::Collection(id) => Some(
-                self.collections
+                self.user
+                    .collections
                     .get(id)?
                     .tracks
                     .iter()
@@ -246,13 +267,13 @@ impl LibraryEntity {
                     .tracks()
                     .iter()
                     .enumerate()
-                    .filter(|(_, track)| self.liked.contains(track.id))
+                    .filter(|(_, track)| self.is_liked(cx, track.id))
                     .map(|(index, _)| index)
                     .collect(),
             ),
             // 每日推荐自带推荐序，按它出下标，不跟着曲库顺序走。
             Scope::DailyMix => Some(
-                self.daily_mix_ids()
+                self.daily_mix_ids(cx)
                     .into_iter()
                     .filter_map(|id| self.playlist.index_of(id))
                     .collect(),
@@ -266,26 +287,26 @@ impl LibraryEntity {
 
     /// 最近搜索，最近在前。
     pub fn search_history(&self) -> &[String] {
-        self.history.entries()
+        self.user.history.entries()
     }
 
     /// 记一条搜索词。调用方只在用户确实停在这个查询上时调用，每次按键都记录会在历史中累积中间态。
     pub fn record_search(&mut self, query: &str, cx: &mut Context<Self>) {
-        let before = self.history.clone();
-        self.history.record(query);
-        if self.history != before {
-            self.history.save();
-            cx.notify();
+        let before = self.user.history.clone();
+        self.user.history.record(query);
+        if self.user.history != before {
+            self.user.history.save();
+            self.emit_browse(cx);
         }
     }
 
     pub fn clear_search_history(&mut self, cx: &mut Context<Self>) {
-        if self.history.is_empty() {
+        if self.user.history.is_empty() {
             return;
         }
-        self.history.clear();
-        self.history.save();
-        cx.notify();
+        self.user.history.clear();
+        self.user.history.save();
+        self.emit_browse(cx);
     }
 }
 
@@ -336,13 +357,18 @@ mod tests {
 
         cx.update(|app| {
             library.update(app, |library, cx| {
-                library.query = "夜".to_owned();
+                *library.browse_state.query.borrow_mut() = "夜".to_owned();
                 library.recompute_visible(cx);
             });
         });
         cx.update(|app| {
             assert!(
-                library.read(app).search_fields.is_some(),
+                library
+                    .read(app)
+                    .browse_state
+                    .search_fields
+                    .borrow()
+                    .is_some(),
                 "有查询词时才应构建小写字段"
             );
         });
@@ -350,13 +376,18 @@ mod tests {
         cx.update(|app| {
             library.update(app, |library, cx| {
                 library.invalidate();
-                library.query.clear();
+                library.browse_state.query.borrow_mut().clear();
                 library.recompute_visible(cx);
             });
         });
         cx.update(|app| {
             assert!(
-                library.read(app).search_fields.is_none(),
+                library
+                    .read(app)
+                    .browse_state
+                    .search_fields
+                    .borrow()
+                    .is_none(),
                 "没有查询词时删歌/清空不该重建整库小写字段"
             );
         });

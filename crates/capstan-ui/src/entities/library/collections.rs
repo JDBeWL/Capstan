@@ -7,8 +7,8 @@ use capstan_core::{CollectionId, Collections, TrackId};
 
 use crate::platform::*;
 
-use super::LibraryEntity;
 use super::scope::Scope;
+use super::{LibraryEntity, UserDataEvent};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CollectionSummary {
@@ -45,14 +45,15 @@ fn reorder_target(source: usize, boundary: usize) -> usize {
 
 impl LibraryEntity {
     pub fn collections(&self) -> &Collections {
-        &self.collections
+        &self.user.collections
     }
 
     /// 「我的歌单」那一排的顺序。收藏在最前，其余按创建顺序。
     pub fn list_scopes(&self) -> Vec<Scope> {
         let mut scopes = vec![Scope::Favorites];
         scopes.extend(
-            self.collections
+            self.user
+                .collections
                 .iter()
                 .map(|list| Scope::Collection(list.id)),
         );
@@ -65,26 +66,28 @@ impl LibraryEntity {
         name: &str,
         cx: &mut Context<Self>,
     ) -> Option<CollectionId> {
-        let list = self.collections.create(name)?;
+        let list = self.user.collections.create(name)?;
         let id = list.id;
         self.persist_collections();
         self.touch_data();
-        cx.notify();
+        self.emit_user_data(UserDataEvent::CollectionsChanged, cx);
+        self.emit_browse(cx);
         Some(id)
     }
 
     /// 删掉一个歌单。若正看着它就先退回整个曲库，否则面包屑会指向不存在的对象。
     pub fn delete_collection(&mut self, id: CollectionId, cx: &mut Context<Self>) -> bool {
-        if !self.collections.remove(id) {
+        if !self.user.collections.remove(id) {
             return false;
         }
-        if self.scope == Scope::Collection(id) {
+        if *self.browse_state.scope.borrow() == Scope::Collection(id) {
             self.set_scope(Scope::All, cx);
         }
         self.recompute_visible(cx);
         self.persist_collections();
         self.touch_data();
-        cx.notify();
+        self.emit_user_data(UserDataEvent::CollectionsChanged, cx);
+        self.emit_browse(cx);
         true
     }
 
@@ -95,13 +98,14 @@ impl LibraryEntity {
         name: &str,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.collections.rename(id, name) {
+        if !self.user.collections.rename(id, name) {
             return false;
         }
         self.persist_collections();
         self.touch_data();
         // 正看着它时面包屑要立刻换名字。
-        cx.notify();
+        self.emit_user_data(UserDataEvent::CollectionsChanged, cx);
+        self.emit_browse(cx);
         true
     }
 
@@ -112,7 +116,7 @@ impl LibraryEntity {
         track: TrackId,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(list) = self.collections.get_mut(id) else {
+        let Some(list) = self.user.collections.get_mut(id) else {
             return false;
         };
         if !list.add(track) {
@@ -121,10 +125,11 @@ impl LibraryEntity {
         self.persist_collections();
         self.touch_data();
         // 正看着这个歌单时新加的那首要立刻出现。
-        if self.scope == Scope::Collection(id) {
+        if *self.browse_state.scope.borrow() == Scope::Collection(id) {
             self.recompute_visible(cx);
         }
-        cx.notify();
+        self.emit_user_data(UserDataEvent::CollectionsChanged, cx);
+        self.emit_browse(cx);
         true
     }
 
@@ -134,7 +139,7 @@ impl LibraryEntity {
         track: TrackId,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(list) = self.collections.get_mut(id) else {
+        let Some(list) = self.user.collections.get_mut(id) else {
             return false;
         };
         if !list.remove(track) {
@@ -142,10 +147,11 @@ impl LibraryEntity {
         }
         self.persist_collections();
         self.touch_data();
-        if self.scope == Scope::Collection(id) {
+        if *self.browse_state.scope.borrow() == Scope::Collection(id) {
             self.recompute_visible(cx);
         }
-        cx.notify();
+        self.emit_user_data(UserDataEvent::CollectionsChanged, cx);
+        self.emit_browse(cx);
         true
     }
 
@@ -156,7 +162,7 @@ impl LibraryEntity {
         tracks: &[TrackId],
         cx: &mut Context<Self>,
     ) -> usize {
-        let Some(list) = self.collections.get_mut(id) else {
+        let Some(list) = self.user.collections.get_mut(id) else {
             return 0;
         };
         let added = list.add_all(tracks.iter().copied());
@@ -165,10 +171,11 @@ impl LibraryEntity {
         }
         self.persist_collections();
         self.touch_data();
-        if self.scope == Scope::Collection(id) {
+        if *self.browse_state.scope.borrow() == Scope::Collection(id) {
             self.recompute_visible(cx);
         }
-        cx.notify();
+        self.emit_user_data(UserDataEvent::CollectionsChanged, cx);
+        self.emit_browse(cx);
         added
     }
 
@@ -178,7 +185,7 @@ impl LibraryEntity {
         tracks: &[TrackId],
         cx: &mut Context<Self>,
     ) -> usize {
-        let Some(list) = self.collections.get_mut(id) else {
+        let Some(list) = self.user.collections.get_mut(id) else {
             return 0;
         };
         let removed = tracks.iter().filter(|track| list.remove(**track)).count();
@@ -187,17 +194,19 @@ impl LibraryEntity {
         }
         self.persist_collections();
         self.touch_data();
-        if self.scope == Scope::Collection(id) {
+        if *self.browse_state.scope.borrow() == Scope::Collection(id) {
             self.recompute_visible(cx);
         }
-        cx.notify();
+        self.emit_user_data(UserDataEvent::CollectionsChanged, cx);
+        self.emit_browse(cx);
         removed
     }
 
     /// 拖拽排序，把可见行 `from` 插到第 `gap` 行之前（`gap` 可以是行数本身 = 末尾）。
     /// 只在歌单作用域里成立。专辑、艺术家、收藏的顺序由曲库决定，拖动它们改不了任何东西。
     pub fn reorder_collection(&mut self, from: usize, gap: usize, cx: &mut Context<Self>) -> bool {
-        let Scope::Collection(id) = self.scope else {
+        let scope = self.browse_state.scope.borrow().clone();
+        let Scope::Collection(id) = scope else {
             return false;
         };
         let positions = self.collection_positions(id);
@@ -207,11 +216,12 @@ impl LibraryEntity {
         let boundary = match positions.get(gap) {
             Some(&position) => position,
             None => self
+                .user
                 .collections
                 .get(id)
                 .map_or(0, capstan_core::Collection::len),
         };
-        let moved = match self.collections.get_mut(id) {
+        let moved = match self.user.collections.get_mut(id) {
             Some(list) => list.move_item(source, reorder_target(source, boundary)),
             None => false,
         };
@@ -222,7 +232,8 @@ impl LibraryEntity {
         self.recompute_visible(cx);
         self.persist_collections();
         self.touch_data();
-        cx.notify();
+        self.emit_user_data(UserDataEvent::CollectionsChanged, cx);
+        self.emit_browse(cx);
         true
     }
 
@@ -238,24 +249,25 @@ impl LibraryEntity {
         ordered: &[TrackId],
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(list) = self.collections.get_mut(id) else {
+        let Some(list) = self.user.collections.get_mut(id) else {
             return false;
         };
         if !list.reorder_matching(ordered) {
             return false;
         }
-        if self.scope == Scope::Collection(id) {
+        if *self.browse_state.scope.borrow() == Scope::Collection(id) {
             self.recompute_visible(cx);
         }
         self.persist_collections();
         self.touch_data();
-        cx.notify();
+        self.emit_user_data(UserDataEvent::CollectionsChanged, cx);
+        self.emit_browse(cx);
         true
     }
 
     /// 可见行 → 歌单成员数组的下标。解析不出曲目的成员不占行，两个轴不是同一个，必须映射。
     fn collection_positions(&self, id: CollectionId) -> Vec<usize> {
-        let Some(list) = self.collections.get(id) else {
+        let Some(list) = self.user.collections.get(id) else {
             return Vec::new();
         };
         list.tracks
@@ -268,7 +280,7 @@ impl LibraryEntity {
 
     /// 歌单的名字与成员（歌单顺序）。id 查不到返回 `None`，头图就不画。
     pub fn collection_members(&self, id: CollectionId) -> Option<(String, Vec<TrackId>)> {
-        let list = self.collections.get(id)?;
+        let list = self.user.collections.get(id)?;
         Some((list.name.clone(), list.tracks.clone()))
     }
 
@@ -278,12 +290,12 @@ impl LibraryEntity {
     }
 
     pub fn collection_cover(&self, id: CollectionId) -> Option<PathBuf> {
-        self.collections.get(id)?.cover.clone()
+        self.user.collections.get(id)?.cover.clone()
     }
 
     /// 侧栏一行歌单要的三样数据，一次成员扫描算完（拆成三个 getter 就是每帧扫三遍）。
     pub fn collection_summary(&self, id: CollectionId) -> CollectionSummary {
-        let Some(list) = self.collections.get(id) else {
+        let Some(list) = self.user.collections.get(id) else {
             return CollectionSummary::default();
         };
         let mut summary = CollectionSummary {
@@ -355,8 +367,12 @@ impl LibraryEntity {
             return;
         }
 
-        let previous = self.collections.get(id).and_then(|list| list.cover.clone());
-        if !self.collections.set_cover(id, Some(target)) {
+        let previous = self
+            .user
+            .collections
+            .get(id)
+            .and_then(|list| list.cover.clone());
+        if !self.user.collections.set_cover(id, Some(target)) {
             return;
         }
         // 仅在替换成功后才删除旧文件，且只删除位于自身数据目录内的文件。
@@ -365,11 +381,12 @@ impl LibraryEntity {
         }
         self.persist_collections();
         self.touch_data();
-        cx.notify();
+        self.emit_user_data(UserDataEvent::CollectionsChanged, cx);
+        self.emit_browse(cx);
     }
 
     fn persist_collections(&self) {
-        crate::collections_store::save(&self.persistence, self.collections.clone());
+        crate::collections_store::save(&self.persistence, self.user.collections.clone());
     }
 }
 

@@ -221,8 +221,8 @@ impl Sidebar {
             }
             // 数字与封面按当前曲库中实际留存的曲目计算，而非歌单自身的成员表。
             Listing::Collections => {
-                let (liked, lists) = App::update_entity(cx, &self.library, |library, _| {
-                    let liked = library.liked_count();
+                let (liked, lists) = App::update_entity(cx, &self.library, |library, app| {
+                    let liked = library.liked_count(app);
                     let lists: Vec<_> = library
                         .collections()
                         .iter()
@@ -260,9 +260,9 @@ pub(super) fn lib_row(
     // 判据只有「作用域标签等于这一行标题，且种类对得上」，不掺 `nav_section`：
     // 同名的专辑和艺术家不是同一个东西。喇叭另算，正在浏览不等于正在播放。
     let row_scope = entry.scope.scope_of(&entry.title);
-    let (selected, playing) = App::update_entity(cx, &library, |library, _| {
+    let (selected, playing) = App::update_entity(cx, &library, |library, app| {
         let scope = library.scope();
-        let selected = match (&entry.scope, scope) {
+        let selected = match (&entry.scope, &scope) {
             (SideScope::Album, Scope::Album(title)) => title == &entry.title,
             (SideScope::Artist, Scope::Artist(name)) => name == &entry.title,
             (SideScope::Collection(id), Scope::Collection(known)) => id == known,
@@ -271,7 +271,7 @@ pub(super) fn lib_row(
         };
         let playing = row_scope
             .as_ref()
-            .is_some_and(|row| library.is_playing_scope(row));
+            .is_some_and(|row| library.is_playing_scope(row, app));
         (selected, playing)
     });
 

@@ -52,6 +52,19 @@ impl BottomBar {
                 cx.notify();
             }
         });
+        // 收藏/关注走独立信号，避免扫描或队列通知牵连底栏。
+        let user_sub = library
+            .read(cx)
+            .user_data()
+            .map(|signal| cx.subscribe(&signal, |_, _, _, cx| cx.notify()));
+        let queue_sub = library
+            .read(cx)
+            .queue_entity()
+            .map(|signal| cx.subscribe(&signal, |_, _, _, cx| cx.notify()));
+        let mut subs = vec![library_sub, shell_sub, device_sub];
+        subs.extend(user_sub);
+        subs.extend(queue_sub);
+        subs.extend(LibraryEntity::change_subscriptions(&library, cx));
 
         Self {
             shell,
@@ -64,7 +77,7 @@ impl BottomBar {
             transport,
             seek,
             volume,
-            _subs: vec![library_sub, shell_sub, device_sub],
+            _subs: subs,
         }
     }
 }
@@ -605,7 +618,7 @@ fn more_menu(
         )
     };
     let current = playback.read(cx).current().map(|track| track.id);
-    let liked = current.is_some_and(|id| library.read(cx).is_liked(id));
+    let liked = current.is_some_and(|id| library.read(cx).is_liked(cx, id));
     let repeat_active = repeat != crate::entities::RepeatState::Off;
 
     // 勾选图标在本项目的图标主题里没有对应资源，状态直接写进文字，读起来更快。

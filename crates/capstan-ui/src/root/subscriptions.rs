@@ -1,0 +1,545 @@
+//! 根视图的订阅装配。
+//!
+//! 从 `RootView::new` 拆出，保持构造顺序：实体与视图先就位，再统一挂监听。
+
+use super::*;
+
+impl RootView {
+    /// 注册播放、曲库、视图与生命周期订阅。放在 `Self` 构造之后，
+    /// 使构造阶段只负责建立实体与装配字段。
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::needless_pass_by_value,
+        clippy::used_underscore_binding
+    )]
+    pub(super) fn install_subscriptions(
+        &mut self,
+        transport: Entity<Transport>,
+        mini: Entity<MiniNowPlaying>,
+        mini_compact: Entity<MiniNowPlaying>,
+        mini_plain: Entity<MiniNowPlaying>,
+        user_data: Entity<crate::entities::UserDataEntity>,
+        queue: Entity<crate::entities::QueueEntity>,
+        overrides: Entity<MixOverridesEntity>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let playback = self.playback.clone();
+        let library = self.library.clone();
+        let album_grid = self.album_grid.clone();
+        let search = self.search.clone();
+        let shell = self.shell.clone();
+        let covers = self.covers.clone();
+        let analysis = self.analysis.clone();
+        let settings = self.settings.clone();
+        let now_playing = self.now_playing.clone();
+        let queue_panel = self.queue_panel.clone();
+        let mix_editor = self.mix_editor.clone();
+        let lyric_picker = self.lyric_picker.clone();
+        let track_list = self.track_list.clone();
+        let settings_panel = self.settings_panel.clone();
+
+        // 首次渲染前先把播放/外壳/曲库的只读状态推给设置面板。
+        self.refresh_settings_snapshot(cx);
+
+        // 拖边与拖标题栏都经由这里。回调本身不立刻落盘，见 `remember_window`。
+        let bounds_watch = cx.observe_window_bounds(window, |this, window, cx| {
+            this.remember_window(window, cx);
+        });
+
+        let on_playback = cx.subscribe(&playback, |this, _, event: &PlaybackEvent, cx| {
+            match event {
+                PlaybackEvent::Finished => {
+                    this.controller.handle_finished(cx);
+                    this.sync_resume_watcher(cx);
+                    this.sync_taskbar_state(cx);
+                }
+                // `load` 是唯一的装载口，续播、点歌、队列跳转都会走到这里。
+                PlaybackEvent::TrackChanged => {
+                    let played = this.playback.read(cx).current().map(|track| track.id);
+                    if let Some(id) = played {
+                        let library = this.library.clone();
+                        library.update(cx, |library, cx| library.record_played(id, cx));
+                    }
+                    this.controller.save_resume(cx);
+                    this.sync_resume_watcher(cx);
+                    this.sync_preload(cx);
+                    this.sync_taskbar_track(cx);
+                    this.sync_taskbar_state(cx);
+                }
+                PlaybackEvent::StateChanged => {
+                    this.controller.save_resume(cx);
+                    // 从暂停或停止切入播放时强制重下预载，防止启动续播或链路重建丢失首曲混音计划。
+                    if this.playback.read(cx).is_playing() {
+                        this.refresh_preload(cx);
+                    } else {
+                        this.sync_preload(cx);
+                    }
+                    this.sync_resume_watcher(cx);
+                    this.sync_taskbar_state(cx);
+                }
+                // 音频已无缝或混音接入下一首。先提交曲库光标与高亮，再由播放实体接管元信息；
+                // 这条路径不得走 `load`，否则会重新装载并破坏接缝。
+                PlaybackEvent::TrackStarted { path, duration, .. } => {
+                    let id = TrackId::from_path(path);
+                    let adopted = this
+                        .library
+                        .update(cx, |library, cx| library.adopt_playing(id, cx));
+                    if let Some(track) = adopted {
+                        let duration = *duration;
+                        this.playback
+                            .update(cx, |playback, cx| playback.adopt(track, duration, cx));
+                    }
+                    this.sync_preload(cx);
+                }
+                // 跳转或换设备会重建链路并清除预载，即使下一首未变也必须重新下发。
+                PlaybackEvent::Sought | PlaybackEvent::DevicesChanged => this.refresh_preload(cx),
+                PlaybackEvent::OutputModeChanged => {
+                    this.refresh_preload(cx);
+                    this.refresh_settings_snapshot(cx);
+                }
+                // 出声失败与降级都得让用户看见。右面板在中等与窄窗口下默认收起，
+                // 只把错误挂在那儿等于没声音也没提示。
+                PlaybackEvent::Failed(message) | PlaybackEvent::Notice(message) => {
+                    let message = message.clone();
+                    this.toast
+                        .update(cx, |toast, cx| toast.show_plain(message, cx));
+                }
+                // `Restored` 只是把上次那首装回来，不算一次播放，也不能把还没生效的 0 秒写回存档；
+                // 恢复后同样需要预载下一首，用户按下播放即可无缝接上。
+                PlaybackEvent::Restored => {
+                    this.refresh_preload(cx);
+                    this.sync_taskbar_track(cx);
+                    this.sync_taskbar_state(cx);
+                }
+                PlaybackEvent::VolumeChanged
+                | PlaybackEvent::MixingChanged
+                | PlaybackEvent::MixProgress => {}
+            }
+        });
+
+        let on_play = cx.subscribe(&library, |this, _, event: &LibraryEvent, cx| {
+            match event {
+                LibraryEvent::Play(track) => {
+                    this.playback
+                        .update(cx, |playback, cx| playback.load(track.clone(), true, cx));
+                }
+                // 头图是 RootView 内联渲染的（不 observe 曲库），改关注时没有别的重绘来源。
+                LibraryEvent::FollowChanged => cx.notify(),
+                // 换作用域后遮罩会把新内容整个盖住。
+                LibraryEvent::ScopeChanged => {
+                    this.close_lyrics_on_scope_change(cx);
+                }
+                // FocusMoved 由 TrackList 自行处理（滚动跟随）
+                LibraryEvent::FocusMoved(_) => {}
+                LibraryEvent::Imported {
+                    scanned,
+                    added,
+                    refreshed,
+                    quiet,
+                } => {
+                    // 补扫没有新增时不提示用户，开机时状态未变无需通知。
+                    // 放在最前面，空文件夹这类结果也别每次都报一遍。
+                    if *quiet && *added == 0 {
+                        return;
+                    }
+                    let message = match (scanned, added, refreshed) {
+                        (0, _, _) => "未找到音频文件".to_owned(),
+                        // 扫到了、也重读了标签，但没有一首是新的，这次是刷新标签。
+                        (_, 0, read) if *read > 0 => format!("已刷新 {read} 首标签"),
+                        (found, 0, _) => format!("扫描 {found} 首，均已在曲库"),
+                        (_, a, _) => format!("已导入 {a} 首"),
+                    };
+                    this.toast
+                        .update(cx, |toast, cx| toast.show_plain(message, cx));
+                }
+                // 用户主动点的「重读全部标签」跑完了。
+                LibraryEvent::Refreshed { count, dropped } => {
+                    let message = match (*count, *dropped) {
+                        (0, 0) => "无可刷新曲目".to_owned(),
+                        (count, 0) => format!("已刷新 {count} 首标签"),
+                        (0, dropped) => format!("已移除 {dropped} 首已不在磁盘的曲目"),
+                        (count, dropped) => {
+                            format!("已刷新 {count} 首标签，移除 {dropped} 首已不在磁盘的曲目")
+                        }
+                    };
+                    this.toast
+                        .update(cx, |toast, cx| toast.show_plain(message, cx));
+                }
+                // 这些曲目的分析结果过期了：文件被换过，或者行已经被剔出曲库。
+                // 内存结果按 id 缓存，不丢掉的话同一首歌会一直显示上一份音频的 BPM 与调性。
+                LibraryEvent::AnalysisDropped(ids) => {
+                    let ids = ids.clone();
+                    this.analysis
+                        .update(cx, |analysis, cx| analysis.forget(&ids, cx));
+                    this.sync_analysis_demand(cx);
+                    // 混音预载里存的是按旧 BPM 与调性算出来的方案，失效之后要重新算。
+                    this.refresh_preload(cx);
+                }
+                // 导入链路的失败，如对话框开不了、扫描线程起不来。
+                LibraryEvent::Failed(message) => {
+                    let message = message.clone();
+                    this.toast
+                        .update(cx, |toast, cx| toast.show_plain(message, cx));
+                }
+                // 曲库侧的偏好（随机、智能混排、循环、排序、跟随播放）由曲库实体决定何时改，
+                // 落盘只在根视图做，设置实体是 `settings.json` 的唯一写者。
+                LibraryEvent::PrefsChanged => {
+                    this.remember_library_prefs(cx);
+                    this.sync_analysis_demand(cx);
+                }
+                LibraryEvent::SmartMixRequested => {
+                    this.arrange_smart_mix(false, cx);
+                    this.sync_analysis_demand(cx);
+                }
+                LibraryEvent::SmartReorderCollection(id) => {
+                    this.smart_reorder_collection(*id, cx);
+                }
+                // 曲库是后台读完的，先零解码恢复已有分析缓存，再装回上次播放位置。
+                // 排至本次通知之后，使曲库自身的后续通知先行落地。
+                LibraryEvent::Loaded => {
+                    let tracks: Vec<_> = this
+                        .library
+                        .read(cx)
+                        .tracks()
+                        .iter()
+                        .map(|t| (t.id, t.stamp))
+                        .collect();
+                    this.analysis
+                        .update(cx, |analysis, cx| analysis.hydrate_cached(tracks, cx));
+                    let stored = this.settings.read(cx).settings();
+                    if stored.resume_position {
+                        let root = cx.entity().downgrade();
+                        cx.defer(move |cx| {
+                            let _ = root.update(cx, |this, cx| {
+                                this.controller.restore_resume(cx);
+                            });
+                        });
+                    }
+                }
+            }
+        });
+
+        let on_transport =
+            cx.subscribe(
+                &transport,
+                |this, _, event: &TransportEvent, cx| match event {
+                    TransportEvent::TogglePlay => {
+                        this.toggle_play(cx);
+                    }
+                    TransportEvent::Next => {
+                        let step = this.library.update(cx, |library, _| library.step_next());
+                        this.apply_step(step, cx);
+                    }
+                    TransportEvent::Prev => {
+                        let step = this.library.update(cx, |library, _| library.step_prev());
+                        this.apply_step(step, cx);
+                    }
+                },
+            );
+
+        let on_list_event = cx.subscribe(&track_list, |this, _, event: &TrackListEvent, cx| {
+            match event.clone() {
+                TrackListEvent::Removed(track, index) => {
+                    this.offer_remove_undo(track, index, cx);
+                }
+                TrackListEvent::Cleared(tracks) => {
+                    this.offer_clear_undo(tracks, cx);
+                }
+                // 必须在列表收窄作用域之前到达，所以列表是在 emit 之后才调 `enter_album`。
+                TrackListEvent::RecordFromTrack => {
+                    this.record_return_point(cx);
+                    // 列表可能出现在搜索页，也可能出现在带顶栏过滤词的曲库页。详情属于另一屏。
+                    // 词留着会让落点先被上一次搜索筛一遍，表现为点艺术家仍停在搜索结果里。
+                    // 这一支只收窄作用域，因此必须同时切页，否则详情头会叠在搜索页上。
+                    this.library.update(cx, LibraryEntity::clear_query);
+                    this.shell
+                        .update(cx, |shell, cx| shell.set_nav(NavSection::Tracks, cx));
+                }
+            }
+        });
+
+        // 三份迷你信息都可能是当前栏面上那一份，点击语义一致。
+        let on_mini = cx.subscribe(&mini, |this, _, event: &MiniPlayerEvent, cx| {
+            handle_mini_player_event(this, event, cx);
+        });
+        let on_mini_compact =
+            cx.subscribe(&mini_compact, |this, _, event: &MiniPlayerEvent, cx| {
+                handle_mini_player_event(this, event, cx);
+            });
+        let on_mini_plain = cx.subscribe(&mini_plain, |this, _, event: &MiniPlayerEvent, cx| {
+            handle_mini_player_event(this, event, cx);
+        });
+
+        // 顺序有意义。历史必须在收窄作用域之前记，否则记下的是「已经进了这张专辑」
+        let on_grid = cx.subscribe(&album_grid, |this, _, event: &GridEvent, cx| {
+            let from = this.shell.read(cx).nav_section();
+            this.shell
+                .update(cx, |shell, cx| shell.push_history(from, Scope::All, cx));
+
+            match event.clone() {
+                GridEvent::OpenAlbum(title) => {
+                    this.library
+                        .update(cx, |library, cx| library.enter_album(title, cx));
+                }
+                GridEvent::OpenArtist(name) => {
+                    this.library
+                        .update(cx, |library, cx| library.enter_artist(name, cx));
+                }
+            }
+            this.shell
+                .update(cx, |shell, cx| shell.set_nav(NavSection::Tracks, cx));
+        });
+
+        // 查询与候选都在 `SearchBox` 内决定，这里只负责切页与进入作用域。
+        let on_search = cx.subscribe(&search, |this, _, event: &SearchBoxEvent, cx| match event {
+            // 点框、`/` 与 `Ctrl+K` 都进入搜索页。
+            // 上一次的查询只属于上一屏，进入前先撤掉。否则点一下框就等于重搜旧结果。
+            SearchBoxEvent::Focused => {
+                if this.shell.read(cx).nav_section() == NavSection::Search {
+                    return;
+                }
+                this.library.update(cx, LibraryEntity::clear_query);
+                this.enter_search_page(cx);
+            }
+            // 回车或选中候选才产生查询，此时切页才有内容可看。
+            SearchBoxEvent::Submitted => this.enter_search_page(cx),
+            SearchBoxEvent::OpenScope(scope) => {
+                crate::shell::enter_scope_from_here(scope.clone(), &this.shell, &this.library, cx);
+            }
+        });
+
+        // 兜底落盘任务只在播放中运行；暂停/停止由 `sync_resume_watcher` 立即取消。
+        self.sync_resume_watcher(cx);
+
+        // 正常关窗走这一支。`Alt+F4` 是 WM_CLOSE，最后一个窗口关闭即 quit。
+        let quit_flushed = Rc::new(Cell::new(false));
+        let on_quit = {
+            let flushed = Rc::clone(&quit_flushed);
+            cx.on_app_quit(move |this, cx| {
+                if !flushed.replace(true) {
+                    log::info!("退出中，正在刷写持久化队列");
+                    this.controller.save_resume(cx);
+                    // 窗口一直没被拖动过就不会有防抖写入，关窗前补记一次。
+                    if let Some(rect) = this.window_rect {
+                        let settings = this.settings.clone();
+                        settings.update(cx, |settings, cx| settings.set_window(Some(rect), cx));
+                    }
+                    // 后台写线程是异步的，关窗前同步等它把最后一格落盘。
+                    crate::persist::flush();
+                    let (writes, bytes) = crate::persist::write_stats();
+                    log::info!("持久化写入 {writes} 次（{bytes} B）");
+                }
+                async {}
+            })
+        };
+
+        // 这个 gpui 版本关最后一个窗口不一定触发 `on_app_quit`，窗口关闭回调才是可靠兜底。
+        let on_window_closed = {
+            let flushed = Rc::clone(&quit_flushed);
+            let root = cx.entity().downgrade();
+            cx.on_window_closed(move |cx, _| {
+                if flushed.replace(true) {
+                    return;
+                }
+                if root
+                    .update(cx, |this, cx| {
+                        resume::save_resume(&this.playback, &this.settings, cx);
+                        // 先显式停掉音频与分析线程，再放行进程退出。任务栏对象 drop 会反注册
+                        // 缩略图按钮，避免窗口已销毁还留着悬空回调。
+                        this.playback.update(cx, |playback, _| playback.shutdown());
+                        this.analysis.update(cx, |analysis, _| analysis.shutdown());
+                        this.taskbar = None;
+                    })
+                    .is_err()
+                {
+                    log::warn!("关窗时根视图已销毁，跳过保存续播位置");
+                }
+                crate::persist::flush();
+                let (writes, bytes) = crate::persist::write_stats();
+                log::info!("关窗持久化写入 {writes} 次（{bytes} B）");
+                // 正常路径交给 GPUI 退出；仅保留超时保险丝，避免调试态清理卡死。
+                // 音频与分析线程已收到显式停止信号，任务栏也已反注册。
+                #[cfg(target_os = "windows")]
+                std::thread::Builder::new()
+                    .name("quit-fuse".to_owned())
+                    .spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        log::warn!("GPUI 未在 2 秒内退出，强制结束进程");
+                        std::process::exit(0);
+                    })
+                    .ok();
+                cx.quit();
+            })
+        };
+
+        let on_shell = cx.observe(&shell, |this, shell, cx| {
+            let (panel, panel_overlay, lyrics) = {
+                let shell = shell.read(cx);
+                (
+                    shell.right_panel(),
+                    shell.right_panel_overlays(),
+                    shell.shows_lyrics(),
+                )
+            };
+            this.sync_overlay_closing(panel, panel_overlay, lyrics, cx);
+            this.refresh_settings_snapshot(cx);
+        });
+
+        // 队列增删、排序与随机、循环模式切换都会 notify 曲库。下一首变化即重下预载，
+        // 槽位可替换，不会打断正在播放的段。收藏状态也在同一次通知里同步给任务栏。
+        // 曲库目录/队列通知：只做预载，不处理收藏。
+        let on_library_changed = cx.observe(&library, |this, library, cx| {
+            let revision = library.read(cx).playlist().revision();
+            if revision != this.last_queue_revision {
+                this.last_queue_revision = revision;
+                this.sync_preload(cx);
+            }
+            this.refresh_settings_snapshot(cx);
+        });
+
+        // 收藏/关注使用独立实体通知，任务栏与根视图只在这里同步。
+        let on_user_data = cx.subscribe(
+            &user_data,
+            |this, _, _: &crate::entities::UserDataEvent, cx| {
+                this.sync_taskbar_like(cx);
+                cx.notify();
+            },
+        );
+        let on_queue_changed =
+            cx.subscribe(&queue, |this, _, _: &crate::entities::QueueEvent, cx| {
+                this.sync_preload(cx);
+            });
+
+        // 任务栏缩略图借用封面缓存的最高档；解码完成后拷贝一份 BGRA 过去。
+        let on_cover = cx.subscribe(&covers, |this, _, event: &CoverCacheEvent, cx| {
+            if let CoverCacheEvent::Ready(key) = event {
+                this.on_cover_ready(*key, cx);
+            }
+        });
+
+        let on_analysis = cx.subscribe(
+            &analysis,
+            |this, _, event: &AnalysisEvent, cx| match event {
+                AnalysisEvent::Ready(id) => this.on_analysis_ready(*id, cx),
+                AnalysisEvent::Hydrated(bpms) => this.on_analysis_hydrated(bpms, cx),
+                AnalysisEvent::Failed(_) => {}
+            },
+        );
+
+        // 自动混音设置变更后立即同步后台分析需求并重算预载。
+        let on_settings = cx.observe(&settings, |this, _, cx| {
+            this.controller.broadcast_settings(cx);
+            this.refresh_settings_snapshot(cx);
+        });
+
+        let on_settings_panel = cx.subscribe(
+            &settings_panel,
+            |this, _, event: &crate::components::settings_panel::SettingsPanelEvent, cx| {
+                this.on_settings_panel(event.clone(), cx);
+            },
+        );
+
+        let on_overrides = cx.observe(&overrides, |this, _, cx| {
+            this.refresh_preload(cx);
+        });
+
+        let on_now_playing = cx.subscribe(&now_playing, |this, _, event: &NowPlayingEvent, cx| {
+            let NowPlayingEvent::EditTransition(a, b) = *event;
+            this.open_mix_editor(a, b, cx);
+        });
+
+        let on_queue = cx.subscribe(&queue_panel, |this, _, event: &QueuePanelEvent, cx| {
+            let QueuePanelEvent::EditTransition(a, b) = *event;
+            this.open_mix_editor(a, b, cx);
+        });
+
+        let on_mix_editor =
+            cx.subscribe(
+                &mix_editor,
+                |this, _, event: &MixEditorEvent, cx| match event {
+                    MixEditorEvent::Closed => cx.notify(),
+                    MixEditorEvent::Saved => {
+                        this.toast.update(cx, |toast, cx| {
+                            toast.show_plain("已保存混音设置".to_owned(), cx);
+                        });
+                        cx.notify();
+                    }
+                    MixEditorEvent::Reset => {
+                        this.toast.update(cx, |toast, cx| {
+                            toast.show_plain("已恢复自动混音".to_owned(), cx);
+                        });
+                        cx.notify();
+                    }
+                },
+            );
+
+        let on_lyric_picker = cx.subscribe(&lyric_picker, |_, _, event: &LyricPickerEvent, cx| {
+            if matches!(event, LyricPickerEvent::Opened | LyricPickerEvent::Closed) {
+                cx.notify();
+            }
+        });
+
+        self._bounds_watch = Some(bounds_watch);
+        self.sync_resume_watcher(cx);
+        self._subscriptions = vec![
+            on_playback,
+            on_play,
+            on_transport,
+            on_list_event,
+            on_mini,
+            on_mini_compact,
+            on_mini_plain,
+            on_grid,
+            on_search,
+            on_shell,
+            on_library_changed,
+            on_user_data,
+            on_queue_changed,
+            on_cover,
+            on_analysis,
+            on_settings,
+            on_settings_panel,
+            on_overrides,
+            on_now_playing,
+            on_queue,
+            on_mix_editor,
+            on_lyric_picker,
+            on_quit,
+            on_window_closed,
+        ];
+    }
+
+    /// 播放中每 15 秒兜底写一次续播位置；非播放态立即取消，空闲时不留周期定时器。
+    #[allow(clippy::used_underscore_binding)]
+    fn sync_resume_watcher(&mut self, cx: &mut Context<Self>) {
+        if !self.playback.read(cx).is_playing() {
+            self._resume_watcher = None;
+            self.resume_live = false;
+            return;
+        }
+        if self.resume_live {
+            return;
+        }
+        self.resume_live = true;
+        let executor = cx.background_executor().clone();
+        self._resume_watcher = Some(cx.spawn(async move |this, cx| {
+            loop {
+                executor.timer(resume::RESUME_INTERVAL).await;
+                let keep_running = this
+                    .update(cx, |this, cx| {
+                        if !this.playback.read(cx).is_playing() {
+                            this.resume_live = false;
+                            return false;
+                        }
+                        this.controller.save_resume(cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        }));
+    }
+}

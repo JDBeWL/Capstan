@@ -133,7 +133,7 @@ impl SearchBox {
     /// 别处清除查询词后输入框需要同步，否则会保留一个已不存在的过滤条件。
     /// 只镜像非本组件提交的值。提交时框内文字与查询词一致。
     fn mirror_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let query = self.library.read(cx).query().to_string();
+        let query = self.library.read(cx).query();
         if query == self.submitted {
             return;
         }

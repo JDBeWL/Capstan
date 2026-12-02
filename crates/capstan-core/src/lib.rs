@@ -27,7 +27,9 @@ pub use lyrics::{
     load_for_audio_with_path as load_lyrics_for_audio_with_path, sidecar_path,
 };
 pub use metadata::{Cover, infer, read_cover, read_track, read_track_in};
-pub use playlist::{Advance, PlayMode, Playlist, SortKey};
+pub use playlist::{
+    Advance, OrderMode, PlaybackQueue, Playlist, RepeatMode, SortKey, TrackCatalog,
+};
 pub use roots::Roots;
 pub use scanner::{
     AUDIO_EXTENSIONS, SIGNATURE_PROBE_LEN, ScanContext, Signature, UNSUPPORTED_EXTENSIONS,
@@ -36,4 +38,5 @@ pub use scanner::{
 };
 pub use track::{
     AudioInfo, FieldSource, FieldSources, FileStamp, Quality, Track, TrackId, format_duration,
+    same_album_consecutive,
 };

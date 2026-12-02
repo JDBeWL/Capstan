@@ -1,0 +1,217 @@
+use super::{PersistError, load_or_default, render_compact, render_pretty, write_atomic};
+use std::path::Path;
+
+/// Windows 的 `rename` 必须能覆盖已存在的目标，否则第二次保存直接写不进去。
+#[test]
+fn write_atomic_replaces_existing_and_leaves_no_temp() {
+    let dir = temp_dir("atomic");
+    let path = dir.join("state.json");
+
+    write_atomic(&path, "{\"a\":1}").unwrap();
+    write_atomic(&path, "{\"a\":2}").unwrap();
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":2}");
+    assert!(
+        !dir.join("state.json.tmp").exists(),
+        "临时文件没被 rename 收走"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 两个渲染器不能接反。小文件靠缩进可 diff，`library.json` 靠紧凑控制体积。
+/// 句柄必须只作用于自己的根目录，测试可以完全不碰真实用户数据。
+#[test]
+fn a_handle_is_bound_to_its_own_root() {
+    use super::PersistenceHandle;
+    use capstan_core::TrackId;
+
+    let dir = temp_dir("handle-root");
+    let handle = PersistenceHandle::open(dir.clone()).expect("建立句柄");
+    handle.init();
+    handle.save_likes(vec![TrackId(1), TrackId(2)]);
+    handle.flush();
+
+    let boot = handle.load_bootstrap();
+    assert_eq!(boot.likes, vec![TrackId(1), TrackId(2)]);
+    assert!(handle.db_path().is_file(), "数据应落在句柄自己的根目录");
+
+    drop(handle);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pretty_is_indented_and_compact_is_not() {
+    let value = vec![1, 2];
+    assert_eq!(
+        render_pretty(&value).unwrap(),
+        "[\n  1,\n  2\n]",
+        "pretty 要带缩进"
+    );
+    assert_eq!(
+        render_compact(&value).unwrap(),
+        "[1,2]",
+        "compact 不该有空白"
+    );
+}
+
+/// 无文件名的路径要在写之前拒绝，否则会写出一个叫 `.tmp` 的文件。
+#[test]
+fn write_atomic_rejects_a_nameless_path() {
+    assert!(write_atomic(Path::new(""), "x").is_err());
+}
+
+/// 坏内容要能被识别成 JSON 错误，而不是被当成 IO 故障。两者的处置方式不同。
+#[test]
+fn corrupt_content_is_reported_as_a_json_error() {
+    let parsed: Result<Vec<u32>, _> = serde_json::from_str("这不是 JSON");
+    let err = PersistError::from(parsed.unwrap_err());
+
+    assert!(matches!(err, PersistError::Json(_)), "应为 Json：{err}");
+}
+
+/// 读一个不存在的文件必须静默退默认值而不是 panic，首次启动走的就是这条路径。
+#[test]
+fn a_missing_file_falls_back_to_default() {
+    let value: Vec<u32> = load_or_default("mp-next-probe-does-not-exist.json");
+    assert!(value.is_empty());
+}
+
+/// 连续保存同一个文件只落最后一次，删除一首后连续编辑不该把整库重写多遍。
+#[test]
+fn consecutive_saves_to_one_file_are_coalesced() {
+    use super::{Writer, render_compact};
+    use std::sync::atomic::Ordering;
+
+    let dir = temp_dir("coalesce");
+    let writer = Writer::start(Some(dir.clone()));
+    for n in 0..5u32 {
+        writer.enqueue_save("state.json", vec![n], render_compact);
+    }
+    writer.flush();
+
+    assert_eq!(
+        std::fs::read_to_string(dir.join("state.json")).unwrap(),
+        "[4]",
+        "合并后落盘的应当是最后一份"
+    );
+    assert_eq!(
+        writer.stats.writes.load(Ordering::Relaxed),
+        1,
+        "五次入队只该真正写一次"
+    );
+    assert_eq!(
+        writer.stats.bytes.load(Ordering::Relaxed),
+        3,
+        "字节统计要数真正写出去的 JSON"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn different_files_are_all_written() {
+    use super::{Writer, render_compact};
+    use std::sync::atomic::Ordering;
+
+    let dir = temp_dir("two-files");
+    let writer = Writer::start(Some(dir.clone()));
+    writer.enqueue_save("a.json", vec![1u32], render_compact);
+    writer.enqueue_save("b.json", vec![2u32], render_compact);
+    writer.flush();
+
+    assert_eq!(std::fs::read_to_string(dir.join("a.json")).unwrap(), "[1]");
+    assert_eq!(std::fs::read_to_string(dir.join("b.json")).unwrap(), "[2]");
+    assert_eq!(writer.stats.writes.load(Ordering::Relaxed), 2);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 删文件与保存同一文件时以最后的动作为准，关掉续播后不能又被一次保存复活。
+#[test]
+fn a_later_remove_cancels_a_pending_save() {
+    use super::{Writer, render_compact};
+
+    let dir = temp_dir("save-remove");
+    let writer = Writer::start(Some(dir.clone()));
+    writer.enqueue_save("resume.json", vec![1u32], render_compact);
+    writer.remove("resume.json");
+    writer.flush();
+
+    assert!(
+        !dir.join("resume.json").exists(),
+        "后到的删除必须压过先到的保存"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 各份 store 的载荷形状一变，老用户手上的文件就读不回来了。
+#[test]
+fn seven_store_payload_shapes_stay_unchanged() {
+    use capstan_core::{CollectionId, Collections, TrackId};
+
+    // `TrackId` 是单字段元组结构体，落盘为裸数字。
+    let ids = vec![TrackId(1), TrackId(999)];
+    assert_eq!(render_pretty(&ids).unwrap(), "[\n  1,\n  999\n]");
+    assert_eq!(render_compact(&ids).unwrap(), "[1,999]");
+
+    let names = vec!["A".to_owned(), "B".to_owned()];
+    assert_eq!(render_pretty(&names).unwrap(), "[\n  \"A\",\n  \"B\"\n]");
+
+    // `next` 不能丢，否则重启后新歌单会复用旧 id。
+    let mut collections = Collections::default();
+    let first = collections.create("深夜写歌").expect("建一个").id;
+    assert_eq!(first, CollectionId(0));
+    assert!(render_pretty(&collections).unwrap().contains("\"next\": 1"));
+    assert!(render_compact(&collections).unwrap().contains("\"next\":1"));
+
+    // 条目可能上千，`library.json` 用紧凑排版。
+    let tracks: Vec<capstan_core::Track> = Vec::new();
+    assert_eq!(render_compact(&tracks).unwrap(), "[]");
+    assert!(
+        !render_compact(&ids).unwrap().contains('\n'),
+        "紧凑排版不该有换行"
+    );
+}
+
+/// 改名后老目录必须整体接管，否则用户的曲库等于被清空。
+#[test]
+fn legacy_data_dir_is_adopted_with_nested_files() {
+    let dir = temp_dir("legacy");
+    let old = dir.join("Lyre");
+    let new = dir.join("Capstan");
+    std::fs::create_dir_all(old.join("logs")).unwrap();
+    std::fs::write(old.join("settings.json"), "{}").unwrap();
+    std::fs::write(old.join("logs").join("app.log"), "x").unwrap();
+
+    super::adopt_legacy(&old, &new);
+
+    assert!(new.join("settings.json").exists(), "设置没搬过来");
+    assert!(new.join("logs").join("app.log").exists(), "子目录没搬过来");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 新目录已经在用时不能再把老目录并进去，否则两份 library.json 会互相覆盖。
+#[test]
+fn adopt_legacy_never_merges_into_an_existing_dir() {
+    let dir = temp_dir("legacy-busy");
+    let old = dir.join("Lyre");
+    let new = dir.join("Capstan");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::create_dir_all(&new).unwrap();
+    std::fs::write(old.join("library.json"), "old").unwrap();
+    std::fs::write(new.join("library.json"), "new").unwrap();
+
+    super::adopt_legacy(&old, &new);
+
+    assert_eq!(
+        std::fs::read_to_string(new.join("library.json")).unwrap(),
+        "new",
+        "新目录的内容被老目录盖掉了"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("mp-next-persist-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}

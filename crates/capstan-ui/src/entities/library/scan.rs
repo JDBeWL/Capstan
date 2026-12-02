@@ -62,23 +62,23 @@ struct ScanRequest {
 
 impl LibraryEntity {
     pub fn set_recursive(&mut self, recursive: bool, cx: &mut Context<Self>) {
-        if self.recursive != recursive {
-            self.recursive = recursive;
-            cx.notify();
+        if self.catalog_state.recursive.get() != recursive {
+            self.catalog_state.recursive.set(recursive);
+            self.emit_catalog(cx);
         }
     }
 
     pub fn recursive(&self) -> bool {
-        self.recursive
+        self.catalog_state.recursive.get()
     }
 
     pub fn scanning(&self) -> Option<ScanProgress> {
-        self.scanning
+        *self.catalog_state.scanning.borrow()
     }
 
     /// 已记住的音乐文件夹。设置页要列出来，重扫从这里出发。
-    pub fn roots(&self) -> &[PathBuf] {
-        self.roots.items()
+    pub fn roots(&self) -> Vec<PathBuf> {
+        self.catalog_state.roots.borrow().items().to_vec()
     }
 
     pub fn open_dialog(&mut self, cx: &mut Context<Self>) {
@@ -133,7 +133,7 @@ impl LibraryEntity {
     /// 手改过的字段不受影响，见 [`capstan_core::Track::keep_manual`]。
     pub fn refresh_tags(&mut self, cx: &mut Context<Self>) {
         // 首屏还在后台读盘时曲库是空的，这时候刷新等于什么都没做。
-        if self.loading {
+        if self.catalog_state.loading.get() {
             return;
         }
         let paths: Vec<PathBuf> = self
@@ -170,22 +170,23 @@ impl LibraryEntity {
     /// 移除一个曲库根。只停止跟踪，不动已经入库的曲目。
     /// 顺带删曲目是另一回事，不能藏在一个「移除文件夹」里。
     pub fn forget_root(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if self.roots.remove(path) {
-            crate::roots_store::save(&self.roots);
-            cx.notify();
+        if self.catalog_state.roots.borrow_mut().remove(path) {
+            crate::roots_store::save(&self.catalog_state.roots.borrow());
+            self.emit_catalog(cx);
         }
     }
 
     fn rescan_with(&mut self, quiet: bool, cx: &mut Context<Self>) {
-        if self.roots.is_empty() {
+        if self.catalog_state.roots.borrow().is_empty() {
             if !quiet {
                 cx.emit(LibraryEvent::Failed("请先导入音乐文件夹".to_owned()));
             }
             return;
         }
+        let inputs = self.catalog_state.roots.borrow().items().to_vec();
         self.start_scan(
             ScanRequest {
-                inputs: self.roots.items().to_vec(),
+                inputs,
                 fresh_only: true,
                 force: false,
                 quiet,
@@ -198,12 +199,12 @@ impl LibraryEntity {
     fn remember_roots(&mut self, inputs: &[PathBuf]) {
         let mut changed = false;
         for input in inputs {
-            if input.is_dir() && self.roots.add(input.clone()) {
+            if input.is_dir() && self.catalog_state.roots.borrow_mut().add(input.clone()) {
                 changed = true;
             }
         }
         if changed {
-            crate::roots_store::save(&self.roots);
+            crate::roots_store::save(&self.catalog_state.roots.borrow());
         }
     }
 
@@ -212,12 +213,12 @@ impl LibraryEntity {
     #[allow(clippy::used_underscore_binding)]
     fn start_scan(&mut self, request: ScanRequest, cx: &mut Context<Self>) {
         // 旧任务的接收端马上会被换掉，先设置停止标志，避免读取无效标签。
-        if let Some(cancel) = self.scan_cancel.take() {
+        if let Some(cancel) = self.catalog_state.scan_cancel.borrow_mut().take() {
             cancel.store(true, Ordering::Relaxed);
         }
 
-        self.scanning = Some(ScanProgress::default());
-        cx.notify();
+        *self.catalog_state.scanning.borrow_mut() = Some(ScanProgress::default());
+        self.emit_catalog(cx);
 
         // 已在库的曲目连同文件指纹一并取走。补扫据此判定「无需读取」，整目录重导据此判定
         // 「文件未变更则不再读取标签」。指纹与 id 同出一源，一次遍历即可完成。
@@ -235,13 +236,18 @@ impl LibraryEntity {
         };
         // 同一批路径也带下去，目录走完后直接按「找到的文件」核对幽灵行。
         let known_paths: HashMap<PathBuf, TrackId> = if request.fresh_only {
-            let roots = self.roots.items();
+            let roots = self.catalog_state.roots.borrow();
             self.playlist
                 .tracks()
                 .iter()
                 // 只核对确实在这些根之下的曲目。单独导入的文件不在这趟目录遍历里，
                 // 由 `verify_files_outside_roots` 单独核对。
-                .filter(|track| roots.iter().any(|root| track.path.starts_with(root)))
+                .filter(|track| {
+                    roots
+                        .items()
+                        .iter()
+                        .any(|root| track.path.starts_with(root))
+                })
                 .map(|track| (track.path.clone(), track.id))
                 .collect()
         } else {
@@ -264,9 +270,9 @@ impl LibraryEntity {
         // `background_executor()` 返回借用，要 clone 出所有权值才能带进 'static 任务。
         let executor = cx.background_executor().clone();
         // 后台任务拿不到实体，开关按值带进去。
-        let recursive = self.recursive;
+        let recursive = self.catalog_state.recursive.get();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.scan_cancel = Some(Arc::clone(&cancel));
+        *self.catalog_state.scan_cancel.borrow_mut() = Some(Arc::clone(&cancel));
 
         // 展开目录 → 读标签 → 分批发送；`tx` drop 后的 `Disconnected` 就是扫完了。
         // 用专用 OS 线程而不是 `executor.spawn`。整段阻塞、没有一个 `await`，会长时间占住共享池里的一个 worker。
@@ -289,9 +295,9 @@ impl LibraryEntity {
             // 线程无法启动。必须清除 `scanning` 以结束扫描状态，并发出 `Failed` 报告失败。
             let message = format!("扫描启动失败：{err}");
             log::error!("{message}");
-            self.scanning = None;
+            *self.catalog_state.scanning.borrow_mut() = None;
             cx.emit(LibraryEvent::Failed(message));
-            cx.notify();
+            self.emit_catalog(cx);
             return;
         }
 
@@ -338,7 +344,8 @@ impl LibraryEntity {
                     .update(cx, |this, cx| {
                         // 分母要尽早确定，界面才知道当前读取进度。
                         if let Some(count) = to_read.take()
-                            && let Some(progress) = this.scanning.as_mut()
+                            && let Some(progress) =
+                                this.catalog_state.scanning.borrow_mut().as_mut()
                         {
                             progress.total = count;
                         }
@@ -357,18 +364,25 @@ impl LibraryEntity {
                                 this.playlist.forget_analyzed_bpms(&stale);
                                 cx.emit(LibraryEvent::AnalysisDropped(stale));
                             }
-                            if let Some(progress) = this.scanning.as_mut() {
+                            if let Some(progress) =
+                                this.catalog_state.scanning.borrow_mut().as_mut()
+                            {
                                 progress.found += read;
                             }
                             // 重导只刷新标签时也要失效分组与检索字段缓存，否则搜索还按旧标题匹配。
                             // 带过滤条件时新曲目也要按条件进投影，否则导入时列表看起来没有变化。
                             // 两者都按 IMPORT_INVALIDATE_INTERVAL 节流，因为每批都做即整库二次成本。
-                            if this.import_invalidate_at.elapsed() >= IMPORT_INVALIDATE_INTERVAL {
+                            if this.catalog_state.import_invalidate_at.get().elapsed()
+                                >= IMPORT_INVALIDATE_INTERVAL
+                            {
                                 this.invalidate();
-                                if this.sort != capstan_core::SortKey::ImportOrder {
+                                if this.queue_state.sort.get() != capstan_core::SortKey::ImportOrder
+                                {
                                     this.playlist.apply_current_sort();
                                 }
-                                this.import_invalidate_at = std::time::Instant::now();
+                                this.catalog_state
+                                    .import_invalidate_at
+                                    .set(std::time::Instant::now());
                                 if this.is_filtering() {
                                     this.recompute_visible(cx);
                                 }
@@ -388,7 +402,8 @@ impl LibraryEntity {
                             // 节流的兜底。结束时必须让分组、检索与派生视图看到最终集合。
                             if added > 0 || refreshed > 0 || dropped > 0 {
                                 this.invalidate();
-                                if this.sort != capstan_core::SortKey::ImportOrder {
+                                if this.queue_state.sort.get() != capstan_core::SortKey::ImportOrder
+                                {
                                     this.playlist.apply_current_sort();
                                 }
                             }
@@ -396,7 +411,7 @@ impl LibraryEntity {
                             if dropped > 0 && this.is_filtering() {
                                 this.recompute_visible(cx);
                             }
-                            this.scanning = None;
+                            *this.catalog_state.scanning.borrow_mut() = None;
                             // 有新增或剔除才写盘。整库重写一遍不便宜，启动补扫天天跑。
                             if added > 0 || dropped > 0 || !quiet {
                                 this.persist();
@@ -417,7 +432,7 @@ impl LibraryEntity {
                                 });
                             }
                         }
-                        cx.notify();
+                        this.emit_catalog(cx);
                     })
                     .is_ok();
 
@@ -427,7 +442,7 @@ impl LibraryEntity {
             }
         });
 
-        self._scan = Some(task);
+        *self.catalog_state._scan.borrow_mut() = Some(task);
     }
 }
 

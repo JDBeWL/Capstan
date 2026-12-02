@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use capstan_core::{
-    PlayMode, Playlist, SortKey, Track, collect_audio_paths_with, group_by_album, group_by_artist,
+    OrderMode, Playlist, SortKey, Track, collect_audio_paths_with, group_by_album, group_by_artist,
     scan_into_tracks,
 };
 
@@ -185,7 +185,7 @@ fn the_scanned_tracks_flow_through_queue_grouping_and_undo() {
     );
 
     // 打乱只是换顺序，曲目集合必须原封不动（这是「随机播放丢歌」那类事故的哨兵）
-    playlist.set_mode(PlayMode::Shuffle, 0x1234_5678);
+    playlist.set_order_mode(OrderMode::Shuffle, 0x1234_5678);
     let shuffled: Vec<String> = playlist
         .tracks()
         .iter()

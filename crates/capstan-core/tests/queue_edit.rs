@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use capstan_core::{PlayMode, Playlist, Track, TrackId};
+use capstan_core::{OrderMode, Playlist, Track, TrackId};
 
 fn track(n: u64) -> Track {
     let path = PathBuf::from(format!("/music/{n}.flac"));
@@ -85,7 +85,7 @@ fn 已在队列里的曲目挪位而不是重复() {
 #[test]
 fn 随机模式插歌不打乱剩下的顺序() {
     let mut playlist = playlist(8);
-    playlist.set_mode(PlayMode::Shuffle, 0x5eed);
+    playlist.set_order_mode(OrderMode::Shuffle, 0x5eed);
     let before = order_ids(&playlist);
     playlist.jump_to(before[0]);
 

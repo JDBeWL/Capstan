@@ -29,7 +29,7 @@ impl LibraryEntity {
         self.recompute_visible(cx);
 
         // 光标不能悬空。落到原位置的下一首，到队尾就落最后一首；走 `set_focus` 列表才会滚过去。
-        if self.focus == Some(id) {
+        if self.browse_state.focus.get() == Some(id) {
             let len = self.playlist.len();
             let next = if len == 0 {
                 None
@@ -38,11 +38,12 @@ impl LibraryEntity {
             };
             match next {
                 Some(next) => self.set_focus(next, cx),
-                None => self.focus = None,
+                None => self.browse_state.focus.set(None),
             }
         }
 
-        cx.notify();
+        self.emit_catalog(cx);
+        self.emit_queue(cx);
         Some((track, index))
     }
 
@@ -57,24 +58,26 @@ impl LibraryEntity {
             let ids: Vec<TrackId> = previous.iter().map(|track| track.id).collect();
             cx.emit(LibraryEvent::AnalysisDropped(ids));
         }
-        self.scope = Scope::All;
-        self.focus = None;
+        *self.browse_state.scope.borrow_mut() = Scope::All;
+        self.browse_state.focus.set(None);
         self.recompute_visible(cx);
-        cx.notify();
+        self.emit_catalog(cx);
+        self.emit_queue(cx);
         previous
     }
 
     /// 换排序键。它重排曲库本体与播放顺序，曲库下标整体变化，投影必须跟着重算。
     pub fn sort_by(&mut self, key: SortKey, cx: &mut Context<Self>) {
-        if self.sort == key {
+        if self.queue_state.sort.get() == key {
             return;
         }
-        self.sort = key;
+        self.queue_state.sort.set(key);
         self.playlist.sort_by(key);
         self.invalidate();
         self.recompute_visible(cx);
         cx.emit(LibraryEvent::PrefsChanged);
-        cx.notify();
+        self.emit_catalog(cx);
+        self.emit_queue(cx);
     }
 
     /// 注入单首曲目的离线分析 BPM，通知界面刷新 BPM 列。
@@ -82,7 +85,8 @@ impl LibraryEntity {
         if !self.playlist.set_analyzed_bpm(id, bpm) {
             return false;
         }
-        cx.notify();
+        self.emit_catalog(cx);
+        self.emit_queue(cx);
         true
     }
 
@@ -95,7 +99,8 @@ impl LibraryEntity {
         if !self.playlist.set_analyzed_bpms(entries) {
             return false;
         }
-        cx.notify();
+        self.emit_catalog(cx);
+        self.emit_queue(cx);
         true
     }
 
@@ -104,11 +109,12 @@ impl LibraryEntity {
         self.playlist.apply_current_sort();
         self.invalidate();
         self.recompute_visible(cx);
-        cx.notify();
+        self.emit_catalog(cx);
+        self.emit_queue(cx);
     }
 
     pub fn remove_focused(&mut self, cx: &mut Context<Self>) -> Option<(Track, usize)> {
-        let id = self.focus?;
+        let id = self.browse_state.focus.get()?;
         self.remove(id, cx)
     }
 
@@ -130,6 +136,7 @@ impl LibraryEntity {
         self.invalidate();
         self.recompute_visible(cx);
         self.persist();
-        cx.notify();
+        self.emit_catalog(cx);
+        self.emit_queue(cx);
     }
 }

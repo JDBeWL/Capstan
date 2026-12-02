@@ -586,6 +586,12 @@ impl PlaybackEntity {
             PlayerEvent::Notice(message) => emitted.push(PlaybackEvent::Notice(message)),
         }
     }
+
+    /// 关窗时显式释放音频句柄，触发 `PlayerCommand::Shutdown`，避免直接 `process::exit`
+    /// 把音频线程连同未消费的命令一起截断。句柄离开作用域后不再接受新命令。
+    pub fn shutdown(&mut self) {
+        self.handle = None;
+    }
 }
 
 #[cfg(test)]

@@ -242,7 +242,7 @@ pub(super) fn row(
     let hover_id = ElementId::from(("track-row", index));
     let hover = crate::common::hover::row_progress(hover_id.clone(), window, cx);
     let idle = matches!(state, RowState::Idle);
-    let liked = library.read(cx).is_liked(track_id);
+    let liked = library.read(cx).is_liked(cx, track_id);
 
     let plain = theme::is_default();
     let endfield = theme::is_endfield();

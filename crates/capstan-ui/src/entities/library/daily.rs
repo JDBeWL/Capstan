@@ -7,6 +7,8 @@ use std::collections::{HashMap, HashSet};
 use capstan_core::{Track, TrackId, UNKNOWN_ALBUM, UNKNOWN_ARTIST, album_key, artist_keys};
 use chrono::{Datelike, Local};
 
+use crate::platform::*;
+
 use super::LibraryEntity;
 
 /// 每日推荐的曲目数上限。曲库不足时取全部可播曲目。
@@ -243,11 +245,11 @@ fn shuffle(ids: &mut [TrackId], rng: &mut Rng) {
 
 impl LibraryEntity {
     /// 今日推荐曲目 id。同一天内缓存复用；换日、曲目集合或收藏变化后重算。
-    pub fn daily_mix_ids(&self) -> Vec<TrackId> {
+    pub fn daily_mix_ids(&self, cx: &App) -> Vec<TrackId> {
         let date = date_key(Local::now());
         let tracks = self.groups_generation();
         let likes = self.liked_fingerprint();
-        if let Some(cache) = self.daily_cache.borrow().as_ref()
+        if let Some(cache) = self.user.daily_cache.borrow().as_ref()
             && cache.date == date
             && cache.tracks == tracks
             && cache.likes == likes
@@ -255,10 +257,10 @@ impl LibraryEntity {
             return cache.ids.clone();
         }
 
-        let liked_ids: HashSet<TrackId> = self.liked_tracks().into_iter().collect();
-        let recent = self.recents.newest(RECENT_WINDOW).to_vec();
+        let liked_ids: HashSet<TrackId> = self.liked_tracks(cx).into_iter().collect();
+        let recent = self.user.recents.newest(RECENT_WINDOW).to_vec();
         let ids = daily_ids(self.playlist.tracks(), &liked_ids, &recent, date);
-        *self.daily_cache.borrow_mut() = Some(DailyCache {
+        *self.user.daily_cache.borrow_mut() = Some(DailyCache {
             date,
             tracks,
             likes,
@@ -269,7 +271,7 @@ impl LibraryEntity {
 
     /// 收藏集合的廉价指纹，由收藏增删时增量维护，读取不再扫全库。
     fn liked_fingerprint(&self) -> u64 {
-        self.liked_fingerprint
+        self.user.liked_fingerprint
     }
 }
 

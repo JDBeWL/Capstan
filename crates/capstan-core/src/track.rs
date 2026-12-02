@@ -318,6 +318,21 @@ pub fn format_duration(d: Duration) -> String {
     }
 }
 
+/// 判定两首曲目是否同属一张专辑的连续音轨。
+/// 从 UI 混音编辑器下沉到核心，避免协调层反向依赖组件模块。
+pub fn same_album_consecutive(a: &Track, b: &Track) -> bool {
+    let (Some(album_a), Some(album_b)) = (a.album.as_deref(), b.album.as_deref()) else {
+        return false;
+    };
+    if album_a.trim().is_empty() || !album_a.eq_ignore_ascii_case(album_b) {
+        return false;
+    }
+    match (a.track_no, b.track_no) {
+        (Some(na), Some(nb)) => nb == na + 1,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
