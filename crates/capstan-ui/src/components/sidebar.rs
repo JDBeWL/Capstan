@@ -35,6 +35,8 @@ pub struct Sidebar {
     last_nav: NavSection,
     /// 曲库计数每次被悬停进入时加一。换元素的 id，乱码重新落定一次。
     count_epoch: u64,
+    /// 下卡片的全量条目缓存；键只含粒度、分组代次与歌单内容代次。
+    entries_cache: Option<entries::EntriesCache>,
     _subs: Vec<Subscription>,
 }
 
@@ -63,6 +65,7 @@ impl Sidebar {
             listing_override,
             last_nav,
             count_epoch: 0,
+            entries_cache: None,
             _subs: vec![observe_shell, observe_library, observe_covers],
         }
     }

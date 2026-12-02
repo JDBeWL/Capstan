@@ -37,6 +37,13 @@ impl Likes {
         self.ids.contains(&id)
     }
 
+    /// 与顺序无关的廉价指纹。收藏增删后由曲库缓存，避免每日推荐每次调用都遍历整个收藏集。
+    pub fn fingerprint(&self) -> u64 {
+        self.ids
+            .iter()
+            .fold(0u64, |acc, id| acc ^ id.0.rotate_left(17))
+    }
+
     pub fn len(&self) -> usize {
         self.ids.len()
     }

@@ -20,6 +20,10 @@ use crate::theme;
 
 const NARROW_W: f32 = 840.0;
 
+/// 搜索按钮的固定宽度。要放得下「搜索中…」，否则文案一变宽，旁边两个
+/// `flex_1` 输入框就被挤窄，搜索过程中整行都在动。
+const SEARCH_BTN_W: f32 = 96.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LyricPickerEvent {
     Opened,
@@ -321,8 +325,9 @@ impl LyricPicker {
         let title = self.title_input.read(cx).value().to_string();
         let artists = self.artist_input.read(cx).value().to_string();
         let query = manual_query(&track, &title, &artists);
-        self.candidates.clear();
-        self.errors.clear();
+        // 这里刻意不清空 `candidates` 与 `errors`：弹窗高度是按候选列表撑开的，
+        // 搜索一开始就清空会让窗口先缩回去、结果回来再涨起来，整个过程高度抖两次。
+        // 旧列表继续占位，等 `on_search_finished` 用新结果整体替换，只变一次。
         self.selected = None;
         self.preview = None;
         self.preview_candidate = None;
@@ -554,7 +559,9 @@ fn input_field(label: &str, input: &Entity<InputState>) -> Div {
         )
         .child(
             div()
-                .h(px(34.))
+                // 和右侧「搜索」按钮同高。按钮的规格由 `BTN_H` 定死，输入框矮一档的话
+                // 两者顶端对齐后底下会差 2px，看着像没对齐。
+                .h(px(crate::common::button::BTN_H))
                 .px(px(theme::GAP_SM))
                 .flex()
                 .items_center()
@@ -566,23 +573,33 @@ fn input_field(label: &str, input: &Entity<InputState>) -> Div {
 }
 
 fn tab(id: &'static str, label: &str, active: bool) -> Stateful<Div> {
-    let (bg, fg) = crate::common::button::chip_colors(active);
+    // 直接用来源标签那套按钮壳：同一种选中态（Secondary + 左侧竖条），
+    // 底色、描边、圆角、高度都从一处来。之前自己画背景，三套风格里总有一两处对不上。
+    button_shell(
+        id,
+        if active {
+            ButtonKind::Secondary
+        } else {
+            ButtonKind::Ghost
+        },
+    )
+    .aria_selected(active)
+    .aria_label(label)
+    .when(active, |el| el.child(crate::common::mark::edge(6., 8.)))
+    .child(label.to_owned())
+}
+
+/// 预览区的空态。撑满滚动视口并居中，否则提示贴在左上角，右侧一大片空白
+/// 看起来更像布局没做完，而不是「还没选东西」。
+fn empty_preview(message: &'static str) -> AnyElement {
     div()
-        .id(id)
-        .tab_index(TAB_STOP)
-        .focus_visible(theme::focus_ring)
-        .role(Role::Button)
-        .aria_selected(active)
-        .aria_label(label)
-        .px(px(theme::GAP_MD))
-        .py(px(5.))
-        .rounded(px(theme::radius_sm()))
-        .bg(bg)
-        .text_color(fg)
-        .text_size(px(theme::FONT_CAPTION))
-        .font_weight(theme::WEIGHT_BUTTON)
-        .cursor_pointer()
-        .child(label.to_owned())
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(theme::text_muted())
+        .child(message)
+        .into_any_element()
 }
 
 fn scroll_pane(handle: &ScrollHandle, id: &'static str, child: AnyElement) -> Stateful<Div> {
@@ -642,23 +659,29 @@ impl Render for LyricPicker {
             sources = sources.child(source);
         }
 
-        let search_button = text_button(
-            "lyric-picker-search",
-            if matches!(self.pending, Some(PendingRequest::Search(_))) {
+        // 宽度按最长的文案定死。两个输入框是 `flex_1`，按钮一宽就吃它们的份额：
+        // 文案在「搜索」与「搜索中…」之间切换时，整行输入框会跟着变宽变窄。
+        let search_button = button_shell("lyric-picker-search", ButtonKind::Primary)
+            .justify_center()
+            .min_w(px(SEARCH_BTN_W))
+            .child(if matches!(self.pending, Some(PendingRequest::Search(_))) {
                 "搜索中…"
             } else {
                 "搜索"
-            },
-            ButtonKind::Primary,
-            cx.listener(|this, _, window, cx| this.submit_search(window, cx)),
-        );
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.submit_search(window, cx);
+            }));
         let search_row = div()
             .flex()
+            // 底部对齐，不靠猜标签行的行高。按钮与输入框同高（`BTN_H`），
+            // 之前用固定的 `pt` 去对标签下沿，字号一变就整体上浮几像素。
+            .items_end()
             .gap(px(theme::GAP_MD))
             .when(narrow, Styled::flex_wrap)
             .child(input_field("歌名", &self.title_input))
             .child(input_field("歌手", &self.artist_input))
-            .child(div().flex_none().pt(px(20.)).child(search_button));
+            .child(div().flex_none().child(search_button));
 
         let mut candidate_rows = div().flex().flex_col().gap(px(theme::GAP_SM));
         for candidate in &candidates {
@@ -742,20 +765,22 @@ impl Render for LyricPicker {
                 }));
             candidate_rows = candidate_rows.child(row);
         }
-        if candidates.is_empty()
-            && self.search_error.is_none()
-            && !matches!(self.pending, Some(PendingRequest::Search(_)))
-        {
+        if candidates.is_empty() && self.search_error.is_none() {
+            // 搜索期间也要留这一行。空着的话候选区高度会掉下去，整个弹窗先缩后涨，
+            // 搜完才撑开一次才符合预期。文案随状态换，占位高度不变。
+            let message = if matches!(self.pending, Some(PendingRequest::Search(_))) {
+                "正在搜索…"
+            } else if self.candidates.is_empty() {
+                "输入歌名或歌手搜索"
+            } else {
+                "当前来源无结果"
+            };
             candidate_rows = candidate_rows.child(
                 div()
                     .p(px(theme::GAP_XL))
                     .text_align(TextAlign::Center)
                     .text_color(theme::text_muted())
-                    .child(if self.candidates.is_empty() {
-                        "输入歌名或歌手搜索"
-                    } else {
-                        "当前来源无结果"
-                    }),
+                    .child(message),
             );
         }
         if let Some(error) = &self.search_error {
@@ -881,17 +906,9 @@ impl Render for LyricPicker {
                 PreviewTab::Ass => raw_preview(&document.ass_preview),
             }
         } else if matches!(self.pending, Some(PendingRequest::Preview(_))) {
-            div()
-                .m(px(theme::GAP_XL))
-                .text_color(theme::text_muted())
-                .child("正在读取候选歌词…")
-                .into_any_element()
+            empty_preview("正在读取候选歌词…")
         } else {
-            div()
-                .m(px(theme::GAP_XL))
-                .text_color(theme::text_muted())
-                .child("选择左侧候选查看预览")
-                .into_any_element()
+            empty_preview("选择候选查看预览")
         };
         let mut preview_tabs = div().flex().gap(px(theme::GAP_SM));
         for (id, label, value) in [

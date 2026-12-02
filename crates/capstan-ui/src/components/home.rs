@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use capstan_core::{AlbumGroup, TrackId};
 use chrono::Timelike as _;
@@ -83,7 +84,7 @@ pub struct HomeView {
     /// `RefCell` 而不是 `&mut self`，区块构造函数还要同时借 `self.library` 等字段。
     rows: RefCell<HashMap<&'static str, ScrollHandle>>,
     /// 首页重型派生的缓存；只在曲库数据代次变化时重建。
-    data: Option<HomeData>,
+    data: Option<Rc<HomeData>>,
     /// 播放实体当前是否在出声、播的是哪一首。只跟着 Track/State 事件更新，不听 10Hz 进度。
     playing: bool,
     current: Option<TrackId>,
@@ -233,7 +234,7 @@ impl HomeView {
             cover_ids.insert(id);
         }
 
-        self.data = Some(HomeData {
+        self.data = Some(Rc::new(HomeData {
             revision,
             recents,
             counts,
@@ -243,7 +244,7 @@ impl HomeView {
             daily,
             fm_preview,
             cover_ids,
-        });
+        }));
     }
 
     fn recents(&self, cx: &mut App) -> Vec<RecentCard> {
@@ -287,16 +288,17 @@ impl Render for HomeView {
         let view = cx.entity();
         let loading = self.library.read(cx).loading();
         self.sync_data(cx);
-        let Some(data) = self.data.as_ref() else {
+        let Some(base) = self.data.as_ref() else {
             // `sync_data` 刚刚填充过；此处只可能是内部状态被破坏，宁可空白一帧也不 panic。
             return div().into_any_element();
         };
-        let recents = data.recents.clone();
+        let data = Rc::clone(base);
+        let recents = &data.recents;
         let (tracks, albums, artists) = data.counts;
-        let recommended = data.recommended.clone();
-        let popular = data.popular.clone();
-        let lists = data.lists.clone();
-        let daily = data.daily.clone();
+        let recommended = &data.recommended;
+        let popular = &data.popular;
+        let lists = &data.lists;
+        let daily = &data.daily;
         let fm_preview = data.fm_preview;
 
         let h_pad = if self.shell.read(cx).breakpoint() == crate::shell::Breakpoint::Narrow {
@@ -427,14 +429,8 @@ impl Render for HomeView {
             }
             page = page.child(hero);
         } else {
-            page = page.child(self.for_you_hero(
-                tracks,
-                loading,
-                &daily,
-                fm_preview,
-                center_width,
-                cx,
-            ));
+            page =
+                page.child(self.for_you_hero(tracks, loading, daily, fm_preview, center_width, cx));
         }
 
         // 区块编号按出现顺序从 01 起。最近播放为空时，下一个区块就是 01。
@@ -465,7 +461,7 @@ impl Render for HomeView {
                     chunk.iter().enumerate().map(|(col, card)| {
                         recent_card(
                             row * grid_cols + col,
-                            card.clone(),
+                            card,
                             cover_size,
                             &self.library,
                             &self.covers,

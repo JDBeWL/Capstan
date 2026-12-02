@@ -96,6 +96,10 @@ pub struct RootView {
     window_title: String,
     /// 播放中兜底写 `resume.json` 的节拍任务，持有它才不会被提前回收。
     _resume_watcher: Task<()>,
+    /// 分析结果先攒在这里，由 `bpm_flush` 合并成一次曲库通知。
+    pending_bpms: Vec<(TrackId, f32)>,
+    /// 合并分析结果的短防抖任务。
+    bpm_flush: Option<Task<()>>,
     /// BPM 排序下批量分析完成时的防抖重排任务，避免列表频繁跳动。
     _bpm_sort_task: Option<Task<()>>,
     /// 智能混排下待播曲目分析完成时的防抖重排任务。
@@ -760,6 +764,8 @@ impl RootView {
             _window_save: None,
             window_rect: windowed_rect(window),
             _resume_watcher: resume_watcher,
+            pending_bpms: Vec::new(),
+            bpm_flush: None,
             _bpm_sort_task: None,
             _smart_mix_task: None,
             _bounds_watch: bounds_watch,

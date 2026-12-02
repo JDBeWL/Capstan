@@ -1,6 +1,7 @@
 //! 音乐库聚合页。集中呈现「我喜欢的音乐」、喜欢曲目快捷网格、自建歌单与分类切换浏览。
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use capstan_core::{AlbumGroup, ArtistGroup, Track, TrackId};
 
@@ -40,7 +41,20 @@ pub struct LibraryHub {
     covers: Entity<CoverCache>,
     tab: HubTab,
     scroll: ScrollHandle,
+    /// 聚合页的重型派生。之前每次渲染都扫描收藏并克隆全部分组，
+    /// 侧栏封面每落一张就重算一次。这里按内容代次缓存。
+    data: Option<Rc<HubData>>,
     _subs: Vec<Subscription>,
+}
+
+struct HubData {
+    revision: u64,
+    total_tracks: usize,
+    liked_count: usize,
+    quick: Vec<Track>,
+    lists: Vec<(Scope, HeroInfo)>,
+    albums: Rc<Vec<AlbumGroup>>,
+    artists: Rc<Vec<ArtistGroup>>,
 }
 
 impl LibraryHub {
@@ -64,6 +78,7 @@ impl LibraryHub {
             covers,
             tab: HubTab::Playlists,
             scroll: ScrollHandle::new(),
+            data: None,
             _subs: vec![observe_library, observe_shell, on_cover],
         }
     }
@@ -74,19 +89,18 @@ impl LibraryHub {
             cx.notify();
         }
     }
-}
 
-impl Render for LibraryHub {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let breakpoint = self.shell.read(cx).breakpoint();
-        let grid_cols = self.shell.read(cx).grid_columns().clamp(2, 5);
-        let h_pad = if breakpoint == Breakpoint::Narrow {
-            20.0
-        } else {
-            40.0
-        };
+    fn sync_data(&mut self, cx: &mut App) {
+        let revision = self.library.read(cx).content_revision();
+        if self
+            .data
+            .as_ref()
+            .is_some_and(|data| data.revision == revision)
+        {
+            return;
+        }
 
-        let (total_tracks, liked_count, quick_tracks, lists, albums, artists) =
+        let (total_tracks, liked_count, quick, lists, albums, artists) =
             App::update_entity(cx, &self.library, |library, _| {
                 let total_tracks = library.len();
                 let liked_ids = library.liked_tracks();
@@ -117,14 +131,47 @@ impl Render for LibraryHub {
                     .filter_map(|scope| hero_for(library, &scope).map(|info| (scope, info)))
                     .collect();
 
-                let albums = (*library.albums()).clone();
-                let artists = (*library.artists()).clone();
+                // `albums()` / `artists()` 本身已是 Rc 缓存，直接持有，不再复制整组。
+                let albums = library.albums();
+                let artists = library.artists();
 
                 (total_tracks, liked_count, quick, lists, albums, artists)
             });
 
-        let liked_card = self.liked_feature_card(liked_count, &quick_tracks);
-        let quick_grid = self.quick_tracks_grid(breakpoint, &quick_tracks, cx);
+        self.data = Some(Rc::new(HubData {
+            revision,
+            total_tracks,
+            liked_count,
+            quick,
+            lists,
+            albums,
+            artists,
+        }));
+    }
+}
+
+impl Render for LibraryHub {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let breakpoint = self.shell.read(cx).breakpoint();
+        let grid_cols = self.shell.read(cx).grid_columns().clamp(2, 5);
+        let h_pad = if breakpoint == Breakpoint::Narrow {
+            20.0
+        } else {
+            40.0
+        };
+
+        self.sync_data(cx);
+        let Some(data) = self.data.as_ref() else {
+            return div().into_any_element();
+        };
+        let (total_tracks, liked_count) = (data.total_tracks, data.liked_count);
+        let quick_tracks = &data.quick;
+        let lists = &data.lists;
+        let albums = data.albums.as_slice();
+        let artists = data.artists.as_slice();
+
+        let liked_card = self.liked_feature_card(liked_count, quick_tracks);
+        let quick_grid = self.quick_tracks_grid(breakpoint, quick_tracks, cx);
 
         let top_hero = if breakpoint == Breakpoint::Narrow {
             div()
@@ -147,9 +194,9 @@ impl Render for LibraryHub {
         };
 
         let body = match self.tab {
-            HubTab::Playlists => self.playlists_grid(grid_cols, &lists, cx),
-            HubTab::Albums => self.albums_grid(grid_cols, &albums, cx),
-            HubTab::Artists => self.artists_grid(grid_cols, &artists, cx),
+            HubTab::Playlists => self.playlists_grid(grid_cols, lists, cx),
+            HubTab::Albums => self.albums_grid(grid_cols, albums, cx),
+            HubTab::Artists => self.artists_grid(grid_cols, artists, cx),
             HubTab::Tracks => self.tracks_summary(total_tracks),
         };
 
@@ -183,6 +230,7 @@ impl Render for LibraryHub {
                 &self.scroll,
                 "library-hub-scrollbar",
             ))
+            .into_any_element()
     }
 }
 

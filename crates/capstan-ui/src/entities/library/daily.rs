@@ -267,11 +267,9 @@ impl LibraryEntity {
         ids
     }
 
-    /// 收藏集合的廉价指纹，与顺序无关。
+    /// 收藏集合的廉价指纹，由收藏增删时增量维护，读取不再扫全库。
     fn liked_fingerprint(&self) -> u64 {
-        self.liked_tracks()
-            .iter()
-            .fold(0u64, |acc, id| acc ^ id.0.rotate_left(17))
+        self.liked_fingerprint
     }
 }
 

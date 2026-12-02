@@ -382,9 +382,8 @@ fn load_cached_batch(tracks: Vec<(TrackId, FileStamp)>) -> Vec<(TrackId, Arc<Tra
     if stamp_by_id.is_empty() {
         return Vec::new();
     }
-    let cache = AnalysisCache::new(dir);
-    let mut loaded = Vec::new();
-
+    let mut jobs: Vec<(TrackId, FileStamp)> = Vec::new();
+    let mut stale: Vec<TrackId> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -397,13 +396,49 @@ fn load_cached_batch(tracks: Vec<(TrackId, FileStamp)>) -> Vec<(TrackId, Arc<Tra
             continue;
         };
         let id = TrackId(raw_id);
-        let Some(&stamp) = stamp_by_id.get(&id) else {
-            cache.remove(id);
-            continue;
-        };
-        if let Some(analysis) = cache.load(id, stamp) {
-            loaded.push((id, Arc::new(analysis)));
+        match stamp_by_id.get(&id) {
+            Some(&stamp) => jobs.push((id, stamp)),
+            None => stale.push(id),
         }
     }
-    loaded
+
+    // 清理曲库里已经没有的条目。放在并行读之前，避免并发删同一目录。
+    if !stale.is_empty() {
+        let cache = AnalysisCache::new(dir.clone());
+        for id in stale {
+            cache.remove(id);
+        }
+    }
+
+    // 几万个小 JSON 串行读会成为启动后最慢的一段；按文件独立、无共享状态，
+    // 分给少量线程即可把墙钟时间压下来，同时不给磁盘制造过多并发寻道。
+    let workers = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZero::get)
+        .clamp(2, 8);
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    let chunk = jobs.len().div_ceil(workers).max(1);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = jobs
+            .chunks(chunk)
+            .map(|part| {
+                let dir = dir.clone();
+                scope.spawn(move || {
+                    let cache = AnalysisCache::new(dir);
+                    part.iter()
+                        .filter_map(|(id, stamp)| {
+                            cache
+                                .load(*id, *stamp)
+                                .map(|analysis| (*id, Arc::new(analysis)))
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap_or_default())
+            .collect()
+    })
 }

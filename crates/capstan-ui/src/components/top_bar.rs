@@ -73,11 +73,14 @@ impl Render for TopBar {
             .flex()
             .items_center()
             .bg(theme::topbar_bg())
+            // 分界线用绝对定位的细线，不用 `border_b_1`：边框占掉的是 64px 高度里的
+            // 1px，栏内所有元素（导航圆钮、页签、搜索框、窗口控件）会整体上移 0.5px，
+            // 三套风格就对不齐了。底栏的 1px 抖动也是同一个原因。
             .when(theme::is_endfield(), |bar| {
-                bar.border_b_1().border_color(theme::border())
+                bar.child(crate::common::ornament::rule_b(theme::border()))
             })
             .when(shittim, |bar| {
-                bar.border_b_1().border_color(theme::border_soft())
+                bar.child(crate::common::ornament::rule_b(theme::border_soft()))
             })
             .child(
                 div()
@@ -245,6 +248,7 @@ fn top_tab(
     };
     let mut tab = div()
         .id(id)
+        .relative()
         .flex_none()
         .px(px(if compact { 10.0 } else { 14.0 }))
         .py(px(6.0))
@@ -272,7 +276,17 @@ fn top_tab(
         .child(label);
 
     if active && theme::is_endfield() {
-        tab = tab.border_b_2().border_color(theme::accent());
+        // 下划线也用绝对定位。`border_b_2` 会让页签盒子高 2px，在 `items_center` 里
+        // 文字随之上移 1px——切换页签时标题会轻微跳一下。两端内缩避开圆角。
+        tab = tab.child(
+            div()
+                .absolute()
+                .left(px(4.))
+                .right(px(4.))
+                .bottom_0()
+                .h(px(2.))
+                .bg(theme::accent()),
+        );
     }
     tab.into_any_element()
 }

@@ -19,8 +19,8 @@ pub use filename::{
 };
 pub use group::{
     ARTIST_SEPARATORS, AlbumGroup, ArtistGroup, UNKNOWN_ALBUM, UNKNOWN_ARTIST, VARIOUS_ARTISTS,
-    album_key, album_key_str, artist_key_str, artist_keys, artist_keys_str, group_by_album,
-    group_by_artist,
+    album_key, album_key_str, artist_key_str, artist_keys, artist_keys_str, artist_matches,
+    group_by_album, group_by_artist,
 };
 pub use lyrics::{
     LoadedSidecar, LyricLine, LyricWord, Lyrics, load_for_audio as load_lyrics_for_audio,

@@ -87,9 +87,12 @@ impl RowEdges {
 pub(super) fn section_title(index: usize, english: &'static str, text: &'static str) -> Div {
     let endfield = theme::is_endfield();
     div()
+        .relative()
         .flex_none()
         .pb(px(theme::GAP_MD))
-        .when(endfield, |el| el.border_b_1().border_color(theme::border()))
+        .when(endfield, |el| {
+            el.child(crate::common::ornament::rule_b(theme::border()))
+        })
         .child(section_heading(index, english, text))
 }
 
@@ -121,7 +124,7 @@ fn section_heading(index: usize, english: &'static str, text: &'static str) -> i
 /// 一张最近播放卡片。封面 + 专辑名 + 艺术家，点击即从这首开始播。
 pub(super) fn recent_card(
     index: usize,
-    card: RecentCard,
+    card: &RecentCard,
     cover_size: f32,
     library: &Entity<LibraryEntity>,
     covers: &Entity<CoverCache>,
@@ -187,7 +190,7 @@ pub(super) fn recent_card(
                         .font_weight(theme::WEIGHT_SUBTITLE)
                         .text_color(theme::text())
                         .truncate()
-                        .child(card.album),
+                        .child(card.album.clone()),
                 )
                 .child(
                     div()
@@ -259,13 +262,14 @@ fn section_header(
     );
 
     div()
+        .relative()
         .flex_none()
         .flex()
         .items_end()
         .justify_between()
         .pb(px(theme::GAP_SM))
         .when(theme::is_endfield(), |el| {
-            el.border_b_1().border_color(theme::border())
+            el.child(crate::common::ornament::rule_b(theme::border()))
         })
         .child(section_heading(index, english, title))
         .child(
@@ -334,14 +338,14 @@ pub(super) fn horizontal_section(
     english: &'static str,
     id: &'static str,
     title: &'static str,
-    cards: Vec<RecentCard>,
+    cards: &[RecentCard],
     home: &HomeView,
     view: Entity<HomeView>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let posters = cards
-        .into_iter()
+        .iter()
         .enumerate()
         .map(|(i, card)| poster_card(id, i, card, &home.library, &home.covers, cx))
         .collect();
@@ -352,7 +356,7 @@ pub(super) fn horizontal_section(
 fn poster_card(
     section: &'static str,
     index: usize,
-    card: RecentCard,
+    card: &RecentCard,
     library: &Entity<LibraryEntity>,
     covers: &Entity<CoverCache>,
     cx: &mut App,
@@ -409,7 +413,7 @@ fn poster_card(
                 .font_weight(theme::WEIGHT_SUBTITLE)
                 .text_color(theme::text())
                 .truncate()
-                .child(card.album),
+                .child(card.album.clone()),
         )
         .child(
             div()
@@ -429,14 +433,14 @@ pub(super) fn list_section(
     english: &'static str,
     id: &'static str,
     title: &'static str,
-    cards: Vec<(Scope, HeroInfo)>,
+    cards: &[(Scope, HeroInfo)],
     home: &HomeView,
     view: Entity<HomeView>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let row = cards
-        .into_iter()
+        .iter()
         .enumerate()
         .map(|(index, (scope, info))| {
             list_card(
@@ -456,8 +460,8 @@ pub(super) fn list_section(
 /// 一张歌单卡。点它是收窄作用域并切到曲库页，不是开播，所以不画 hover 播放键。
 fn list_card(
     index: usize,
-    scope: Scope,
-    info: HeroInfo,
+    scope: &Scope,
+    info: &HeroInfo,
     library: &Entity<LibraryEntity>,
     covers: &Entity<CoverCache>,
     shell: &Entity<ShellEntity>,
@@ -480,6 +484,7 @@ fn list_card(
     } else {
         format!("{} │ {}", info.title, info.meta)
     };
+    let enter_scope = scope.clone();
 
     div()
         .id(("home-list", index))
@@ -492,7 +497,7 @@ fn list_card(
         .cursor_pointer()
         .tooltip(crate::common::tooltip::builder(tip))
         .on_click(move |_, _, cx| {
-            crate::shell::enter_scope_from_here(scope.clone(), &shell, &library, cx);
+            crate::shell::enter_scope_from_here(enter_scope.clone(), &shell, &library, cx);
         })
         .child(
             div()
@@ -510,7 +515,7 @@ fn list_card(
                 .font_weight(theme::WEIGHT_SUBTITLE)
                 .text_color(theme::text())
                 .truncate()
-                .child(info.title),
+                .child(info.title.clone()),
         )
         .child(
             div()
@@ -519,7 +524,7 @@ fn list_card(
                 .text_size(px(theme::FONT_CAPTION))
                 .text_color(theme::text_muted())
                 .truncate()
-                .child(info.meta),
+                .child(info.meta.clone()),
         )
         .into_any_element()
 }

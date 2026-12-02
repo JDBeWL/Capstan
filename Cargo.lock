@@ -876,7 +876,7 @@ version = "0.2.1"
 
 [[package]]
 name = "capstan-core"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "criterion",
  "encoding_rs",
@@ -916,7 +916,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-ui"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "capstan-analysis",
  "capstan-audio",

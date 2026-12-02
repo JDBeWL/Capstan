@@ -42,6 +42,9 @@ enum ScanTick {
     Found(usize),
     /// 筛掉库里已有的之后，这一轮实际要读的份数，即进度分母。
     ToRead(usize),
+    /// 补扫走完目录后发现已经不在磁盘上的曲目。用这一趟目录遍历顺带核对，
+    /// 不再对整库逐条 stat。
+    Vanished(Vec<TrackId>),
     Tracks(Vec<Track>),
 }
 
@@ -231,6 +234,20 @@ impl LibraryEntity {
         } else {
             HashSet::new()
         };
+        // 同一批路径也带下去，目录走完后直接按「找到的文件」核对幽灵行。
+        let known_paths: HashMap<PathBuf, TrackId> = if request.fresh_only {
+            let roots = self.roots.items();
+            self.playlist
+                .tracks()
+                .iter()
+                // 只核对确实在这些根之下的曲目。单独导入的文件不在这趟目录遍历里，
+                // 由 `verify_files_outside_roots` 单独核对。
+                .filter(|track| roots.iter().any(|root| track.path.starts_with(root)))
+                .map(|track| (track.path.clone(), track.id))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         // 「重读全部标签」的输入就是曲库里的每一首，读完要拿这份名单对账：
         // 一首都没读回来的路径说明文件已经改名或删除，那几行是幽灵，必须连带清掉。
         let expected: HashSet<TrackId> = if request.force {
@@ -261,6 +278,7 @@ impl LibraryEntity {
                     request.inputs,
                     recursive,
                     known,
+                    known_paths,
                     artists,
                     cached,
                     cancel,
@@ -282,7 +300,6 @@ impl LibraryEntity {
         let refresh = request.force;
         // 用户点的补扫（不是开机的静默补扫，也不是单首导入）走完了目录的全貌，
         // 收尾时顺手核对一遍幽灵行：改名之后旧路径不会自己从库里消失。
-        let verify_after = request.fresh_only && !request.quiet;
         let task = cx.spawn(async move |this, cx| {
             // 三个计数各有用处。`scanned` 是扫到的文件数（含已在库的），`added` 是新入库的，
             // `refreshed` 是重读过标签的。只报 `added` 的话，空文件夹和「全都已在库」都是 0。
@@ -291,6 +308,8 @@ impl LibraryEntity {
             let mut refreshed = 0usize;
             let mut dropped = 0usize;
             let mut to_read: Option<usize> = None;
+            // 目录遍历顺带核对出的幽灵行。比逐条 stat 少一整趟文件系统访问。
+            let mut vanished: Vec<TrackId> = Vec::new();
             // 这一轮真正读回来了哪些 id。与 `expected` 对账就知道哪些文件已经不在了。
             let mut seen: HashSet<TrackId> = HashSet::new();
             loop {
@@ -302,6 +321,7 @@ impl LibraryEntity {
                     match rx.try_recv() {
                         Ok(ScanTick::Found(total)) => scanned = total,
                         Ok(ScanTick::ToRead(count)) => to_read = Some(count),
+                        Ok(ScanTick::Vanished(ids)) => vanished.extend(ids),
                         Ok(ScanTick::Tracks(tracks)) => batch.extend(tracks),
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
@@ -330,7 +350,9 @@ impl LibraryEntity {
                             // 旧的分析结果属于上一份文件，不丢掉的话它会被当成「已分析」一直留着。
                             let stale = replaced_tracks(&this.playlist, &batch);
                             seen.extend(batch.iter().map(|track| track.id));
-                            let batch_added = this.playlist.push(batch);
+                            // 扫描期间只追加。排序在节流点与结束时各做一次，避免每 80ms
+                            // 一批就整库重排。
+                            let batch_added = this.playlist.push_bulk(batch);
                             added += batch_added;
                             if !stale.is_empty() {
                                 this.playlist.forget_analyzed_bpms(&stale);
@@ -344,6 +366,9 @@ impl LibraryEntity {
                             // 两者都按 IMPORT_INVALIDATE_INTERVAL 节流，因为每批都做即整库二次成本。
                             if this.import_invalidate_at.elapsed() >= IMPORT_INVALIDATE_INTERVAL {
                                 this.invalidate();
+                                if this.sort != capstan_core::SortKey::ImportOrder {
+                                    this.playlist.apply_current_sort();
+                                }
                                 this.import_invalidate_at = std::time::Instant::now();
                                 if this.is_filtering() {
                                     this.recompute_visible(cx);
@@ -353,13 +378,20 @@ impl LibraryEntity {
                         if done {
                             // 与 `expected` 对账：请它读却一首都没读回来的，就是已经改名或删掉的文件。
                             // 留着它们，重新扫到的新条目会和这些幽灵并排显示成同一首歌的两份。
-                            let vanished = vanished_tracks(&expected, &seen);
+                            let missing = vanished_tracks(&expected, &seen);
+                            if !missing.is_empty() {
+                                dropped += this.forget_tracks(&missing, cx).len();
+                            }
+                            // 目录遍历已经确认不存在的行；与 `expected` 的名单合并去重。
                             if !vanished.is_empty() {
-                                dropped = this.forget_tracks(&vanished, cx).len();
+                                dropped += this.forget_tracks(&vanished, cx).len();
                             }
                             // 节流的兜底。结束时必须让分组、检索与派生视图看到最终集合。
                             if added > 0 || refreshed > 0 || dropped > 0 {
                                 this.invalidate();
+                                if this.sort != capstan_core::SortKey::ImportOrder {
+                                    this.playlist.apply_current_sort();
+                                }
                             }
                             // 剔过行就得重算投影，否则可见行号指向的曲目已经错位。
                             if dropped > 0 && this.is_filtering() {
@@ -369,11 +401,6 @@ impl LibraryEntity {
                             // 有新增或剔除才写盘。整库重写一遍不便宜，启动补扫天天跑。
                             if added > 0 || dropped > 0 || !quiet {
                                 this.persist();
-                            }
-                            // 补扫看过了目录的完整现状，顺手核对库里有没有已经消失的行：
-                            // 改名留下的旧行不会自己走掉。
-                            if verify_after {
-                                this.verify_files(cx);
                             }
                             // 进度条消失是唯一的结束信号，空文件夹时更是全程无反馈，所以这里必须发事件。
                             if refresh {
@@ -412,12 +439,17 @@ fn run_scan(
     inputs: Vec<PathBuf>,
     recursive: bool,
     known: HashSet<TrackId>,
+    known_paths: HashMap<PathBuf, TrackId>,
     artists: HashSet<String>,
     cached: Option<HashMap<TrackId, FileStamp>>,
     cancel: Arc<AtomicBool>,
     tx: Sender<ScanTick>,
 ) {
     let files = collect_audio_paths_with(&inputs, recursive);
+    let vanished = vanished_paths(&files, &known_paths);
+    if !vanished.is_empty() && tx.send(ScanTick::Vanished(vanished)).is_err() {
+        return;
+    }
     // 总数先报。界面据此知道这次扫到了多少，也才知道「一首新的都没有」是正常结果。
     if tx.send(ScanTick::Found(files.len())).is_err() {
         return;
@@ -458,6 +490,25 @@ fn known_artists(tracks: &[Track]) -> HashSet<String> {
         .map(artist_key)
         .filter(|key| !key.is_empty())
         .collect()
+}
+
+/// 目录里已经找不到的曲目 id。`known_paths` 为空表示这次不核对（整目录导入只处理输入路径，
+/// 不能拿局部目录的结果去判整库）。
+fn vanished_paths(files: &[PathBuf], known_paths: &HashMap<PathBuf, TrackId>) -> Vec<TrackId> {
+    if known_paths.is_empty() {
+        return Vec::new();
+    }
+    let found: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
+    let vanished: Vec<TrackId> = known_paths
+        .iter()
+        .filter(|(path, _)| !found.contains(path.as_path()))
+        .map(|(_, id)| *id)
+        .collect();
+    // 一首都没找到是盘没挂载或整个根不可访问，照常剔会清空曲库。
+    if vanished.len() == known_paths.len() {
+        return Vec::new();
+    }
+    vanished
 }
 
 /// 挑出库里还没有的文件。`known` 为空表示这次不筛（整目录导入要刷新已有曲目的标签）。

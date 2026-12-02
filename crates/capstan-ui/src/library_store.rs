@@ -1,9 +1,12 @@
 //! 曲库缓存，落盘到 `library.json`。读不到退回空，写不进只记日志。
 //! 文件形状是按导入顺序排列的裸 `Vec<Track>`，不含排序键与播放模式。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use capstan_core::{Track, TrackId};
+use serde::ser::{Serialize, SerializeSeq, Serializer};
 
 use crate::persist;
 
@@ -16,8 +19,29 @@ pub fn load() -> Vec<Track> {
 }
 
 /// 用紧凑排版。整库条目可能上千，缩进会使文件膨胀数倍。
-pub fn save(tracks: Vec<Track>) {
-    persist::save_compact_lossy(FILE, tracks);
+/// 接收曲目快照与导入顺序：UI 线程只做 Arc 递增和 id 列表复制，按导入顺序重排在写线程完成。
+pub fn save(tracks: Arc<Vec<Track>>, import_seq: Vec<TrackId>) {
+    persist::save_compact_lossy(FILE, LibrarySnapshot { tracks, import_seq });
+}
+
+/// 落盘形状仍是裸 `Vec<Track>`。排序状态不落盘，因此写线程按 `import_seq` 输出。
+struct LibrarySnapshot {
+    tracks: Arc<Vec<Track>>,
+    import_seq: Vec<TrackId>,
+}
+
+impl Serialize for LibrarySnapshot {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let by_id: HashMap<TrackId, &Track> =
+            self.tracks.iter().map(|track| (track.id, track)).collect();
+        let mut seq = serializer.serialize_seq(Some(self.import_seq.len()))?;
+        for id in &self.import_seq {
+            if let Some(track) = by_id.get(id) {
+                seq.serialize_element(*track)?;
+            }
+        }
+        seq.end()
+    }
 }
 
 /// 核对一批文件还在不在，返回已经消失的 id。

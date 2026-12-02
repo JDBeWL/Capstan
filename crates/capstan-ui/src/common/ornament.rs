@@ -109,6 +109,20 @@ pub fn cut_tl(size: f32, backdrop: Rgba) -> AnyElement {
     .into_any_element()
 }
 
+/// 贴在容器底边的一条 1px 分隔线。绝对定位，不占布局。
+/// 用 `border_b_1` 的话：定高容器会被吃掉 1px 内容区，只有部分风格画线时
+/// 那一套风格的内容也会整体矮 1px。容器需要 `relative`。
+pub fn rule_b(color: Rgba) -> AnyElement {
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .h(px(theme::RULE_W))
+        .bg(color)
+        .into_any_element()
+}
+
 /// 斜线纹（`/` 方向），铺满所在容器。`Endfield` 为 45° 工业细纹，`Shittim` 为 37° 斜纹，`默认` 不绘制。
 /// 容器要 `relative`；作为背景层时放在第一个子元素。
 pub fn hatch_fill(color: Rgba) -> AnyElement {

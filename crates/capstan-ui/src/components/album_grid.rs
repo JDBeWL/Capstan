@@ -232,15 +232,13 @@ impl Render for AlbumGrid {
         let grid = cx.weak_entity();
 
         let list = uniform_list("album-grid", row_count, move |range, _window, cx| {
-            let visible: Vec<Vec<Card>> = rows[range.clone()].to_vec();
-
-            visible
-                .into_iter()
+            rows[range.clone()]
+                .iter()
                 .enumerate()
                 .map(|(offset, cards)| {
                     grid_row(
                         range.start + offset,
-                        &cards,
+                        cards,
                         columns,
                         RowCtx {
                             library: &library,
@@ -306,6 +304,7 @@ fn grid_header(
     let tabs = library_tabs(section, "grid-tab", library, shell);
 
     div()
+        .relative()
         .flex_none()
         .flex()
         .flex_col()
@@ -314,7 +313,9 @@ fn grid_header(
         .pt(px(theme::GAP_XL))
         .pb(px(theme::GAP_MD))
         .px(px(theme::PAGE_PAD))
-        .when(endfield, |el| el.border_b_1().border_color(theme::border()))
+        .when(endfield, |el| {
+            el.child(crate::common::ornament::rule_b(theme::border()))
+        })
         // 眉标与大标题合成一列，标签组按整列居中。这样它的纵向位置与曲目页工具条里的
         // 同一组标签完全一致；只按大标题行居中会低下去一截。
         .child(

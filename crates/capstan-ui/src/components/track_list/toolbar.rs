@@ -2,7 +2,7 @@
 
 use capstan_core::SortKey;
 
-use crate::common::button::{ButtonKind, button_shell_animated};
+use crate::common::button::{BTN_H, BTN_PX, ButtonKind, button_shell_animated};
 use crate::common::thousands;
 use crate::entities::{LibraryEntity, ScanProgress, ScopeKind};
 use crate::icon::{Glyph, icon_inherit};
@@ -245,8 +245,9 @@ fn toggle_pill(
         .flex()
         .items_center()
         .gap(px(6.))
-        .h(px(32.))
-        .px(px(theme::GAP_MD))
+        // 和同一行里的「导入」「排序」共用按钮高度，否则 32 与 36 并排会一高一矮。
+        .h(px(BTN_H))
+        .px(px(BTN_PX))
         .rounded(px(theme::radius_controls()))
         .border_1()
         .border_color(if on { state } else { theme::transparent() })
@@ -315,8 +316,8 @@ fn clear_button(library: Entity<LibraryEntity>, list: WeakEntity<TrackList>) -> 
         .flex()
         .items_center()
         .gap(px(6.))
-        .h(px(32.))
-        .px(px(theme::GAP_MD))
+        .h(px(BTN_H))
+        .px(px(BTN_PX))
         .rounded(px(theme::radius_controls()))
         .text_size(px(theme::FONT_BODY))
         .font_weight(theme::WEIGHT_BUTTON)

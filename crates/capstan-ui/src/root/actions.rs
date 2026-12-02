@@ -186,12 +186,9 @@ impl RootView {
     /// 分析完成时同步 BPM 到曲库，按需刷新 BPM 排序、智能混排待播队列与混音预载。
     pub(super) fn on_analysis_ready(&mut self, id: TrackId, cx: &mut Context<Self>) {
         if let Some(bpm) = self.analysis.read(cx).get(id).map(|a| a.bpm) {
-            let changed = self
-                .library
-                .update(cx, |library, cx| library.set_analyzed_bpm(id, bpm, cx));
-            if changed && self.library.read(cx).sort_key() == SortKey::Bpm {
-                self.schedule_bpm_resort(cx);
-            }
+            // 整库分析时每 100ms 会落一批结果。逐首写曲库并 notify 会让所有观察者
+            // 每首重绘一次；先攒起来，短防抖后一次 `set_analyzed_bpms`。
+            self.queue_analysis_bpm(id, bpm, cx);
         }
 
         let in_upcoming_smart_mix = {
@@ -213,6 +210,44 @@ impl RootView {
         if current_id == Some(id) || next_id == Some(id) {
             self.refresh_preload(cx);
         }
+    }
+
+    /// 把一首分析结果并入待提交队列，并重启 120ms 防抖窗口。
+    pub(super) fn queue_analysis_bpm(&mut self, id: TrackId, bpm: f32, cx: &mut Context<Self>) {
+        if let Some(entry) = self
+            .pending_bpms
+            .iter_mut()
+            .find(|(pending, _)| *pending == id)
+        {
+            entry.1 = bpm;
+        } else {
+            self.pending_bpms.push((id, bpm));
+        }
+
+        // 已有定时器时不再重置。分析泵每 100ms 落一批，如果每批都取消上一个 120ms
+        // 定时器，结果持续到达时可能永远等不到 flush。
+        if self.bpm_flush.is_some() {
+            return;
+        }
+
+        let executor = cx.background_executor().clone();
+        self.bpm_flush = Some(cx.spawn(async move |this, cx| {
+            executor.timer(Duration::from_millis(120)).await;
+            this.update(cx, |this, cx| {
+                this.bpm_flush = None;
+                let pending = std::mem::take(&mut this.pending_bpms);
+                if pending.is_empty() {
+                    return;
+                }
+                let changed = this
+                    .library
+                    .update(cx, |library, cx| library.set_analyzed_bpms(pending, cx));
+                if changed && this.library.read(cx).sort_key() == SortKey::Bpm {
+                    this.schedule_bpm_resort(cx);
+                }
+            })
+            .ok();
+        }));
     }
 
     /// 磁盘分析缓存批量恢复完成，一次性写入 BPM、同步当前排序，并补派未分析曲目。

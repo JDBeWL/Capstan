@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use capstan_core::{Track, TrackId, artist_keys};
+use capstan_core::{Track, TrackId, artist_matches};
 
 use crate::entities::filter;
 use crate::platform::*;
@@ -135,11 +135,17 @@ impl LibraryEntity {
     }
 
     /// 重算投影（作用域 ∩ 搜索词），并把光标修正到仍然可见的位置。
+    /// 没有搜索词时直接复用作用域，不构建整库小写字段。删除、排序、清空都会走到这里，
+    /// 而它们绝大多数时候并没有在搜索。
     pub(super) fn recompute_visible(&mut self, cx: &mut Context<Self>) {
-        let fields = self.search_fields();
         let terms = filter::parse_query(&self.query);
         let scope = self.scope_rows();
-        let visible = filter::project_in_fields(&fields, &terms, scope.as_deref());
+        let visible = if terms.is_empty() {
+            scope
+        } else {
+            let fields = self.search_fields();
+            filter::project_in_fields(&fields, &terms, scope.as_deref())
+        };
         self.install_visible(visible, cx);
     }
 
@@ -220,7 +226,7 @@ impl LibraryEntity {
                     .tracks()
                     .iter()
                     .enumerate()
-                    .filter(|(_, track)| artist_keys(track).iter().any(|key| *key == name))
+                    .filter(|(_, track)| artist_matches(track.artist.as_deref(), &name))
                     .map(|(index, _)| index)
                     .collect(),
             ),
@@ -287,6 +293,10 @@ impl LibraryEntity {
 mod tests {
     // 不写 `use super::*`，`crate::platform::*` 带进来的 gpui `test` 宏会遮蔽内置 `#[test]`。
     use super::{clamp_rows, searching};
+    use crate::entities::library::LibraryEntity;
+    use crate::platform::{AppContext as _, TestAppContext, test as ui_test};
+    use capstan_core::Track;
+    use std::path::PathBuf;
 
     #[test]
     fn clamp_rows_bounds_both_ends_without_inverting() {
@@ -315,6 +325,41 @@ mod tests {
         assert!(!searching(""));
         assert!(!searching(" "));
         assert!(!searching("   \t\n "));
+    }
+
+    #[ui_test]
+    fn clearing_the_query_does_not_rebuild_the_lowercase_index(cx: &mut TestAppContext) {
+        let path = PathBuf::from("/music/夜航.flac");
+        let mut track = Track::fallback(&path);
+        track.title = "夜航西飞".to_owned();
+        let library = cx.update(|cx| cx.new(|_| LibraryEntity::for_test(vec![track])));
+
+        cx.update(|app| {
+            library.update(app, |library, cx| {
+                library.query = "夜".to_owned();
+                library.recompute_visible(cx);
+            });
+        });
+        cx.update(|app| {
+            assert!(
+                library.read(app).search_fields.is_some(),
+                "有查询词时才应构建小写字段"
+            );
+        });
+
+        cx.update(|app| {
+            library.update(app, |library, cx| {
+                library.invalidate();
+                library.query.clear();
+                library.recompute_visible(cx);
+            });
+        });
+        cx.update(|app| {
+            assert!(
+                library.read(app).search_fields.is_none(),
+                "没有查询词时删歌/清空不该重建整库小写字段"
+            );
+        });
     }
 
     #[test]

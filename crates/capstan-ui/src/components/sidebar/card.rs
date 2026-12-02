@@ -131,7 +131,7 @@ impl Sidebar {
 
     /// 「你的音乐库」卡片，标题行 + Chip 筛选 + 专辑与艺术家列表。
     pub(super) fn library_card(
-        &self,
+        &mut self,
         state: SidebarState,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -169,7 +169,7 @@ impl Sidebar {
         }
 
         // 防御性截断。`item_count` 过大时 `uniform_list` 的总高溢出成负数，列表一进来就滚到底。
-        let rows: Rc<Vec<SideEntry>> = Rc::new(entries);
+        let rows: Rc<Vec<SideEntry>> = entries;
         let row_count = rows.len().min(LIB_MAX_ROWS);
 
         // `min_h_0` 不能省。少了它 `uniform_list` 的最小高度会被内容撑到全高，卡片滚不动。

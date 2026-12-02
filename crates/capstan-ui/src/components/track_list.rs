@@ -11,7 +11,8 @@ mod row;
 mod selection;
 mod toolbar;
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -73,6 +74,9 @@ enum PageHead {
 
 pub struct TrackList {
     library: Entity<LibraryEntity>,
+    /// 最近画过的曲目投影。虚拟列表每帧只取可视区，之前每次都从曲库 `Track` 深拷贝；
+    /// 这里按 id 缓存 `Rc<Track>`，同一屏反复重绘不再分配。
+    track_cache: Rc<RefCell<TrackProjectionCache>>,
     shell: Entity<ShellEntity>,
     /// 行首缩略图的封面缓存，列表只读、只发请求。
     covers: Entity<CoverCache>,
@@ -127,6 +131,26 @@ struct Removal {
     generation: u64,
 }
 
+/// 可见行的 `Track` 投影缓存。键是投影代次 + 内容代次，滚动回去时直接命中。
+#[derive(Default)]
+struct TrackProjectionCache {
+    visible_generation: u64,
+    content_revision: u64,
+    entries: HashMap<TrackId, Rc<Track>>,
+}
+
+impl TrackProjectionCache {
+    fn sync(&mut self, visible_generation: u64, content_revision: u64) {
+        if self.visible_generation != visible_generation
+            || self.content_revision != content_revision
+        {
+            self.entries.clear();
+            self.visible_generation = visible_generation;
+            self.content_revision = content_revision;
+        }
+    }
+}
+
 impl EventEmitter<TrackListEvent> for TrackList {}
 
 impl TrackList {
@@ -171,6 +195,7 @@ impl TrackList {
         let columns = settings.read(cx).settings().track_columns.clamped();
 
         Self {
+            track_cache: Rc::new(RefCell::new(TrackProjectionCache::default())),
             selection_generation: library.read(cx).visible_generation(),
             removing: None,
             remove_seq: 0,
@@ -304,10 +329,46 @@ impl TrackList {
     }
 }
 
+/// 取可视区曲目，命中投影缓存就只克隆 `Rc`。未命中才从曲库复制一次，
+/// 之后同一行在同一投影代次内反复重绘都不再分配。
+fn visible_tracks_cached(
+    library: &Entity<LibraryEntity>,
+    cache: &Rc<RefCell<TrackProjectionCache>>,
+    range: std::ops::Range<usize>,
+    cx: &mut App,
+) -> Vec<Rc<Track>> {
+    let ids = library.read(cx).visible_ids(range);
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let cached = cache.borrow().entries.get(&id).cloned();
+        if let Some(track) = cached {
+            out.push(track);
+            continue;
+        }
+        let track = library.read(cx).playlist().by_id(id).cloned();
+        let Some(track) = track else {
+            continue;
+        };
+        let track = Rc::new(track);
+        let mut entries = cache.borrow_mut();
+        // 用户从头滚到尾时缓存会覆盖所有看过的行；只留最近一段，避免长期占住整库副本。
+        if entries.entries.len() >= 1024 {
+            entries.entries.clear();
+        }
+        entries.entries.insert(id, Rc::clone(&track));
+        out.push(track);
+    }
+    out
+}
+
 impl Render for TrackList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 查询、作用域、删歌都会让可见投影换代；只有这时才需要清掉看不见的勾选。
         let generation = self.library.read(cx).visible_generation();
+        let content_revision = self.library.read(cx).content_revision();
+        self.track_cache
+            .borrow_mut()
+            .sync(generation, content_revision);
         if generation != self.selection_generation {
             self.selection_generation = generation;
             self.prune_selection(cx);
@@ -448,6 +509,7 @@ impl Render for TrackList {
         let query = self.library.read(cx).query().to_owned();
 
         let list_weak = Self::weak(cx);
+        let track_cache = Rc::clone(&self.track_cache);
         let toolbar_state = toolbar::ToolbarState {
             count,
             total,
@@ -520,6 +582,7 @@ impl Render for TrackList {
             self.page_head = Some(head.clone());
 
             let page = self.page.clone();
+            let track_cache = Rc::clone(&track_cache);
             let library = self.library.clone();
             let covers = self.covers.clone();
             let analysis = self.analysis.clone();
@@ -589,11 +652,10 @@ impl Render for TrackList {
                 }
 
                 let index = ix - 1;
-                let Some(track) = library
-                    .read(cx)
-                    .visible_tracks(index..index + 1)
-                    .into_iter()
-                    .next()
+                let Some(track) =
+                    visible_tracks_cached(&library, &track_cache, index..index + 1, cx)
+                        .into_iter()
+                        .next()
                 else {
                     return div().into_any_element();
                 };
@@ -602,8 +664,19 @@ impl Render for TrackList {
                 let motion = row_motion(index, removal, remove_progress, env.row_height);
                 let enter = stagger.and_then(|seq| stagger_enter(seq, index));
                 row::row(
-                    index, &track, state, picked, env, &library, &list_weak, &covers, &analysis,
-                    motion, enter, window, cx,
+                    index,
+                    track.as_ref(),
+                    state,
+                    picked,
+                    env,
+                    &library,
+                    &list_weak,
+                    &covers,
+                    &analysis,
+                    motion,
+                    enter,
+                    window,
+                    cx,
                 )
             })
             .size_full()
@@ -663,9 +736,10 @@ impl Render for TrackList {
             let covers = self.covers.clone();
             let analysis = self.analysis.clone();
             let list = Self::weak(cx);
+            let track_cache = Rc::clone(&track_cache);
             uniform_list("track-list", count, move |range, window, cx| {
-                // 走可见投影而不是曲库本体，只拷可视区那几首。
-                let tracks = library.read(cx).visible_tracks(range.clone());
+                // 走可见投影而不是曲库本体，只取可视区那几首；已画过的行直接复用投影。
+                let tracks = visible_tracks_cached(&library, &track_cache, range.clone(), cx);
                 tracks
                     .into_iter()
                     .enumerate()
@@ -676,8 +750,19 @@ impl Render for TrackList {
                         let motion = row_motion(index, removal, remove_progress, env.row_height);
                         let enter = stagger.and_then(|seq| stagger_enter(seq, index));
                         row::row(
-                            index, &track, state, picked, env, &library, &list, &covers, &analysis,
-                            motion, enter, window, cx,
+                            index,
+                            track.as_ref(),
+                            state,
+                            picked,
+                            env,
+                            &library,
+                            &list,
+                            &covers,
+                            &analysis,
+                            motion,
+                            enter,
+                            window,
+                            cx,
                         )
                     })
                     .collect::<Vec<AnyElement>>()

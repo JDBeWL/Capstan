@@ -93,7 +93,9 @@ pub struct LibraryEntity {
     search_fields: Option<Rc<Vec<crate::entities::filter::SearchFields>>>,
     /// 可见投影的代次。查询、作用域、删歌导致投影重算时加一，派生缓存按它失效。
     visible_generation: u64,
-    /// 曲目、歌单、收藏、最近播放等数据内容的总代次；首页与搜索页的重型派生按它缓存。
+    /// 曲目、歌单、收藏等“内容”的代次，不含最近播放。搜索页、侧栏与音乐库聚合页按它缓存。
+    content_revision: u64,
+    /// 曲目、歌单、收藏、最近播放等数据内容的总代次；首页的重型派生按它缓存。
     data_revision: u64,
     scope: Scope,
     scanning: Option<ScanProgress>,
@@ -124,6 +126,8 @@ pub struct LibraryEntity {
     /// 因此这里另存一份，用于在合并后重排。
     sort: SortKey,
     liked: crate::likes::Likes,
+    /// 收藏集合的廉价指纹，收藏增删时更新；每日推荐缓存用它判断是否重算。
+    liked_fingerprint: u64,
     /// 已关注的艺术家，按名字键控，而非 id。
     followed: crate::follows::Follows,
     collections: Collections,
@@ -159,6 +163,7 @@ impl LibraryEntity {
         playlist.push(tracks);
         Self {
             playlist,
+            content_revision: 0,
             focus: None,
             cursor_visible: false,
             list_follows_playback: false,
@@ -184,6 +189,7 @@ impl LibraryEntity {
             repeat: RepeatState::Off,
             sort: SortKey::ImportOrder,
             liked: crate::likes::Likes::default(),
+            liked_fingerprint: 0,
             followed: crate::follows::Follows::default(),
             collections: Collections::default(),
             recents: crate::recents::Recents::default(),
@@ -204,6 +210,7 @@ impl LibraryEntity {
         // 窗口先出来。读盘、解析 JSON 与逐首核对文件都在后台线程做，完成后再合并。
         let mut this = Self {
             playlist: Playlist::new(),
+            content_revision: 0,
             focus: None,
             cursor_visible: false,
             list_follows_playback: false,
@@ -229,6 +236,7 @@ impl LibraryEntity {
             repeat: RepeatState::Off,
             sort: SortKey::ImportOrder,
             liked: crate::likes::Likes::load(),
+            liked_fingerprint: 0,
             followed: crate::follows::Follows::load(),
             collections: crate::collections_store::load(),
             recents: crate::recents::Recents::load(),
@@ -241,6 +249,7 @@ impl LibraryEntity {
             _scan: None,
             verify_task: None,
         };
+        this.liked_fingerprint = this.liked.fingerprint();
 
         let executor = cx.background_executor().clone();
         let load = cx.spawn(async move |this, cx| {
@@ -295,9 +304,15 @@ impl LibraryEntity {
         }
         cx.emit(LibraryEvent::Loaded);
         cx.notify();
-        // 缓存先当真画出来，核对文件还在不在放到后台单独跑。慢盘上几千次 stat 是启动路径
-        // 上最贵的一段，而它只决定「哪几行是幽灵」，不决定「曲库长什么样」。
-        self.verify_files(cx);
+        // 有曲库根时，下面的静默补扫本来就要遍历整个目录；让它顺带核对幽灵行，
+        // 不再为整库做第二趟逐条 stat。没有根（只导入过单文件）才单独核对。
+        if self.roots.is_empty() {
+            self.verify_files(cx);
+        } else {
+            // 根目录内的行由静默补扫的 WalkDir 顺带核对；这里只补上单独导入、
+            // 不在任何根下的曲目，避免漏掉幽灵行。
+            self.verify_files_outside_roots(cx);
+        }
         // 上次退出之后新加进这些文件夹的歌，在这里补进来；
         // 排在 `Loaded` 之后，续播先按旧曲库装好位置，补扫只往后追加。
         if !self.roots.is_empty() {
@@ -313,6 +328,27 @@ impl LibraryEntity {
             .iter()
             .map(|track| (track.id, track.path.clone()))
             .collect();
+        self.verify_entries(entries, cx);
+    }
+
+    /// 只核对不在任何曲库根下的曲目。根内的存在性由补扫的目录遍历负责。
+    fn verify_files_outside_roots(&mut self, cx: &mut Context<Self>) {
+        let roots = self.roots.items().to_vec();
+        let entries: Vec<(TrackId, std::path::PathBuf)> = self
+            .playlist
+            .tracks()
+            .iter()
+            .filter(|track| !roots.iter().any(|root| track.path.starts_with(root)))
+            .map(|track| (track.id, track.path.clone()))
+            .collect();
+        self.verify_entries(entries, cx);
+    }
+
+    fn verify_entries(
+        &mut self,
+        entries: Vec<(TrackId, std::path::PathBuf)>,
+        cx: &mut Context<Self>,
+    ) {
         if entries.is_empty() {
             return;
         }
@@ -351,12 +387,7 @@ impl LibraryEntity {
         ids: &[TrackId],
         cx: &mut Context<Self>,
     ) -> Vec<TrackId> {
-        let mut removed = Vec::new();
-        for id in ids {
-            if self.playlist.remove(*id) {
-                removed.push(*id);
-            }
-        }
+        let removed = self.playlist.remove_many(ids);
         if removed.is_empty() {
             return removed;
         }
@@ -378,7 +409,10 @@ impl LibraryEntity {
         if self.loading {
             return;
         }
-        crate::library_store::save(self.playlist.in_import_order().cloned().collect());
+        crate::library_store::save(
+            self.playlist.tracks_arc(),
+            self.playlist.import_seq().to_vec(),
+        );
     }
 
     /// 把当前显式队列写盘。`queue()` 为 `None`（跟着曲库走）时写 `null`。
@@ -491,11 +525,23 @@ impl LibraryEntity {
         self.seed
     }
 
+    /// 不随播放史变化的代次。搜索页、侧栏、音乐库聚合页用它，避免听一首歌就整页重算。
+    pub fn content_revision(&self) -> u64 {
+        self.content_revision
+    }
+
     pub fn data_revision(&self) -> u64 {
         self.data_revision
     }
 
+    /// 内容变化：曲目集合、歌单、收藏、关注。同时推进总代次。
     pub(super) fn touch_data(&mut self) {
+        self.content_revision = self.content_revision.wrapping_add(1);
+        self.data_revision = self.data_revision.wrapping_add(1);
+    }
+
+    /// 只推进播放史代次，不使搜索与侧栏缓存失效。
+    pub(super) fn touch_listening(&mut self) {
         self.data_revision = self.data_revision.wrapping_add(1);
     }
 }

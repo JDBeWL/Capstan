@@ -19,6 +19,7 @@ impl LibraryEntity {
     /// 切换收藏状态并返回切换后的值，每次立即写盘（攒批会丢退出前没存的那几次）；写失败静默。
     pub fn toggle_like(&mut self, id: TrackId, cx: &mut Context<Self>) -> bool {
         let now_liked = self.liked.toggle(id);
+        self.liked_fingerprint = self.liked.fingerprint();
         self.liked.save();
         self.touch_data();
         cx.notify();
@@ -50,6 +51,7 @@ impl LibraryEntity {
         if added == 0 {
             return 0;
         }
+        self.liked_fingerprint = self.liked.fingerprint();
         self.liked.save();
         self.touch_data();
         cx.notify();

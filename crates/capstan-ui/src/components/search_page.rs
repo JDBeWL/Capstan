@@ -68,7 +68,7 @@ pub struct SearchPage {
 struct SearchKey {
     query: String,
     visible_generation: u64,
-    data_revision: u64,
+    content_revision: u64,
 }
 
 struct SearchCache {
@@ -129,7 +129,7 @@ impl SearchPage {
             SearchKey {
                 query: query.to_owned(),
                 visible_generation: library.visible_generation(),
-                data_revision: library.data_revision(),
+                content_revision: library.content_revision(),
             }
         };
         if self.results.as_ref().is_some_and(|cache| cache.key == key) {

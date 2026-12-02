@@ -2,6 +2,7 @@
 //! 条目的身份 [`SideEntry::key`] 与标题分开，因为专辑、艺术家、歌单都允许重名。
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use capstan_core::{AlbumGroup, ArtistGroup, TrackId};
 
@@ -162,9 +163,54 @@ impl SideEntry {
     }
 }
 
+/// 侧栏条目缓存键。专辑/艺术家只随分组代次变化；歌单还随收藏与歌单内容变化。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct EntriesKey {
+    listing: Listing,
+    groups: u64,
+    content: u64,
+}
+
+pub(super) struct EntriesCache {
+    pub(super) key: EntriesKey,
+    pub(super) rows: Rc<Vec<SideEntry>>,
+}
+
 impl Sidebar {
-    pub(super) fn entries(&self, nav: NavSection, cx: &mut App) -> Vec<SideEntry> {
-        match self.effective_listing(nav) {
+    /// 全量条目只在分组或歌单内容变化时重建。之前每一帧都把整库专辑/艺术家转成
+    /// `SideEntry`（每行数个 String），虚拟列表实际只画前十来行。
+    pub(super) fn entries(&mut self, nav: NavSection, cx: &mut App) -> Rc<Vec<SideEntry>> {
+        let listing = self.effective_listing(nav);
+        let (groups, content) = {
+            let library = self.library.read(cx);
+            (library.groups_generation(), library.content_revision())
+        };
+        let key = EntriesKey {
+            listing,
+            groups,
+            // 专辑/艺术家列表不受收藏与歌单变化影响，别让一次收藏把整列重建。
+            content: if listing == Listing::Collections {
+                content
+            } else {
+                0
+            },
+        };
+        if let Some(cache) = &self.entries_cache
+            && cache.key == key
+        {
+            return Rc::clone(&cache.rows);
+        }
+
+        let rows = Rc::new(self.build_entries(listing, cx));
+        self.entries_cache = Some(EntriesCache {
+            key,
+            rows: Rc::clone(&rows),
+        });
+        rows
+    }
+
+    fn build_entries(&self, listing: Listing, cx: &mut App) -> Vec<SideEntry> {
+        match listing {
             Listing::Artists => {
                 let groups = App::update_entity(cx, &self.library, |library, _| library.artists());
                 groups.iter().map(SideEntry::from_artist).collect()

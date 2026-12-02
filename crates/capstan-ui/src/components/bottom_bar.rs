@@ -155,7 +155,17 @@ impl Render for BottomBar {
                 theme::chrome()
             })
             .when(theme::is_endfield(), |bar| {
-                bar.border_t_1().border_color(theme::border())
+                // 用绝对定位的细线，不用 `border_t_1`：边框占掉的是 64px 高度里的 1px，
+                // 底栏内容（进度条、封面、播控）会整体下移，和另外两套风格对不齐。
+                bar.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(theme::RULE_W))
+                        .bg(theme::border()),
+                )
             });
 
         let enabled = count > 0;
@@ -244,7 +254,7 @@ impl Render for BottomBar {
 
         let top_seek = div()
             .absolute()
-            .top(px(if theme::is_endfield() { 1.0 } else { 0.0 }))
+            .top_0()
             .left_0()
             .right_0()
             .child(self.seek.clone());

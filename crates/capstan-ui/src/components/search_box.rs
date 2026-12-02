@@ -22,6 +22,10 @@ const SUGGEST_GROUPS: usize = 3;
 /// 空框时列几条最近搜索。
 const SUGGEST_HISTORY: usize = 5;
 
+/// 组件库 `Input` 单行态自发留出的左右内边距（`Size::Medium` 的 `input_px`）。
+/// 外部要在它之外补间距时得先扣掉这一截，否则文字离图标的距离会比离边框远一截。
+const INPUT_INNER_PX: f32 = 10.0;
+
 /// 搜索框向外发的事件。查询与候选都在这里决定，宿主只负责切页与进入作用域。
 #[derive(Clone, Debug)]
 pub enum SearchBoxEvent {
@@ -320,27 +324,20 @@ impl Render for SearchBox {
 
         let plain = theme::is_default();
         let shittim = theme::is_shittim();
-        let border_color = if focused {
-            if plain {
-                theme::transparent()
-            } else if shittim {
-                theme::cyan()
-            } else {
-                theme::text()
-            }
-        } else if plain {
+        // Shittim 不参与这套描边（框线来自贴图），下面统一置为透明。
+        let border_color = if plain {
             theme::transparent()
+        } else if focused {
+            theme::text()
         } else {
             theme::border()
         };
 
         // 左内边距必须恒定，否则打进第一个字符的瞬间整段文本右跳；需要让位的只有右端的清空按钮。
-        let input_left = theme::GAP_SM;
-        let input_right = if has_text {
-            theme::GAP_XL
-        } else {
-            theme::GAP_SM
-        };
+        // 组件库 `Input` 自带左右内边距（`Size::Medium` → 10px），这里要把它算进去：
+        // 只按 8 铺的话，图标到文字实际是 18px，而图标到左边框只有 12px，右边看着空一截。
+        let input_left = (theme::GAP_MD - INPUT_INNER_PX).max(0.0);
+        let input_right = if has_text { theme::GAP_XL } else { input_left };
 
         let prefix = if plain || shittim {
             let icon_color = if focused {
@@ -401,15 +398,31 @@ impl Render for SearchBox {
                 ))
             })
             .border_1()
-            .border_color(if shittim && !focused {
+            // Shittim 的框线是贴图自己画的（`SearchField` 边沿自带一条灰线）。
+            // 盒子再描一圈会落在贴图外沿，和那条灰线错开 1px，看起来就像外面又套了一层。
+            // 所以这里的描边只服务另外两套风格，Shittim 的高亮改用贴图内沿的一圈细线。
+            .border_color(if shittim {
                 theme::transparent()
             } else {
                 border_color
             })
+            .when(shittim && focused, |el| {
+                el.child(
+                    div()
+                        // 相对 padding box，正好压在贴图那圈边线上。贴图边线是 2px
+                        // （一深一浅两层抗锯齿），描边也用 2px 才盖得住，否则内侧会
+                        // 留一条灰边，又变成双线。圆角比贴图角（6.5）让半像素。
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(theme::radius_sm() + 0.5))
+                        .border_2()
+                        .border_color(theme::cyan()),
+                )
+            })
             .when(!shittim && !plain, |el| {
                 el.hover(|style| style.border_color(theme::border_strong()))
             })
-            // `Input` 只有 32px 高且左右各留 12px 内边距，点击这些空白不会聚焦；
+            // `Input` 只有 32px 高且左右各留 10px 内边距，点击这些空白不会聚焦；
             // 整条转发一次焦点，任意位置点击都聚焦搜索框；在 `Input` 内部时 `focus` 幂等。
             .cursor_text()
             .on_mouse_down(MouseButton::Left, {

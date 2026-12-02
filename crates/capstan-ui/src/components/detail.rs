@@ -532,7 +532,8 @@ fn more_button(
         .id("hero-more")
         .relative()
         .flex_none()
-        .size(px(if plain { 36. } else { 34. }))
+        // 与同一行里的「播放」和胶囊同高。两套风格各用 36/34 会让整行一高一矮。
+        .size(px(crate::common::button::BTN_H))
         .rounded(px(theme::radius_sm()))
         .flex()
         .items_center()

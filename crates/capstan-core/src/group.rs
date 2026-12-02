@@ -316,6 +316,24 @@ pub fn artist_keys_str(artist: Option<&str>) -> Vec<&str> {
     keys
 }
 
+/// 某个艺术家字段是否包含 `key`，不分配 `Vec`。作用域筛选每帧都要过整库，
+/// 不能为每首曲目构造一次 `artist_keys`。
+#[must_use]
+pub fn artist_matches(artist: Option<&str>, key: &str) -> bool {
+    let mut found = false;
+    for part in non_empty(artist).unwrap_or("").split(ARTIST_SEPARATORS) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        found = true;
+        if part == key {
+            return true;
+        }
+    }
+    !found && key == UNKNOWN_ARTIST
+}
+
 /// 见 [`album_key_str`]。返回的是第一位艺术家，只用来回答「这个字段里到底有没有名字」
 /// 和取一个默认落点；分组与筛选要用 [`artist_keys_str`]，否则多人曲目会漏进后面的名家。
 pub fn artist_key_str(artist: Option<&str>) -> &str {
@@ -333,23 +351,17 @@ fn sort_unknown_last<T, F>(groups: &mut [T], key: F, unknown: &str)
 where
     F: Fn(&T) -> &str,
 {
-    groups.sort_by(|a, b| {
-        let (a_unknown, b_unknown) = (key(a) == unknown, key(b) == unknown);
-        match (a_unknown, b_unknown) {
-            (true, true) => std::cmp::Ordering::Equal,
-            (true, false) => std::cmp::Ordering::Greater,
-            (false, true) => std::cmp::Ordering::Less,
-            (false, false) => {
-                let (a_key, b_key) = (key(a), key(b));
-                let folded = a_key
-                    .chars()
-                    .flat_map(char::to_lowercase)
-                    .cmp(b_key.chars().flat_map(char::to_lowercase));
-                // 两个名字仅大小写不同时，如「Aika」与「AIKA」，折叠后相等，
-                // 再按原样比一次定序，否则每帧重排都会互换位置。
-                folded.then_with(|| a_key.cmp(b_key))
-            }
-        }
+    // 折叠键在每次比较里重算会把「字符级小写」乘进 O(n log n)。先为每组算一次，
+    // 比较阶段只比字符串；原样名一并放进键里，保证仅大小写不同的名字有稳定次序。
+    groups.sort_by_cached_key(|group| {
+        let name = key(group);
+        (
+            name == unknown,
+            name.chars()
+                .flat_map(char::to_lowercase)
+                .collect::<String>(),
+            name.to_owned(),
+        )
     });
 }
 

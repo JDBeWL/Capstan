@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +11,12 @@ fn cmp_ci(a: &str, b: &str) -> Ordering {
     a.chars()
         .flat_map(char::to_lowercase)
         .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
+/// 排序键的折叠形式。每次比较都跑 `char::to_lowercase` 的代价会乘上 O(n log n)，
+/// 先为每首算一次，排序阶段只比字符串。
+fn fold_ci(value: &str) -> String {
+    value.chars().flat_map(char::to_lowercase).collect()
 }
 
 /// 读出一首曲目当前生效的 BPM，优先取离线分析缓存，其次取音频标签。
@@ -153,7 +160,9 @@ pub enum Advance {
 /// 播放列表与队列。`order` 存 [`TrackId`] 而非数组下标，删曲时按 id 过滤即可。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Playlist {
-    tracks: Vec<Track>,
+    /// 以 `Arc` 持有，落盘时可以直接把快照交给写线程，不必在 UI 线程逐首克隆。
+    /// 有写线程持有旧快照时 `Arc::make_mut` 会写时复制，旧版本仍可安全序列化。
+    tracks: Arc<Vec<Track>>,
     #[serde(skip)]
     index: HashMap<TrackId, usize>,
     order: Vec<TrackId>,
@@ -184,7 +193,17 @@ impl Playlist {
     }
 
     pub fn tracks(&self) -> &[Track] {
-        &self.tracks
+        self.tracks.as_slice()
+    }
+
+    /// 曲目快照。落盘与只读派生可以直接持有它，避免复制整库。
+    pub fn tracks_arc(&self) -> Arc<Vec<Track>> {
+        Arc::clone(&self.tracks)
+    }
+
+    /// 导入顺序。落盘时由写线程按它重排，UI 线程不再为排序状态复制整库。
+    pub fn import_seq(&self) -> &[TrackId] {
+        &self.import_seq
     }
 
     pub fn len(&self) -> usize {
@@ -253,36 +272,50 @@ impl Playlist {
     /// 曲库落盘之后，「重新导入这个文件夹」是刷新标签的唯一入口。
     /// 手改过的字段不参与替换，见 [`Track::keep_manual`]。
     pub fn push(&mut self, incoming: impl IntoIterator<Item = Track>) -> usize {
-        let mut added = 0;
-        for track in incoming {
-            let existing = self.index.get(&track.id).copied();
-            if let Some(index) = existing {
-                let mut track = track;
-                track.keep_manual(&self.tracks[index]);
-                self.tracks[index] = track;
-            } else {
-                self.index.insert(track.id, self.tracks.len());
-                // 队列已定时新导入的曲目不进队列，队列是「从某个列表开始播」时定下的那批。
-                if self.queue.is_none() {
-                    self.order.push(track.id);
-                }
-                self.import_seq.push(track.id);
-                self.tracks.push(track);
-                added += 1;
-            }
-        }
-        if added > 0 {
-            self.touch();
-        }
-        if self.sort != SortKey::ImportOrder {
+        let (added, replaced) = self.push_impl(incoming);
+        if (added > 0 || replaced) && self.sort != SortKey::ImportOrder {
             // 否则新歌全堆在末尾、刷新过标签的旧歌停在原位，列表看起来没有排序。
             self.apply_sort();
         }
         added
     }
 
+    /// 批量导入时只追加、不排序。调用方在扫描节流点与结束时显式 `apply_current_sort`，
+    /// 避免每 80ms 收到一批就整库重排一次。
+    pub fn push_bulk(&mut self, incoming: impl IntoIterator<Item = Track>) -> usize {
+        self.push_impl(incoming).0
+    }
+
+    fn push_impl(&mut self, incoming: impl IntoIterator<Item = Track>) -> (usize, bool) {
+        let mut added = 0;
+        let mut replaced = false;
+        let tracks = Arc::make_mut(&mut self.tracks);
+        for track in incoming {
+            let existing = self.index.get(&track.id).copied();
+            if let Some(index) = existing {
+                let mut track = track;
+                track.keep_manual(&tracks[index]);
+                tracks[index] = track;
+                replaced = true;
+            } else {
+                self.index.insert(track.id, tracks.len());
+                // 队列已定时新导入的曲目不进队列，队列是「从某个列表开始播」时定下的那批。
+                if self.queue.is_none() {
+                    self.order.push(track.id);
+                }
+                self.import_seq.push(track.id);
+                tracks.push(track);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.touch();
+        }
+        (added, replaced)
+    }
+
     pub fn clear(&mut self) {
-        self.tracks.clear();
+        Arc::make_mut(&mut self.tracks).clear();
         self.index.clear();
         self.order.clear();
         self.import_seq.clear();
@@ -371,13 +404,26 @@ impl Playlist {
                 .enumerate()
                 .map(|(i, id)| (*id, i))
                 .collect();
-            self.tracks
+            Arc::make_mut(&mut self.tracks)
                 .sort_by_key(|t| position.get(&t.id).copied().unwrap_or(usize::MAX));
         } else {
             let key = self.sort;
-            let analyzed_bpm = &self.analyzed_bpm;
-            self.tracks
-                .sort_by(|a, b| compare_by(key, a, b, analyzed_bpm));
+            match key {
+                SortKey::Title => Arc::make_mut(&mut self.tracks)
+                    .sort_by_cached_key(|track| fold_ci(&track.title)),
+                SortKey::Artist => Arc::make_mut(&mut self.tracks)
+                    .sort_by_cached_key(|track| fold_ci(track.artist.as_deref().unwrap_or(""))),
+                SortKey::Album => Arc::make_mut(&mut self.tracks)
+                    .sort_by_cached_key(|track| fold_ci(track.album.as_deref().unwrap_or(""))),
+                SortKey::Duration => Arc::make_mut(&mut self.tracks)
+                    .sort_by_key(|track| track.duration.unwrap_or_default()),
+                SortKey::Bpm => {
+                    let analyzed_bpm = &self.analyzed_bpm;
+                    Arc::make_mut(&mut self.tracks)
+                        .sort_by(|a, b| compare_by(key, a, b, analyzed_bpm));
+                }
+                SortKey::ImportOrder => {}
+            }
         }
 
         self.reindex();
@@ -440,7 +486,7 @@ impl Playlist {
         let Some(idx) = self.index.remove(&id) else {
             return false;
         };
-        self.tracks.remove(idx);
+        Arc::make_mut(&mut self.tracks).remove(idx);
         self.import_seq.retain(|x| *x != id);
 
         self.reindex();
@@ -463,6 +509,42 @@ impl Playlist {
         true
     }
 
+    /// 一次剔除多首，只重建一次索引。启动核对发现一批幽灵行时，逐首 `remove` 会做
+    /// k 次 O(n) 重建，这里统一成一遍过滤。
+    pub fn remove_many(&mut self, ids: &[TrackId]) -> Vec<TrackId> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let removed: HashSet<TrackId> = ids.iter().copied().collect();
+        let present: Vec<TrackId> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.index.contains_key(id))
+            .collect();
+        let before = self.tracks.len();
+        let current = self.current_id();
+
+        Arc::make_mut(&mut self.tracks).retain(|track| !removed.contains(&track.id));
+        self.import_seq.retain(|id| !removed.contains(id));
+        self.order.retain(|id| !removed.contains(id));
+        if let Some(queue) = &mut self.queue {
+            queue.retain(|id| !removed.contains(id));
+        }
+
+        let gone = before - self.tracks.len();
+        if gone == 0 {
+            return Vec::new();
+        }
+
+        self.reindex();
+        self.pos = current
+            .and_then(|id| self.order.iter().position(|existing| *existing == id))
+            .unwrap_or_else(|| self.pos.min(self.order.len().saturating_sub(1)));
+        self.touch();
+
+        present
+    }
+
     /// 撤销移除。同时插入 `tracks` 与 `order`；顺序模式的不变量是两者同序，
     /// 已存在同 id 返回 `false`。随机模式下只能大致还原到列表原处。
     pub fn insert_at(&mut self, track: Track, index: usize) -> bool {
@@ -473,7 +555,7 @@ impl Playlist {
         let track_index = index.min(self.tracks.len());
         let order_index = index.min(self.order.len());
 
-        self.tracks.insert(track_index, track);
+        Arc::make_mut(&mut self.tracks).insert(track_index, track);
         self.reindex();
 
         let id = self.tracks[track_index].id;
@@ -504,8 +586,9 @@ impl Playlist {
             if self.index.contains_key(&id) {
                 continue;
             }
-            self.tracks.push(track);
-            self.index.insert(id, self.tracks.len() - 1);
+            let tracks = Arc::make_mut(&mut self.tracks);
+            tracks.push(track);
+            self.index.insert(id, tracks.len() - 1);
             self.import_seq.push(id);
             if self.queue.is_none() {
                 self.order.push(id);
@@ -966,6 +1049,41 @@ mod tests {
             ["alpha", "bravo", "charlie", "delta"],
             "排序状态下导入的新曲目也要落到正确位置"
         );
+    }
+
+    #[test]
+    fn bulk_push_defers_the_sort_to_the_caller() {
+        let mut p = Playlist::new();
+        p.push([titled(0, "bravo"), titled(1, "delta")]);
+        p.sort_by(SortKey::Title);
+
+        p.push_bulk([titled(2, "alpha")]);
+        assert_eq!(
+            titles(&p),
+            ["bravo", "delta", "alpha"],
+            "批量导入不应在每批都整库重排"
+        );
+
+        p.apply_current_sort();
+        assert_eq!(titles(&p), ["alpha", "bravo", "delta"]);
+    }
+
+    #[test]
+    fn removing_many_rebuilds_the_index_once_and_keeps_the_cursor() {
+        let mut p = playlist(5);
+        p.play_order_index(3);
+        let current = p.current_id();
+        let ids: Vec<TrackId> = p.tracks().iter().map(|track| track.id).collect();
+
+        let removed = p.remove_many(&[ids[0], ids[2], TrackId(999)]);
+
+        assert_eq!(removed, vec![ids[0], ids[2]], "不存在的 id 不该报成删掉了");
+        assert_eq!(p.len(), 3);
+        assert_eq!(p.current_id(), current, "光标仍应指向同一首");
+        for id in [ids[0], ids[2]] {
+            assert!(p.by_id(id).is_none());
+            assert_eq!(p.index_of(id), None);
+        }
     }
 
     #[test]

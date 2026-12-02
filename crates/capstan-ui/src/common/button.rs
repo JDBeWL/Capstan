@@ -216,8 +216,12 @@ pub const TAB_STOP: isize = 0;
 pub const BTN_PX: f32 = theme::GAP_LG;
 /// 外框高度。三种风格、四种规格共用这一个值——高度一旦由「行高 + 内边距」算出来，
 /// 各风格的中文回退字体行高不同，同一排的两个按钮就会一高一矮。
-pub const BTN_H: f32 = 32.0;
+pub const BTN_H: f32 = 36.0;
 pub const BTN_FONT: f32 = theme::FONT_BODY;
+
+// 边框算在 `BTN_H` 里面（gpui 的尺寸是 border-box），所以最厚的规格吃掉最多的文字空间。
+// 最厚的是 Shittim 的 Secondary：上下 1 + 2 px。这条在编译期挡着，防止日后把高度调小。
+const _: () = assert!(BTN_H - 3.0 >= BTN_FONT);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ButtonKind {
@@ -232,23 +236,6 @@ pub enum ButtonKind {
 }
 
 impl ButtonKind {
-    /// 上下边框占掉的厚度。gpui 的盒子高度 = 内容 + padding + border，
-    /// 外框高度既然定死，这一截就要从内容高度里扣回来，否则描边规格会高出一截。
-    /// 两套壳给规格配的边框不同，所以这里跟着风格走。
-    pub fn border_v(self) -> f32 {
-        if theme::is_shittim() {
-            return match self {
-                // 底部 2px 压边。
-                Self::Primary => 2.0,
-                // 1px 描边 + 2px 底边。
-                Self::Secondary | Self::Outline => 3.0,
-                Self::Ghost => 0.0,
-            };
-        }
-        // 另外两套只有 Outline 带 1px 描边。
-        if self == Self::Outline { 2.0 } else { 0.0 }
-    }
-
     /// 常态底色、常态文字色、悬停底色与悬停文字色。
     fn colors(self) -> (Rgba, Rgba, Rgba, Rgba) {
         if theme::is_default() {
@@ -286,7 +273,7 @@ impl ButtonKind {
                 theme::control_hover(),
                 theme::text_on_accent(),
             ),
-            // Ghost 与 Outline 仅在描边上有别，由 `border_v` 处理；颜色完全一致。
+            // Ghost 与 Outline 仅在描边上有别；颜色完全一致。
             Self::Ghost | Self::Outline => (
                 theme::transparent(),
                 theme::text_muted(),
@@ -336,7 +323,9 @@ fn button_shell_with_hover(
         .items_center()
         .gap(px(theme::GAP_XS))
         .px(px(BTN_PX))
-        .h(px(BTN_H - kind.border_v()))
+        // 高度直接给 `BTN_H`：gpui 的尺寸是 border-box，描边已经算在里面。
+        // 之前按 `BTN_H - 边框厚度` 写，带描边的规格反而比无描边的矮 1–3px。
+        .h(px(BTN_H))
         .when(plain, |el| el.rounded(px(theme::radius_sm())))
         .text_size(px(BTN_FONT))
         .font_weight(theme::WEIGHT_BUTTON)
@@ -443,7 +432,7 @@ fn shittim_button_shell(
         .items_center()
         .gap(px(theme::GAP_XS))
         .px(px(BTN_PX))
-        .h(px(BTN_H - kind.border_v()))
+        .h(px(BTN_H))
         .rounded(px(theme::radius_controls()))
         .text_size(px(BTN_FONT))
         .font_weight(theme::WEIGHT_BUTTON)
@@ -461,6 +450,10 @@ fn shittim_button_shell(
         shell = shell.border_b(px(2.0)).border_color(press_edge);
     } else if border != theme::transparent() {
         shell = shell.border_1().border_color(border).border_b(px(2.0));
+    } else {
+        // Ghost 也保留一圈透明描边。来源标签会在 Ghost / Secondary 之间切换，
+        // 少了这 1px，选中的瞬间标签会变宽 2px，后面几个跟着整体重排。
+        shell = shell.border_1().border_color(theme::transparent());
     }
 
     shell.hover(move |style| style.bg(hover_fill).text_color(hover_text))
@@ -507,9 +500,11 @@ pub fn toggle_chip(
         .flex()
         .items_center()
         .gap(px(theme::GAP_SM))
-        .pl(px(theme::GAP_MD))
-        .pr(px(theme::GAP_MD + if plain { 0.0 } else { theme::CUT }))
-        .py(px(if plain { 8. } else { 6. }))
+        .pl(px(BTN_PX))
+        .pr(px(BTN_PX + if plain { 0.0 } else { theme::CUT }))
+        // 定高而不是行高 + 纵向内边距：三套风格的中文回退字行高不同，
+        // 同一颗胶囊会一高一矮，和旁边的「播放」按钮并排就对不齐。
+        .h(px(BTN_H))
         .when(plain, |el| el.rounded(px(theme::radius_sm())))
         .tab_index(TAB_STOP)
         .focus_visible(theme::focus_ring)
@@ -580,8 +575,10 @@ fn shittim_chip_shell(
         .flex()
         .items_center()
         .gap(px(theme::GAP_SM))
-        .px(px(theme::GAP_MD))
-        .h(px(32.))
+        .px(px(BTN_PX))
+        // 胶囊和文字按钮同高。详情页头图里「关注 / 随机播放」就挨着「播放」按钮，
+        // 矮 4px 会在同一行里显出一高一矮。
+        .h(px(BTN_H))
         .rounded(px(theme::radius_controls()))
         .border_1()
         .border_color(border)
@@ -640,24 +637,5 @@ mod tests {
         assert_ne!(ButtonKind::Primary, ButtonKind::Secondary);
         assert_ne!(ButtonKind::Secondary, ButtonKind::Ghost);
         assert_ne!(ButtonKind::Outline, ButtonKind::Ghost);
-    }
-
-    /// 外框高度现在由 `BTN_H` 一处定死，规格只负责把边框厚度还回去。
-    /// 边框厚到吃掉整个外框就会把文字压没，这条把上界钉住。
-    #[test]
-    fn every_kind_leaves_room_for_the_label() {
-        for kind in [
-            ButtonKind::Primary,
-            ButtonKind::Secondary,
-            ButtonKind::Ghost,
-            ButtonKind::Outline,
-        ] {
-            let border = kind.border_v();
-            assert!(border >= 0.0, "{kind:?} 的边框厚度不能是负数");
-            assert!(
-                super::BTN_H - border >= super::BTN_FONT,
-                "{kind:?} 的外框容不下一行字"
-            );
-        }
     }
 }

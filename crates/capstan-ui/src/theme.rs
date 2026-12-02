@@ -4,6 +4,7 @@
 
 mod shittim;
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -690,37 +691,74 @@ pub fn field_font_family() -> &'static str {
     FONT_FIELD
 }
 
+/// 一套主题下的三种字体。构造一次后按主题态缓存，渲染路径只做廉价 clone。
+/// `Font` 内部是 `SharedString` / `Arc`，clone 不复制字体名与回退列表。
+struct FontBundle {
+    state: u32,
+    ui: Font,
+    field: Font,
+    label: Font,
+}
+
+thread_local! {
+    static FONT_BUNDLE: RefCell<Option<FontBundle>> = const { RefCell::new(None) };
+}
+
+fn build_fonts(state: u32) -> FontBundle {
+    let fallbacks = || Some(FontFallbacks::from_fonts(ui_fallbacks()));
+    FontBundle {
+        state,
+        ui: Font {
+            family: ui_font_family().into(),
+            features: FontFeatures::default(),
+            fallbacks: fallbacks(),
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+        },
+        field: Font {
+            family: field_font_family().into(),
+            features: tabular_features(),
+            fallbacks: fallbacks(),
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+        },
+        label: Font {
+            family: FONT_LABEL.into(),
+            features: FontFeatures::default(),
+            fallbacks: fallbacks(),
+            weight: FontWeight::SEMIBOLD,
+            style: FontStyle::Normal,
+        },
+    }
+}
+
+fn with_fonts<R>(read: impl FnOnce(&FontBundle) -> R) -> R {
+    FONT_BUNDLE.with(|slot| {
+        let state = THEME_STATE.load(Ordering::Relaxed);
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_none_or(|bundle| bundle.state != state) {
+            *slot = Some(build_fonts(state));
+        }
+        match slot.as_ref() {
+            Some(bundle) => read(bundle),
+            None => unreachable!("字体缓存刚被填充"),
+        }
+    })
+}
+
 /// 界面字体。两套风格共用内置 Saira 静态字重，Shittim 中文优先回退圆体/静宽黑体。
 pub fn ui_font() -> Font {
-    Font {
-        family: ui_font_family().into(),
-        features: FontFeatures::default(),
-        fallbacks: Some(FontFallbacks::from_fonts(ui_fallbacks())),
-        weight: FontWeight::NORMAL,
-        style: FontStyle::Normal,
-    }
+    with_fonts(|fonts| fonts.ui.clone())
 }
 
 /// 字段字体，宽体 + 等宽数字。
 pub fn field_font() -> Font {
-    Font {
-        family: field_font_family().into(),
-        features: tabular_features(),
-        fallbacks: Some(FontFallbacks::from_fonts(ui_fallbacks())),
-        weight: FontWeight::NORMAL,
-        style: FontStyle::Normal,
-    }
+    with_fonts(|fonts| fonts.field.clone())
 }
 
 /// 眉标与字标字体。
 pub fn label_font() -> Font {
-    Font {
-        family: FONT_LABEL.into(),
-        features: FontFeatures::default(),
-        fallbacks: Some(FontFallbacks::from_fonts(ui_fallbacks())),
-        weight: FontWeight::SEMIBOLD,
-        style: FontStyle::Normal,
-    }
+    with_fonts(|fonts| fonts.label.clone())
 }
 
 fn ui_fallbacks() -> Vec<String> {
