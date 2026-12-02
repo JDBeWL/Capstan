@@ -1,7 +1,5 @@
 //! 非 Windows 平台下任务栏集成整体不可用。
 
-use std::sync::{Arc, Mutex};
-
 use crate::{Art, Labels, TaskbarAction};
 
 pub struct Taskbar;
@@ -11,8 +9,8 @@ impl Taskbar {
         None
     }
 
-    pub fn actions(&self) -> Arc<Mutex<Vec<TaskbarAction>>> {
-        Arc::new(Mutex::new(Vec::new()))
+    pub fn actions(&self) -> async_channel::Receiver<TaskbarAction> {
+        async_channel::unbounded().1
     }
 
     pub fn set_art(&self, _art: Option<Art>) {}

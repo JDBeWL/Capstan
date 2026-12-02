@@ -6,7 +6,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender, TryRecvError};
 use std::time::Duration;
 
 use capstan_core::{
@@ -261,7 +260,7 @@ impl LibraryEntity {
         // 库里已有的艺术家名单。文件名推断拿它定方向。首次导入时是空的，只能靠目录结构。
         let artists = known_artists(self.playlist.tracks());
 
-        let (tx, rx) = mpsc::channel::<ScanTick>();
+        let (tx, rx) = async_channel::unbounded::<ScanTick>();
         // `background_executor()` 返回借用，要 clone 出所有权值才能带进 'static 任务。
         let executor = cx.background_executor().clone();
         // 后台任务拿不到实体，开关按值带进去。
@@ -313,26 +312,26 @@ impl LibraryEntity {
             // 这一轮真正读回来了哪些 id。与 `expected` 对账就知道哪些文件已经不在了。
             let mut seen: HashSet<TrackId> = HashSet::new();
             loop {
+                // 先等第一条，再留一个合并窗口把生产者这一批写齐；空闲时协程挂起，不空转。
+                let Ok(first) = rx.recv().await else {
+                    break;
+                };
                 executor.timer(SCAN_FLUSH_INTERVAL).await;
 
-                let mut batch = Vec::new();
-                let mut done = false;
-                loop {
-                    match rx.try_recv() {
-                        Ok(ScanTick::Found(total)) => scanned = total,
-                        Ok(ScanTick::ToRead(count)) => to_read = Some(count),
-                        Ok(ScanTick::Vanished(ids)) => vanished.extend(ids),
-                        Ok(ScanTick::Tracks(tracks)) => batch.extend(tracks),
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            done = true;
-                            break;
-                        }
-                    }
+                let mut ticks = vec![first];
+                while let Ok(tick) = rx.try_recv() {
+                    ticks.push(tick);
                 }
+                let done = rx.is_closed();
 
-                if batch.is_empty() && to_read.is_none() && !done {
-                    continue;
+                let mut batch = Vec::new();
+                for tick in ticks {
+                    match tick {
+                        ScanTick::Found(total) => scanned = total,
+                        ScanTick::ToRead(count) => to_read = Some(count),
+                        ScanTick::Vanished(ids) => vanished.extend(ids),
+                        ScanTick::Tracks(tracks) => batch.extend(tracks),
+                    }
                 }
 
                 let alive = this
@@ -443,15 +442,15 @@ fn run_scan(
     artists: HashSet<String>,
     cached: Option<HashMap<TrackId, FileStamp>>,
     cancel: Arc<AtomicBool>,
-    tx: Sender<ScanTick>,
+    tx: async_channel::Sender<ScanTick>,
 ) {
     let files = collect_audio_paths_with(&inputs, recursive);
     let vanished = vanished_paths(&files, &known_paths);
-    if !vanished.is_empty() && tx.send(ScanTick::Vanished(vanished)).is_err() {
+    if !vanished.is_empty() && tx.send_blocking(ScanTick::Vanished(vanished)).is_err() {
         return;
     }
     // 总数先报。界面据此知道这次扫到了多少，也才知道「一首新的都没有」是正常结果。
-    if tx.send(ScanTick::Found(files.len())).is_err() {
+    if tx.send_blocking(ScanTick::Found(files.len())).is_err() {
         return;
     }
 
@@ -460,7 +459,7 @@ fn run_scan(
     let siblings = sibling_index(&files);
     let fresh = fresh_paths(files, &known);
     // 进度分母。用真正要读的份数，磁盘上找到多少首由 `Found` 报给结果汇总，两者不是一回事。
-    if tx.send(ScanTick::ToRead(fresh.len())).is_err() {
+    if tx.send_blocking(ScanTick::ToRead(fresh.len())).is_err() {
         return;
     }
     let context = ScanContext {
@@ -475,7 +474,7 @@ fn run_scan(
             return;
         }
         scan_into_tracks_with(slice.to_vec(), SCAN_CHUNK, context, |chunk| {
-            let _ = tx.send(ScanTick::Tracks(chunk));
+            let _ = tx.send_blocking(ScanTick::Tracks(chunk));
         });
     }
 }

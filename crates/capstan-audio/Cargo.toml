@@ -1,6 +1,6 @@
 [package]
 name = "capstan-audio"
-version = "0.4.2"
+version = "0.5.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -16,6 +16,11 @@ ape-decoder = "0.3"
 opus-pure = "0.2"
 oxideav-wavpack = "0.0"
 crossbeam-channel = "0.5"
+async-channel = "2.5"
+
+[target.'cfg(windows)'.dependencies]
+# 仅用它的安全封装注册 IMMNotificationClient，不在本 crate 引入 unsafe。
+wasapi = "0.26"
 serde = { workspace = true }
 thiserror = { workspace = true }
 log = "0.4"

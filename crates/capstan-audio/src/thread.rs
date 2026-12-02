@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use crate::ExclusiveOpenFn;
 use crate::backend::{AudioBackend, BackendNotice};
@@ -9,11 +9,14 @@ use crate::command::PlayerCommand;
 use crate::device::{self, AudioDeviceInfo};
 use crate::device_monitor::DeviceSignal;
 use crate::error::{AudioError, Result};
-use crate::event::{OutputMode, PlaybackState, PlayerEvent};
+use crate::event::{EventSender, OutputMode, PlaybackState, PlayerEvent};
 use crate::snapshot::Snapshot;
 
 /// 轮询间隔，收命令与刷新进度都用它。50ms ≈ 进度条 20fps。
 const TICK: Duration = Duration::from_millis(50);
+/// 设备拓扑变化后的切换重试次数与退避。拔插瞬间设备可能尚未就绪。
+const SWITCH_RETRY_MAX: u32 = 5;
+const SWITCH_RETRY_BASE: Duration = Duration::from_millis(300);
 
 /// 后端工厂，参数为目标设备标识，`None` 表示跟随系统默认。
 /// 可以重复调用。切换设备、选定设备被拔掉都要重开一条输出流。
@@ -22,7 +25,7 @@ pub(crate) type OpenFn = Box<dyn FnMut(Option<&str>) -> Result<Box<dyn AudioBack
 pub(crate) fn run(
     rx: &Receiver<PlayerCommand>,
     device_signals: &Receiver<DeviceSignal>,
-    events: Sender<PlayerEvent>,
+    events: EventSender,
     snapshot: Arc<Snapshot>,
     initial_device: Option<String>,
     open: OpenFn,
@@ -45,6 +48,8 @@ pub(crate) fn run(
         ended_reported: false,
         smooth_switch: false,
         auto_mix: false,
+        detached: None,
+        pending_switch: None,
     };
 
     loop {
@@ -88,7 +93,7 @@ pub(crate) fn run(
 
 /// 音频线程状态。`!Send`，因其持有后端；永不离开所在线程。
 struct AudioThread {
-    events: Sender<PlayerEvent>,
+    events: EventSender,
     snapshot: Arc<Snapshot>,
     open: OpenFn,
     /// 独占后端的工厂；`None` 表示本次运行没有可用的独占后端。
@@ -118,6 +123,19 @@ struct AudioThread {
     smooth_switch: bool,
     /// 自动混音总开关。与 `smooth_switch` 同理，在控制线程留存供后端懒创建时补发。
     auto_mix: bool,
+    /// 被拔掉的选定设备。它存在时输出暂时落在默认设备上，插回后要切回去。
+    detached: Option<String>,
+    /// 拓扑变化后失败的切换。拔插瞬间设备可能还没就绪，稍后重试，不立即弹错。
+    pending_switch: Option<PendingSwitch>,
+}
+
+/// 一次等待重试的设备切换。`notice` 是成功后要告诉用户的文案。
+struct PendingSwitch {
+    id: Option<String>,
+    name: String,
+    notice: String,
+    attempts: u32,
+    next_at: Instant,
 }
 
 impl AudioThread {
@@ -350,7 +368,8 @@ impl AudioThread {
 
     /// 把后端切到目标设备。换流之后新音源在头几毫秒里 `empty()` 仍可能为 true，所以要和 [`Self::handle`]
     /// 里 `Play` 那样清掉两个结束判定标记，否则 `tick` 会误报 Ended，界面立即跳到下一曲。
-    fn switch_output(&mut self, id: Option<&str>) {
+    /// 失败只返回原因，由调用方决定如何提示与是否重试。
+    fn switch_output(&mut self, id: Option<&str>) -> std::result::Result<(), String> {
         let outcome = self
             .backend
             .as_deref_mut()
@@ -361,30 +380,57 @@ impl AudioThread {
                 self.ended_reported = false;
                 self.announce_output();
                 self.last_target = id.map(str::to_owned);
+                Ok(())
             }
             Some(Err(err)) => {
                 // 后端会回滚到旧设备接着播，记忆的目标也必须留在旧值上。
-                let _ = self.events.send(PlayerEvent::Error(err.to_string()));
+                Err(err.to_string())
             }
             // 后端还没建起来。下次懒创建自然用新设备，此刻没有音源需要重置。
-            None => self.last_target = id.map(str::to_owned),
+            None => {
+                self.last_target = id.map(str::to_owned);
+                Ok(())
+            }
         }
     }
 
     fn select_device(&mut self, id: Option<String>) {
         self.device = id;
+        // 显式选择优先于拓扑事件的待重试任务。
+        self.detached = None;
+        self.pending_switch = None;
         // 换了目标设备就该再给一次机会，上一次的失败是针对旧设备的。
         self.open_failed = false;
 
         let devices = device::enumerate_output_devices();
         let target = Self::target_of(self.device.as_deref(), &devices);
-        self.switch_output(target.as_deref());
+        let name = Self::device_label(&devices, target.as_deref());
+        if let Err(err) = self.switch_output(target.as_deref()) {
+            let _ = self
+                .events
+                .send(PlayerEvent::Error(format!("切换到「{name}」失败：{err}")));
+        }
 
         self.refresh_devices_with(devices);
     }
 
+    /// 设备名，用于提示。找不到就退回标识，总比一个空字符串强。
+    fn device_label(devices: &[AudioDeviceInfo], id: Option<&str>) -> String {
+        match id {
+            Some(id) => devices
+                .iter()
+                .find(|device| device.id == id)
+                .map_or_else(|| id.to_owned(), |device| device.name.clone()),
+            None => devices
+                .iter()
+                .find(|device| device.is_default)
+                .map_or_else(|| "系统默认设备".to_owned(), |device| device.name.clone()),
+        }
+    }
+
     /// 设备列表变更时需处理三种情形。选定设备被拔出，先以默认设备顶替；跟随默认时默认设备更换；
     /// 以及选定设备重新接入，需切回。cpal 的流不会自行迁移至其它设备，不重建则一直无声。
+    /// 提示只在切换成功后播报，并带上实际设备名；瞬时失败先退避重试，避免拔插抖动弹错。
     fn handle_topology_changed(&mut self) {
         let devices = device::enumerate_output_devices();
         let default_id = devices
@@ -393,26 +439,92 @@ impl AudioThread {
             .map(|device| device.id.clone());
 
         let target = Self::target_of(self.device.as_deref(), &devices);
-        let unplugged = self.device.is_some() && target.is_none();
+        let unplugged = self.device.is_some() && target.is_none() && self.detached.is_none();
+        let replugged = self.detached.is_some()
+            && target.is_some()
+            && target.as_deref() == self.detached.as_deref();
 
-        // 跟随默认时目标恒为「默认」，所以默认设备换掉要多判一次；其余情况看目标本身有没有变。
-        let follows_default = self.device.is_none() && self.default_id != default_id;
+        // 跟随默认时目标恒为「默认」，所以默认设备换掉要多判一次；
+        // 被拔设备尚未插回时，也要跟着系统默认走。
+        let default_changed = self.default_id != default_id;
+        let follows_default = (self.device.is_none() || self.detached.is_some()) && default_changed;
         let target_moved = self.last_target != target;
         self.default_id = default_id;
 
-        if target_moved || follows_default {
-            // 顶替只在目标真的换掉这一刻播报。设备一直没插回来时，往后的拓扑变化不再重复提示。
-            if unplugged {
-                log::info!("输出设备已断开，切回默认设备");
-                let _ = self.events.send(PlayerEvent::Notice(
-                    "输出设备已断开，已切回默认设备".to_owned(),
-                ));
-            }
+        if target_moved || follows_default || unplugged || replugged {
             self.open_failed = false;
-            self.switch_output(target.as_deref());
+            if unplugged {
+                self.detached = self.device.clone();
+            }
+            let name = Self::device_label(&devices, target.as_deref());
+            let notice = if unplugged {
+                format!("输出设备已断开，已切换到「{name}」")
+            } else if replugged {
+                format!("输出设备已重新连接，已切换回「{name}」")
+            } else if follows_default {
+                format!("默认输出设备已切换为「{name}」")
+            } else {
+                format!("已切换到「{name}」")
+            };
+
+            // 先记账目标，重试时 target_moved 不会因同一事件反复触发。
+            self.last_target.clone_from(&target);
+            match self.switch_output(target.as_deref()) {
+                Ok(()) => {
+                    if replugged {
+                        self.detached = None;
+                    }
+                    let _ = self.events.send(PlayerEvent::Notice(notice));
+                }
+                Err(err) => {
+                    log::warn!("切换到「{name}」失败，稍后重试：{err}");
+                    self.pending_switch = Some(PendingSwitch {
+                        id: target,
+                        name,
+                        notice,
+                        attempts: 0,
+                        next_at: Instant::now() + SWITCH_RETRY_BASE,
+                    });
+                }
+            }
         }
 
         self.refresh_devices_with(devices);
+    }
+
+    /// 拓扑抖动后的重试。成功后补发那次被推迟的提示，最终失败才报错。
+    fn poll_pending_switch(&mut self) {
+        let Some(pending) = self.pending_switch.as_ref() else {
+            return;
+        };
+        if Instant::now() < pending.next_at {
+            return;
+        }
+        let id = pending.id.clone();
+        let name = pending.name.clone();
+        let notice = pending.notice.clone();
+
+        match self.switch_output(id.as_deref()) {
+            Ok(()) => {
+                self.pending_switch = None;
+                let _ = self.events.send(PlayerEvent::Notice(notice));
+            }
+            Err(err) => {
+                let attempts = self
+                    .pending_switch
+                    .as_ref()
+                    .map_or(SWITCH_RETRY_MAX, |pending| pending.attempts + 1);
+                if attempts >= SWITCH_RETRY_MAX {
+                    self.pending_switch = None;
+                    let _ = self
+                        .events
+                        .send(PlayerEvent::Error(format!("切换到「{name}」失败：{err}")));
+                } else if let Some(pending) = self.pending_switch.as_mut() {
+                    pending.attempts = attempts;
+                    pending.next_at = Instant::now() + switch_retry_delay(attempts);
+                }
+            }
+        }
     }
 
     fn drain_device_signals(&mut self, signals: &Receiver<DeviceSignal>) {
@@ -617,6 +729,8 @@ impl AudioThread {
 
     /// 每 50ms 一次刷新进度快照，并检测自然播放结束。
     fn tick(&mut self) {
+        // 拓扑变化后的切换失败先退避重试；成功再补发那次被推迟的提示。
+        self.poll_pending_switch();
         let Some(backend) = self.backend.as_deref_mut() else {
             return;
         };
@@ -693,15 +807,20 @@ impl AudioThread {
     }
 }
 
+/// 重试退避：300ms、600ms、1.2s、2.4s。拔插瞬间设备重新枚举通常一秒内完成。
+fn switch_retry_delay(attempts: u32) -> Duration {
+    SWITCH_RETRY_BASE * (1 << attempts.min(3))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, mpsc};
-    use std::time::Duration;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
-    use super::{AudioThread, OpenFn};
+    use super::{AudioThread, OpenFn, PendingSwitch};
     use crate::backend::{AudioBackend, BackendNotice};
     use crate::command::PlayerCommand;
     use crate::device::AudioDeviceInfo;
@@ -781,8 +900,8 @@ mod tests {
         }
     }
 
-    fn thread(open: OpenFn) -> (AudioThread, mpsc::Receiver<PlayerEvent>, Arc<Snapshot>) {
-        let (events, events_rx) = mpsc::channel();
+    fn thread(open: OpenFn) -> (AudioThread, crate::EventReceiver, Arc<Snapshot>) {
+        let (events, events_rx) = crate::event_channel();
         let snapshot = Arc::new(Snapshot::default());
         let thread = AudioThread {
             events,
@@ -800,6 +919,8 @@ mod tests {
             ended_reported: false,
             smooth_switch: false,
             auto_mix: false,
+            detached: None,
+            pending_switch: None,
         };
         (thread, events_rx, snapshot)
     }
@@ -823,7 +944,7 @@ mod tests {
             "第一次打不开只能退回 Idle"
         );
         assert!(
-            matches!(events.try_recv(), Ok(PlayerEvent::Error(_))),
+            matches!(events.try_recv(), Some(PlayerEvent::Error(_))),
             "第一次失败要上报"
         );
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
@@ -885,13 +1006,13 @@ mod tests {
             "流断了就不能继续显示播放中"
         );
         assert!(snapshot.position() > Duration::ZERO, "位置不能被打回零");
-        assert!(matches!(events.try_recv(), Ok(PlayerEvent::Error(_))));
+        assert!(matches!(events.try_recv(), Some(PlayerEvent::Error(_))));
         assert!(matches!(
             events.try_recv(),
-            Ok(PlayerEvent::State(PlaybackState::Paused))
+            Some(PlayerEvent::State(PlaybackState::Paused))
         ));
         // 后端此刻报 is_finished，但流已断开，不能同时报告 Ended。
-        assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(events.try_recv().is_none());
 
         notices
             .lock()
@@ -944,14 +1065,11 @@ mod tests {
         assert!(
             matches!(
                 events.try_recv(),
-                Ok(PlayerEvent::TrackStarted { start, .. }) if start == Duration::from_secs(4)
+                Some(PlayerEvent::TrackStarted { start, .. }) if start == Duration::from_secs(4)
             ),
             "界面需要收到换段事件并带入点"
         );
-        assert!(
-            matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)),
-            "无缝换段不能再补一条 Ended"
-        );
+        assert!(events.try_recv().is_none(), "无缝换段不能再补一条 Ended");
     }
 
     fn device(id: &str, is_default: bool) -> AudioDeviceInfo {
@@ -960,6 +1078,111 @@ mod tests {
             name: id.to_owned(),
             is_default,
         }
+    }
+
+    fn drain_events(events: &crate::EventReceiver) -> Vec<PlayerEvent> {
+        std::iter::from_fn(|| events.try_recv()).collect()
+    }
+
+    #[test]
+    fn device_labels_prefer_friendly_names() {
+        let devices = [
+            AudioDeviceInfo {
+                id: "speakers".to_owned(),
+                name: "Speakers (Realtek)".to_owned(),
+                is_default: true,
+            },
+            AudioDeviceInfo {
+                id: "usb-dac".to_owned(),
+                name: "USB DAC".to_owned(),
+                is_default: false,
+            },
+        ];
+
+        assert_eq!(
+            AudioThread::device_label(&devices, Some("usb-dac")),
+            "USB DAC",
+            "提示里应使用设备友好名，而不是内部标识"
+        );
+        assert_eq!(
+            AudioThread::device_label(&devices, None),
+            "Speakers (Realtek)",
+            "跟随默认时应报出默认设备的友好名"
+        );
+        assert_eq!(
+            AudioThread::device_label(&devices, Some("gone")),
+            "gone",
+            "设备已消失时退回标识，不能报空字符串"
+        );
+    }
+
+    #[test]
+    fn a_pending_switch_reports_the_notice_only_after_it_succeeds() {
+        let notices = Arc::new(Mutex::new(VecDeque::new()));
+        let (mut thread, events, _) = thread(Box::new({
+            let notices = Arc::clone(&notices);
+            move |_| {
+                Ok(Box::new(NoticeBackend {
+                    notices: Arc::clone(&notices),
+                    finished: false,
+                }) as Box<dyn AudioBackend>)
+            }
+        }));
+        thread.handle(PlayerCommand::Play);
+        while events.try_recv().is_some() {}
+
+        thread.pending_switch = Some(PendingSwitch {
+            id: Some("usb-dac".to_owned()),
+            name: "USB DAC".to_owned(),
+            notice: "输出设备已重新连接，已切换回「USB DAC」".to_owned(),
+            attempts: 0,
+            next_at: Instant::now(),
+        });
+        thread.poll_pending_switch();
+
+        assert!(thread.pending_switch.is_none(), "切换成功后不能再重试");
+        let events = drain_events(&events);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                PlayerEvent::Notice(message) if message.contains("USB DAC")
+            )),
+            "应当补发带上设备名的提示：{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_switch_that_keeps_failing_reports_the_device_name() {
+        let (mut thread, events, _) = thread(Box::new(|_| {
+            Ok(Box::new(NullBackend) as Box<dyn AudioBackend>)
+        }));
+        thread.handle(PlayerCommand::Play);
+        while events.try_recv().is_some() {}
+
+        thread.pending_switch = Some(PendingSwitch {
+            id: Some("usb-dac".to_owned()),
+            name: "USB DAC".to_owned(),
+            notice: "输出设备已重新连接，已切换回「USB DAC」".to_owned(),
+            attempts: 0,
+            next_at: Instant::now(),
+        });
+        for _ in 0..5 {
+            if let Some(pending) = thread.pending_switch.as_mut() {
+                pending.next_at = Instant::now();
+            }
+            thread.poll_pending_switch();
+        }
+
+        assert!(thread.pending_switch.is_none(), "重试用尽后应放弃");
+        let events = drain_events(&events);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                PlayerEvent::Error(message)
+                    if message.contains("USB DAC") && message.contains("失败")
+            )),
+            "最终失败要带上设备名：{events:?}"
+        );
     }
 
     #[test]

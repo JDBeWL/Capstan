@@ -18,7 +18,10 @@ pub use command::PlayerCommand;
 pub use decode::{LockFreeSource, SymphoniaDecoder, TrackDecoder, WhenEmpty};
 pub use device::AudioDeviceInfo;
 pub use error::{AudioError, Result};
-pub use event::{OutputMode, PlaybackState, PlayerEvent};
+pub use event::{
+    EventReceiver, EventSender, OutputMode, PlaybackState, PlayerEvent, RecvTimeoutError,
+    event_channel,
+};
 pub use mix::{
     Automation, ControlPoint, CurvePreset, MixKind, MixPlan, MixStyle, NextTrack, TempoMode,
 };
@@ -58,7 +61,7 @@ impl Drop for OwnerGuard {
 
 impl AudioHandle {
     /// 启动音频线程。默认使用 rodio 后端，`initial_device` 为 `None` 时跟随系统默认设备。
-    pub fn spawn(events: Sender<PlayerEvent>, initial_device: Option<String>) -> Result<Self> {
+    pub fn spawn(events: EventSender, initial_device: Option<String>) -> Result<Self> {
         Self::spawn_inner(
             events,
             initial_device,
@@ -72,7 +75,7 @@ impl AudioHandle {
 
     /// 启动音频线程，并带上独占后端工厂；没有它时 `SetOutputMode` 只会退回共享。
     pub fn spawn_with_exclusive(
-        events: Sender<PlayerEvent>,
+        events: EventSender,
         initial_device: Option<String>,
         open_exclusive: ExclusiveOpenFn,
     ) -> Result<Self> {
@@ -89,7 +92,7 @@ impl AudioHandle {
 
     /// 启动音频线程，后端由调用方提供；懒创建，第一条命令才开设备，没声卡也能启动。
     /// 返回 `Err` 只表示资源耗尽；设备打不开是懒创建阶段的事，经 [`PlayerEvent::Error`] 上报。
-    pub fn spawn_with<F>(events: Sender<PlayerEvent>, open: F) -> Result<Self>
+    pub fn spawn_with<F>(events: EventSender, open: F) -> Result<Self>
     where
         F: FnOnce() -> Result<Box<dyn AudioBackend>> + Send + 'static,
     {
@@ -103,7 +106,7 @@ impl AudioHandle {
     }
 
     fn spawn_inner(
-        events: Sender<PlayerEvent>,
+        events: EventSender,
         initial_device: Option<String>,
         open: thread::OpenFn,
         open_exclusive: Option<ExclusiveOpenFn>,

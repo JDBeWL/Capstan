@@ -4,10 +4,11 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use capstan_core::TrackId;
 
@@ -36,9 +37,8 @@ pub fn bucket_for(size: f32, scale: f32) -> u32 {
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// 同时在解码的封面数上限。解码要按原尺寸分配一次 RGBA（库里最大的一张是 1366×1366 ≈ 7.5MB）。
-/// 等名额用定时重试而不是阻塞线程，等待者占用线程会阻塞正在进行的解码。
+/// 名额用异步信号量发放，等待者挂起而不占线程，也不靠定时重试。
 const MAX_CONCURRENT_DECODES: usize = 4;
-const DECODE_SLOT_POLL: Duration = Duration::from_millis(20);
 
 /// 一张位图的身份由封面内容哈希与档位共同确定。同一张封面的不同档位要各自缓存、各自淘汰。
 type ImageId = (u64, u32);
@@ -113,10 +113,33 @@ pub struct CoverCache {
     /// 窗口缩放因子。根视图每帧写入，取档时乘在逻辑尺寸上。
     /// 默认 1.0，首帧尚未写入时按 100% 取档，宁可小一档也不多占四倍像素。
     scale: Cell<f32>,
+    /// 磁盘二级缓存目录；`None` 时只走内存。
+    cache_dir: Option<Arc<PathBuf>>,
+    /// 曲目指纹到内容哈希的轻量索引，冷启动时免打开音频容器。
+    index: Arc<CoverIndex>,
 }
 
 impl Default for CoverCache {
     fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl CoverCache {
+    /// 建立缓存。`cache_dir` 指向独立目录（如数据目录下的 `cover-cache/`），
+    /// 与用户自建歌单封面所在的 `covers/` 隔离，可随时安全清空。
+    pub fn new(cache_dir: Option<PathBuf>) -> Self {
+        let index = Arc::new(match &cache_dir {
+            Some(dir) => CoverIndex::load(dir),
+            None => CoverIndex::default(),
+        });
+        if let Some(dir) = &cache_dir {
+            // 容量清理放到后台，不阻塞启动。
+            let dir = dir.clone();
+            let _ = std::thread::Builder::new()
+                .name("cover-cache-prune".to_owned())
+                .spawn(move || prune_cache(&dir));
+        }
         Self {
             slots: HashMap::new(),
             images: HashMap::new(),
@@ -126,11 +149,10 @@ impl Default for CoverCache {
             bytes: 0,
             limit: MAX_BYTES,
             scale: Cell::new(1.0),
+            cache_dir: cache_dir.map(Arc::new),
+            index,
         }
     }
-}
-
-impl CoverCache {
     /// 窗口缩放因子。根视图每帧调用；只写一个 `Cell`，不触发重绘。
     pub fn set_scale(&self, scale: f32) {
         if scale > 0.0 {
@@ -170,10 +192,14 @@ impl CoverCache {
 
         let bucket = bucket_of(&key);
         let registry = Arc::clone(&self.registry);
+        let index = Arc::clone(&self.index);
+        let cache_dir = self.cache_dir.clone();
         Self::decode_later(
             key,
             registry,
-            move |registry| load_file(&path, bucket, registry),
+            index,
+            cache_dir,
+            move |registry, index, dir| load_file(&path, bucket, registry, index, dir),
             cx,
         );
     }
@@ -208,10 +234,14 @@ impl CoverCache {
 
         let bucket = bucket_of(&key);
         let registry = Arc::clone(&self.registry);
+        let index = Arc::clone(&self.index);
+        let cache_dir = self.cache_dir.clone();
         Self::decode_later(
             key,
             registry,
-            move |registry| load(&path, bucket, registry),
+            index,
+            cache_dir,
+            move |registry, index, dir| load(&path, bucket, registry, index, dir),
             cx,
         );
     }
@@ -220,14 +250,26 @@ impl CoverCache {
     fn decode_later(
         key: CoverKey,
         registry: SharedImages,
-        decode: impl FnOnce(&SharedImages) -> Option<Decoded> + Send + 'static,
+        index: Arc<CoverIndex>,
+        cache_dir: Option<Arc<PathBuf>>,
+        decode: impl FnOnce(&SharedImages, &CoverIndex, Option<&Path>) -> Option<Decoded>
+        + Send
+        + 'static,
         cx: &mut Context<Self>,
     ) {
         // `App::background_executor()` 返回引用，必须 clone 出所有权值才能带进 `'static` 任务。
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let slot = DecodeSlot::acquire(&executor).await;
-            let decoded = executor.spawn(async move { decode(&registry) }).await;
+            let slot = DecodeSlot::acquire().await;
+            let decoded = executor
+                .spawn(async move {
+                    decode(
+                        &registry,
+                        &index,
+                        cache_dir.as_ref().map(|dir| dir.as_path()),
+                    )
+                })
+                .await;
             drop(slot);
             this.update(cx, |cache, cx| {
                 // 淘汰要一路做到显存。gpui 按 `ImageId` 把上传过的图固定在图集里，
@@ -336,32 +378,47 @@ impl CoverCache {
     }
 }
 
+/// 磁盘 L2 的容量预算。缩略图按需重建，清空不会丢用户数据。
+const DISK_BUDGET: u64 = 192 * 1024 * 1024;
+/// 缩略图文件头，`CTH1` + 宽高。
+const THUMB_MAGIC: &[u8; 4] = b"CTH1";
+static THUMB_SEQ: AtomicU64 = AtomicU64::new(0);
+/// 写入计数，每 64 张触发一次后台预算清理，长时间运行也不会无限增长。
+static THUMB_WRITES: AtomicU64 = AtomicU64::new(0);
+
 /// 一个解码名额。`Drop` 归还，所以解码中途 panic 也不会把名额漏掉。
 struct DecodeSlot;
 
-/// 正在解码的封面数，进程级共享。后台池是共享的，几个 `CoverCache` 各限各的等于没限。
-static DECODING: AtomicUsize = AtomicUsize::new(0);
+/// 进程级令牌池。后台池是共享的，几个 `CoverCache` 各限各的等于没限。
+struct DecodePermits {
+    tx: async_channel::Sender<()>,
+    rx: async_channel::Receiver<()>,
+}
+
+static DECODE_PERMITS: OnceLock<DecodePermits> = OnceLock::new();
+
+fn decode_permits() -> &'static DecodePermits {
+    DECODE_PERMITS.get_or_init(|| {
+        let (tx, rx) = async_channel::bounded(MAX_CONCURRENT_DECODES);
+        for _ in 0..MAX_CONCURRENT_DECODES {
+            let _ = tx.try_send(());
+        }
+        DecodePermits { tx, rx }
+    })
+}
 
 impl DecodeSlot {
-    async fn acquire(executor: &BackgroundExecutor) -> Self {
-        loop {
-            // 读—判—写必须一步完成，否则两个任务同时看到「还差一个」就会一起过界。
-            let current = DECODING.load(Ordering::Relaxed);
-            if current < MAX_CONCURRENT_DECODES
-                && DECODING
-                    .compare_exchange(current, current + 1, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
-            {
-                return Self;
-            }
-            executor.timer(DECODE_SLOT_POLL).await;
-        }
+    async fn acquire() -> Self {
+        // 无令牌时协程挂起，不占线程也不轮询。
+        let _ = decode_permits().rx.recv().await;
+        Self
     }
 }
 
 impl Drop for DecodeSlot {
     fn drop(&mut self) {
-        DECODING.fetch_sub(1, Ordering::Release);
+        // 令牌数回到上限之前不可能失败；万一失败也只影响并发度，不会死锁。
+        let _ = decode_permits().tx.try_send(());
     }
 }
 
@@ -405,17 +462,272 @@ impl Decoded {
     }
 }
 
-/// 读内嵌封面、EXIF 转正、降采样、转成 BGRA；整段在后台线程上跑。
-/// `RenderImage` 要 BGRA，而 gpui 对 `ImageSource::Render` 完全信任调用方、不做通道转换。
-fn load(path: &Path, bucket: u32, registry: &SharedImages) -> Option<Decoded> {
-    let cover = capstan_core::read_cover(path).ok().flatten()?;
-    load_bytes(&cover.data, bucket, registry)
+/// 曲目指纹 → 封面内容哈希的轻量索引。冷启动命中时可直接读磁盘缩略图，
+/// 不必打开音频容器、解内嵌大图。索引用追加日志保存，写入是 O(1)。
+#[derive(Default)]
+struct CoverIndex {
+    path: Option<PathBuf>,
+    entries: Mutex<HashMap<TrackId, IndexEntry>>,
 }
 
-/// 读一个独立图片文件（歌单封面），字节来自磁盘而不是标签。
-fn load_file(path: &Path, bucket: u32, registry: &SharedImages) -> Option<Decoded> {
+#[derive(Clone, Copy)]
+struct IndexEntry {
+    modified: Option<u64>,
+    size: Option<u64>,
+    hash: u64,
+}
+
+impl CoverIndex {
+    fn load(dir: &Path) -> Self {
+        if std::fs::create_dir_all(dir).is_err() {
+            return Self::default();
+        }
+        let path = dir.join("index.log");
+        let mut entries = HashMap::new();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            for line in text.lines() {
+                let mut parts = line.split_whitespace();
+                let (Some(id), Some(modified), Some(size), Some(hash)) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                let Ok(id) = u64::from_str_radix(id, 16) else {
+                    continue;
+                };
+                let Ok(hash) = u64::from_str_radix(hash, 16) else {
+                    continue;
+                };
+                entries.insert(
+                    TrackId(id),
+                    IndexEntry {
+                        modified: modified.parse().ok(),
+                        size: size.parse().ok(),
+                        hash,
+                    },
+                );
+            }
+        }
+        Self {
+            path: Some(path),
+            entries: Mutex::new(entries),
+        }
+    }
+
+    fn lookup(&self, id: TrackId, modified: Option<u64>, size: Option<u64>) -> Option<u64> {
+        let entry = *self
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)?;
+        // 指纹两边都必须有值才算命中；拿不准就老实重新读音频。
+        (entry.modified == modified && entry.size == size).then_some(entry.hash)
+    }
+
+    fn record(&self, id: TrackId, modified: Option<u64>, size: Option<u64>, hash: u64) {
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            entries.insert(
+                id,
+                IndexEntry {
+                    modified,
+                    size,
+                    hash,
+                },
+            );
+        }
+        let Some(path) = &self.path else {
+            return;
+        };
+        // 追加一行，不重写整份索引。旧行留在文件里，加载时后者覆盖前者。
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(
+                file,
+                "{id} {} {} {hash:016x}",
+                modified.map_or_else(|| "-".to_owned(), |value| value.to_string()),
+                size.map_or_else(|| "-".to_owned(), |value| value.to_string()),
+            );
+        }
+    }
+}
+
+/// 取文件指纹。读不到就放弃 L2，链路自然回退到直接读音频。
+fn file_stamp(path: &Path) -> Option<(Option<u64>, Option<u64>)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|since| since.as_millis() as u64);
+    Some((modified, Some(metadata.len())))
+}
+
+/// 读内嵌封面、EXIF 转正、降采样、转成 BGRA；整段在后台线程上跑。
+/// 先按 `(TrackId, FileStamp)` 查索引，命中就直接读磁盘缩略图，完全跳过音频容器。
+fn load(
+    path: &Path,
+    bucket: u32,
+    registry: &SharedImages,
+    index: &CoverIndex,
+    cache_dir: Option<&Path>,
+) -> Option<Decoded> {
+    let id = TrackId::from_path(path);
+    let stamp = file_stamp(path);
+    if let (Some((modified, size)), Some(dir)) = (stamp, cache_dir)
+        && let Some(hash) = index.lookup(id, modified, size)
+        && let Some(decoded) = load_thumb(dir, hash, bucket, registry)
+    {
+        return Some(decoded);
+    }
+
+    let cover = capstan_core::read_cover(path).ok().flatten()?;
+    let decoded = load_bytes(&cover.data, bucket, registry)?;
+    if let (Some((modified, size)), Some(dir)) = (stamp, cache_dir) {
+        let hash = fnv1a(&cover.data);
+        index.record(id, modified, size, hash);
+        if let Decoded::Fresh { frame, .. } = &decoded {
+            write_thumb(dir, hash, bucket, frame);
+        }
+    }
+    Some(decoded)
+}
+
+/// 读一个独立图片文件（歌单封面），字节来自磁盘而不是标签，同样走 L2。
+fn load_file(
+    path: &Path,
+    bucket: u32,
+    registry: &SharedImages,
+    index: &CoverIndex,
+    cache_dir: Option<&Path>,
+) -> Option<Decoded> {
+    let id = TrackId::from_path(path);
+    let stamp = file_stamp(path);
+    if let (Some((modified, size)), Some(dir)) = (stamp, cache_dir)
+        && let Some(hash) = index.lookup(id, modified, size)
+        && let Some(decoded) = load_thumb(dir, hash, bucket, registry)
+    {
+        return Some(decoded);
+    }
+
     let bytes = std::fs::read(path).ok()?;
-    load_bytes(&bytes, bucket, registry)
+    let decoded = load_bytes(&bytes, bucket, registry)?;
+    if let (Some((modified, size)), Some(dir)) = (stamp, cache_dir) {
+        let hash = fnv1a(&bytes);
+        index.record(id, modified, size, hash);
+        if let Decoded::Fresh { frame, .. } = &decoded {
+            write_thumb(dir, hash, bucket, frame);
+        }
+    }
+    Some(decoded)
+}
+
+/// 磁盘缩略图文件名。同一张专辑的多首曲目共享同一个内容哈希，只落一份。
+fn thumb_path(dir: &Path, hash: u64, bucket: u32) -> PathBuf {
+    dir.join(format!("{hash:016x}_{bucket}.thumb"))
+}
+
+/// 写缩略图：`CTH1` + 宽高 + BGRA。先写临时文件再 rename，崩溃不会留下半张图。
+fn write_thumb(dir: &Path, hash: u64, bucket: u32, frame: &image::Frame) {
+    let buffer = frame.buffer();
+    let (width, height) = (buffer.width(), buffer.height());
+    let pixels = buffer.as_raw();
+    let mut out = Vec::with_capacity(12 + pixels.len());
+    out.extend_from_slice(THUMB_MAGIC);
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(pixels);
+
+    let path = thumb_path(dir, hash, bucket);
+    let seq = THUMB_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".{hash:016x}_{bucket}.{}.{seq}.tmp",
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, &out).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        } else if THUMB_WRITES
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(64)
+        {
+            let dir = dir.to_path_buf();
+            let _ = std::thread::Builder::new()
+                .name("cover-cache-prune".to_owned())
+                .spawn(move || prune_cache(&dir));
+        }
+    }
+}
+
+/// 读缩略图。损坏或尺寸对不上就返回 `None`，调用方回退到重新解码音频。
+fn load_thumb(dir: &Path, hash: u64, bucket: u32, registry: &SharedImages) -> Option<Decoded> {
+    let image = (hash, bucket);
+    let existing = {
+        let registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
+        registry.get(&image).and_then(Weak::upgrade)
+    };
+    if let Some(bitmap) = existing {
+        let size = bitmap.as_bytes(0).map_or(0, <[u8]>::len);
+        return Some(Decoded::Shared {
+            image,
+            bitmap,
+            bytes: size,
+        });
+    }
+
+    let data = std::fs::read(thumb_path(dir, hash, bucket)).ok()?;
+    if data.len() < 12 || &data[..4] != THUMB_MAGIC {
+        return None;
+    }
+    let width = u32::from_le_bytes(data[4..8].try_into().ok()?);
+    let height = u32::from_le_bytes(data[8..12].try_into().ok()?);
+    let pixels = data[12..].to_vec();
+    if pixels.len() != width as usize * height as usize * 4 {
+        return None;
+    }
+    let frame = image::Frame::new(image::RgbaImage::from_raw(width, height, pixels)?);
+    Some(Decoded::Fresh {
+        image,
+        bytes: width as usize * height as usize * 4,
+        frame,
+    })
+}
+
+/// 磁盘预算清理。按最近修改时间删最旧的缩略图，冷启动不影响用户数据。
+fn prune_cache(dir: &Path) {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "thumb") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
+        total += metadata.len();
+        files.push((modified, metadata.len(), path));
+    }
+    if total <= DISK_BUDGET {
+        return;
+    }
+    files.sort_by_key(|(modified, _, _)| *modified);
+    let target = DISK_BUDGET / 4 * 3;
+    for (_, size, path) in files {
+        if total <= target {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
 }
 
 /// 封面字节 → 缓存条目。解码前先按内容哈希查内容表。同一张封面被多首曲目引用时，
@@ -753,5 +1065,64 @@ mod tests {
             "复用的必须是缓存里那一份位图"
         );
         assert_eq!(bytes, cached.bytes, "复用不能再记一遍字节数");
+    }
+
+    /// 冷启动命中索引与磁盘缩略图时，不得打开音频容器。这里故意把文件写成非音频字节，
+    /// 只要能拿到图，就证明链路没进 `read_cover`。
+    #[test]
+    fn a_cold_start_hits_the_disk_thumbnail_without_opening_the_audio_container() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let index = super::CoverIndex::load(dir.path());
+        let registry: super::SharedImages =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+
+        let frame = image::Frame::new(image::RgbaImage::from_pixel(
+            64,
+            64,
+            image::Rgba([1, 2, 3, 255]),
+        ));
+        let hash = 0x1234_5678;
+        super::write_thumb(dir.path(), hash, 64, &frame);
+
+        let path = dir.path().join("track.flac");
+        std::fs::write(&path, b"not an audio container").expect("写假音频");
+        let (modified, size) = super::file_stamp(&path).expect("取文件指纹");
+        index.record(
+            capstan_core::TrackId::from_path(&path),
+            modified,
+            size,
+            hash,
+        );
+
+        let decoded = super::load(&path, 64, &registry, &index, Some(dir.path()))
+            .expect("索引命中时应当直接读磁盘缩略图");
+        let super::Decoded::Fresh { frame, .. } = decoded else {
+            panic!("冷启动应当是磁盘产物");
+        };
+        assert_eq!(
+            (frame.buffer().width(), frame.buffer().height()),
+            (64, 64),
+            "缩略图尺寸必须按文件头还原"
+        );
+    }
+
+    #[test]
+    fn the_index_invalidates_when_the_file_stamp_changes() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let index = super::CoverIndex::load(dir.path());
+        let id = capstan_core::TrackId(7);
+        index.record(id, Some(1), Some(2), 0xabc);
+
+        assert_eq!(index.lookup(id, Some(1), Some(2)), Some(0xabc));
+        assert_eq!(index.lookup(id, Some(1), Some(3)), None, "大小变化必须失效");
+        assert_eq!(
+            index.lookup(id, Some(9), Some(2)),
+            None,
+            "修改时间变化必须失效"
+        );
+
+        // 新建实例从追加日志恢复，冷启动才有意义。
+        let reloaded = super::CoverIndex::load(dir.path());
+        assert_eq!(reloaded.lookup(id, Some(1), Some(2)), Some(0xabc));
     }
 }

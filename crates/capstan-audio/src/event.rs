@@ -92,3 +92,70 @@ pub enum PlayerEvent {
     /// 与 [`Self::Error`] 分开，降级不该把播放状态打回 `Idle`。
     Notice(String),
 }
+
+/// 事件通道的发送端。音频线程用同步的 [`EventSender::send`]，UI 侧用异步的
+/// [`EventReceiver::recv`]，空闲时不会因定时轮询而醒来。
+#[derive(Clone, Debug)]
+pub struct EventSender(async_channel::Sender<PlayerEvent>);
+
+/// 事件通道的接收端，供 UI 协程 `await`。
+#[derive(Clone, Debug)]
+pub struct EventReceiver(async_channel::Receiver<PlayerEvent>);
+
+/// 新建一条无界事件通道。音频线程只在曲目状态变化时发事件，不会积压。
+pub fn event_channel() -> (EventSender, EventReceiver) {
+    let (tx, rx) = async_channel::unbounded();
+    (EventSender(tx), EventReceiver(rx))
+}
+
+impl EventSender {
+    /// 从音频控制线程同步发送。接收端全部关闭时返回事件本身，以便调用方忽略错误。
+    pub fn send(&self, event: PlayerEvent) -> std::result::Result<(), PlayerEvent> {
+        self.0
+            .send_blocking(event)
+            .map_err(async_channel::SendError::into_inner)
+    }
+}
+
+impl EventReceiver {
+    /// 等待下一条事件；通道关闭时返回 `None`。
+    pub async fn recv(&self) -> Option<PlayerEvent> {
+        self.0.recv().await.ok()
+    }
+
+    /// 非阻塞取事件，用于 await 返回后把同批积压一次排空。
+    pub fn try_recv(&self) -> Option<PlayerEvent> {
+        self.0.try_recv().ok()
+    }
+
+    /// 同步等待一段有限时间。仅供测试与无异步运行时的宿主使用。
+    pub fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<PlayerEvent, RecvTimeoutError> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(event) = self.try_recv() {
+                return Ok(event);
+            }
+            if self.is_closed() {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+}
+
+/// [`EventReceiver::recv_timeout`] 的超时/断开原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecvTimeoutError {
+    Timeout,
+    Disconnected,
+}

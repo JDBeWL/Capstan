@@ -1,8 +1,7 @@
 //! 任务栏联动，负责窗口标题、缩略图封面、缩略图按钮与点击分发。
 //! 窗口过程把点击放进队列，这里用定时泵搬到 UI 线程；Windows 之外整体是空实现。
 
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::sync::OnceLock;
 
 use capstan_core::Track;
 use capstan_taskbar::{Art, Labels, Taskbar, TaskbarAction};
@@ -13,7 +12,6 @@ use crate::platform::*;
 
 use super::RootView;
 
-const ACTION_POLL: Duration = Duration::from_millis(50);
 const APP_TITLE: &str = "Capstan";
 const FALLBACK_PNG: &[u8] = include_bytes!("../../assets/brand/capstan-mark-128.png");
 
@@ -46,19 +44,15 @@ impl RootView {
     #[allow(clippy::used_underscore_binding)]
     fn spawn_taskbar_pump(
         &mut self,
-        actions: Arc<Mutex<Vec<TaskbarAction>>>,
+        actions: async_channel::Receiver<TaskbarAction>,
         cx: &mut Context<Self>,
     ) {
-        let executor = cx.background_executor().clone();
         self._taskbar_pump = Some(cx.spawn(async move |this, cx| {
-            loop {
-                executor.timer(ACTION_POLL).await;
-                let pending: Vec<TaskbarAction> = {
-                    let mut queue = actions.lock().unwrap_or_else(PoisonError::into_inner);
-                    queue.drain(..).collect()
-                };
-                if pending.is_empty() {
-                    continue;
+            // 点击由窗口过程直接写入通道，空闲时协程挂起，不再每 50ms 轮询队列。
+            while let Ok(first) = actions.recv().await {
+                let mut pending = vec![first];
+                while let Ok(action) = actions.try_recv() {
+                    pending.push(action);
                 }
                 if this
                     .update(cx, |view, cx| view.handle_taskbar_actions(pending, cx))

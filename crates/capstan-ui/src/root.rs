@@ -124,7 +124,9 @@ impl RootView {
         let playback = cx.new(|cx| PlaybackEntity::new(stored.preferred_device.clone(), cx));
         let library = cx.new(LibraryEntity::new);
         let shell = cx.new(|cx| ShellEntity::new(window, cx));
-        let covers = cx.new(|_| CoverCache::default());
+        // 封面 L2 放在独立目录，与用户自建歌单封面（covers/）隔离，可随时清空重建。
+        let cover_dir = crate::persist::data_dir().map(|dir| dir.join("cover-cache"));
+        let covers = cx.new(|_| CoverCache::new(cover_dir));
         let settings = cx.new(|cx| SettingsEntity::new(stored.clone(), cx));
         let lyrics_entity = cx.new(|cx| LyricsEntity::new(playback.clone(), settings.clone(), cx));
         let lyric_picker =

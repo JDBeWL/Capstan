@@ -2,7 +2,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{self, TryRecvError};
 use std::time::Duration;
 
 use capstan_audio::{
@@ -14,7 +13,7 @@ use capstan_core::Track;
 
 use crate::platform::*;
 
-/// 事件泵节拍。每拍排空积压、只 `notify()` 一次，100ms 把重绘限制在 10Hz。
+/// 进度快照的刷新节拍。仅在播放中运行，暂停、停止与空载时任务直接退出。
 const PUMP_INTERVAL: Duration = Duration::from_millis(100);
 
 /// 混音过半的交接点。走到这里耳朵里后曲才开始占多数，界面此前不该把标题先换过去。
@@ -112,15 +111,19 @@ pub struct PlaybackEntity {
     /// 独占协商到的口径，由音频线程报上来。
     output_detail: String,
 
-    /// 事件泵。持有它任务才不会被提前中断。
-    _pump: Task<()>,
+    /// 事件任务。持有它任务才不会被提前中断。
+    _events: Task<()>,
+    /// 播放中的进度任务。暂停与空载时为 `None`，不再每 100ms 唤醒主线程。
+    progress: Option<Task<()>>,
+    /// 进度任务是否仍在运行。任务自行退出时置假，下次播放重新拉起。
+    progress_live: bool,
 }
 
 impl EventEmitter<PlaybackEvent> for PlaybackEntity {}
 
 impl PlaybackEntity {
     pub fn new(initial_device: Option<String>, cx: &mut Context<Self>) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = capstan_audio::event_channel();
         // 线程起不来（资源耗尽）不是致命错误。退化成没声音但界面可用，原因留在 `error` 里显示。
         let mut startup_error = None;
         let handle =
@@ -143,68 +146,28 @@ impl PlaybackEntity {
             .map_or_else(|| Arc::new(Snapshot::default()), AudioHandle::snapshot);
         let volume = snapshot.volume();
 
-        // `background_executor()` 返回借用，必须 clone 出所有权值才能带进 'static 任务。
-        let executor = cx.background_executor().clone();
-        let pump = cx.spawn(async move |this, cx| {
-            let rx = rx;
-            // 进度只写入共享快照、不发送事件，故「位置变化」与「混音态变化」需自行察觉。
-            let mut shown = Duration::ZERO;
-            let mut shown_mixing = false;
-            let mut shown_mix_progress = 0.0f32;
-            loop {
-                executor.timer(PUMP_INTERVAL).await;
-                let mut batch: Vec<PlayerEvent> = Vec::new();
-                let mut disconnected = false;
-                loop {
-                    match rx.try_recv() {
-                        Ok(event) => batch.push(event),
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            disconnected = true;
-                            break;
-                        }
-                    }
+        // 事件通道是异步的：空闲时 `recv().await` 不占任何定时器，事件到达才唤醒界面。
+        let events_task = cx.spawn(async move |this, cx| {
+            while let Some(first) = rx.recv().await {
+                let mut batch = vec![first];
+                while let Some(event) = rx.try_recv() {
+                    batch.push(event);
                 }
-                let got_events = !batch.is_empty();
-
                 let alive = this
                     .update(cx, |this, cx| {
                         let mut emitted: Vec<PlaybackEvent> = Vec::new();
                         for event in batch {
                             this.apply(event, &mut emitted);
                         }
-                        let moved = this.snapshot.position() != shown;
-                        if moved {
-                            shown = this.snapshot.position();
-                        }
-                        let mixing = this.snapshot.is_mixing();
-                        let mix_flipped = mixing != shown_mixing;
-                        if mix_flipped {
-                            shown_mixing = mixing;
-                            emitted.push(PlaybackEvent::MixingChanged);
-                        }
-                        // 混音进度同理：不进快照事件，攒够一小步才推给订阅者。
-                        let mix_progress = this.snapshot.mix_progress();
-                        if mixing && (mix_progress - shown_mix_progress).abs() >= 0.004 {
-                            shown_mix_progress = mix_progress;
-                            emitted.push(PlaybackEvent::MixProgress);
-                        }
-                        // 暂停与空载时位置不动，也就不重绘。
-                        if got_events || moved || mix_flipped {
-                            cx.notify();
-                        }
+                        // 状态可能在事件里发生变化：播放开始/结束时启停进度任务。
+                        this.sync_progress_task(cx);
+                        cx.notify();
                         for event in emitted {
                             cx.emit(event);
                         }
                     })
                     .is_ok();
-
-                // Err 说明窗口与实体已销毁，必须结束任务，否则造成任务泄漏。
                 if !alive {
-                    break;
-                }
-
-                if disconnected {
                     break;
                 }
             }
@@ -228,8 +191,65 @@ impl PlaybackEntity {
             exclusive_wanted: false,
             output_mode: OutputMode::Shared,
             output_detail: String::new(),
-            _pump: pump,
+            _events: events_task,
+            progress: None,
+            progress_live: false,
         }
+    }
+
+    /// 按播放状态启停进度任务。播放时每 100ms 采样快照，其余状态不保留任何定时器。
+    fn sync_progress_task(&mut self, cx: &mut Context<Self>) {
+        if self.state != PlaybackState::Playing {
+            // 从事件任务里丢弃进度任务即取消，不会与它自身重入。
+            self.progress = None;
+            self.progress_live = false;
+            return;
+        }
+        if self.progress_live {
+            return;
+        }
+        self.progress_live = true;
+        let executor = cx.background_executor().clone();
+        let task = cx.spawn(async move |this, cx| {
+            let mut shown = Duration::ZERO;
+            let mut shown_mixing = false;
+            let mut shown_mix_progress = 0.0f32;
+            loop {
+                executor.timer(PUMP_INTERVAL).await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.state != PlaybackState::Playing {
+                        return false;
+                    }
+                    let position = this.snapshot.position();
+                    let moved = position != shown;
+                    if moved {
+                        shown = position;
+                    }
+                    let mixing = this.snapshot.is_mixing();
+                    let mix_flipped = mixing != shown_mixing;
+                    if mix_flipped {
+                        shown_mixing = mixing;
+                        cx.emit(PlaybackEvent::MixingChanged);
+                    }
+                    let mix_progress = this.snapshot.mix_progress();
+                    if mixing && (mix_progress - shown_mix_progress).abs() >= 0.004 {
+                        shown_mix_progress = mix_progress;
+                        cx.emit(PlaybackEvent::MixProgress);
+                    }
+                    if moved || mix_flipped {
+                        cx.notify();
+                    }
+                    true
+                });
+                match alive {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => break,
+                }
+            }
+            // 任务已退出，允许下一次进入播放时重新拉起。
+            let _ = this.update(cx, |this, _| this.progress_live = false);
+        });
+        self.progress = Some(task);
     }
 
     /// 下发一条命令。音频线程起不来时静默忽略。
@@ -596,7 +616,9 @@ impl PlaybackEntity {
             exclusive_wanted: false,
             output_mode: OutputMode::Shared,
             output_detail: String::new(),
-            _pump: Task::ready(()),
+            _events: Task::ready(()),
+            progress: None,
+            progress_live: false,
         }
     }
 }

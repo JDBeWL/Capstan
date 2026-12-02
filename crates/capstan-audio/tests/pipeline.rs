@@ -5,13 +5,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use capstan_audio::{
-    AudioBackend, AudioError, AudioHandle, OutputMode, PlaybackState, PlayerCommand, PlayerEvent,
-    Result,
+    AudioBackend, AudioError, AudioHandle, EventReceiver, OutputMode, PlaybackState, PlayerCommand,
+    PlayerEvent, RecvTimeoutError, Result, event_channel,
 };
 
 #[derive(Default)]
@@ -102,8 +101,8 @@ impl AudioBackend for FakeBackend {
     }
 }
 
-fn harness() -> (AudioHandle, Receiver<PlayerEvent>, Arc<FakeState>) {
-    let (tx, rx) = channel();
+fn harness() -> (AudioHandle, EventReceiver, Arc<FakeState>) {
+    let (tx, rx) = event_channel();
     let state = Arc::new(FakeState::default());
     let moved = Arc::clone(&state);
 
@@ -115,16 +114,18 @@ fn harness() -> (AudioHandle, Receiver<PlayerEvent>, Arc<FakeState>) {
     (handle, rx, state)
 }
 
-fn wait_for<F>(rx: &Receiver<PlayerEvent>, mut predicate: F) -> Option<PlayerEvent>
+fn wait_for<F>(rx: &EventReceiver, mut predicate: F) -> Option<PlayerEvent>
 where
     F: FnMut(&PlayerEvent) -> bool,
 {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(event) if predicate(&event) => return Some(event),
-            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return None,
+        if let Some(event) = rx.try_recv() {
+            if predicate(&event) {
+                return Some(event);
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
     None
@@ -323,7 +324,7 @@ fn decode_failure_surfaces_as_an_error_not_a_panic() {
 
 #[test]
 fn undecodable_device_does_not_prevent_commands_from_returning() {
-    let (tx, rx) = channel();
+    let (tx, rx) = event_channel();
     let handle = AudioHandle::spawn_with(tx, || {
         Err(AudioError::DeviceOpen("no audio device".to_owned()))
     })
@@ -350,7 +351,7 @@ fn undecodable_device_does_not_prevent_commands_from_returning() {
 fn commands_after_a_failed_device_open_keep_reporting() {
     // 第一次失败时 `open` 已经被 take 走，后续命令走的是「不再重试」那条路。
     // 那一条也必须报出来，否则上层 `load` 乐观设成的播放状态永远没人纠正。
-    let (tx, rx) = channel();
+    let (tx, rx) = event_channel();
     let handle = AudioHandle::spawn_with(tx, || {
         Err(AudioError::DeviceOpen("no audio device".to_owned()))
     })

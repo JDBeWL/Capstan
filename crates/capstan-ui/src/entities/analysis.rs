@@ -4,19 +4,14 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use capstan_analysis::{Cancel, TrackAnalysis, analyze_file};
 use capstan_core::{FileStamp, Track, TrackId};
 
 use crate::platform::*;
 use crate::store::Store;
-
-/// 轮询分析结果的间隔。只在队列有返回时才发出事件，空转零重绘。
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// 任务优先级。数字越小越先执行，顺序为当前曲 > 接下来几首 > 后台整库扫描。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -151,7 +146,7 @@ impl EventEmitter<AnalysisEvent> for AnalysisEntity {}
 impl AnalysisEntity {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let queue = Arc::new(SharedQueue::new());
-        let (tx, rx) = mpsc::channel::<WorkerOutcome>();
+        let (tx, rx) = async_channel::unbounded::<WorkerOutcome>();
 
         let cache = crate::store::open_reader();
         let worker_queue = Arc::clone(&queue);
@@ -160,27 +155,12 @@ impl AnalysisEntity {
             .spawn(move || run_worker(&worker_queue, cache.as_ref(), &tx))
             .ok();
 
-        let executor = cx.background_executor().clone();
         let pump = cx.spawn(async move |this, cx| {
-            loop {
-                executor.timer(POLL_INTERVAL).await;
-                let mut batch = Vec::new();
-                let mut disconnected = false;
-                loop {
-                    match rx.try_recv() {
-                        Ok(item) => batch.push(item),
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            disconnected = true;
-                            break;
-                        }
-                    }
-                }
-                if batch.is_empty() {
-                    if disconnected {
-                        break;
-                    }
-                    continue;
+            // 结果通道是异步的：没有结果时协程挂起，不再每 100ms 唤醒一次。
+            while let Ok(first) = rx.recv().await {
+                let mut batch = vec![first];
+                while let Ok(item) = rx.try_recv() {
+                    batch.push(item);
                 }
                 let alive = this
                     .update(cx, |this, cx| {
@@ -197,7 +177,7 @@ impl AnalysisEntity {
                         cx.notify();
                     })
                     .is_ok();
-                if !alive || disconnected {
+                if !alive {
                     break;
                 }
             }
@@ -324,7 +304,11 @@ impl Drop for AnalysisEntity {
     }
 }
 
-fn run_worker(queue: &SharedQueue, cache: Option<&Store>, tx: &mpsc::Sender<WorkerOutcome>) {
+fn run_worker(
+    queue: &SharedQueue,
+    cache: Option<&Store>,
+    tx: &async_channel::Sender<WorkerOutcome>,
+) {
     while let Some(job) = queue.pop() {
         if queue.shutdown.load(Ordering::Acquire) {
             break;
@@ -333,7 +317,7 @@ fn run_worker(queue: &SharedQueue, cache: Option<&Store>, tx: &mpsc::Sender<Work
         if let Some(cache) = cache
             && let Some(hit) = cache.load_analysis(job.id, job.stamp)
         {
-            let _ = tx.send(WorkerOutcome {
+            let _ = tx.send_blocking(WorkerOutcome {
                 id: job.id,
                 result: Some(Arc::new(hit)),
             });
@@ -344,7 +328,7 @@ fn run_worker(queue: &SharedQueue, cache: Option<&Store>, tx: &mpsc::Sender<Work
             Ok(analysis) => {
                 let analysis = Arc::new(analysis);
                 crate::persist::save_analysis(job.id, Arc::clone(&analysis));
-                let _ = tx.send(WorkerOutcome {
+                let _ = tx.send_blocking(WorkerOutcome {
                     id: job.id,
                     result: Some(analysis),
                 });
@@ -352,7 +336,7 @@ fn run_worker(queue: &SharedQueue, cache: Option<&Store>, tx: &mpsc::Sender<Work
             Err(capstan_analysis::AnalysisError::Cancelled) => break,
             Err(err) => {
                 log::debug!("分析曲目 {} 失败：{err}", job.path.display());
-                let _ = tx.send(WorkerOutcome {
+                let _ = tx.send_blocking(WorkerOutcome {
                     id: job.id,
                     result: None,
                 });

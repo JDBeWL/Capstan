@@ -71,6 +71,8 @@ pub struct Taskbar {
     icons: Icons,
     labels: Labels,
     state: Cell<State>,
+    /// 窗口过程把点击写入的通道接收端。
+    actions: async_channel::Receiver<TaskbarAction>,
     shared: Arc<Shared>,
 }
 
@@ -94,6 +96,7 @@ impl Taskbar {
             ((u64::from(16 * dpi) + 48) / 96).clamp(16, 48) as u32
         };
         let icons = Icons::load(icon_px)?;
+        let (action_tx, action_rx) = async_channel::unbounded();
 
         let initial_client = {
             let mut rect = RECT::default();
@@ -102,7 +105,7 @@ impl Taskbar {
         };
         let shared = Arc::new(Shared {
             art: Mutex::new(None),
-            actions: Arc::new(Mutex::new(Vec::new())),
+            actions: action_tx,
             last_client: Mutex::new(initial_client),
             snapshot: Mutex::new(None),
         });
@@ -131,6 +134,7 @@ impl Taskbar {
             icons,
             labels,
             state: Cell::new(State::default()),
+            actions: action_rx,
             shared,
         };
         let buttons = taskbar.buttons();
@@ -159,8 +163,8 @@ impl Taskbar {
     }
 
     /// 按钮点击的管理线程可轮询队列。队列与窗口过程共享，克隆开销只有一次锁。
-    pub fn actions(&self) -> Arc<Mutex<Vec<TaskbarAction>>> {
-        Arc::clone(&self.shared.actions)
+    pub fn actions(&self) -> async_channel::Receiver<TaskbarAction> {
+        self.actions.clone()
     }
 
     /// 换缩略图内容。`None` 会退回纯色底，调用方应传品牌标当兜底。
@@ -256,7 +260,7 @@ struct State {
 
 struct Shared {
     art: Mutex<Option<Arc<Art>>>,
-    actions: Arc<Mutex<Vec<TaskbarAction>>>,
+    actions: async_channel::Sender<TaskbarAction>,
     /// 最小化后 `GetClientRect` 为 0×0，速览要用最小化前的客户区尺寸。
     last_client: Mutex<(u32, u32)>,
     /// 失焦或最小化前的最后一帧。最小化窗口无法 `PrintWindow`，速览只能回放这张图。
@@ -321,7 +325,7 @@ unsafe extern "system" fn taskbar_proc(
                 _ => None,
             };
             if let Some(action) = action {
-                lock(&shared.actions).push(action);
+                let _ = shared.actions.try_send(action);
                 return LRESULT(0);
             }
         }
