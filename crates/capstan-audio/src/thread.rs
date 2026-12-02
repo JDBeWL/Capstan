@@ -48,11 +48,38 @@ pub(crate) fn run(
     };
 
     loop {
+        let mut shutting_down = false;
         match rx.recv_timeout(TICK) {
             // 收到 Shutdown，或 UI 侧句柄全部 drop，两者均表示结束。
             Ok(PlayerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
-            Ok(command) => thread.handle(command),
+            Ok(command) => {
+                // 先把同批积压的命令排空再走一拍：连续拖动音量时只保留最后一个，
+                // 避免每个命令都触发一次状态广播与 tick。
+                let mut pending_volume = None;
+                let mut next = Some(command);
+                while let Some(command) = next.take().or_else(|| rx.try_recv().ok()) {
+                    match command {
+                        PlayerCommand::Shutdown => {
+                            shutting_down = true;
+                            break;
+                        }
+                        PlayerCommand::SetVolume(volume) => pending_volume = Some(volume),
+                        other => {
+                            if let Some(volume) = pending_volume.take() {
+                                thread.handle(PlayerCommand::SetVolume(volume));
+                            }
+                            thread.handle(other);
+                        }
+                    }
+                }
+                if let Some(volume) = pending_volume {
+                    thread.handle(PlayerCommand::SetVolume(volume));
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {}
+        }
+        if shutting_down {
+            break;
         }
         thread.drain_device_signals(device_signals);
         thread.tick();
@@ -294,9 +321,8 @@ impl AudioThread {
         (Some(id), name)
     }
 
-    /// 重新枚举设备，并把「当前设备是谁」广播出去。
-    fn refresh_devices(&mut self) {
-        let devices = device::enumerate_output_devices();
+    /// 用已经枚举好的设备列表广播，避免同一事件里重复跨 COM 枚举。
+    fn refresh_devices_with(&mut self, devices: Vec<AudioDeviceInfo>) {
         self.default_id = devices
             .iter()
             .find(|device| device.is_default)
@@ -350,10 +376,11 @@ impl AudioThread {
         // 换了目标设备就该再给一次机会，上一次的失败是针对旧设备的。
         self.open_failed = false;
 
-        let target = self.target_now();
+        let devices = device::enumerate_output_devices();
+        let target = Self::target_of(self.device.as_deref(), &devices);
         self.switch_output(target.as_deref());
 
-        self.refresh_devices();
+        self.refresh_devices_with(devices);
     }
 
     /// 设备列表变更时需处理三种情形。选定设备被拔出，先以默认设备顶替；跟随默认时默认设备更换；
@@ -385,7 +412,7 @@ impl AudioThread {
             self.switch_output(target.as_deref());
         }
 
-        self.refresh_devices();
+        self.refresh_devices_with(devices);
     }
 
     fn drain_device_signals(&mut self, signals: &Receiver<DeviceSignal>) {

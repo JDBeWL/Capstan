@@ -3,10 +3,8 @@
 
 use std::f32::consts::TAU;
 
-use capstan_analysis::{
-    ANALYSIS_VERSION, AnalysisCache, Cancel, MusicalMode, analyze_file, analyze_pcm,
-};
-use capstan_core::{FileStamp, TrackId};
+use capstan_analysis::{Cancel, MusicalMode, analyze_file, analyze_pcm};
+use capstan_core::FileStamp;
 
 /// 确定性 LCG，避免测试引入随机源依赖。
 struct Rng(u64);
@@ -320,40 +318,6 @@ fn c_major_progression_is_detected_as_c_major_8b() {
     assert_eq!(key.tonic, 0, "C 大调主音应为 0，实测 {key:?}");
     assert_eq!(key.mode, MusicalMode::Major);
     assert_eq!(key.camelot_code(), "8B");
-}
-
-#[test]
-fn cache_invalidates_on_stamp_or_version_change_and_ignores_corrupt_json() {
-    let dir = tempfile::tempdir().expect("临时目录");
-    let cache = AnalysisCache::new(dir.path().to_path_buf());
-    let id = TrackId(42);
-    let stamp = FileStamp {
-        modified: Some(1_700_000_000_000),
-        size: Some(12_345),
-    };
-    let (pcm, _) = click_track(124.0, 8.0, 0.2, 0.0);
-    let mut analysis =
-        analyze_pcm(22_050, 1, pcm.into_iter(), None, stamp, &Cancel::new()).expect("分析成功");
-
-    cache.save(id, &analysis).expect("写缓存");
-    assert_eq!(cache.load(id, stamp), Some(analysis.clone()));
-
-    // 文件大小变动即未命中。
-    let changed = FileStamp {
-        modified: stamp.modified,
-        size: Some(99_999),
-    };
-    assert_eq!(cache.load(id, changed), None, "文件指纹变动必须失效");
-
-    // 版本号变动即未命中。
-    analysis.version = ANALYSIS_VERSION + 1;
-    cache.save(id, &analysis).expect("覆盖旧版本");
-    assert_eq!(cache.load(id, stamp), None, "版本号不符必须失效");
-
-    // 坏 JSON 返回 None 而不是 panic。
-    let corrupt_path = dir.path().join(format!("{id}.json"));
-    std::fs::write(&corrupt_path, "{坏掉的 json").expect("写入坏缓存");
-    assert_eq!(cache.load(id, stamp), None, "损坏 JSON 应视为未命中");
 }
 
 #[test]

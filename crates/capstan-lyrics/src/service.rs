@@ -1,6 +1,6 @@
 use crate::provider::{LyricCandidate, LyricProvider, SearchQuery};
 use crate::{Endpoints, HttpClient, LyricDocument, LyricsError, RequestControl};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use wana_kana::IsJapaneseChar;
 
@@ -19,11 +19,42 @@ use wiremock::matchers::{method, path, query_param};
 #[cfg(test)]
 use wiremock::{Mock, ResponseTemplate};
 
+/// 酷狗 accesskey 缓存上限。长时运行下只保留最近用过的若干条，避免无界增长。
+const KUGOU_ACCESSKEY_CAP: usize = 256;
+
+/// 同时维护插入顺序的有界映射，命中时把键移到队尾，队首即最久未用。
+#[derive(Debug, Default)]
+struct AccessKeys {
+    entries: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl AccessKeys {
+    fn insert(&mut self, id: String, key: String) {
+        if self.entries.insert(id.clone(), key).is_some() {
+            self.order.retain(|existing| existing != &id);
+        }
+        self.order.push_back(id);
+        while self.entries.len() > KUGOU_ACCESSKEY_CAP {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+    }
+
+    fn get(&mut self, id: &str) -> Option<String> {
+        let key = self.entries.get(id)?.clone();
+        self.order.retain(|existing| existing != id);
+        self.order.push_back(id.to_owned());
+        Some(key)
+    }
+}
+
 /// UI-free facade shared by automatic fetching and the manual picker.
 #[derive(Debug)]
 pub struct LyricsService {
     http: HttpClient,
-    kugou_accesskeys: Mutex<HashMap<String, String>>,
+    kugou_accesskeys: Mutex<AccessKeys>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -36,14 +67,14 @@ impl LyricsService {
     pub fn new() -> Result<Self, LyricsError> {
         Ok(Self {
             http: HttpClient::new()?,
-            kugou_accesskeys: Mutex::new(HashMap::new()),
+            kugou_accesskeys: Mutex::new(AccessKeys::default()),
         })
     }
 
     pub fn for_test(endpoints: Endpoints) -> Self {
         Self {
             http: HttpClient::for_test_endpoints(endpoints),
-            kugou_accesskeys: Mutex::new(HashMap::new()),
+            kugou_accesskeys: Mutex::new(AccessKeys::default()),
         }
     }
 
@@ -146,8 +177,7 @@ impl LyricsService {
                     .map_err(|_| {
                         LyricsError::InvalidPayload("Kugou accesskey cache is poisoned".into())
                     })?
-                    .get(&candidate.provider_song_id)
-                    .cloned();
+                    .get(&candidate.provider_song_id);
                 crate::kugou::fetch(&self.http, candidate, accesskey.as_deref(), control)
             }
         }

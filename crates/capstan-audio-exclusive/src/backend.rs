@@ -297,6 +297,26 @@ impl ExclusiveBackend {
         Ok((Box::new(converted), duration))
     }
 
+    /// 给推送链加上末端处理。单段直出必须原样透传：增益斜坡会从 0 爬升、软削波会
+    /// 改写接近满刻度的样本，两者都会破坏位完美。混音链才需要斜坡抹平双轨接缝。
+    fn shape_output(
+        source: Box<dyn Source<Item = f32> + Send>,
+        format: ExclusiveFormat,
+        ramp: bool,
+    ) -> Box<dyn Source<Item = f32> + Send> {
+        if ramp {
+            Box::new(SoftClip::new(GainRamp::new(
+                source,
+                FADE,
+                format.sample_rate,
+                format.channels,
+                Arc::new(GainControl::new()),
+            )))
+        } else {
+            source
+        }
+    }
+
     /// 先备好整条链（换采样率、按 `start` 跳转、预解码），再一次性换手，停旧推送线程、作废环、起新线程。
     /// 顺序反了，建链耗时全变成断音。
     fn rebuild(
@@ -355,15 +375,11 @@ impl ExclusiveBackend {
             (None, None, segment)
         };
 
-        let control = Arc::new(GainControl::new());
-        let ramped = GainRamp::new(
-            chained_source,
-            FADE,
-            format.sample_rate,
-            format.channels,
-            Arc::clone(&control),
-        );
-        let clipped = SoftClip::new(ramped);
+        // 单段直出（不自动混音、也没有预载段）时不包增益斜坡与软削波：
+        // 那两者都会改动样本，曲首 60ms 还会额外衰减，严格意义上已不是位完美。
+        // 起播、暂停与停止的淡入淡出统一交给渲染线程的 `Renderer::fade`；
+        // 混音链仍需要斜坡来抹平双轨切换的接缝。
+        let source = Self::shape_output(chained_source, format, use_chain);
 
         // 换手时先结束旧推送线程，再作废环内剩余样本。顺序相反时，旧线程会在作废之后
         // 继续写入一批；其写入端携带旧世代号，作废后无法写入任何数据。
@@ -378,7 +394,7 @@ impl ExclusiveBackend {
         let _ = self.commands.send(RenderCommand::Flush);
 
         self.push = Some(push::spawn(
-            clipped,
+            source,
             SampleRing::writer(&self.ring),
             format.sample_rate,
             format.channels,
@@ -725,6 +741,20 @@ impl AudioBackend for ExclusiveBackend {
         };
         let written = self.shared.written.load(Ordering::Acquire);
         written >= start && written < end
+    }
+
+    /// 双轨混音已走比例。`written` 是设备已消费的样本数，环内预读尚未计入，
+    /// 因此不需要再额外扣除缓冲延迟；窗口由推送线程记录的边界提供。
+    fn mix_progress(&self) -> f32 {
+        let Some((start, end)) = self.active_mix_window else {
+            return 0.0;
+        };
+        if end <= start {
+            return 0.0;
+        }
+        let written = self.shared.written.load(Ordering::Acquire);
+        let ratio = written.saturating_sub(start) as f64 / (end - start) as f64;
+        ratio.clamp(0.0, 1.0) as f32
     }
 
     fn play(&mut self) -> std::result::Result<(), AudioError> {
@@ -1213,5 +1243,97 @@ mod tests {
             "跨段后进度应从 in_start 起算：{:?}",
             backend.position()
         );
+    }
+
+    /// 单段直出不得在推送链末端再做增益斜坡或软削波，否则首帧就不是原始样本。
+    struct MemSource {
+        samples: Vec<f32>,
+        pos: usize,
+        rate: SampleRate,
+        channels: ChannelCount,
+    }
+
+    impl Iterator for MemSource {
+        type Item = f32;
+
+        fn next(&mut self) -> Option<f32> {
+            let sample = self.samples.get(self.pos).copied()?;
+            self.pos += 1;
+            Some(sample)
+        }
+    }
+
+    impl Source for MemSource {
+        fn current_span_len(&self) -> Option<usize> {
+            None
+        }
+
+        fn channels(&self) -> ChannelCount {
+            self.channels
+        }
+
+        fn sample_rate(&self) -> SampleRate {
+            self.rate
+        }
+
+        fn total_duration(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    fn source(samples: &[f32]) -> Box<dyn Source<Item = f32> + Send> {
+        Box::new(MemSource {
+            samples: samples.to_owned(),
+            pos: 0,
+            rate: sample_rate(48_000),
+            channels: channel_count(2),
+        })
+    }
+
+    fn format() -> ExclusiveFormat {
+        ExclusiveFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: capstan_audio_simd::PcmFormat::F32,
+            block_align: 8,
+        }
+    }
+
+    #[test]
+    fn the_direct_path_passes_samples_through_unmodified() {
+        let input = [0.25f32, -0.5, 0.75, -1.0];
+        let mut direct = ExclusiveBackend::shape_output(source(&input), format(), false);
+        for expected in input {
+            assert_eq!(direct.next(), Some(expected), "单段直出的首帧必须原样透传");
+        }
+    }
+
+    #[test]
+    fn the_mix_path_still_ramps_in_to_avoid_a_click() {
+        let mut ramped = ExclusiveBackend::shape_output(source(&[0.25, -0.5]), format(), true);
+        assert_eq!(ramped.next(), Some(0.0), "混音链保留从静音起爬的增益斜坡");
+    }
+
+    #[test]
+    fn mix_progress_follows_the_device_side_window() {
+        let open: OpenStream = Box::new(|_, _| {
+            let control = Arc::new(FakeControl::default());
+            Ok(Box::new(FakeStream { control }) as Box<dyn RenderStream>)
+        });
+        let mut backend = ExclusiveBackend::open_with(None, open).expect("开流");
+        assert_eq!(backend.mix_progress(), 0.0, "没有混音窗口时恒为 0");
+
+        backend.active_mix_window = Some((1_000, 3_000));
+        backend.shared.written.store(1_000, Ordering::SeqCst);
+        assert!(backend.mix_progress().abs() < 1e-6);
+
+        backend.shared.written.store(2_000, Ordering::SeqCst);
+        assert!((backend.mix_progress() - 0.5).abs() < 1e-6);
+
+        backend.shared.written.store(3_000, Ordering::SeqCst);
+        assert_eq!(backend.mix_progress(), 1.0);
+
+        backend.shared.written.store(9_000, Ordering::SeqCst);
+        assert_eq!(backend.mix_progress(), 1.0, "越过窗口后不得超出 1.0");
     }
 }

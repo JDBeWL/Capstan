@@ -1,8 +1,7 @@
-//! 离线音频分析内核，包含 BPM、节拍网格、小节线、乐句、能量包络、响度、调性与缓存。
+//! 离线音频分析内核，包含 BPM、节拍网格、小节线、乐句、能量包络、响度与调性。
 
 pub mod arrange;
 pub mod beats;
-pub mod cache;
 pub mod error;
 pub mod key;
 pub mod loudness;
@@ -19,7 +18,6 @@ use std::path::Path;
 use capstan_core::FileStamp;
 
 pub use arrange::{ArrangeItem, arrange_queue, pair_score};
-pub use cache::AnalysisCache;
 pub use error::{AnalysisError, Result};
 pub use model::{ANALYSIS_VERSION, Cancel, KeyInfo, MusicalMode, TrackAnalysis};
 pub use planner::{

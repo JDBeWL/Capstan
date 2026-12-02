@@ -50,7 +50,7 @@ pub enum Quality {
 
 /// 无损编码集合。判据是容器与编码而不是采样规格：
 /// 16bit/44.1kHz 的 FLAC 仍是无损，24bit 的 mp3 仍是有损。
-const LOSSLESS_FORMATS: [&str; 5] = ["flac", "wav", "ape", "alac", "aiff"];
+const LOSSLESS_FORMATS: [&str; 8] = ["flac", "wav", "wave", "ape", "alac", "aiff", "aif", "wv"];
 
 /// 高于 CD 的门槛。≥ 24bit 且 ≥ 96kHz，两个条件都要。只抬采样率而仍是 16bit，量化噪声没变。
 const HIRES_BITS: u8 = 24;

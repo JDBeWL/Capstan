@@ -193,8 +193,10 @@ pub struct LyricsView {
     /// 当前行与当前字。只在它们变化时 `notify`，把跟随进度的重绘压到每句每字一次。
     active: Option<usize>,
     word: Option<usize>,
-    /// 逐字填充节拍器，见 [`Self::new`]。
-    _sweep_clock: Task<()>,
+    /// 逐字填充节拍器。只在需要连续刷新时运行，条件消失即退出，见 [`Self::ensure_sweep_clock`]。
+    sweep_clock: Option<Task<()>>,
+    /// 节拍器任务是否仍在跑。任务退出时自行置假，下次需要时重新拉起。
+    sweep_live: bool,
     /// 邻行高度表，按歌词、正文宽度、字号与罗马音开关缓存，见 [`Self::ensure_heights`]。
     /// 缓存避免每帧对整首歌词重新折行。
     idle_heights: Vec<f32>,
@@ -483,32 +485,6 @@ impl LyricsView {
                 cx.notify();
             }
         });
-        // 逐字填充按绝对时刻对齐的固定间隔刷新，避免每帧重排裁剪层。
-        // 滚动与填充分别使用独立间隔。
-        let executor = cx.background_executor().clone();
-        let sweep_clock = cx.spawn(async move |this, cx| {
-            let mut step = SWEEP_STEP;
-            loop {
-                executor.timer(step).await;
-                // 仅在滚动或逐字填充期间刷新，静止期间避免整屏重绘。
-                step = match this.update(cx, |this, cx| {
-                    let scrolling = this.scroll.is_animating();
-                    let sweeping = scrolling || this.sweep_running(cx);
-                    if scrolling {
-                        // 整列随滚动偏移平移，必须重绘。
-                        cx.notify();
-                    }
-                    if sweeping {
-                        // 当前句是兄弟视图，单独通知不会标脏整列。
-                        this.active_row.update(cx, |_, cx| cx.notify());
-                    }
-                    if scrolling { SCROLL_STEP } else { SWEEP_STEP }
-                }) {
-                    Ok(step) => step,
-                    Err(_) => break,
-                };
-            }
-        });
         // 当前句仅持有弱句柄，状态统一保存在本视图，避免重复维护。
         let weak = cx.weak_entity();
         let active_row = cx.new(|_| ActiveRow::new(weak.clone()));
@@ -528,7 +504,8 @@ impl LyricsView {
             show_romaji,
             active: None,
             word: None,
-            _sweep_clock: sweep_clock,
+            sweep_clock: None,
+            sweep_live: false,
             heights: Vec::new(),
             idle_heights: Vec::new(),
             heights_key: None,
@@ -590,6 +567,53 @@ impl LyricsView {
         };
         let position = self.playback.read(cx).position();
         position >= first.start && position < last.end
+    }
+
+    /// 当前是否需要连续刷新：滚动缓动未走完，或当前句正在逐字演唱。
+    fn needs_clock(&self, cx: &App) -> bool {
+        self.scroll.is_animating() || self.sweep_running(cx)
+    }
+
+    /// 按需拉起逐字节拍器。每次唤醒先自检，条件不再满足就退出；
+    /// 因此歌词页关闭、暂停或停在句间时，主线程不会被 16ms 定时器空转。
+    fn ensure_sweep_clock(&mut self, cx: &mut Context<Self>) {
+        if !self.needs_clock(cx) {
+            // 丢弃未完成的任务即取消；已完成的任务在这里释放也无害。
+            self.sweep_clock = None;
+            self.sweep_live = false;
+            return;
+        }
+        if self.sweep_live {
+            return;
+        }
+        self.sweep_live = true;
+        let executor = cx.background_executor().clone();
+        let clock = cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(Some(step)) = this.update(cx, |this, cx| {
+                    let scrolling = this.scroll.is_animating();
+                    let sweeping = this.sweep_running(cx);
+                    if !scrolling && !sweeping {
+                        return None;
+                    }
+                    if scrolling {
+                        // 整列随滚动偏移平移，必须重绘。
+                        cx.notify();
+                    }
+                    if sweeping {
+                        // 当前句是兄弟视图，单独通知不会标脏整列。
+                        this.active_row.update(cx, |_, cx| cx.notify());
+                    }
+                    Some(if scrolling { SCROLL_STEP } else { SWEEP_STEP })
+                }) else {
+                    break;
+                };
+                executor.timer(step).await;
+            }
+            // 任务退出后允许下一个满足条件的唤醒重新拉起。
+            let _ = this.update(cx, |this, _| this.sweep_live = false);
+        });
+        self.sweep_clock = Some(clock);
     }
 
     /// 已解析好的歌词。当前句每帧从它读取，取不到即为空状态。
@@ -793,9 +817,11 @@ impl LyricsView {
         }
         self.was_open = showing;
         if !showing {
+            self.ensure_sweep_clock(cx);
             return;
         }
         let Loaded::Ready(lyrics) = &self.state else {
+            self.ensure_sweep_clock(cx);
             return;
         };
         let position = self.playback.read(cx).position();
@@ -819,6 +845,8 @@ impl LyricsView {
             // 换字时只有当前句的字色变化，静态行不动。
             self.refresh_active_row(cx);
         }
+        // 进入或离开逐字区间时启停节拍器，句间与暂停态不占用主线程定时器。
+        self.ensure_sweep_clock(cx);
     }
 }
 
@@ -1415,6 +1443,8 @@ impl Render for LyricsView {
             self.scroll.animate_to(offset);
         }
         self.shown_offset = self.scroll.value();
+        // 滚动缓动由节拍器推进；本帧若刚起一段缓动，就在这里把任务拉起来。
+        self.ensure_sweep_clock(cx);
 
         let has_romaji = self.lyrics().is_some_and(has_romaji);
         let tools = self.lyrics_tools(has_romaji, window, cx);

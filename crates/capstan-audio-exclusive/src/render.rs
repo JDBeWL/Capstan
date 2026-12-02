@@ -4,19 +4,18 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use capstan_audio_simd::PcmFormat;
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 
 use crate::device::{ExclusiveFormat, OpenStream, RenderStream};
 use crate::ring::RingReader;
 
 /// 等待设备事件的最长时间。命令也靠这一拍轮询，所以不能取太长。
 const EVENT_TIMEOUT_MS: u32 = 5;
-/// 不在播放状态时的轮询间隔。
-const IDLE_SLEEP: Duration = Duration::from_millis(10);
+/// 不在播放状态时推进淡入淡出的节拍。淡出本身只有几十毫秒，按需唤醒即可。
+const IDLE_SLICE: Duration = Duration::from_millis(5);
 /// 单轮最多搬运的采样数。约 170ms @48k 立体声，远大于任何设备周期，
 /// 一次分配到位之后循环里不再扩容。
 const MAX_CHUNK_SAMPLES: usize = 16_384;
@@ -150,27 +149,49 @@ pub fn run(
     log::info!("独占输出渲染线程已启动");
 
     loop {
-        let mut shutting_down = false;
-        while let Ok(command) = commands.try_recv() {
-            match command {
-                RenderCommand::Shutdown => {
-                    shutting_down = true;
-                    break;
+        if renderer.playing {
+            let mut shutting_down = false;
+            while let Ok(command) = commands.try_recv() {
+                match command {
+                    RenderCommand::Shutdown => {
+                        shutting_down = true;
+                        break;
+                    }
+                    other => renderer.handle(other),
                 }
-                other => renderer.handle(other),
             }
+            if shutting_down {
+                break;
+            }
+
+            renderer.advance_fade();
+            if renderer.playing {
+                renderer.pump();
+            }
+            renderer.release_if_idle();
+            continue;
         }
-        if shutting_down {
-            break;
+
+        // 空闲态阻塞等命令，不再每 10ms 空转。只有淡出尚未走完或独占流还在宽限期内时
+        // 才按截止时刻醒来；其余时间完全由命令通道唤醒。
+        let command = match renderer.wake_deadline() {
+            Some(deadline) => match commands.recv_deadline(deadline) {
+                Ok(command) => Some(command),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+            None => match commands.recv() {
+                Ok(command) => Some(command),
+                Err(_) => break,
+            },
+        };
+        match command {
+            Some(RenderCommand::Shutdown) => break,
+            Some(other) => renderer.handle(other),
+            None => {}
         }
 
         renderer.advance_fade();
-
-        if renderer.playing {
-            renderer.pump();
-        } else {
-            thread::sleep(IDLE_SLEEP);
-        }
         renderer.release_if_idle();
     }
 
@@ -276,6 +297,17 @@ impl Renderer {
         self.drain_deadline = None;
         // 从当前增益淡入到 1.0，暂停后恢复则由 0 起始。
         self.fade.to(1.0, FadeThen::Nothing);
+    }
+
+    /// 空闲态下一次必须醒来的时刻。淡出进行中按 `IDLE_SLICE` 推进，设备宽限期到点释放；
+    /// 两者都没有时返回 `None`，调用方可以无限阻塞等命令。
+    fn wake_deadline(&self) -> Option<Instant> {
+        let fading = self.fade.factor != self.fade.target || self.fade.then != FadeThen::Nothing;
+        let fade_at = fading.then(|| Instant::now() + IDLE_SLICE);
+        match (fade_at, self.release_deadline) {
+            (Some(fade), Some(release)) => Some(fade.min(release)),
+            (fade, release) => fade.or(release),
+        }
     }
 
     /// 播放结束后的空闲宽限期已满，关闭独占流，不再占用设备。

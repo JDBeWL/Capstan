@@ -54,8 +54,8 @@ const ID_LIKE: u32 = 0x4A14;
 /// 缩略图留白，BGRA。深色在浅色任务栏上同样可读。
 const BACKGROUND: [u8; 4] = [0x0D, 0x0D, 0x0D, 0xFF];
 
-/// `PW_CLIENTONLY | PW_RENDERFULLCONTENT` 只画客户区，且带上 DirectComposition 内容。
-/// 少了 CLIENTONLY 会把非客户区也画进客户区尺寸的位图，预览左侧出现黑边。
+/// `PW_CLIENTONLY | PW_RENDERFULLCONTENT` 只画客户区，且带上 `DirectComposition` 内容。
+/// 少了 `CLIENTONLY` 会把非客户区也画进客户区尺寸的位图，预览左侧出现黑边。
 const PRINT_CLIENT_FULL_CONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(3);
 
 const PREV_PNG: &[u8] = include_bytes!("../assets/prev.png");
@@ -97,7 +97,7 @@ impl Taskbar {
 
         let initial_client = {
             let mut rect = RECT::default();
-            let _ = unsafe { GetClientRect(hwnd, &mut rect) };
+            let _ = unsafe { GetClientRect(hwnd, &raw mut rect) };
             (rect.right.max(1) as u32, rect.bottom.max(1) as u32)
         };
         let shared = Arc::new(Shared {
@@ -110,7 +110,7 @@ impl Taskbar {
             SetWindowLongPtrW(
                 hwnd,
                 GWLP_WNDPROC,
-                taskbar_proc as *const () as usize as isize,
+                (taskbar_proc as *const () as usize).cast_signed(),
             )
         };
         if old_proc == 0 {
@@ -242,7 +242,7 @@ impl Drop for Taskbar {
         // 窗口先销毁时子类化表已被 WM_NCDESTROY 清掉，这里只恢复还活着的窗口。
         let subclass = lock(subclasses()).remove(&(self.hwnd.0 as isize));
         if let Some(subclass) = subclass {
-            unsafe { SetWindowLongPtrW(self.hwnd, GWLP_WNDPROC, subclass.old_proc as isize) };
+            unsafe { SetWindowLongPtrW(self.hwnd, GWLP_WNDPROC, subclass.old_proc.cast_signed()) };
         }
     }
 }
@@ -413,7 +413,7 @@ fn clamp_request(width: u32, height: u32) -> (u32, u32) {
 /// 速览位图尺寸。最小化后客户区是 0×0，回退到最近一次非零尺寸。
 fn preview_size(hwnd: HWND, shared: &Shared) -> (u32, u32) {
     let mut rect = RECT::default();
-    if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() && rect.right > 0 && rect.bottom > 0 {
+    if unsafe { GetClientRect(hwnd, &raw mut rect) }.is_ok() && rect.right > 0 && rect.bottom > 0 {
         let size = (rect.right as u32, rect.bottom as u32);
         *lock(&shared.last_client) = size;
         return clamp_preview(size);
@@ -553,8 +553,8 @@ fn bitmap_info(width: u32, height: u32) -> BITMAPINFO {
     BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width as i32,
-            biHeight: -(height as i32),
+            biWidth: width.cast_signed(),
+            biHeight: -height.cast_signed(),
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -568,7 +568,15 @@ fn create_dib(width: u32, height: u32, pixels: &[u8]) -> Option<HBITMAP> {
     unsafe {
         let info = bitmap_info(width, height);
         let mut bits: *mut c_void = ptr::null_mut();
-        let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        let bitmap = CreateDIBSection(
+            None,
+            &raw const info,
+            DIB_RGB_COLORS,
+            &raw mut bits,
+            None,
+            0,
+        )
+        .ok()?;
         if bits.is_null() || pixels.len() < width as usize * height as usize * 4 {
             let _ = DeleteObject(bitmap.into());
             return None;
@@ -583,7 +591,15 @@ fn create_blank_dib(width: u32, height: u32) -> Option<(HBITMAP, *mut c_void)> {
     unsafe {
         let info = bitmap_info(width, height);
         let mut bits: *mut c_void = ptr::null_mut();
-        let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        let bitmap = CreateDIBSection(
+            None,
+            &raw const info,
+            DIB_RGB_COLORS,
+            &raw mut bits,
+            None,
+            0,
+        )
+        .ok()?;
         if bits.is_null() {
             let _ = DeleteObject(bitmap.into());
             return None;
@@ -613,16 +629,15 @@ impl Icons {
         ];
         let mut loaded = Vec::with_capacity(sources.len());
         for source in sources {
-            match icon_from_png(source, px) {
-                Some(icon) => loaded.push(icon),
-                None => {
-                    for icon in loaded {
-                        unsafe {
-                            let _ = DestroyIcon(icon);
-                        }
+            if let Some(icon) = icon_from_png(source, px) {
+                loaded.push(icon);
+            } else {
+                for icon in loaded {
+                    unsafe {
+                        let _ = DestroyIcon(icon);
                     }
-                    return None;
                 }
+                return None;
             }
         }
         Some(Self {
@@ -666,7 +681,13 @@ fn icon_from_png(bytes: &[u8], px: u32) -> Option<HICON> {
     let mask_bytes = vec![0u8; (px as usize).div_ceil(8) * px as usize];
 
     unsafe {
-        let mask = CreateBitmap(px as i32, px as i32, 1, 1, Some(mask_bytes.as_ptr().cast()));
+        let mask = CreateBitmap(
+            px.cast_signed(),
+            px.cast_signed(),
+            1,
+            1,
+            Some(mask_bytes.as_ptr().cast()),
+        );
         if mask.is_invalid() {
             let _ = DeleteObject(color.into());
             return None;
@@ -678,7 +699,7 @@ fn icon_from_png(bytes: &[u8], px: u32) -> Option<HICON> {
             hbmMask: mask,
             hbmColor: color,
         };
-        let icon = CreateIconIndirect(&info).ok();
+        let icon = CreateIconIndirect(&raw const info).ok();
         let _ = DeleteObject(color.into());
         let _ = DeleteObject(mask.into());
         icon
