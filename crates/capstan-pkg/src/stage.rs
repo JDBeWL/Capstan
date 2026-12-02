@@ -1,0 +1,405 @@
+//! 安装暂存与提交。下载的 ZIP 先解压到隔离目录，完成清单、权限、资产与 WCAG 验收后，
+//! 才一次性改名进 `themes/` 或 `plugins/`。任何一步失败都清理暂存，不留下半装状态。
+//!
+//! 真正的网络下载在宿主：本模块只接收一个已落盘的 ZIP，因此可用本地文件完整测试。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use capstan_plugin_api::{PermissionSet, PluginId, PluginManifest};
+use capstan_theme::{ThemeId, ThemePackage};
+
+use crate::digest::sha256_file;
+use crate::error::PkgError;
+use crate::safe_zip::{ExtractLimits, extract_zip, find_package_root};
+use crate::source::SourceRecord;
+use crate::url::PackageKind;
+
+/// `manifest.toml` 体积上限。
+pub const MAX_PLUGIN_MANIFEST_BYTES: u64 = 256 * 1024;
+
+/// 暂存包的验收摘要，直接用于安装确认卡。
+#[derive(Clone, Debug)]
+pub enum PackageSummary {
+    Theme {
+        id: ThemeId,
+        name: String,
+        version: String,
+        /// 例如「64 项 WCAG 检查，0 项未达标」。
+        audit_summary: String,
+    },
+    Plugin {
+        id: PluginId,
+        name: String,
+        version: String,
+        permissions: PermissionSet,
+    },
+}
+
+impl PackageSummary {
+    #[must_use]
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Theme { id, .. } => id.as_str(),
+            Self::Plugin { id, .. } => id.as_str(),
+        }
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Theme { name, .. } | Self::Plugin { name, .. } => name,
+        }
+    }
+
+    #[must_use]
+    pub fn version(&self) -> &str {
+        match self {
+            Self::Theme { version, .. } | Self::Plugin { version, .. } => version,
+        }
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> PackageKind {
+        match self {
+            Self::Theme { .. } => PackageKind::Theme,
+            Self::Plugin { .. } => PackageKind::Plugin,
+        }
+    }
+
+    #[must_use]
+    pub fn permissions(&self) -> Option<&PermissionSet> {
+        match self {
+            Self::Theme { .. } => None,
+            Self::Plugin { permissions, .. } => Some(permissions),
+        }
+    }
+
+    #[must_use]
+    pub fn audit_summary(&self) -> Option<&str> {
+        match self {
+            Self::Theme { audit_summary, .. } => Some(audit_summary),
+            Self::Plugin { .. } => None,
+        }
+    }
+}
+
+/// 已验收、等待提交的包。
+#[derive(Clone, Debug)]
+pub struct StagedPackage {
+    /// 隔离暂存目录，提交或失败后整个删除。
+    pub staging_dir: PathBuf,
+    /// 包根目录（含 `theme.toml` / `manifest.toml`）。
+    pub root: PathBuf,
+    pub kind: PackageKind,
+    pub summary: PackageSummary,
+    /// 原始 ZIP 的 SHA-256。
+    pub sha256: String,
+}
+
+/// 解压并验收一个 ZIP。
+///
+/// `subpath` 对应 Monorepo 子目录；`host_api` 与 `host_capstan` 用于插件版本兼容检查。
+pub fn stage_zip(
+    zip_path: &Path,
+    work_root: &Path,
+    kind: PackageKind,
+    subpath: Option<&str>,
+    host_api: &str,
+    host_capstan: &str,
+) -> Result<StagedPackage, PkgError> {
+    fs::create_dir_all(work_root).map_err(|source| PkgError::Io {
+        path: work_root.to_path_buf(),
+        source,
+    })?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let staging_dir = work_root.join(format!("staging-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&staging_dir).map_err(|source| PkgError::Io {
+        path: staging_dir.clone(),
+        source,
+    })?;
+    let content = staging_dir.join("content");
+    match stage_inner(
+        zip_path,
+        &staging_dir,
+        &content,
+        kind,
+        subpath,
+        host_api,
+        host_capstan,
+    ) {
+        Ok(staged) => Ok(staged),
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            Err(error)
+        }
+    }
+}
+
+fn stage_inner(
+    zip_path: &Path,
+    staging_dir: &Path,
+    content: &Path,
+    kind: PackageKind,
+    subpath: Option<&str>,
+    host_api: &str,
+    host_capstan: &str,
+) -> Result<StagedPackage, PkgError> {
+    let outcome = extract_zip(zip_path, content, &ExtractLimits::for_kind(kind))?;
+    if outcome.files.is_empty() {
+        return Err(PkgError::MissingRoot(kind.manifest_name().to_owned()));
+    }
+    let root = find_package_root(content, subpath, kind.manifest_name())?;
+    let sha256 = sha256_file(zip_path)?;
+    let summary = match kind {
+        PackageKind::Theme => {
+            let package = ThemePackage::load_dir(&root)?;
+            let audits = package.audit_all();
+            let checks: usize = audits.iter().map(|(_, _, audit)| audit.checks.len()).sum();
+            let failures: usize = audits
+                .iter()
+                .map(|(_, _, audit)| audit.failure_count())
+                .sum();
+            PackageSummary::Theme {
+                id: package.manifest.id.clone(),
+                name: package.manifest.name.clone(),
+                version: package.manifest.version.to_string(),
+                audit_summary: format!("{checks} 项 WCAG 检查，{failures} 项未达标"),
+            }
+        }
+        PackageKind::Plugin => {
+            let canonical_root = root.canonicalize().map_err(|source| PkgError::Io {
+                path: root.clone(),
+                source,
+            })?;
+            let manifest_path = root.join("manifest.toml");
+            let metadata = fs::metadata(&manifest_path).map_err(|source| PkgError::Io {
+                path: manifest_path.clone(),
+                source,
+            })?;
+            if metadata.len() > MAX_PLUGIN_MANIFEST_BYTES {
+                return Err(PkgError::ZipLimit(format!(
+                    "manifest.toml 体积 {} 超过上限 {MAX_PLUGIN_MANIFEST_BYTES}",
+                    metadata.len()
+                )));
+            }
+            let source = fs::read_to_string(&manifest_path).map_err(|source| PkgError::Io {
+                path: manifest_path,
+                source,
+            })?;
+            let manifest = PluginManifest::parse(&source)?;
+            let permissions = manifest.validate(host_api, host_capstan)?;
+            let entry = root.join(&manifest.entrypoint);
+            let entry = entry.canonicalize().map_err(|_| {
+                PkgError::Plugin(capstan_plugin_api::PluginError::Manifest(format!(
+                    "入口文件 {:?} 不存在",
+                    manifest.entrypoint
+                )))
+            })?;
+            if !entry.starts_with(&canonical_root) || !entry.is_file() {
+                return Err(PkgError::Plugin(capstan_plugin_api::PluginError::Manifest(
+                    "入口文件指向包外或不是普通文件".to_owned(),
+                )));
+            }
+            PackageSummary::Plugin {
+                id: manifest.id.clone(),
+                name: manifest.name.clone(),
+                version: manifest.version.to_string(),
+                permissions,
+            }
+        }
+    };
+    Ok(StagedPackage {
+        staging_dir: staging_dir.to_path_buf(),
+        root,
+        kind,
+        summary,
+        sha256,
+    })
+}
+
+/// 把暂存包原子改名到目标目录。目标已存在时拒绝，升级由上层先卸载或使用替换流程。
+pub fn commit(staged: &StagedPackage, dest_root: &Path) -> Result<PathBuf, PkgError> {
+    fs::create_dir_all(dest_root).map_err(|source| PkgError::Io {
+        path: dest_root.to_path_buf(),
+        source,
+    })?;
+    let dest = dest_root.join(staged.summary.id());
+    if dest.exists() {
+        return Err(PkgError::AlreadyInstalled(dest));
+    }
+    fs::rename(&staged.root, &dest).map_err(|source| PkgError::Io {
+        path: dest.clone(),
+        source,
+    })?;
+    let _ = fs::remove_dir_all(&staged.staging_dir);
+    Ok(dest)
+}
+
+/// 提交并写入 `source.json`。溯源写入失败时回滚整个目录。
+pub fn commit_with_source(
+    staged: &StagedPackage,
+    dest_root: &Path,
+    record: &SourceRecord,
+) -> Result<PathBuf, PkgError> {
+    let dest = commit(staged, dest_root)?;
+    if let Err(error) = record.write_to(&dest) {
+        let _ = fs::remove_dir_all(&dest);
+        return Err(error);
+    }
+    Ok(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::io::Write;
+
+    use super::{commit, stage_zip};
+    use crate::url::PackageKind;
+
+    fn write_zip(path: &std::path::Path, entries: &[(&str, &[u8])]) {
+        let file = File::create(path).expect("建 ZIP");
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes) in entries {
+            if name.ends_with('/') {
+                writer.add_directory(*name, options).expect("建目录");
+            } else {
+                writer.start_file(*name, options).expect("建条目");
+                writer.write_all(bytes).expect("写条目");
+            }
+        }
+        writer.finish().expect("收尾");
+    }
+
+    const THEME: &str = r##"
+schema_version = 1
+id = "test.stage"
+name = "Stage"
+version = "1.0.0"
+
+[palettes.light]
+signal = "#335eea"
+"##;
+
+    const PLUGIN: &str = r#"
+schema_version = 1
+id = "com.example.stage"
+name = "Stage Plugin"
+version = "1.0.0"
+api_version = "0.1.0"
+
+[permissions]
+network = ["api.example.com"]
+"#;
+
+    #[test]
+    fn stages_and_commits_a_theme() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let zip_path = temp.path().join("theme.zip");
+        write_zip(
+            &zip_path,
+            &[
+                ("theme-main/", b""),
+                ("theme-main/theme.toml", THEME.as_bytes()),
+            ],
+        );
+        let staged = stage_zip(
+            &zip_path,
+            &temp.path().join("staging"),
+            PackageKind::Theme,
+            None,
+            "0.1.0",
+            "0.9.0",
+        )
+        .expect("应能暂存");
+        assert_eq!(staged.summary.id(), "test.stage");
+        assert_eq!(staged.kind, PackageKind::Theme);
+        assert!(staged.summary.audit_summary().is_some());
+
+        let dest = commit(&staged, &temp.path().join("themes")).expect("应能提交");
+        assert!(dest.join("theme.toml").is_file());
+        assert_eq!(
+            dest.file_name().and_then(|name| name.to_str()),
+            Some("test.stage")
+        );
+    }
+
+    #[test]
+    fn stages_a_plugin_with_permissions() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let zip_path = temp.path().join("plugin.zip");
+        write_zip(
+            &zip_path,
+            &[
+                ("plugin-main/manifest.toml", PLUGIN.as_bytes()),
+                ("plugin-main/plugin.wasm", b"\0asm"),
+            ],
+        );
+        let staged = stage_zip(
+            &zip_path,
+            &temp.path().join("staging"),
+            PackageKind::Plugin,
+            None,
+            "0.1.0",
+            "0.9.0",
+        )
+        .expect("应能暂存");
+        assert_eq!(staged.summary.id(), "com.example.stage");
+        let permissions = staged.summary.permissions().expect("插件应有权限");
+        assert!(permissions.allows_host("api.example.com"));
+    }
+
+    #[test]
+    fn failed_staging_cleans_up_and_rejects_zip_slip() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let zip_path = temp.path().join("bad.zip");
+        write_zip(&zip_path, &[("../evil.txt", b"x")]);
+        let work = temp.path().join("staging");
+        let error = stage_zip(&zip_path, &work, PackageKind::Theme, None, "0.1.0", "0.9.0")
+            .expect_err("必须拒绝路径穿越");
+        assert!(
+            error.to_string().contains("不安全") || error.to_string().contains("条目"),
+            "{error}"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&work)
+            .expect("工作目录存在")
+            .flatten()
+            .collect();
+        assert!(leftovers.is_empty(), "失败后不得残留暂存目录");
+    }
+
+    #[test]
+    fn refuses_to_overwrite_an_existing_install() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let zip_path = temp.path().join("theme.zip");
+        write_zip(&zip_path, &[("theme-main/theme.toml", THEME.as_bytes())]);
+        let dest_root = temp.path().join("themes");
+        let staged = stage_zip(
+            &zip_path,
+            &temp.path().join("staging"),
+            PackageKind::Theme,
+            None,
+            "0.1.0",
+            "0.9.0",
+        )
+        .expect("暂存");
+        commit(&staged, &dest_root).expect("首次提交");
+        let staged = stage_zip(
+            &zip_path,
+            &temp.path().join("staging"),
+            PackageKind::Theme,
+            None,
+            "0.1.0",
+            "0.9.0",
+        )
+        .expect("再次暂存");
+        let error = commit(&staged, &dest_root).expect_err("重复安装必须拒绝");
+        assert!(error.to_string().contains("已存在"), "{error}");
+    }
+}

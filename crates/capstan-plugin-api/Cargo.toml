@@ -1,0 +1,19 @@
+[package]
+name = "capstan-plugin-api"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Capstan extension contracts: ids, permissions, manifests, media DTOs and WIT definitions. Zero GPUI, zero audio."
+
+[dependencies]
+serde = { workspace = true }
+semver = { version = "1", features = ["serde"] }
+thiserror = { workspace = true }
+toml = { version = "1" }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

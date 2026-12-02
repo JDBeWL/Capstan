@@ -1,0 +1,23 @@
+[package]
+name = "capstan-pkg"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Capstan extension packaging: repository links, repo index, safe ZIP extraction, SHA-256 and install staging."
+
+[dependencies]
+capstan-plugin-api = { workspace = true }
+capstan-theme = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+toml = { version = "1" }
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

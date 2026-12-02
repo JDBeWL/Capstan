@@ -7,6 +7,9 @@ members = [
     "crates/capstan-audio-exclusive",
     "crates/capstan-store",
     "crates/capstan-analysis",
+    "crates/capstan-plugin-api",
+    "crates/capstan-theme",
+    "crates/capstan-pkg",
     "crates/capstan-lyrics",
     "crates/capstan-ui",
     "crates/capstan-taskbar",
@@ -29,6 +32,9 @@ capstan-lyrics = { path = "crates/capstan-lyrics" }
 capstan-ui = { path = "crates/capstan-ui" }
 capstan-taskbar = { path = "crates/capstan-taskbar" }
 capstan-store = { path = "crates/capstan-store" }
+capstan-plugin-api = { path = "crates/capstan-plugin-api" }
+capstan-theme = { path = "crates/capstan-theme" }
+capstan-pkg = { path = "crates/capstan-pkg" }
 
 thiserror = "2"
 serde = { version = "1", features = ["derive", "rc"] }
