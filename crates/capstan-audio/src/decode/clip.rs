@@ -2,8 +2,7 @@
 
 use std::time::Duration;
 
-use rodio::Source;
-use rodio::{ChannelCount, SampleRate};
+use crate::stream::{ChannelCount, PcmStream, SampleRate};
 
 use super::dsp;
 
@@ -26,11 +25,7 @@ impl<S: Iterator<Item = f32>> Iterator for SoftClip<S> {
     }
 }
 
-impl<S: Source<Item = f32>> Source for SoftClip<S> {
-    fn current_span_len(&self) -> Option<usize> {
-        self.inner.current_span_len()
-    }
-
+impl<S: PcmStream> PcmStream for SoftClip<S> {
     fn channels(&self) -> ChannelCount {
         self.inner.channels()
     }
@@ -42,12 +37,20 @@ impl<S: Source<Item = f32>> Source for SoftClip<S> {
     fn total_duration(&self) -> Option<Duration> {
         self.inner.total_duration()
     }
+
+    fn read_interleaved(&mut self, out: &mut [f32]) -> usize {
+        let got = self.inner.read_interleaved(out);
+        for sample in &mut out[..got] {
+            *sample = dsp::soft_clip(*sample);
+        }
+        got
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::num::NonZero;
+    use crate::stream::{channel_count, sample_rate};
 
     struct Fixed(Vec<f32>);
 
@@ -63,17 +66,13 @@ mod tests {
         }
     }
 
-    impl Source for Fixed {
-        fn current_span_len(&self) -> Option<usize> {
-            None
-        }
-
+    impl PcmStream for Fixed {
         fn channels(&self) -> ChannelCount {
-            NonZero::new(2).unwrap_or(ChannelCount::MIN)
+            channel_count(2)
         }
 
         fn sample_rate(&self) -> SampleRate {
-            NonZero::new(48_000).unwrap_or(SampleRate::MIN)
+            sample_rate(48_000)
         }
 
         fn total_duration(&self) -> Option<Duration> {
@@ -103,6 +102,5 @@ mod tests {
         let clipped = SoftClip::new(Fixed(vec![0.0]));
         assert_eq!(clipped.channels().get(), 2);
         assert_eq!(clipped.sample_rate().get(), 48_000);
-        assert_eq!(clipped.current_span_len(), None);
     }
 }

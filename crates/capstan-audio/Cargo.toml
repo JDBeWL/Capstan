@@ -1,6 +1,6 @@
 [package]
 name = "capstan-audio"
-version = "0.5.0"
+version = "0.5.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ description = "Audio engine for Capstan. Exclusive playback thread, symphonia de
 
 [dependencies]
 capstan-core = { workspace = true }
-rodio = { version = "0.23", default-features = false, features = ["playback"] }
+cpal = "0.18"
 symphonia = { version = "0.6", features = ["all"] }
 # symphonia 0.6 解不了的三类格式，改用这些纯 Rust 解码器补上。
 # 三者都无 unsafe，许可分别是 MIT OR Apache-2.0 / BSD-3-Clause / MIT。
@@ -17,13 +17,17 @@ opus-pure = "0.2"
 oxideav-wavpack = "0.0"
 crossbeam-channel = "0.5"
 async-channel = "2.5"
+rtrb = "0.4"
+# 只用 sinc 重采样，不需要 FFT 那套依赖
+rubato = { workspace = true }
+audioadapter-buffers = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+log = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 # 仅用它的安全封装注册 IMMNotificationClient，不在本 crate 引入 unsafe。
 wasapi = "0.26"
-serde = { workspace = true }
-thiserror = { workspace = true }
-log = "0.4"
 
 [dev-dependencies]
 tempfile = "3"

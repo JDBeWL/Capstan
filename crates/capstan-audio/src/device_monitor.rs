@@ -3,9 +3,11 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::Sender as WakeSender;
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+use crossbeam_channel::Sender;
 
 use crate::device;
 
@@ -28,7 +30,7 @@ pub(crate) enum DeviceSignal {
 pub(crate) struct DeviceMonitor {
     stop: Arc<AtomicBool>,
     /// Windows 事件线程的退出唤醒；非 Windows 为 `None`。
-    wake: Option<Sender<()>>,
+    wake: Option<WakeSender<()>>,
     handle: Option<JoinHandle<()>>,
 }
 

@@ -5,8 +5,7 @@
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, Sender};
 
-use rodio::cpal;
-use rodio::cpal::traits::{DeviceTrait, HostTrait};
+use cpal::traits::{DeviceTrait, HostTrait};
 
 /// 一个可用的输出设备。
 #[derive(Clone, Debug, PartialEq, Eq)]

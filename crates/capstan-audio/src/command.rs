@@ -28,7 +28,7 @@ pub enum PlayerCommand {
     Pause,
     TogglePlay,
     Stop,
-    /// 跳转到指定位置。仅在用户松开进度条时下发一次。rodio 的 seek 会重建解码器，连续调用会卡顿并爆音。
+    /// 跳转到指定位置。仅在用户松开进度条时下发一次，重建式跳转避免连续拖动产生卡顿。
     Seek(Duration),
     SetVolume(f32),
     /// 枚举输出设备。结果经 `PlayerEvent::Devices` 返回，因 cpal 不适合在 UI 线程上调用。

@@ -3,8 +3,7 @@
 
 use std::time::Duration;
 
-use rodio::Source;
-use rodio::{ChannelCount, SampleRate};
+use crate::stream::{ChannelCount, PcmStream, SampleRate, channel_count};
 
 use super::dsp::{self, LfeConfig, LfeLowPass};
 
@@ -16,13 +15,13 @@ pub struct ChannelConvertSource<S> {
     config: LfeConfig,
     /// 只在「源有独立 LFE，且要下混到不超过两声道」时才需要。
     lfe: Option<LfeLowPass>,
-    /// 复用的输入帧与输出帧，逐帧处理，不在回调线程上分配。
+    /// 复用的输入帧与输出帧，逐帧处理，避免重复分配。
     frame: Vec<f32>,
     out: Vec<f32>,
     out_pos: usize,
 }
 
-impl<S: Source<Item = f32>> ChannelConvertSource<S> {
+impl<S: PcmStream> ChannelConvertSource<S> {
     pub fn new(inner: S, target_channels: ChannelCount, config: LfeConfig) -> Self {
         let source_channels = inner.channels().get() as usize;
         let target_channels = target_channels.get() as usize;
@@ -48,7 +47,7 @@ impl<S: Source<Item = f32>> ChannelConvertSource<S> {
     }
 }
 
-impl<S: Source<Item = f32>> Iterator for ChannelConvertSource<S> {
+impl<S: PcmStream> Iterator for ChannelConvertSource<S> {
     type Item = f32;
 
     #[inline]
@@ -72,13 +71,9 @@ impl<S: Source<Item = f32>> Iterator for ChannelConvertSource<S> {
     }
 }
 
-impl<S: Source<Item = f32>> Source for ChannelConvertSource<S> {
-    fn current_span_len(&self) -> Option<usize> {
-        self.inner.current_span_len()
-    }
-
+impl<S: PcmStream> PcmStream for ChannelConvertSource<S> {
     fn channels(&self) -> ChannelCount {
-        std::num::NonZeroU16::new(self.target_channels as u16).unwrap_or(ChannelCount::MIN)
+        channel_count(self.target_channels as u16)
     }
 
     fn sample_rate(&self) -> SampleRate {
@@ -88,12 +83,41 @@ impl<S: Source<Item = f32>> Source for ChannelConvertSource<S> {
     fn total_duration(&self) -> Option<Duration> {
         self.inner.total_duration()
     }
+
+    fn read_interleaved(&mut self, out: &mut [f32]) -> usize {
+        // 声道数一致且无残余单帧缓冲时直接透传，走零拷贝块读取。
+        if self.source_channels == self.target_channels && self.out_pos >= self.out.len() {
+            let aligned = out.len() - (out.len() % self.source_channels);
+            if aligned == 0 {
+                return 0;
+            }
+            let mut got = 0;
+            while got < aligned {
+                let n = self.inner.read_interleaved(&mut out[got..aligned]);
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            return got - (got % self.source_channels);
+        }
+
+        let mut written = 0;
+        for slot in out.iter_mut() {
+            let Some(sample) = self.next() else {
+                break;
+            };
+            *slot = sample;
+            written += 1;
+        }
+        written
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::num::NonZero;
+    use crate::stream::sample_rate;
 
     struct Frame {
         samples: Vec<f32>,
@@ -112,17 +136,13 @@ mod tests {
         }
     }
 
-    impl Source for Frame {
-        fn current_span_len(&self) -> Option<usize> {
-            None
-        }
-
+    impl PcmStream for Frame {
         fn channels(&self) -> ChannelCount {
-            NonZero::new(self.channels).unwrap_or(ChannelCount::MIN)
+            channel_count(self.channels)
         }
 
         fn sample_rate(&self) -> SampleRate {
-            NonZero::new(48_000).unwrap_or(SampleRate::MIN)
+            sample_rate(48_000)
         }
 
         fn total_duration(&self) -> Option<Duration> {
@@ -135,7 +155,7 @@ mod tests {
     }
 
     fn channels(count: u16) -> ChannelCount {
-        NonZero::new(count).unwrap_or(ChannelCount::MIN)
+        channel_count(count)
     }
 
     #[test]

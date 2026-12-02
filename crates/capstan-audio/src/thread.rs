@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, after, select};
 
 use crate::ExclusiveOpenFn;
 use crate::backend::{AudioBackend, BackendNotice};
@@ -10,9 +11,13 @@ use crate::device::{self, AudioDeviceInfo};
 use crate::device_monitor::DeviceSignal;
 use crate::error::{AudioError, Result};
 use crate::event::{EventSender, OutputMode, PlaybackState, PlayerEvent};
+use crate::loader::{AudioLoader, LoadRequest, LoadResponse};
+use crate::mix::NextTrack;
+use crate::pipeline::resolve_effective_plan;
 use crate::snapshot::Snapshot;
 
-/// 轮询间隔，收命令与刷新进度都用它。50ms ≈ 进度条 20fps。
+/// 轮询间隔，播放中与挂起收尾期间每 50ms 刷新一次进度快照（20fps）。
+/// 完全空闲（暂停/停止且无挂起任务）时控制线程进入纯事件阻塞等待，零空转。
 const TICK: Duration = Duration::from_millis(50);
 /// 设备拓扑变化后的切换重试次数与退避。拔插瞬间设备可能尚未就绪。
 const SWITCH_RETRY_MAX: u32 = 5;
@@ -21,6 +26,18 @@ const SWITCH_RETRY_BASE: Duration = Duration::from_millis(300);
 /// 后端工厂，参数为目标设备标识，`None` 表示跟随系统默认。
 /// 可以重复调用。切换设备、选定设备被拔掉都要重开一条输出流。
 pub(crate) type OpenFn = Box<dyn FnMut(Option<&str>) -> Result<Box<dyn AudioBackend>> + Send>;
+
+enum DeferredNext {
+    Unset,
+    Clear,
+    Set(Box<NextTrack>),
+}
+
+struct PendingLoad {
+    path: PathBuf,
+    autoplay: bool,
+    deferred_next: DeferredNext,
+}
 
 pub(crate) fn run(
     rx: &Receiver<PlayerCommand>,
@@ -50,42 +67,56 @@ pub(crate) fn run(
         auto_mix: false,
         detached: None,
         pending_switch: None,
+        loader: AudioLoader::spawn(),
+        pending_load: None,
     };
 
     loop {
         let mut shutting_down = false;
-        match rx.recv_timeout(TICK) {
-            // 收到 Shutdown，或 UI 侧句柄全部 drop，两者均表示结束。
-            Ok(PlayerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
-            Ok(command) => {
-                // 先把同批积压的命令排空再走一拍：连续拖动音量时只保留最后一个，
-                // 避免每个命令都触发一次状态广播与 tick。
-                let mut pending_volume = None;
-                let mut next = Some(command);
-                while let Some(command) = next.take().or_else(|| rx.try_recv().ok()) {
-                    match command {
-                        PlayerCommand::Shutdown => {
-                            shutting_down = true;
-                            break;
-                        }
-                        PlayerCommand::SetVolume(volume) => pending_volume = Some(volume),
-                        other => {
-                            if let Some(volume) = pending_volume.take() {
-                                thread.handle(PlayerCommand::SetVolume(volume));
-                            }
-                            thread.handle(other);
-                        }
+        let loader_rx = thread.loader.receiver().clone();
+
+        if thread.needs_tick() {
+            let tick = after(TICK);
+            select! {
+                recv(rx) -> msg => match msg {
+                    Ok(PlayerCommand::Shutdown) | Err(_) => break,
+                    Ok(command) => shutting_down = thread.drain_commands(command, rx),
+                },
+                recv(device_signals) -> msg => {
+                    if msg.is_ok() {
+                        thread.drain_device_signals(device_signals);
                     }
-                }
-                if let Some(volume) = pending_volume {
-                    thread.handle(PlayerCommand::SetVolume(volume));
-                }
+                },
+                recv(loader_rx) -> msg => {
+                    if let Ok(resp) = msg {
+                        thread.handle_loader_response(resp);
+                    }
+                },
+                recv(tick) -> _ => {}
             }
-            Err(RecvTimeoutError::Timeout) => {}
+        } else {
+            select! {
+                recv(rx) -> msg => match msg {
+                    Ok(PlayerCommand::Shutdown) | Err(_) => break,
+                    Ok(command) => shutting_down = thread.drain_commands(command, rx),
+                },
+                recv(device_signals) -> msg => {
+                    if msg.is_ok() {
+                        thread.drain_device_signals(device_signals);
+                    }
+                },
+                recv(loader_rx) -> msg => {
+                    if let Ok(resp) = msg {
+                        thread.handle_loader_response(resp);
+                    }
+                },
+            }
         }
+
         if shutting_down {
             break;
         }
+        thread.drain_loader_responses();
         thread.drain_device_signals(device_signals);
         thread.tick();
     }
@@ -127,6 +158,10 @@ struct AudioThread {
     detached: Option<String>,
     /// 拓扑变化后失败的切换。拔插瞬间设备可能还没就绪，稍后重试，不立即弹错。
     pending_switch: Option<PendingSwitch>,
+    /// 后台异步文件打开与预填工作线程，避免慢盘/大文件 I/O 阻塞控制线程。
+    loader: AudioLoader,
+    /// 当前在途的异步装载请求；若在返回前收到 Seek/Play/Pause/SetNext 会在此合并。
+    pending_load: Option<PendingLoad>,
 }
 
 /// 一次等待重试的设备切换。`notice` 是成功后要告诉用户的文案。
@@ -139,6 +174,228 @@ struct PendingSwitch {
 }
 
 impl AudioThread {
+    /// 是否需要 50ms 定时节拍。完全静止且无挂起交接/重试时返回 `false`，进入零唤醒事件阻塞。
+    fn needs_tick(&self) -> bool {
+        self.snapshot.state() == PlaybackState::Playing
+            || self.pending_switch.is_some()
+            || self.pending_load.is_some()
+            || self
+                .backend
+                .as_deref()
+                .is_some_and(AudioBackend::has_pending_work)
+    }
+
+    /// 排空同批命令，合并连续的音量调节。返回 `true` 表示收到退出命令。
+    fn drain_commands(&mut self, first: PlayerCommand, rx: &Receiver<PlayerCommand>) -> bool {
+        let mut shutting_down = false;
+        let mut pending_volume = None;
+        let mut next = Some(first);
+        while let Some(command) = next.take().or_else(|| rx.try_recv().ok()) {
+            match command {
+                PlayerCommand::Shutdown => {
+                    shutting_down = true;
+                    break;
+                }
+                PlayerCommand::SetVolume(volume) => pending_volume = Some(volume),
+                other => {
+                    if let Some(volume) = pending_volume.take() {
+                        self.handle(PlayerCommand::SetVolume(volume));
+                    }
+                    self.handle(other);
+                }
+            }
+        }
+        if let Some(volume) = pending_volume {
+            self.handle(PlayerCommand::SetVolume(volume));
+        }
+        shutting_down
+    }
+
+    fn drain_loader_responses(&mut self) {
+        let rx = self.loader.receiver().clone();
+        while let Ok(resp) = rx.try_recv() {
+            self.handle_loader_response(resp);
+        }
+    }
+
+    fn handle_loader_response(&mut self, resp: LoadResponse) {
+        match resp {
+            LoadResponse::Loaded {
+                generation,
+                path,
+                autoplay,
+                result,
+            } => {
+                if self.loader.current_load_gen() != generation {
+                    return;
+                }
+                let pending = self.pending_load.take();
+                let effective_autoplay = pending.as_ref().map_or(autoplay, |p| p.autoplay);
+                let deferred_next = pending.map_or(DeferredNext::Unset, |p| p.deferred_next);
+
+                let prepared = match result {
+                    Ok(prepared) => *prepared,
+                    Err(err) => {
+                        self.snapshot.set_state(PlaybackState::Idle);
+                        let _ = self.events.send(PlayerEvent::Error(err.to_string()));
+                        self.emit_state();
+                        return;
+                    }
+                };
+                let start = prepared.start;
+                let outcome = self
+                    .backend()
+                    .map(|backend| backend.load_prepared(prepared, effective_autoplay));
+                let Some(outcome) = outcome else {
+                    self.emit_state();
+                    return;
+                };
+                match outcome {
+                    Ok(duration) => {
+                        self.current = Some(path.clone());
+                        self.seen_content = false;
+                        self.ended_reported = false;
+                        self.snapshot.begin_track(
+                            start,
+                            duration,
+                            if effective_autoplay {
+                                PlaybackState::Playing
+                            } else {
+                                PlaybackState::Paused
+                            },
+                        );
+                        let _ = self.events.send(PlayerEvent::Loaded {
+                            path: path.clone(),
+                            duration,
+                        });
+                        self.emit_state();
+                        self.announce_output();
+                        match deferred_next {
+                            DeferredNext::Unset => {}
+                            DeferredNext::Clear => {
+                                self.handle(PlayerCommand::SetNext {
+                                    after: path,
+                                    next: None,
+                                });
+                            }
+                            DeferredNext::Set(next) => {
+                                self.handle(PlayerCommand::SetNext {
+                                    after: path,
+                                    next: Some(*next),
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.snapshot.set_state(PlaybackState::Idle);
+                        let _ = self.events.send(PlayerEvent::Error(err.to_string()));
+                        self.emit_state();
+                    }
+                }
+            }
+            LoadResponse::Sought { generation, result } => {
+                if self.loader.current_load_gen() != generation {
+                    return;
+                }
+                match result {
+                    Ok(prepared) => {
+                        let prepared = *prepared;
+                        let target = prepared.start;
+                        match self.backend().map(|b| b.seek_prepared(prepared)) {
+                            Some(Ok(())) => {
+                                self.snapshot.set_position(target);
+                                self.ended_reported = false;
+                            }
+                            Some(Err(err)) => {
+                                let _ = self.events.send(PlayerEvent::Error(err.to_string()));
+                            }
+                            None => {}
+                        }
+                    }
+                    Err(err) => {
+                        let _ = self.events.send(PlayerEvent::Error(err.to_string()));
+                    }
+                }
+            }
+            LoadResponse::Preloaded {
+                generation,
+                after,
+                result,
+            } => {
+                if self.loader.current_preload_gen() != generation {
+                    return;
+                }
+                match result {
+                    Ok(prepared) => {
+                        if let Some(backend) = self.backend.as_deref_mut()
+                            && let Err(err) = backend.set_next_prepared(&after, Some(*prepared))
+                        {
+                            log::warn!("预载下一首失败：{err}");
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("异步预载下一首失败：{err}");
+                    }
+                }
+            }
+            LoadResponse::PreviewReady {
+                generation,
+                from_path,
+                plan,
+                result,
+            } => {
+                if self.loader.current_load_gen() != generation {
+                    return;
+                }
+                self.pending_load = None;
+                let (from, to) = match result {
+                    Ok(pair) => *pair,
+                    Err(err) => {
+                        self.snapshot.set_state(PlaybackState::Idle);
+                        let _ = self.events.send(PlayerEvent::Error(err.to_string()));
+                        self.emit_state();
+                        return;
+                    }
+                };
+                let from_start = from.start;
+                let outcome = self
+                    .backend()
+                    .map(|backend| backend.preview_mix_prepared(from, to, &plan));
+                let Some(outcome) = outcome else {
+                    self.emit_state();
+                    return;
+                };
+                match outcome {
+                    Ok(duration) => {
+                        self.current = Some(from_path.clone());
+                        self.seen_content = false;
+                        self.ended_reported = false;
+                        self.snapshot
+                            .begin_track(from_start, duration, PlaybackState::Playing);
+                        let _ = self.events.send(PlayerEvent::Loaded {
+                            path: from_path,
+                            duration,
+                        });
+                        self.emit_state();
+                        self.announce_output();
+                    }
+                    Err(err) => {
+                        self.snapshot.set_state(PlaybackState::Idle);
+                        let _ = self.events.send(PlayerEvent::Error(err.to_string()));
+                        self.emit_state();
+                    }
+                }
+            }
+        }
+    }
+
+    fn use_async_loader(&mut self) -> bool {
+        self.loader.is_available()
+            && self
+                .backend()
+                .is_some_and(|backend| backend.prefers_async_prepare())
+    }
+
     /// 懒创建，真的收到命令时才去开设备。
     fn backend(&mut self) -> Option<&mut dyn AudioBackend> {
         if self.backend.is_none() {
@@ -232,6 +489,8 @@ impl AudioThread {
         if let Some(backend) = self.backend.as_deref_mut() {
             backend.stop();
         }
+        self.loader.cancel_all();
+        self.pending_load = None;
         self.backend = None;
         self.open_failed = false;
         self.output_mode = wanted;
@@ -572,6 +831,26 @@ impl AudioThread {
                 plan,
             } => {
                 self.open_failed = false;
+                self.loader.cancel_preload();
+                if self.use_async_loader() {
+                    let generation = self.loader.next_load_gen();
+                    self.pending_load = Some(PendingLoad {
+                        path: from.clone(),
+                        autoplay: true,
+                        deferred_next: DeferredNext::Unset,
+                    });
+                    if self.loader.send(LoadRequest::PreviewMix {
+                        generation,
+                        from,
+                        from_start,
+                        to,
+                        plan,
+                    }) {
+                        return;
+                    }
+                    self.pending_load = None;
+                    return;
+                }
                 let outcome = self
                     .backend()
                     .map(|backend| backend.preview_mix(&from, from_start, &to, &plan));
@@ -584,9 +863,8 @@ impl AudioThread {
                         self.current = Some(from.clone());
                         self.seen_content = false;
                         self.ended_reported = false;
-                        self.snapshot.set_position(from_start);
-                        self.snapshot.set_duration(duration);
-                        self.snapshot.set_state(PlaybackState::Playing);
+                        self.snapshot
+                            .begin_track(from_start, duration, PlaybackState::Playing);
                         let _ = self.events.send(PlayerEvent::Loaded {
                             path: from,
                             duration,
@@ -605,6 +883,26 @@ impl AudioThread {
             PlayerCommand::Load { path, autoplay } => {
                 // 用户显式装载。上一次打不开不代表这次也不行，必须先给设备一次机会。
                 self.open_failed = false;
+                self.loader.cancel_preload();
+                if self.use_async_loader() {
+                    let generation = self.loader.next_load_gen();
+                    self.pending_load = Some(PendingLoad {
+                        path: path.clone(),
+                        autoplay,
+                        deferred_next: DeferredNext::Unset,
+                    });
+                    if self.loader.send(LoadRequest::Load {
+                        generation,
+                        path,
+                        start: Duration::ZERO,
+                        autoplay,
+                    }) {
+                        return;
+                    }
+                    self.pending_load = None;
+                    return;
+                }
+
                 let outcome = self.backend().map(|backend| backend.load(&path, autoplay));
 
                 let Some(outcome) = outcome else {
@@ -619,13 +917,15 @@ impl AudioThread {
                         self.current = Some(path.clone());
                         self.seen_content = false;
                         self.ended_reported = false;
-                        self.snapshot.set_position(Duration::ZERO);
-                        self.snapshot.set_duration(duration);
-                        self.snapshot.set_state(if autoplay {
-                            PlaybackState::Playing
-                        } else {
-                            PlaybackState::Paused
-                        });
+                        self.snapshot.begin_track(
+                            Duration::ZERO,
+                            duration,
+                            if autoplay {
+                                PlaybackState::Playing
+                            } else {
+                                PlaybackState::Paused
+                            },
+                        );
                         let _ = self.events.send(PlayerEvent::Loaded { path, duration });
                         self.emit_state();
                         // 独占会按这一首的口径重开流，协商结果要跟上，否则界面显示的还是上一首的。
@@ -640,27 +940,69 @@ impl AudioThread {
             }
 
             PlayerCommand::SetNext { after, next } => {
-                // 不为预载而打开设备。后端为空说明尚未装载，Load 之后界面会再次下发。
-                if let Some(backend) = self.backend.as_deref_mut()
-                    && let Err(err) = backend.set_next(&after, next.as_ref())
+                // 若主曲目仍在异步加载中且目标路径吻合，暂存预载，待主曲装载落地后立刻下发。
+                if let Some(pending) = self.pending_load.as_mut()
+                    && pending.path == after
                 {
+                    pending.deferred_next = match next {
+                        Some(track) => DeferredNext::Set(Box::new(track)),
+                        None => DeferredNext::Clear,
+                    };
+                    return;
+                }
+                let Some(backend) = self.backend.as_deref_mut() else {
+                    return;
+                };
+                if next.is_none() {
+                    self.loader.cancel_preload();
+                    if let Err(err) = backend.set_next(&after, None) {
+                        log::warn!("清除下一首预载失败：{err}");
+                    }
+                    return;
+                }
+                if backend.prefers_async_prepare() && self.loader.is_available() {
+                    let Some(next_track) = next else {
+                        return;
+                    };
+                    let min_lead = match self.output_mode {
+                        OutputMode::Shared => crate::MIN_LEAD_SHARED,
+                        OutputMode::Exclusive => crate::MIN_LEAD_EXCLUSIVE,
+                    };
+                    let current_pos = backend.position();
+                    let in_start = resolve_effective_plan(
+                        next_track.mix.as_ref(),
+                        current_pos,
+                        Some(min_lead),
+                    )
+                    .map_or(Duration::ZERO, |plan| plan.in_start);
+                    let generation = self.loader.next_preload_gen();
+                    let _ = self.loader.send(LoadRequest::Preload {
+                        generation,
+                        after,
+                        next: next_track,
+                        in_start,
+                    });
+                    return;
+                }
+                if let Err(err) = backend.set_next(&after, next.as_ref()) {
                     log::warn!("预载下一首失败：{err}");
                 }
             }
 
             PlayerCommand::Play => {
+                if let Some(pending) = self.pending_load.as_mut() {
+                    pending.autoplay = true;
+                    return;
+                }
                 // 显式播放是用户对「设备现在能用了」的重试机会。
                 self.open_failed = false;
                 match self.backend().map(AudioBackend::play) {
                     Some(Ok(())) => {
-                        // 刚 append 的音源在头几毫秒里 `empty()` 仍为 true，两个标记都必须清掉，
-                        // 否则 tick 会立刻误报 Ended。
                         self.ended_reported = false;
                         self.seen_content = false;
                         self.snapshot.set_state(PlaybackState::Playing);
                         self.emit_state();
                     }
-                    // 重建失败。退回 Idle，界面不该在静音时显示「正在播放」
                     Some(Err(err)) => {
                         self.snapshot.set_state(PlaybackState::Idle);
                         let _ = self.events.send(PlayerEvent::Error(err.to_string()));
@@ -671,6 +1013,10 @@ impl AudioThread {
             }
 
             PlayerCommand::Pause => {
+                if let Some(pending) = self.pending_load.as_mut() {
+                    pending.autoplay = false;
+                    return;
+                }
                 let ok = self.backend().map(AudioBackend::pause).is_some();
                 if ok {
                     self.snapshot.set_state(PlaybackState::Paused);
@@ -688,6 +1034,8 @@ impl AudioThread {
             }
 
             PlayerCommand::Stop => {
+                self.loader.cancel_all();
+                self.pending_load = None;
                 let ok = self.backend().map(AudioBackend::stop).is_some();
                 if ok {
                     self.seen_content = false;
@@ -699,6 +1047,40 @@ impl AudioThread {
             }
 
             PlayerCommand::Seek(position) => {
+                // 若主曲刚下发异步装载（例如启动续播 Load + Seek），直接合并为单次带偏移的装载。
+                if let Some(pending) = self.pending_load.take() {
+                    let generation = self.loader.next_load_gen();
+                    let path = pending.path;
+                    let autoplay = pending.autoplay;
+                    self.pending_load = Some(PendingLoad {
+                        path: path.clone(),
+                        autoplay,
+                        deferred_next: pending.deferred_next,
+                    });
+                    let _ = self.loader.send(LoadRequest::Load {
+                        generation,
+                        path,
+                        start: position,
+                        autoplay,
+                    });
+                    self.snapshot.set_position(position);
+                    self.ended_reported = false;
+                    return;
+                }
+                if self.use_async_loader()
+                    && let Some(path) = self.current.clone()
+                {
+                    self.loader.cancel_preload();
+                    let generation = self.loader.next_load_gen();
+                    let _ = self.loader.send(LoadRequest::Seek {
+                        generation,
+                        path,
+                        position,
+                    });
+                    self.snapshot.set_position(position);
+                    self.ended_reported = false;
+                    return;
+                }
                 let result = self.backend().map(|b| b.seek(position));
                 match result {
                     Some(Ok(())) => {
@@ -737,13 +1119,12 @@ impl AudioThread {
         // 淡出、挂起的交接这类收尾要等时间，靠这一拍推着走；设备失联的恢复也在这里推进。
         backend.tick();
         let notices: Vec<BackendNotice> = std::iter::from_fn(|| backend.take_notice()).collect();
-        let (position, finished, mixing) = (
+        let (position, finished, mixing, mix_progress) = (
             backend.position(),
             backend.is_finished(),
             backend.is_mixing(),
+            backend.mix_progress(),
         );
-        self.snapshot.set_mixing(mixing);
-        self.snapshot.set_mix_progress(backend.mix_progress());
 
         for notice in notices {
             match notice {
@@ -775,8 +1156,8 @@ impl AudioThread {
                     // 因为用户恰在边界按下暂停时，下一段并未真正开始出声。
                     self.current = Some(path.clone());
                     self.ended_reported = false;
-                    self.snapshot.set_duration(duration);
-                    self.snapshot.set_position(start);
+                    let state = self.snapshot.state();
+                    self.snapshot.begin_track(start, duration, state);
                     let _ = self.events.send(PlayerEvent::TrackStarted {
                         path,
                         duration,
@@ -786,7 +1167,7 @@ impl AudioThread {
             }
         }
 
-        self.snapshot.set_position(position);
+        self.snapshot.update_frame(position, mixing, mix_progress);
 
         if !finished {
             // 已确实输出过音频数据，此后 `empty()` 才可信。
@@ -921,6 +1302,8 @@ mod tests {
             auto_mix: false,
             detached: None,
             pending_switch: None,
+            loader: crate::loader::AudioLoader::spawn(),
+            pending_load: None,
         };
         (thread, events_rx, snapshot)
     }

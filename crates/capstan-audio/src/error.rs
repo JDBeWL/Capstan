@@ -49,6 +49,9 @@ pub enum AudioError {
     #[error("缓冲预填失败：{0}")]
     Prefill(String),
 
+    #[error("重采样失败：{0}")]
+    Resampler(String),
+
     #[error("音频线程创建失败：{0}")]
     ThreadSpawn(#[source] std::io::Error),
 

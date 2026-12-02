@@ -613,3 +613,118 @@ fn the_backend_output_detail_is_announced_after_every_load() {
         _ => unreachable!(),
     }
 }
+
+/// 异步准备后端：测试 `AudioLoader` 在后台打开 WAV、`Load + Seek` 合并及 `Snapshot::track_epoch`。
+struct AsyncFakeBackend {
+    loaded_starts: Arc<Mutex<Vec<(PathBuf, Duration, bool)>>>,
+    position_ms: AtomicU64,
+}
+
+impl AudioBackend for AsyncFakeBackend {
+    fn prefers_async_prepare(&self) -> bool {
+        true
+    }
+
+    fn load(&mut self, _path: &Path, _autoplay: bool) -> Result<Duration> {
+        panic!("异步加载路径不应退回同步 load");
+    }
+
+    fn load_prepared(
+        &mut self,
+        prepared: capstan_audio::PreparedTrack,
+        autoplay: bool,
+    ) -> Result<Duration> {
+        self.position_ms
+            .store(prepared.start.as_millis() as u64, Relaxed);
+        self.loaded_starts
+            .lock()
+            .unwrap()
+            .push((prepared.path, prepared.start, autoplay));
+        Ok(prepared.duration)
+    }
+
+    fn play(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn pause(&mut self) {}
+    fn stop(&mut self) {}
+    fn seek(&mut self, _position: Duration) -> Result<()> {
+        Ok(())
+    }
+    fn set_volume(&mut self, _volume: f32) {}
+    fn position(&self) -> Duration {
+        Duration::from_millis(self.position_ms.load(Relaxed))
+    }
+    fn is_finished(&self) -> bool {
+        false
+    }
+}
+
+fn write_test_wav(path: &Path, sample_rate: u32, frames: usize) {
+    let channels: u16 = 2;
+    let data_len = (frames * 4) as u32;
+    let mut bytes = Vec::with_capacity(44 + data_len as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&channels.to_le_bytes());
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+    bytes.extend_from_slice(&4u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    bytes.resize(44 + data_len as usize, 0);
+    std::fs::write(path, bytes).expect("写入测试 WAV 失败");
+}
+
+#[test]
+fn async_loader_coalesces_load_and_seek_and_bumps_snapshot_epoch() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let wav = dir.path().join("resume.wav");
+    write_test_wav(&wav, 8_000, 8_000 * 4);
+
+    let (tx, rx) = event_channel();
+    let loaded_starts = Arc::new(Mutex::new(Vec::new()));
+    let moved = Arc::clone(&loaded_starts);
+    let handle = AudioHandle::spawn_with(tx, move || {
+        Ok(Box::new(AsyncFakeBackend {
+            loaded_starts: moved,
+            position_ms: AtomicU64::new(0),
+        }) as Box<dyn AudioBackend>)
+    })
+    .expect("启动音频线程");
+
+    let snap = handle.snapshot();
+    assert_eq!(snap.track_epoch(), 0);
+
+    // 模拟启动续播：紧连着发送 Load(autoplay=false) + Seek(1500ms)。
+    handle.send(PlayerCommand::Load {
+        path: wav.clone(),
+        autoplay: false,
+    });
+    handle.send(PlayerCommand::Seek(Duration::from_millis(1500)));
+
+    wait_for(&rx, |e| matches!(e, PlayerEvent::Loaded { .. })).expect("应当收到 Loaded");
+    let view = snap.read_consistent();
+    assert!(view.track_epoch >= 1, "装载曲目后应递增 track_epoch");
+    assert_eq!(view.state, PlaybackState::Paused);
+    assert!(
+        (view.duration.as_secs_f64() - 4.0).abs() < 0.05,
+        "时长应约 4s，实测 {:?}",
+        view.duration
+    );
+
+    let calls = loaded_starts.lock().unwrap();
+    assert_eq!(calls.len(), 1, "Load + Seek 应合并为一次异步打开");
+    assert_eq!(calls[0].0, wav);
+    assert!(
+        calls[0].1 >= Duration::from_millis(1400),
+        "合并后的起始偏移应接近 1500ms，实测 {:?}",
+        calls[0].1
+    );
+    assert!(!calls[0].2);
+}

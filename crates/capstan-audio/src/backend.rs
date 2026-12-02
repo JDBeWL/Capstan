@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use crate::error::{AudioError, Result};
 use crate::mix::{MixPlan, NextTrack};
+use crate::pipeline::{PreparedNext, PreparedTrack};
 
 /// 后端在运行中异步产生、需要音频线程改写播放状态的信号。
 #[derive(Debug)]
@@ -21,14 +22,35 @@ pub enum BackendNotice {
 
 /// 音频后端的抽象边界。实现者可以是 `!Send` 的，只在音频线程内部构造和使用。
 pub trait AudioBackend: 'static {
+    /// 是否希望控制线程把文件打开、定位与预填下放到后台异步加载线程。
+    /// 真实磁盘后端返回 `true`，单元测试里的假后端保持 `false`。
+    fn prefers_async_prepare(&self) -> bool {
+        false
+    }
+
     /// 装载曲目。返回解码出的时长，未知时返回 `Duration::ZERO`。
     fn load(&mut self, path: &Path, autoplay: bool) -> Result<Duration>;
+
+    /// 装载已由后台加载器打开并预填完毕的曲目。不支持时退回同步 [`Self::load`]。
+    fn load_prepared(&mut self, prepared: PreparedTrack, autoplay: bool) -> Result<Duration> {
+        let duration = self.load(&prepared.path, autoplay)?;
+        if !prepared.start.is_zero() {
+            self.seek(prepared.start)?;
+        }
+        Ok(duration)
+    }
 
     /// 预载下一段，供自然播完无缝衔接或按计划自动混音。`after` 是调用方记录的当前曲目，
     /// 不匹配即视为过期命令。不支持预载的后端按空操作处理。
     fn set_next(&mut self, after: &Path, next: Option<&NextTrack>) -> Result<()> {
         let _ = (after, next);
         Ok(())
+    }
+
+    /// 安装已由后台加载器预备好的下一段。默认退回 [`Self::set_next`]。
+    fn set_next_prepared(&mut self, after: &Path, prepared: Option<PreparedNext>) -> Result<()> {
+        let next = prepared.as_ref().map(|p| &p.next);
+        self.set_next(after, next)
     }
 
     /// 试听一段过渡。从 `from` 的 `from_start` 起播，立即挂载 `to` 与 `plan`。
@@ -46,6 +68,16 @@ pub trait AudioBackend: 'static {
             self.seek(from_start)?;
         }
         Ok(duration)
+    }
+
+    /// 试听已由后台加载器预备好的过渡。默认退回 [`Self::preview_mix`]。
+    fn preview_mix_prepared(
+        &mut self,
+        from: PreparedTrack,
+        to: PreparedTrack,
+        plan: &MixPlan,
+    ) -> Result<Duration> {
+        self.preview_mix(&from.path, from.start, &to.path, plan)
     }
 
     /// 自动混音总开关。独占后端据此决定是否包装双轨混音链；关闭时维持位完美单段链。
@@ -73,12 +105,23 @@ pub trait AudioBackend: 'static {
 
     fn seek(&mut self, position: Duration) -> Result<()>;
 
+    /// 使用已由后台加载器打开并定位好的解码器完成跳转。默认退回 [`Self::seek`]。
+    fn seek_prepared(&mut self, prepared: PreparedTrack) -> Result<()> {
+        self.seek(prepared.start)
+    }
+
     fn set_volume(&mut self, volume: f32);
 
     fn position(&self) -> Duration;
 
     /// 当前队列是否已放空，用于判定「曲目自然播放完毕」。
     fn is_finished(&self) -> bool;
+
+    /// 是否仍有需要按拍推进的挂起任务（如淡出交接、旧流回收、失联退避重试）。
+    /// 控制线程据此决定空闲时是否可进入完全阻塞等待。
+    fn has_pending_work(&self) -> bool {
+        false
+    }
 
     /// 切换输出设备，`None` 表示跟随系统默认。正在播放的曲目要在新设备上接着放。
     fn set_device(&mut self, device: Option<&str>) -> Result<()> {

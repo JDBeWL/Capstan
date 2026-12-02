@@ -1,0 +1,270 @@
+//! 后台异步文件打开、跳转与预填工作线程（`capstan-audio-loader`）。
+//! 将磁盘打开、容器索引（如 `WavPack` 整文件读取）与 `prefill` 从音频控制线程剥离，
+//! 确保慢盘或大文件切歌期间，控制线程仍能微秒级响应暂停、音量与连续快切。
+//! 通过单调递增的世代号（`load_gen` / `preload_gen`）自动丢弃过期的在途加载请求。
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+
+use crate::decode::TrackDecoder;
+use crate::error::{AudioError, Result};
+use crate::mix::{MixPlan, NextTrack};
+use crate::pipeline::{PreparedNext, PreparedTrack};
+
+pub(crate) enum LoadRequest {
+    Load {
+        generation: u64,
+        path: PathBuf,
+        start: Duration,
+        autoplay: bool,
+    },
+    Seek {
+        generation: u64,
+        path: PathBuf,
+        position: Duration,
+    },
+    Preload {
+        generation: u64,
+        after: PathBuf,
+        next: NextTrack,
+        in_start: Duration,
+    },
+    PreviewMix {
+        generation: u64,
+        from: PathBuf,
+        from_start: Duration,
+        to: PathBuf,
+        plan: MixPlan,
+    },
+}
+
+pub(crate) enum LoadResponse {
+    Loaded {
+        generation: u64,
+        path: PathBuf,
+        autoplay: bool,
+        result: Result<Box<PreparedTrack>>,
+    },
+    Sought {
+        generation: u64,
+        result: Result<Box<PreparedTrack>>,
+    },
+    Preloaded {
+        generation: u64,
+        after: PathBuf,
+        result: Result<Box<PreparedNext>>,
+    },
+    PreviewReady {
+        generation: u64,
+        from_path: PathBuf,
+        plan: Box<MixPlan>,
+        result: Result<Box<(PreparedTrack, PreparedTrack)>>,
+    },
+}
+
+pub(crate) struct AudioLoader {
+    tx: Option<Sender<LoadRequest>>,
+    rx: Receiver<LoadResponse>,
+    latest_load: Arc<AtomicU64>,
+    latest_preload: Arc<AtomicU64>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AudioLoader {
+    pub(crate) fn spawn() -> Self {
+        let (req_tx, req_rx) = unbounded::<LoadRequest>();
+        let (resp_tx, resp_rx) = unbounded::<LoadResponse>();
+        let latest_load = Arc::new(AtomicU64::new(0));
+        let latest_preload = Arc::new(AtomicU64::new(0));
+
+        let load_gen = Arc::clone(&latest_load);
+        let preload_gen = Arc::clone(&latest_preload);
+        let handle = thread::Builder::new()
+            .name("capstan-audio-loader".to_owned())
+            .spawn(move || run_loader(&req_rx, &resp_tx, &load_gen, &preload_gen))
+            .ok();
+
+        let tx = handle.is_some().then_some(req_tx);
+        Self {
+            tx,
+            rx: resp_rx,
+            latest_load,
+            latest_preload,
+            handle,
+        }
+    }
+
+    pub(crate) fn receiver(&self) -> &Receiver<LoadResponse> {
+        &self.rx
+    }
+
+    pub(crate) fn is_available(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    pub(crate) fn next_load_gen(&self) -> u64 {
+        self.latest_load.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub(crate) fn current_load_gen(&self) -> u64 {
+        self.latest_load.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn next_preload_gen(&self) -> u64 {
+        self.latest_preload.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub(crate) fn current_preload_gen(&self) -> u64 {
+        self.latest_preload.load(Ordering::Acquire)
+    }
+
+    /// 作废所有在途加载与预载请求（如停止、切设备、切输出模式时）。
+    pub(crate) fn cancel_all(&self) {
+        self.latest_load.fetch_add(1, Ordering::AcqRel);
+        self.latest_preload.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn cancel_preload(&self) {
+        self.latest_preload.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn send(&self, req: LoadRequest) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.send(req).is_ok())
+    }
+}
+
+impl Drop for AudioLoader {
+    fn drop(&mut self) {
+        self.cancel_all();
+        // 关闭发送端让工作线程从 `recv()` 自然退出。
+        drop(self.tx.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn prepare_track(path: &Path, start: Duration) -> Result<PreparedTrack> {
+    let mut decoder = TrackDecoder::open(path)?;
+    let duration = decoder.total_duration().unwrap_or(Duration::ZERO);
+    let target = if duration > Duration::ZERO {
+        start.min(duration)
+    } else {
+        start
+    };
+    if !target.is_zero() {
+        decoder.seek(target)?;
+    }
+    decoder.prefill()?;
+    Ok(PreparedTrack {
+        path: path.to_path_buf(),
+        decoder,
+        duration,
+        start: target,
+    })
+}
+
+fn run_loader(
+    rx: &Receiver<LoadRequest>,
+    tx: &Sender<LoadResponse>,
+    latest_load: &AtomicU64,
+    latest_preload: &AtomicU64,
+) {
+    while let Ok(request) = rx.recv() {
+        match request {
+            LoadRequest::Load {
+                generation,
+                path,
+                start,
+                autoplay,
+            } => {
+                if latest_load.load(Ordering::Acquire) != generation {
+                    continue;
+                }
+                let result = prepare_track(&path, start).map(Box::new);
+                if latest_load.load(Ordering::Acquire) != generation {
+                    continue;
+                }
+                let _ = tx.send(LoadResponse::Loaded {
+                    generation,
+                    path,
+                    autoplay,
+                    result,
+                });
+            }
+            LoadRequest::Seek {
+                generation,
+                path,
+                position,
+            } => {
+                if latest_load.load(Ordering::Acquire) != generation {
+                    continue;
+                }
+                let result = prepare_track(&path, position).map(Box::new);
+                if latest_load.load(Ordering::Acquire) != generation {
+                    continue;
+                }
+                let _ = tx.send(LoadResponse::Sought { generation, result });
+            }
+            LoadRequest::Preload {
+                generation,
+                after,
+                next,
+                in_start,
+            } => {
+                if latest_preload.load(Ordering::Acquire) != generation {
+                    continue;
+                }
+                let result = prepare_track(&next.path, in_start).map(|prepared| {
+                    Box::new(PreparedNext {
+                        next,
+                        decoder: prepared.decoder,
+                        duration: prepared.duration,
+                        in_start: prepared.start,
+                    })
+                });
+                if latest_preload.load(Ordering::Acquire) != generation {
+                    continue;
+                }
+                let _ = tx.send(LoadResponse::Preloaded {
+                    generation,
+                    after,
+                    result,
+                });
+            }
+            LoadRequest::PreviewMix {
+                generation,
+                from,
+                from_start,
+                to,
+                plan,
+            } => {
+                if latest_load.load(Ordering::Acquire) != generation {
+                    continue;
+                }
+                let result = (|| -> Result<Box<(PreparedTrack, PreparedTrack)>> {
+                    let from_track = prepare_track(&from, from_start)?;
+                    if latest_load.load(Ordering::Acquire) != generation {
+                        return Err(AudioError::Decode("预览请求已过期".to_owned()));
+                    }
+                    let to_track = prepare_track(&to, plan.in_start)?;
+                    Ok(Box::new((from_track, to_track)))
+                })();
+                if latest_load.load(Ordering::Acquire) != generation {
+                    continue;
+                }
+                let _ = tx.send(LoadResponse::PreviewReady {
+                    generation,
+                    from_path: from,
+                    plan: Box::new(plan),
+                    result,
+                });
+            }
+        }
+    }
+}

@@ -1,5 +1,7 @@
 //! 音频内核。cpal 的 `Stream` 不实现 `Send`，音频对象只能活在一条专属线程上。
-//! UI 经 [`PlayerCommand`] / [`PlayerEvent`] 两条单向通道与它打交道，高频进度走 [`Snapshot`] 原子量。
+//! 共享输出与独占输出共用非实时混音推流管线 [`pipeline::MixPipeline`] 与无锁采样环 [`ring::SampleRing`]，
+//! 实时输出回调严格零分配、零锁。
+//! UI 经 [`PlayerCommand`] / [`PlayerEvent`] 两条单向通道与它打交道，高频进度走带序列锁的 [`Snapshot`]。
 
 pub mod backend;
 pub mod command;
@@ -8,14 +10,19 @@ pub mod device;
 mod device_monitor;
 pub mod error;
 pub mod event;
+mod loader;
 pub mod mix;
-pub mod rodio_backend;
+pub mod pipeline;
+pub mod push;
+pub mod ring;
+pub mod shared_backend;
 pub mod snapshot;
+pub mod stream;
 mod thread;
 
 pub use backend::{AudioBackend, BackendNotice};
 pub use command::PlayerCommand;
-pub use decode::{LockFreeSource, SymphoniaDecoder, TrackDecoder, WhenEmpty};
+pub use decode::{LockFreeSource, RubatoResampleSource, SymphoniaDecoder, TrackDecoder, WhenEmpty};
 pub use device::AudioDeviceInfo;
 pub use error::{AudioError, Result};
 pub use event::{
@@ -25,20 +32,28 @@ pub use event::{
 pub use mix::{
     Automation, ControlPoint, CurvePreset, MixKind, MixPlan, MixStyle, NextTrack, TempoMode,
 };
-pub use rodio_backend::RodioBackend;
-pub use snapshot::Snapshot;
+pub use pipeline::{
+    LoadedTrack, MixPipeline, OutputFormat, PreparedNext, PreparedTrack, ProducerSync,
+    resolve_effective_plan,
+};
+pub use push::PushThread;
+pub use ring::{RING_SAMPLES, RingReader, RingWriter, SampleRing};
+pub use shared_backend::{MIN_LEAD_SHARED, SharedBackend};
+pub use snapshot::{Snapshot, SnapshotView};
+pub use stream::{ChannelCount, MemPcmStream, PcmStream, SampleRate, channel_count, sample_rate};
 
 /// 独占模式下混音计划必须提前送达的最小提前量。共享与独占的调度都从这里取值，
 /// 装配层不需要为了这个常量依赖具体后端 crate。
 pub const MIN_LEAD_EXCLUSIVE: Duration = Duration::from_secs(4);
 
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
 use std::time::Duration;
+
+use crossbeam_channel::{Sender, unbounded};
 
 use crate::device_monitor::DeviceMonitor;
 
-/// 独占后端工厂，由上层注入。`capstan-audio-exclusive` 依赖本 crate 才能复用解码链，
+/// 独占后端工厂，由上层注入。`capstan-audio-exclusive` 依赖本 crate 才能复用解码与混音管线，
 /// 本 crate 不能反向依赖它。参数是目标设备的稳定标识，`None` 表示系统默认。
 pub type ExclusiveOpenFn = Box<dyn FnMut(Option<&str>) -> Result<Box<dyn AudioBackend>> + Send>;
 
@@ -64,13 +79,13 @@ impl Drop for OwnerGuard {
 }
 
 impl AudioHandle {
-    /// 启动音频线程。默认使用 rodio 后端，`initial_device` 为 `None` 时跟随系统默认设备。
+    /// 启动音频线程。默认使用基于纯 `cpal` 回调的共享后端，`initial_device` 为 `None` 时跟随系统默认设备。
     pub fn spawn(events: EventSender, initial_device: Option<String>) -> Result<Self> {
         Self::spawn_inner(
             events,
             initial_device,
             Box::new(|device| {
-                RodioBackend::open_with_device(device)
+                SharedBackend::open_with_device(device)
                     .map(|backend| Box::new(backend) as Box<dyn AudioBackend>)
             }),
             None,
@@ -87,7 +102,7 @@ impl AudioHandle {
             events,
             initial_device,
             Box::new(|device| {
-                RodioBackend::open_with_device(device)
+                SharedBackend::open_with_device(device)
                     .map(|backend| Box::new(backend) as Box<dyn AudioBackend>)
             }),
             Some(open_exclusive),
@@ -115,8 +130,8 @@ impl AudioHandle {
         open: thread::OpenFn,
         open_exclusive: Option<ExclusiveOpenFn>,
     ) -> Result<Self> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let (signals_tx, signals_rx) = std::sync::mpsc::channel();
+        let (tx, rx) = unbounded();
+        let (signals_tx, signals_rx) = unbounded();
         let snapshot = Arc::new(Snapshot::default());
 
         let thread_snapshot = Arc::clone(&snapshot);

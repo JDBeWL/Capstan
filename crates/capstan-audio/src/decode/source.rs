@@ -1,59 +1,160 @@
-//! 无锁解码源，解码跑在专属线程 `mp-decode`，经有界 crossbeam 通道送样本。
-//! rodio 的 mixer 是在 cpal 音频回调线程上拉 source 的，解码和文件 IO 绝不能进回调。
+//! 无锁解码源。解码跑在可复用的后台解码工作线程池 `capstan-decode` 上，
+//! 经有界 crossbeam 通道送样本，并通过回收通道复用 PCM 块避免稳态重复分配。
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, bounded};
-use rodio::Source;
-use rodio::{ChannelCount, SampleRate};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, bounded, unbounded};
 
 use crate::error::{AudioError, Result};
+use crate::stream::{ChannelCount, PcmStream, SampleRate, channel_count, sample_rate};
 
 use super::track::TrackDecoder;
 
 /// 畸形文件头即声道数写 0 时，尝试使用立体声。
-const DEFAULT_CHANNELS: ChannelCount = match std::num::NonZeroU16::new(2) {
-    Some(value) => value,
-    None => ChannelCount::MIN,
-};
+const DEFAULT_CHANNELS: ChannelCount = channel_count(2);
 
 /// 畸形文件头即采样率写 0 时，直接尝试 48kHz。
-const DEFAULT_SAMPLE_RATE: SampleRate = match std::num::NonZeroU32::new(48_000) {
-    Some(value) => value,
-    None => SampleRate::MIN,
-};
+const DEFAULT_SAMPLE_RATE: SampleRate = sample_rate(48_000);
 
 const CHUNK: usize = 16_384;
 
 /// 有界通道容量，按块计。约 5 秒 48kHz 立体声 PCM，约 2MB。
 const CHANNEL_CAPACITY_CHUNKS: usize = 30;
 
-/// 回收通道容量，音频通道里的块 + 生产端持有的一块 + 消费端持有的一块。
-/// 定了这个上界，消费端归还时就不会遇到「通道满」，稳态下不产生释放。
+/// 回收通道容量：音频通道里的块 + 生产端持有的一块 + 消费端持有的一块。
 const RECYCLE_CAPACITY_CHUNKS: usize = CHANNEL_CAPACITY_CHUNKS + 2;
 
-/// 解码结束后等待消费端送回在途块的轮询间隔。
-const TAIL_POLL: Duration = Duration::from_millis(20);
-
-/// 解码线程检查停止标志的间隔，按样本数计。`drop` 可能发生在音频回调线程上，
-/// 把检查铺进采样循环能把退出延迟压在一个数据包之内。
+/// 解码线程检查停止标志的间隔，按样本数计。
 const STOP_CHECK_INTERVAL: usize = 256;
 
 /// [`WhenEmpty::Wait`] 的单次等待上限，同时是换手时结束延迟的上限：
 /// 推送线程阻塞于等待中时收不到取消标志，只能等本轮超时；解码停滞亦由静音后备放行，不可无限等待。
 const WAIT_LIMIT: Duration = Duration::from_millis(200);
 
+/// 解码线程池保留常驻的最小工作线程数（覆盖当前曲 + 预载/混音轨双轨并发）。
+const POOL_CORE_WORKERS: usize = 2;
+/// 超出核心数的临时工作线程空闲超过此时长后自动退出。
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+struct DecodeJob {
+    decoder: TrackDecoder,
+    sender: Sender<Vec<f32>>,
+    recycle_rx: Receiver<Vec<f32>>,
+    stop: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+}
+
+/// 轻量级可复用解码线程池。切歌、seek、预载不再反复创建与销毁 OS 线程；
+/// 空闲时工作线程阻塞等待任务，零 CPU 唤醒。
+struct DecoderPool {
+    tx: Sender<DecodeJob>,
+    rx: Receiver<DecodeJob>,
+    idle: Arc<AtomicUsize>,
+    total: Arc<AtomicUsize>,
+}
+
+impl DecoderPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<DecoderPool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let (tx, rx) = unbounded();
+            Self {
+                tx,
+                rx,
+                idle: Arc::new(AtomicUsize::new(0)),
+                total: Arc::new(AtomicUsize::new(0)),
+            }
+        })
+    }
+
+    fn submit(&self, job: DecodeJob) -> Result<()> {
+        // 没有空闲工作线程时按需拉起一条（多为 1–2 条常驻复用；并发测试也不受硬上限死锁）。
+        if self.idle.load(Ordering::Acquire) == 0 {
+            self.spawn_worker()?;
+        }
+        let _ = self.tx.send(job);
+        Ok(())
+    }
+
+    fn spawn_worker(&self) -> Result<()> {
+        let rx = self.rx.clone();
+        let idle = Arc::clone(&self.idle);
+        let total = Arc::clone(&self.total);
+        let worker_id = total.fetch_add(1, Ordering::AcqRel);
+        let spawned = thread::Builder::new()
+            .name(format!("capstan-decode-{worker_id}"))
+            .spawn(move || {
+                loop {
+                    idle.fetch_add(1, Ordering::AcqRel);
+                    let is_core = total.load(Ordering::Acquire) <= POOL_CORE_WORKERS;
+                    let next = if is_core {
+                        rx.recv().ok()
+                    } else {
+                        rx.recv_timeout(POOL_IDLE_TIMEOUT).ok()
+                    };
+                    idle.fetch_sub(1, Ordering::AcqRel);
+
+                    let Some(job) = next else {
+                        // 超出核心数的临时线程空闲超时后退出。
+                        if total.load(Ordering::Acquire) > POOL_CORE_WORKERS {
+                            break;
+                        }
+                        continue;
+                    };
+                    run_decode_job(job);
+                }
+                total.fetch_sub(1, Ordering::AcqRel);
+            });
+        if let Err(err) = spawned {
+            self.total.fetch_sub(1, Ordering::AcqRel);
+            return Err(AudioError::ThreadSpawn(err));
+        }
+        Ok(())
+    }
+}
+
+fn run_decode_job(mut job: DecodeJob) {
+    loop {
+        if job.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut batch = match job.recycle_rx.try_recv() {
+            Ok(mut recycled) => {
+                recycled.clear();
+                recycled
+            }
+            Err(_) => Vec::with_capacity(CHUNK),
+        };
+        for i in 0..CHUNK {
+            if i % STOP_CHECK_INTERVAL == 0 && job.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            match job.decoder.next() {
+                Some(sample) => batch.push(sample),
+                None => break,
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+        if job.sender.send(batch).is_err() {
+            break;
+        }
+    }
+    job.finished.store(true, Ordering::Release);
+    while job.recycle_rx.try_recv().is_ok() {}
+}
+
 /// 通道空置、解码尚未跟上时的策略，空时输出的 `0.0` 会被下游当作曲目内容。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WhenEmpty {
-    /// 立即输出静音。rodio 的 mixer 在音频回调线程上拉取，该线程绝不能阻塞。
-    /// 亏欠仅为一次回调的量，在几十毫秒以内，代价可以接受。
+    /// 立即输出静音。
     PadWithSilence,
     /// 先等待真实样本，最长 `WAIT_LIMIT`；超时后以静音填补。
-    /// 供独占输出的推送线程使用。它不在实时线程上，快过解码线程属常态，补白进入环便成为曲目中的静音段。
+    /// 供非实时推送线程使用：它快过解码线程属常态，补白进入环便成为曲目中的静音段。
     Wait,
 }
 
@@ -75,65 +176,30 @@ pub struct LockFreeSource {
 }
 
 impl LockFreeSource {
+    /// 构造无锁解码源，提交给可复用解码线程池前先同步 `prefill` 一段，确保起播即有样本可读。
     pub fn new(mut decoder: TrackDecoder, when_empty: WhenEmpty) -> Result<Self> {
+        decoder.prefill()?;
+        Self::from_prefilled(decoder, when_empty)
+    }
+
+    /// 构造已由异步加载器 `prefill` 完毕的解码源，跳过重复预填。
+    pub fn from_prefilled(decoder: TrackDecoder, when_empty: WhenEmpty) -> Result<Self> {
         let channels = decoder.channels();
         let sample_rate = decoder.sample_rate();
         let total_duration = decoder.total_duration();
-
-        // 起线程之前先解出一段，避免音频回调启动时无样本可读。
-        decoder.prefill()?;
 
         let (sender, receiver) = bounded(CHANNEL_CAPACITY_CHUNKS);
         let (recycle_tx, recycle_rx) = bounded::<Vec<f32>>(RECYCLE_CAPACITY_CHUNKS);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let producer_finished = Arc::new(AtomicBool::new(false));
 
-        let stop = Arc::clone(&stop_flag);
-        let finished = Arc::clone(&producer_finished);
-
-        thread::Builder::new()
-            .name("mp-decode".to_owned())
-            .spawn(move || {
-                loop {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    // 优先用消费端送回来的空块，只有冷启动或积压时才新分配。
-                    // 音频回调线程再也不需要通过 drop 一整块 `Vec` 来释放内存。
-                    let mut batch = match recycle_rx.try_recv() {
-                        Ok(mut recycled) => {
-                            recycled.clear();
-                            recycled
-                        }
-                        Err(_) => Vec::with_capacity(CHUNK),
-                    };
-                    for i in 0..CHUNK {
-                        if i % STOP_CHECK_INTERVAL == 0 && stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        match decoder.next() {
-                            Some(sample) => batch.push(sample),
-                            None => break,
-                        }
-                    }
-                    if batch.is_empty() {
-                        break;
-                    }
-                    // 通道已满时等待消费端归还数据块，以此形成背压。
-                    if sender.send(batch).is_err() {
-                        finished.store(true, Ordering::Release);
-                        return;
-                    }
-                }
-                finished.store(true, Ordering::Release);
-                // 解码结束后不得立即退出。尾段消费端仍会送回在途块，通道一旦断开，
-                // 这些块将在音频回调线程上释放。必须等源被丢弃、`stop` 置位后再统一回收。
-                while !stop.load(Ordering::Relaxed) {
-                    thread::sleep(TAIL_POLL);
-                }
-                while recycle_rx.try_recv().is_ok() {}
-            })
-            .map_err(AudioError::ThreadSpawn)?;
+        DecoderPool::global().submit(DecodeJob {
+            decoder,
+            sender,
+            recycle_rx,
+            stop: Arc::clone(&stop_flag),
+            finished: Arc::clone(&producer_finished),
+        })?;
 
         Ok(Self {
             receiver: Some(receiver),
@@ -154,7 +220,7 @@ impl LockFreeSource {
         self.producer_finished.load(Ordering::Acquire)
     }
 
-    /// 回调线程当前是否依赖静音维持流，表示解码速度跟不上播放。
+    /// 当前是否依赖静音维持流，表示解码速度跟不上消费。
     pub fn is_stalled(&self) -> bool {
         self.stalled
     }
@@ -178,13 +244,11 @@ impl Iterator for LockFreeSource {
             }
             Fetched::Done => return None,
             Fetched::Starved => {
-                // 欠载时以静音维持输出流，此处不得阻塞；`Wait` 已先等待过一轮。
                 self.stalled = true;
                 return Some(0.0);
             }
         }
 
-        // 发送方只在攒到样本时才投递，所以块不会为空；真出现也只是提前结束，不该 panic。
         let first = self.chunk.first().copied()?;
         self.chunk_pos = 1;
         Some(first)
@@ -201,14 +265,12 @@ enum Fetched {
 }
 
 impl LockFreeSource {
-    /// 换上新块，把刚读完的旧块还给解码线程。这段跑在音频回调线程上：
-    /// 旧块直接 drop 会在这里释放整块内存，所以必须先送回池子。
+    /// 换上新块，把刚读完的旧块还给解码线程复用。
     fn install(&mut self, mut batch: Vec<f32>) {
         std::mem::swap(&mut self.chunk, &mut batch);
         if batch.capacity() > 0
             && let Some(recycle) = &self.recycle
         {
-            // 通道按「在途块数」定容，稳态下不会满；若确实失败，说明解码线程已结束，只能释放。
             let _ = recycle.try_send(batch);
         }
         self.chunk_pos = 0;
@@ -224,7 +286,6 @@ impl LockFreeSource {
             Ok(batch) => Fetched::Batch(batch),
             Err(TryRecvError::Disconnected) => Fetched::Done,
             Err(TryRecvError::Empty) => {
-                // 只有同时满足「解码线程已结束」与「通道确已空」才判定播放完毕；单看 empty 会把欠载误判为结束。
                 if self.finished(receiver) {
                     return Fetched::Done;
                 }
@@ -249,13 +310,7 @@ impl LockFreeSource {
     }
 }
 
-impl Source for LockFreeSource {
-    /// 恒返回 `None`。本源跨度未知，rodio 因此不会按跨度做重采样 bootstrap；
-    /// 必须在交给 rodio 之前显式把采样率对齐到 mixer，见 `rodio_backend.rs`。
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-
+impl PcmStream for LockFreeSource {
     fn channels(&self) -> ChannelCount {
         std::num::NonZeroU16::new(self.channels).unwrap_or(DEFAULT_CHANNELS)
     }
@@ -267,18 +322,44 @@ impl Source for LockFreeSource {
     fn total_duration(&self) -> Option<Duration> {
         self.total_duration
     }
+
+    fn read_interleaved(&mut self, out: &mut [f32]) -> usize {
+        let mut written = 0;
+        while written < out.len() {
+            if self.chunk_pos < self.chunk.len() {
+                let avail = self.chunk.len() - self.chunk_pos;
+                let take = avail.min(out.len() - written);
+                out[written..written + take]
+                    .copy_from_slice(&self.chunk[self.chunk_pos..self.chunk_pos + take]);
+                self.chunk_pos += take;
+                written += take;
+                continue;
+            }
+            match self.fetch() {
+                Fetched::Batch(batch) => {
+                    self.stalled = false;
+                    self.install(batch);
+                }
+                Fetched::Done => break,
+                Fetched::Starved => {
+                    self.stalled = true;
+                    out[written] = 0.0;
+                    written += 1;
+                    break;
+                }
+            }
+        }
+        written
+    }
 }
 
 impl Drop for LockFreeSource {
     fn drop(&mut self) {
-        // 最后一块也还给解码线程，切歌时这块的释放同样不该落在音频回调线程上。
-        // 先还块再置停止位。解码线程看到停止位就会退出，退早了这次归还就落空。
         if self.chunk.capacity() > 0
             && let Some(recycle) = &self.recycle
         {
             let _ = recycle.try_send(std::mem::take(&mut self.chunk));
         }
-        // 只置 stop 标志、不 join，解码线程靠每 256 个样本的检查自行退出。
         self.stop_flag.store(true, Ordering::Relaxed);
         drop(self.receiver.take());
     }
@@ -289,7 +370,6 @@ mod tests {
     use super::*;
     use crossbeam_channel::{Receiver, bounded};
 
-    /// 只带通道的空壳，不必真的起解码线程。
     fn bare(
         receiver: Receiver<Vec<f32>>,
         when_empty: WhenEmpty,

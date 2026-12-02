@@ -4,8 +4,9 @@
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
 
-use rodio::Source;
 use serde::{Deserialize, Serialize};
+
+use crate::stream::PcmStream;
 
 /// 允许的最小与最大速度倍率（±12%）。
 pub const MIN_TEMPO_RATIO: f32 = 0.88;
@@ -37,7 +38,7 @@ impl TempoMode {
 
 /// 挂在 B 轨前端的过渡变速适配器。重叠期锁在目标倍率，重叠结束后平滑滑回 `1.0×` 并归还原始音源。
 pub struct TempoAdapter {
-    source: Box<dyn Source<Item = f32> + Send>,
+    source: Box<dyn PcmStream>,
     hold_ratio: f64,
     release_frames: u64,
     release_elapsed: u64,
@@ -53,7 +54,7 @@ enum TempoEngine {
 impl TempoAdapter {
     /// 按指定模式与采样率构造变速适配器。`ratio` 为 `input_frames / output_frames`（小于 1 表示放慢）。
     pub fn new(
-        mut source: Box<dyn Source<Item = f32> + Send>,
+        mut source: Box<dyn PcmStream>,
         sample_rate: u32,
         channels: usize,
         mode: TempoMode,
@@ -92,7 +93,7 @@ impl TempoAdapter {
     }
 
     /// 归还底层原始音源，其下一帧恰好与刚输出的最后一帧无损衔接。
-    pub fn into_inner(self) -> Box<dyn Source<Item = f32> + Send> {
+    pub fn into_inner(self) -> Box<dyn PcmStream> {
         self.source
     }
 
@@ -138,7 +139,7 @@ impl TempoAdapter {
 }
 
 /// 从交错音源拉取完整一帧；首声道为 `None` 时返回 `false`，尾残帧以 0 补齐声道。
-fn pull_frame(source: &mut dyn Source<Item = f32>, dst: &mut [f32]) -> bool {
+fn pull_frame(source: &mut dyn PcmStream, dst: &mut [f32]) -> bool {
     let Some(first) = source.next() else {
         return false;
     };
@@ -170,7 +171,7 @@ struct VarispeedCore {
 }
 
 impl VarispeedCore {
-    fn new(source: &mut dyn Source<Item = f32>, channels: usize) -> Self {
+    fn new(source: &mut dyn PcmStream, channels: usize) -> Self {
         let mut h = [
             vec![0.0; channels],
             vec![0.0; channels],
@@ -219,7 +220,7 @@ impl VarispeedCore {
         }
     }
 
-    fn shift_pull(&mut self, source: &mut dyn Source<Item = f32>) {
+    fn shift_pull(&mut self, source: &mut dyn PcmStream) {
         self.h.rotate_left(1);
         self.cursor_frame += 1;
         if !self.source_eof && pull_frame(source, &mut self.h[3]) {
@@ -234,7 +235,7 @@ impl VarispeedCore {
 
     fn next_frame(
         &mut self,
-        source: &mut dyn Source<Item = f32>,
+        source: &mut dyn PcmStream,
         ratio: f64,
         finish_now: bool,
         out: &mut [f32],
@@ -401,7 +402,7 @@ impl WsolaCore {
         }
     }
 
-    fn ensure_frames(&mut self, source: &mut dyn Source<Item = f32>, end_frame: u64) {
+    fn ensure_frames(&mut self, source: &mut dyn PcmStream, end_frame: u64) {
         while !self.source_eof && self.source_pulled < end_frame {
             if pull_frame(source, &mut self.scratch_frame) {
                 self.in_buf.extend(self.scratch_frame.iter().copied());
@@ -489,12 +490,7 @@ impl WsolaCore {
         best_frame
     }
 
-    fn synthesize_block(
-        &mut self,
-        source: &mut dyn Source<Item = f32>,
-        ratio: f64,
-        finish_now: bool,
-    ) {
+    fn synthesize_block(&mut self, source: &mut dyn PcmStream, ratio: f64, finish_now: bool) {
         if self.first_block {
             self.ensure_frames(source, self.win as u64);
             let avail = self.source_pulled as usize;
@@ -613,7 +609,7 @@ impl WsolaCore {
 
     fn next_frame(
         &mut self,
-        source: &mut dyn Source<Item = f32>,
+        source: &mut dyn PcmStream,
         ratio: f64,
         finish_now: bool,
         out: &mut [f32],
@@ -661,19 +657,18 @@ impl WsolaCore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rodio::buffer::SamplesBuffer;
-    use std::num::NonZero;
+    use crate::stream::{MemPcmStream, channel_count, sample_rate};
 
-    fn sine_source(sr: u32, hz: f32, frames: usize) -> Box<dyn Source<Item = f32> + Send> {
+    fn sine_source(sr: u32, hz: f32, frames: usize) -> Box<dyn PcmStream> {
         let mut samples = Vec::with_capacity(frames * 2);
         for i in 0..frames {
             let s = (TAU * hz * i as f32 / sr as f32).sin() * 0.6;
             samples.push(s);
             samples.push(s * 0.5);
         }
-        Box::new(SamplesBuffer::new(
-            NonZero::new(2).unwrap(),
-            NonZero::new(sr).unwrap(),
+        Box::new(MemPcmStream::new(
+            channel_count(2),
+            sample_rate(sr),
             samples,
         ))
     }

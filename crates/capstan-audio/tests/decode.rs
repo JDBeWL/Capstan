@@ -5,8 +5,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use capstan_audio::{AudioError, LockFreeSource, SymphoniaDecoder, TrackDecoder, WhenEmpty};
-use rodio::Source as _;
+use capstan_audio::{
+    AudioError, LockFreeSource, PcmStream as _, SymphoniaDecoder, TrackDecoder, WhenEmpty,
+};
 
 /// 手写一个 16-bit PCM 的 WAV。
 fn write_wav(
@@ -366,8 +367,6 @@ fn lockfree_source_forwards_track_metadata() {
 
     assert_eq!(source.channels().get(), 2);
     assert_eq!(source.sample_rate().get(), 22_050);
-    // 恒为 None 是有意为之，见 source.rs 中对「必须自行重采样」的说明。
-    assert_eq!(source.current_span_len(), None);
 
     let duration = source.total_duration().expect("应当能报出时长");
     assert!((duration.as_secs_f64() - 0.1).abs() < 0.001);

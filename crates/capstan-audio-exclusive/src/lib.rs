@@ -5,17 +5,14 @@
 mod backend;
 mod device;
 mod error;
-mod push;
 mod render;
-mod resample;
-mod ring;
 
 pub use backend::ExclusiveBackend;
-pub use capstan_audio::MIN_LEAD_EXCLUSIVE;
+pub use capstan_audio::{
+    MIN_LEAD_EXCLUSIVE, RING_SAMPLES, RingReader, RingWriter, RubatoResampleSource, SampleRing,
+};
 pub use device::ExclusiveFormat;
 pub use error::{ExclusiveError, Result};
-pub use resample::RubatoResampleSource;
-pub use ring::{RING_SAMPLES, RingReader, RingWriter, SampleRing};
 
 #[cfg(test)]
 mod hardware {
@@ -151,7 +148,7 @@ mod hardware {
     #[test]
     #[ignore = "需要真实声卡，会独占默认输出设备"]
     fn an_exclusive_stream_keeps_shared_streams_out() {
-        use rodio::cpal::traits::{DeviceTrait, HostTrait};
+        use cpal::traits::{DeviceTrait, HostTrait};
 
         let dir = tempfile::tempdir().expect("创建临时目录失败");
         let path = silent_wav(&dir, 44_100, 2);
@@ -160,12 +157,12 @@ mod hardware {
         backend.load(&path, true).expect("应当能装载");
         std::thread::sleep(Duration::from_millis(300));
 
-        let host = rodio::cpal::default_host();
+        let host = cpal::default_host();
         let device = host.default_output_device().expect("应当有默认输出设备");
         let config = device.default_output_config().expect("应当有默认配置");
 
         let opened = match config.sample_format() {
-            rodio::cpal::SampleFormat::F32 => device.build_output_stream(
+            cpal::SampleFormat::F32 => device.build_output_stream(
                 config.into(),
                 |data: &mut [f32], _: &_| data.fill(0.0),
                 |err| eprintln!("共享流错误：{err}"),

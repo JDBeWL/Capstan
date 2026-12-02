@@ -1,19 +1,21 @@
-//! 解码推送线程。将播放链路的输出写入采样环。非实时线程，可按水位节流取数。
+//! 非实时混音与解码推送线程。将播放链路的输出按块写入无锁采样环。
+//! 共享输出与独占输出共用此推流线程，将重采样、声道转换、双轨 EQ/滤镜/回声与 WSOLA 变速
+//! 彻底隔离在实时音频回调之外。
 //! 只有「源真的读完了」才置 `done`。取消（切歌、停流、换设备）不算播完。
-//! 被取消的旧线程若上报「整首播放完毕」，界面会在新曲目刚开始时立即跳到下一首。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::error::{ExclusiveError, Result};
+use crate::error::{AudioError, Result};
 use crate::ring::{RING_SAMPLES, RingWriter};
+use crate::stream::PcmStream;
 
-/// 水位上限（秒）。超过就等渲染线程消费，不使内存无限增长。
-const WATERMARK_SECONDS: usize = 2;
+/// 默认水位上限（秒）。超过就等输出端消费，不使缓冲无限超前。
+pub const DEFAULT_WATERMARK_SECONDS: usize = 2;
 /// 水位门控等待的单次上限。取消能被及时看到，全靠在它上面切时间。
-const GATE_TICK: Duration = Duration::from_millis(20);
+const GATE_TICK: Duration = Duration::from_millis(15);
 /// 一次搬运的样本数，约 170ms @48k 立体声。
 const CHUNK_SAMPLES: usize = 16_384;
 
@@ -23,7 +25,7 @@ pub struct PushThread {
 }
 
 impl PushThread {
-    /// 使推送线程结束并等待其退出。等待有界，最多阻塞一个 [`GATE_TICK`]。
+    /// 使推送线程结束并等待其退出。
     pub fn join(mut self) {
         self.stop();
     }
@@ -42,7 +44,28 @@ impl Drop for PushThread {
     }
 }
 
-/// 起一条推送线程。`done` 由调用方持有并转交渲染线程，写进去的是这一代的世代号。
+/// 起一条推送线程消费块级 [`PcmStream`]。`done` 写入的是这一代的世代号。
+pub fn spawn_stream(
+    mut source: Box<dyn PcmStream>,
+    writer: RingWriter,
+    sample_rate: u32,
+    channels: u16,
+    watermark_seconds: usize,
+    done: Arc<AtomicU64>,
+    generation: u64,
+) -> Result<PushThread> {
+    spawn_with_reader(
+        move |buf| source.read_interleaved(buf),
+        writer,
+        sample_rate,
+        channels,
+        watermark_seconds,
+        done,
+        generation,
+    )
+}
+
+/// 供任意迭代器音源或单测使用的推送线程入口。
 pub fn spawn<S>(
     mut source: S,
     writer: RingWriter,
@@ -54,18 +77,53 @@ pub fn spawn<S>(
 where
     S: Iterator<Item = f32> + Send + 'static,
 {
+    spawn_with_reader(
+        move |buf| {
+            let mut count = 0;
+            for slot in buf.iter_mut() {
+                let Some(sample) = source.next() else {
+                    break;
+                };
+                *slot = sample;
+                count += 1;
+            }
+            count
+        },
+        writer,
+        sample_rate,
+        channels,
+        DEFAULT_WATERMARK_SECONDS,
+        done,
+        generation,
+    )
+}
+
+fn spawn_with_reader<F>(
+    mut read_chunk: F,
+    writer: RingWriter,
+    sample_rate: u32,
+    channels: u16,
+    watermark_seconds: usize,
+    done: Arc<AtomicU64>,
+    generation: u64,
+) -> Result<PushThread>
+where
+    F: FnMut(&mut [f32]) -> usize + Send + 'static,
+{
     let cancel = Arc::new(AtomicBool::new(false));
     let thread_cancel = Arc::clone(&cancel);
 
     let handle = thread::Builder::new()
-        .name("capstan-exclusive-push".to_owned())
+        .name("capstan-audio-push".to_owned())
         .spawn(move || {
-            let per_second = sample_rate as usize * channels as usize;
+            let per_second = sample_rate as usize * usize::from(channels.max(1));
+            let target_secs = watermark_seconds.max(1);
             // 水位不得取到环容量的上限，否则门控恰好落在「无剩余空间」处，写块将永远无法插入。
-            let watermark = (per_second * WATERMARK_SECONDS)
-                .min(RING_SAMPLES.saturating_sub(CHUNK_SAMPLES * 2));
+            let watermark = (per_second * target_secs)
+                .min(RING_SAMPLES.saturating_sub(CHUNK_SAMPLES * 2))
+                .max(CHUNK_SAMPLES);
 
-            let mut buffer: Vec<f32> = Vec::with_capacity(CHUNK_SAMPLES);
+            let mut buffer: Vec<f32> = vec![0.0; CHUNK_SAMPLES];
             let mut exhausted = false;
 
             loop {
@@ -80,23 +138,19 @@ where
                     thread::sleep(GATE_TICK);
                 }
 
-                buffer.clear();
-                buffer.extend(source.by_ref().take(CHUNK_SAMPLES));
-                if buffer.is_empty() {
+                let got = read_chunk(&mut buffer);
+                if got == 0 {
                     exhausted = true;
                     break;
                 }
-                let short = buffer.len() < CHUNK_SAMPLES;
+                let short = got < CHUNK_SAMPLES;
 
-                let written = writer.write(&buffer);
-                if written < buffer.len() {
+                let written = writer.write(&buffer[..got]);
+                if written < got {
                     if written == 0 {
-                        log::debug!("独占推送：世代已过期或环已满，停止本线程");
+                        log::debug!("音频推送：世代已过期或环已满，停止本线程");
                     } else {
-                        log::warn!(
-                            "独占推送：只写进 {written}/{} 个采样，水位门控失效",
-                            buffer.len()
-                        );
+                        log::warn!("音频推送：只写进 {written}/{got} 个采样，水位门控失效");
                     }
                     return;
                 }
@@ -111,7 +165,7 @@ where
                 done.store(generation, Ordering::Release);
             }
         })
-        .map_err(ExclusiveError::ThreadSpawn)?;
+        .map_err(AudioError::ThreadSpawn)?;
 
     Ok(PushThread {
         cancel,
@@ -124,7 +178,6 @@ mod tests {
     use super::*;
     use crate::ring::SampleRing;
 
-    /// 用例里统一用第 1 代，方便断言完工标志写进去的是不是这个号。
     const GENERATION: u64 = 1;
 
     #[test]
@@ -149,7 +202,6 @@ mod tests {
         while collected.len() < TOTAL {
             let got = reader.read(&mut buffer);
             if got == 0 {
-                // 推送结束且环已排空才算真正结束。
                 if done.load(Ordering::Acquire) == GENERATION && ring.backlog() == 0 {
                     break;
                 }
@@ -177,7 +229,6 @@ mod tests {
         let (_ring, writer, _reader) = SampleRing::new();
         let done = Arc::new(AtomicU64::new(0));
 
-        // 无穷源。水位一满就会停在门控上，只有取消信号能使其退出。
         let push = spawn(
             std::iter::repeat_n(0.0f32, usize::MAX),
             writer,
@@ -212,7 +263,6 @@ mod tests {
         )
         .expect("推送线程应当起得来");
 
-        // 必须等待其自然结束再 join。join 会先置取消标志，可能在它启动之前即清除完成标志。
         for _ in 0..200 {
             if done.load(Ordering::Acquire) == GENERATION {
                 break;
@@ -227,8 +277,6 @@ mod tests {
         assert!(out.iter().all(|sample| *sample == 0.5));
     }
 
-    /// 复刻切歌的真实时序，依次是旧推送线程写满采样环 → 停止该线程 → 作废世代 → 启动新推送线程 →
-    /// 渲染线程此时首次读取。新曲目的样本必须完整交出，不得丢失。
     #[test]
     fn a_track_swap_hands_the_new_buffer_over_intact() {
         const OLD: usize = 100_000;
@@ -246,7 +294,6 @@ mod tests {
         )
         .expect("推送线程应当起得来");
 
-        // 素材短于水位，一次写入即结束，无需等待门控。
         for _ in 0..200 {
             if done_old.load(Ordering::Acquire) == GENERATION {
                 break;
@@ -268,8 +315,6 @@ mod tests {
         )
         .expect("推送线程应当起得来");
 
-        // 新推送线程先写满采样环，渲染线程才开始读取。
-        // 换手时渲染线程不是在等设备事件、就是在空转等待，先被唤醒的是推送线程。这就是丢音的那条路。
         for _ in 0..400 {
             if done_new.load(Ordering::Acquire) == GENERATION + 1 {
                 break;

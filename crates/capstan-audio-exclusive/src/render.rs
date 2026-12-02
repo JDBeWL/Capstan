@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use capstan_audio::{ProducerSync, RingReader};
 use capstan_audio_simd::PcmFormat;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 
 use crate::device::{ExclusiveFormat, OpenStream, RenderStream};
-use crate::ring::RingReader;
 
 /// 等待设备事件的最长时间。命令也靠这一拍轮询，所以不能取太长。
 const EVENT_TIMEOUT_MS: u32 = 5;
@@ -67,11 +67,7 @@ pub enum RenderResponse {
 /// 渲染线程与控制线程共享的几个标志。
 #[derive(Clone)]
 pub struct RenderShared {
-    /// 推送线程的世代号。每次换手即 `rebuild` 时加一；初值 1 表示尚无任何一代。
-    producer_epoch: Arc<AtomicU64>,
-    /// 已经写完的那一代。它等于 [`Self::producer_epoch`] 才算「这一代写完了」。
-    /// 换手不作废旧标志。上一代晚到的「写完了」记的是旧号，作不了新一代的数。
-    producer_done_epoch: Arc<AtomicU64>,
+    sync: ProducerSync,
     /// 已写进设备的样本数，控制线程据此算播放位置。
     pub written: Arc<AtomicU64>,
     /// 整首自然放完。
@@ -86,9 +82,12 @@ pub struct RenderShared {
 
 impl RenderShared {
     pub fn new() -> Self {
+        Self::with_sync(ProducerSync::new())
+    }
+
+    pub fn with_sync(sync: ProducerSync) -> Self {
         Self {
-            producer_epoch: Arc::new(AtomicU64::new(1)),
-            producer_done_epoch: Arc::new(AtomicU64::new(0)),
+            sync,
             written: Arc::new(AtomicU64::new(0)),
             finished: Arc::new(AtomicBool::new(false)),
             starved: Arc::new(AtomicU64::new(0)),
@@ -96,20 +95,21 @@ impl RenderShared {
         }
     }
 
-    /// 起一代新的推送线程，返回它的世代号。调用方要把它交给 [`crate::push::spawn`]。
+    /// 起一代新的推送线程，返回它的世代号。
+    #[cfg(test)]
     pub fn begin_producer(&self) -> u64 {
-        self.producer_epoch.fetch_add(1, Ordering::AcqRel) + 1
+        self.sync.begin_producer()
     }
 
     /// 交给推送线程的完工标志；其中写入的是该线程所属世代的编号。
+    #[cfg(test)]
     pub fn done_flag(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.producer_done_epoch)
+        self.sync.done_flag()
     }
 
     /// 当前这一代推送线程是否已经把整首写完。
     pub fn producer_done(&self) -> bool {
-        self.producer_done_epoch.load(Ordering::Acquire)
-            == self.producer_epoch.load(Ordering::Acquire)
+        self.sync.is_producer_done()
     }
 }
 
@@ -602,7 +602,7 @@ mod tests {
     }
 
     fn renderer(open: OpenStream) -> (Renderer, Receiver<RenderResponse>) {
-        let (_ring, _writer, reader) = crate::ring::SampleRing::new();
+        let (_ring, _writer, reader) = capstan_audio::SampleRing::new();
         let (responses, response_rx) = crossbeam_channel::bounded(8);
         let renderer = Renderer {
             reader,
@@ -761,7 +761,7 @@ mod tests {
         let controls = Arc::new(Mutex::new(Vec::new()));
         let (commands, command_rx) = crossbeam_channel::bounded(8);
         let (responses, response_rx) = crossbeam_channel::bounded(8);
-        let (_ring, _writer, reader) = crate::ring::SampleRing::new();
+        let (_ring, _writer, reader) = capstan_audio::SampleRing::new();
 
         let opener_controls = Arc::clone(&controls);
         let open: OpenStream = Box::new(move |_, _| {

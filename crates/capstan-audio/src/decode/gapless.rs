@@ -7,12 +7,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rodio::{ChannelCount, SampleRate, Source};
-
 use crate::mix::{
     CompiledMix, EchoOutBank, SoftLimiter, SweepFilterBank, TempoAdapter, TempoMode,
     ThreeBandEqBank, TrimRamp,
 };
+use crate::stream::{ChannelCount, PcmStream, SampleRate};
 
 /// 累计样本数每 256 个同步一次原子量，约 3 ms @44.1 kHz 立体声。
 /// 逐样本回写代价过高，段边界强制同步一次，故误差只影响进度条。
@@ -24,23 +23,53 @@ const CONTROL_BLOCK_FRAMES: u64 = 64;
 /// 单段模式下轮询下一段槽位的最大帧间隔，约 1.3 ms @48 kHz。
 const SLOT_POLL_FRAMES: u64 = 64;
 
-/// 预载的一段音源。已按输出设备的采样率与声道数对齐。
+/// 预载的一段音源。已按输出设备的采样率与声道数对齐；
+/// 携带非零长度混音计划时，在构造阶段（控制/加载线程）即预构建全部双轨 DSP 与缓冲，
+/// 避免到达触发帧时在播放链路上临时分配。
 pub struct Segment {
-    source: Box<dyn Source<Item = f32> + Send>,
-    mix: Option<CompiledMix>,
+    kind: SegmentKind,
+}
+
+enum SegmentKind {
+    Gapless(Box<dyn PcmStream>),
+    HardCut {
+        source: Box<dyn PcmStream>,
+        mix: Box<CompiledMix>,
+    },
+    Overlap(Box<OverlapState>),
 }
 
 impl Segment {
     /// 纯无缝直连段，不附加混音计划。
-    pub fn new(source: Box<dyn Source<Item = f32> + Send>) -> Self {
-        Self { source, mix: None }
+    pub fn new(source: Box<dyn PcmStream>) -> Self {
+        Self {
+            kind: SegmentKind::Gapless(source),
+        }
     }
 
-    /// 携带已编译混音计划的预载段。
-    pub fn with_mix(source: Box<dyn Source<Item = f32> + Send>, mix: CompiledMix) -> Self {
+    /// 携带已编译混音计划的预载段。非零重叠窗提前构建 DSP 银行与缓冲。
+    pub fn with_mix(source: Box<dyn PcmStream>, mix: CompiledMix) -> Self {
+        if mix.length_frames == 0 {
+            return Self {
+                kind: SegmentKind::HardCut {
+                    source,
+                    mix: Box::new(mix),
+                },
+            };
+        }
+        let sample_rate = source.sample_rate().get();
+        let channels = usize::from(source.channels().get()).max(1);
+        let overlap = OverlapState::new(source, mix, sample_rate, channels);
         Self {
-            source,
-            mix: Some(mix),
+            kind: SegmentKind::Overlap(Box::new(overlap)),
+        }
+    }
+
+    fn mix_start_frame(&self) -> Option<u64> {
+        match &self.kind {
+            SegmentKind::Gapless(_) => None,
+            SegmentKind::HardCut { mix, .. } => Some(mix.start_frame),
+            SegmentKind::Overlap(ov) => Some(ov.mix.start_frame),
         }
     }
 }
@@ -135,7 +164,7 @@ impl GaplessState {
 
 /// 音源封装。常规播放走无额外开销的直出分支，过渡期变速对拍与回速期临时包一层 [`TempoAdapter`]。
 enum TrackSource {
-    Direct(Box<dyn Source<Item = f32> + Send>),
+    Direct(Box<dyn PcmStream>),
     Stretched(Box<TempoAdapter>),
     Empty,
 }
@@ -186,7 +215,7 @@ struct OverlapState {
 
 impl OverlapState {
     fn new(
-        next_raw: Box<dyn Source<Item = f32> + Send>,
+        next_raw: Box<dyn PcmStream>,
         mix: CompiledMix,
         sample_rate: u32,
         channels: usize,
@@ -412,7 +441,7 @@ pub struct GaplessSource {
 
 impl GaplessSource {
     pub fn new(
-        current: Box<dyn Source<Item = f32> + Send>,
+        current: Box<dyn PcmStream>,
         next: NextSlot,
         state: Arc<GaplessState>,
         sample_rate: SampleRate,
@@ -476,13 +505,13 @@ impl GaplessSource {
             self.next_poll_frame = self.segment_frames + SLOT_POLL_FRAMES;
             return;
         };
-        let Some(mix) = segment.mix.as_ref() else {
+        let Some(start_frame) = segment.mix_start_frame() else {
             self.next_poll_frame = self.segment_frames + SLOT_POLL_FRAMES;
             return;
         };
 
-        if self.segment_frames < mix.start_frame {
-            self.next_poll_frame = mix.start_frame.min(self.segment_frames + SLOT_POLL_FRAMES);
+        if self.segment_frames < start_frame {
+            self.next_poll_frame = start_frame.min(self.segment_frames + SLOT_POLL_FRAMES);
             return;
         }
 
@@ -491,52 +520,69 @@ impl GaplessSource {
         };
         drop(guard);
 
-        let Some(mix) = segment.mix else {
-            return;
-        };
-        self.start_overlap(segment.source, mix);
+        self.start_overlap(segment);
     }
 
-    fn start_overlap(&mut self, next_source: Box<dyn Source<Item = f32> + Send>, mix: CompiledMix) {
+    fn start_overlap(&mut self, segment: Segment) {
         self.flush_counts();
         let start = self.state.samples.load(Ordering::Relaxed);
-        let mix_samples = mix.length_frames * self.channel_count as u64;
-        self.state.segment_start.store(start, Ordering::Release);
-        let seq = self.state.segment_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        self.state.record_boundary(SegmentBoundary {
-            seq,
-            start_sample: start,
-            mix_end_sample: start + mix_samples,
-        });
-        self.state.mix_start.store(start, Ordering::Release);
-        self.state
-            .mix_end
-            .store(start + mix_samples, Ordering::Release);
 
-        self.segment_frames = 0;
-        self.active_trim = None;
-        self.current_trim_gain = 1.0;
-
-        if mix.length_frames == 0 {
-            // 零长度硬切，立即丢弃旧段并切到新段。
-            self.current = TrackSource::Direct(next_source);
-            self.state.mixing.store(false, Ordering::Release);
-            self.state.mix_start.store(start, Ordering::Release);
-            self.state.mix_end.store(start, Ordering::Release);
-            if mix.b_trim.is_active() {
-                self.active_trim = Some(mix.b_trim);
+        match segment.kind {
+            SegmentKind::Gapless(source) => {
+                self.state.segment_start.store(start, Ordering::Release);
+                let seq = self.state.segment_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                self.state.record_boundary(SegmentBoundary {
+                    seq,
+                    start_sample: start,
+                    mix_end_sample: start,
+                });
+                self.current = TrackSource::Direct(source);
+                self.state.mixing.store(false, Ordering::Release);
+                self.state.mix_start.store(start, Ordering::Release);
+                self.state.mix_end.store(start, Ordering::Release);
+                self.segment_frames = 0;
+                self.active_trim = None;
+                self.current_trim_gain = 1.0;
+                self.next_poll_frame = 0;
             }
-            self.next_poll_frame = 0;
-            return;
+            SegmentKind::HardCut { source, mix } => {
+                // 零长度硬切，立即丢弃旧段并切到新段。
+                self.state.segment_start.store(start, Ordering::Release);
+                let seq = self.state.segment_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                self.state.record_boundary(SegmentBoundary {
+                    seq,
+                    start_sample: start,
+                    mix_end_sample: start,
+                });
+                self.current = TrackSource::Direct(source);
+                self.state.mixing.store(false, Ordering::Release);
+                self.state.mix_start.store(start, Ordering::Release);
+                self.state.mix_end.store(start, Ordering::Release);
+                self.segment_frames = 0;
+                self.active_trim = mix.b_trim.is_active().then_some(mix.b_trim);
+                self.current_trim_gain = 1.0;
+                self.next_poll_frame = 0;
+            }
+            SegmentKind::Overlap(overlap) => {
+                let mix_samples = overlap.mix.length_frames * self.channel_count as u64;
+                self.state.segment_start.store(start, Ordering::Release);
+                let seq = self.state.segment_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                self.state.record_boundary(SegmentBoundary {
+                    seq,
+                    start_sample: start,
+                    mix_end_sample: start + mix_samples,
+                });
+                self.state.mix_start.store(start, Ordering::Release);
+                self.state
+                    .mix_end
+                    .store(start + mix_samples, Ordering::Release);
+                self.segment_frames = 0;
+                self.active_trim = None;
+                self.current_trim_gain = 1.0;
+                self.state.mixing.store(true, Ordering::Release);
+                self.overlap = Some(*overlap);
+            }
         }
-
-        self.state.mixing.store(true, Ordering::Release);
-        self.overlap = Some(OverlapState::new(
-            next_source,
-            mix,
-            self.sample_rate.get(),
-            self.channel_count,
-        ));
     }
 
     /// 当前段读完，尝试接上预载段。没有下一段时返回 `None`，整条链结束。
@@ -553,11 +599,29 @@ impl GaplessSource {
         });
         self.state.mixing.store(false, Ordering::Release);
         self.state.mix_end.store(start, Ordering::Release);
-        self.current = TrackSource::Direct(segment.source);
+
+        let (next_track, trim) = match segment.kind {
+            SegmentKind::Gapless(source) => (TrackSource::Direct(source), None),
+            SegmentKind::HardCut { source, mix } => (
+                TrackSource::Direct(source),
+                mix.b_trim.is_active().then_some(mix.b_trim),
+            ),
+            SegmentKind::Overlap(mut overlap) => {
+                // A 轨在到达触发帧之前已耗尽：直接进入 B 轨并立即释放变速适配器。
+                if let TrackSource::Stretched(ref mut adapter) = overlap.next {
+                    adapter.begin_release();
+                }
+                let trim = overlap.mix.b_trim.is_active().then_some(overlap.mix.b_trim);
+                (overlap.next, trim)
+            }
+        };
+
+        self.current = next_track;
+        self.unwrap_current_if_ready();
         self.segment_frames = 0;
         self.channel_index = 0;
         self.next_poll_frame = 0;
-        self.active_trim = segment.mix.map(|m| m.b_trim).filter(TrimRamp::is_active);
+        self.active_trim = trim;
         self.current_trim_gain = 1.0;
         Some(())
     }
@@ -710,11 +774,7 @@ impl Iterator for GaplessSource {
     }
 }
 
-impl Source for GaplessSource {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-
+impl PcmStream for GaplessSource {
     fn channels(&self) -> ChannelCount {
         self.channels
     }
@@ -726,30 +786,84 @@ impl Source for GaplessSource {
     fn total_duration(&self) -> Option<Duration> {
         None
     }
+
+    fn read_interleaved(&mut self, out: &mut [f32]) -> usize {
+        let mut written = 0;
+        while written < out.len() {
+            // 单轨直通快路径：无重叠、无响度补偿、对齐帧边界时按块拉取，减少每样本分支与虚分发。
+            if self.overlap.is_none()
+                && self.active_trim.is_none()
+                && self.channel_index == 0
+                && matches!(self.current, TrackSource::Direct(_))
+            {
+                self.maybe_enter_overlap();
+                if self.overlap.is_some() {
+                    continue;
+                }
+                let frames_until_poll = self
+                    .next_poll_frame
+                    .saturating_sub(self.segment_frames)
+                    .max(1);
+                let remaining_frames = (out.len() - written) / self.channel_count;
+                let batch_frames = (frames_until_poll as usize)
+                    .min(remaining_frames)
+                    .min(SLOT_POLL_FRAMES as usize);
+                if batch_frames > 0
+                    && let TrackSource::Direct(src) = &mut self.current
+                {
+                    let want = batch_frames * self.channel_count;
+                    let got = src.read_interleaved(&mut out[written..written + want]);
+                    if got > 0 {
+                        let full_frames = got / self.channel_count;
+                        let rem = got % self.channel_count;
+                        self.segment_frames += full_frames as u64;
+                        self.channel_index = rem;
+                        self.pending += got as u64;
+                        if self.pending >= POSITION_STORE_INTERVAL {
+                            self.flush_counts();
+                        }
+                        written += got;
+                        continue;
+                    }
+                    if self.advance_segment().is_some() {
+                        continue;
+                    }
+                    break;
+                }
+            }
+
+            let Some(sample) = self.next() else {
+                break;
+            };
+            out[written] = sample;
+            written += 1;
+        }
+        self.flush_counts();
+        written
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mix::{Automation, CurvePreset, MixKind, MixPlan};
-    use rodio::buffer::SamplesBuffer;
-    use std::num::NonZero;
+    use crate::stream::{MemPcmStream, channel_count, sample_rate};
     use std::sync::atomic::AtomicBool;
 
     fn rate() -> SampleRate {
-        NonZero::new(48_000).unwrap()
+        sample_rate(48_000)
     }
 
     fn channels() -> ChannelCount {
-        NonZero::new(2).unwrap()
+        channel_count(2)
     }
 
-    fn constant(value: f32, samples: usize) -> Box<dyn Source<Item = f32> + Send> {
-        Box::new(SamplesBuffer::new(channels(), rate(), vec![value; samples]))
+    fn constant(value: f32, samples: usize) -> Box<dyn PcmStream> {
+        Box::new(MemPcmStream::new(channels(), rate(), vec![value; samples]))
     }
 
     fn chain(
-        current: Box<dyn Source<Item = f32> + Send>,
+        current: Box<dyn PcmStream>,
         slot: NextSlot,
         state: Arc<GaplessState>,
     ) -> GaplessSource {
@@ -867,10 +981,7 @@ mod tests {
                 self.dropped.store(true, Ordering::SeqCst);
             }
         }
-        impl Source for TrackDrop {
-            fn current_span_len(&self) -> Option<usize> {
-                None
-            }
+        impl PcmStream for TrackDrop {
             fn channels(&self) -> ChannelCount {
                 channels()
             }
@@ -884,13 +995,13 @@ mod tests {
 
         let a_dropped = Arc::new(AtomicBool::new(false));
         // 采样率 1000 Hz 立体声方便逐帧核算，A 共 500 帧（被裁掉最后 200 帧），B 共 400 帧。
-        let sr = NonZero::new(1000).unwrap();
+        let sr = sample_rate(1000);
         let src_a = TrackDrop {
             left: 500 * 2,
             value: 0.5,
             dropped: Arc::clone(&a_dropped),
         };
-        let src_b = Box::new(SamplesBuffer::new(channels(), sr, vec![0.25_f32; 400 * 2]));
+        let src_b = Box::new(MemPcmStream::new(channels(), sr, vec![0.25_f32; 400 * 2]));
 
         let plan = MixPlan {
             kind: MixKind::Crossfade,
@@ -954,10 +1065,10 @@ mod tests {
 
     #[test]
     fn early_exhaustion_of_a_during_overlap_continues_b_cleanly() {
-        let sr = NonZero::new(1000).unwrap();
+        let sr = sample_rate(1000);
         // A 只有 150 帧，但计划在 100..300 帧重叠，A 会在重叠一半时耗尽。
-        let a = Box::new(SamplesBuffer::new(channels(), sr, vec![0.5_f32; 150 * 2]));
-        let b = Box::new(SamplesBuffer::new(channels(), sr, vec![0.4_f32; 300 * 2]));
+        let a = Box::new(MemPcmStream::new(channels(), sr, vec![0.5_f32; 150 * 2]));
+        let b = Box::new(MemPcmStream::new(channels(), sr, vec![0.4_f32; 300 * 2]));
         let plan = MixPlan {
             kind: MixKind::Crossfade,
             out_start: Duration::from_millis(100),
@@ -983,7 +1094,7 @@ mod tests {
 
     #[test]
     fn echo_out_keeps_ringing_after_dry_a_cuts_and_soft_limiter_prevents_clipping() {
-        let sr = NonZero::new(8_000).unwrap();
+        let sr = sample_rate(8_000);
         let frames = 4_000_usize; // 0.5 秒
         // A 轨输出 1 kHz 正弦波，B 轨为静音，验证干声切零后回声仍在重叠尾段延续。
         let mut samples_a = Vec::with_capacity(frames * 2);
@@ -992,12 +1103,8 @@ mod tests {
             samples_a.push(v);
             samples_a.push(v);
         }
-        let a = Box::new(SamplesBuffer::new(channels(), sr, samples_a));
-        let b = Box::new(SamplesBuffer::new(
-            channels(),
-            sr,
-            vec![0.0_f32; frames * 2],
-        ));
+        let a = Box::new(MemPcmStream::new(channels(), sr, samples_a));
+        let b = Box::new(MemPcmStream::new(channels(), sr, vec![0.0_f32; frames * 2]));
 
         let plan = MixPlan {
             kind: MixKind::Cut,
@@ -1027,8 +1134,8 @@ mod tests {
         );
 
         // 验证两首满幅轨叠加时软限幅把峰值压在 1.0 以内，避免削波。
-        let hot_a = Box::new(SamplesBuffer::new(channels(), sr, vec![0.9_f32; 800 * 2]));
-        let hot_b = Box::new(SamplesBuffer::new(channels(), sr, vec![0.9_f32; 800 * 2]));
+        let hot_a = Box::new(MemPcmStream::new(channels(), sr, vec![0.9_f32; 800 * 2]));
+        let hot_b = Box::new(MemPcmStream::new(channels(), sr, vec![0.9_f32; 800 * 2]));
         let hot_plan = MixPlan {
             kind: MixKind::Crossfade,
             out_start: Duration::ZERO,
@@ -1057,17 +1164,17 @@ mod tests {
 
     #[test]
     fn tempo_stretched_overlap_releases_back_to_direct_b_and_finishes_cleanly() {
-        let sr = NonZero::new(8_000).unwrap();
+        let sr = sample_rate(8_000);
         // A 共 0.5 秒（4000 帧），B 共 1.0 秒（8000 帧）；0.1s..0.4s 重叠，
         // B 以 0.94× 拉伸并在结束后 0.2s 内滑回原速。
-        let a = Box::new(SamplesBuffer::new(channels(), sr, vec![0.3_f32; 4_000 * 2]));
+        let a = Box::new(MemPcmStream::new(channels(), sr, vec![0.3_f32; 4_000 * 2]));
         let mut samples_b = Vec::with_capacity(8_000 * 2);
         for i in 0..8_000 {
             let v = (std::f32::consts::TAU * 440.0 * i as f32 / 8_000.0).sin() * 0.5;
             samples_b.push(v);
             samples_b.push(v);
         }
-        let b = Box::new(SamplesBuffer::new(channels(), sr, samples_b));
+        let b = Box::new(MemPcmStream::new(channels(), sr, samples_b));
 
         let plan = MixPlan {
             kind: MixKind::BeatMatched,

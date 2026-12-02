@@ -9,6 +9,7 @@ mod dsp;
 mod fade;
 mod gapless;
 mod opus;
+mod resample;
 mod source;
 mod track;
 mod wavpack;
@@ -22,5 +23,6 @@ pub use gapless::{
     GaplessSource, GaplessSource as MixSource, GaplessState, NextSlot, Segment, SegmentBoundary,
     new_slot,
 };
+pub use resample::RubatoResampleSource;
 pub use source::{LockFreeSource, WhenEmpty};
 pub use track::TrackDecoder;

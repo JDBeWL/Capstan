@@ -213,18 +213,18 @@ impl PlaybackEntity {
                     if this.state != PlaybackState::Playing {
                         return false;
                     }
-                    let position = this.snapshot.position();
-                    let moved = position != shown;
+                    let view = this.snapshot.read_consistent();
+                    let moved = view.position != shown;
                     if moved {
-                        shown = position;
+                        shown = view.position;
                     }
-                    let mixing = this.snapshot.is_mixing();
+                    let mixing = view.mixing;
                     let mix_flipped = mixing != shown_mixing;
                     if mix_flipped {
                         shown_mixing = mixing;
                         cx.emit(PlaybackEvent::MixingChanged);
                     }
-                    let mix_progress = this.snapshot.mix_progress();
+                    let mix_progress = view.mix_progress;
                     if mixing && (mix_progress - shown_mix_progress).abs() >= 0.004 {
                         shown_mix_progress = mix_progress;
                         cx.emit(PlaybackEvent::MixProgress);
@@ -408,7 +408,7 @@ impl PlaybackEntity {
     }
 
     /// 跳到指定位置。只在「用户松开进度条」时调用：
-    /// rodio 的 seek 会重建解码器，拖动中连续调用会卡顿爆音。
+    /// 重建式跳转在拖动中连续调用会频繁重建解码链并引入多余延迟。
     pub fn seek(&mut self, position: Duration, cx: &mut Context<Self>) {
         self.send(PlayerCommand::Seek(position));
         // 后端重建链路会一并丢弃预载，上层收到此事件后重新计算下一首。

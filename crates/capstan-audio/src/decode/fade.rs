@@ -4,8 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use rodio::Source;
-use rodio::{ChannelCount, SampleRate};
+use crate::stream::{ChannelCount, PcmStream, SampleRate};
 
 /// 跨线程可写的目标增益。控制线程写入，音频回调线程按帧逼近。`Player::set_volume`
 /// 是阶跃的，直接修改会爆音，故淡出必须走这里。
@@ -102,11 +101,7 @@ impl<S: Iterator<Item = f32>> Iterator for GainRamp<S> {
     }
 }
 
-impl<S: Source<Item = f32>> Source for GainRamp<S> {
-    fn current_span_len(&self) -> Option<usize> {
-        self.inner.current_span_len()
-    }
-
+impl<S: PcmStream> PcmStream for GainRamp<S> {
     fn channels(&self) -> ChannelCount {
         self.inner.channels()
     }
@@ -117,6 +112,24 @@ impl<S: Source<Item = f32>> Source for GainRamp<S> {
 
     fn total_duration(&self) -> Option<Duration> {
         self.inner.total_duration()
+    }
+
+    fn read_interleaved(&mut self, out: &mut [f32]) -> usize {
+        let got = self.inner.read_interleaved(out);
+        let target = self.control.target();
+        // 已稳定在满增益时零开销直通，省去逐样本乘法与分支。
+        if self.gain == 1.0 && target == 1.0 && self.channel_index == 0 {
+            return got;
+        }
+        for sample in &mut out[..got] {
+            *sample *= self.gain;
+            self.channel_index += 1;
+            if self.channel_index >= self.channels {
+                self.channel_index = 0;
+                self.gain = approach(self.gain, target, self.step);
+            }
+        }
+        got
     }
 }
 
@@ -133,7 +146,7 @@ fn approach(current: f32, target: f32, step: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::num::NonZero;
+    use crate::stream::{channel_count, sample_rate};
 
     /// 固定长度的 f32 音源，每个样本都是 1.0，于是输出就等于增益本身。
     struct Ramp(usize);
@@ -151,17 +164,13 @@ mod tests {
         }
     }
 
-    impl Source for Ramp {
-        fn current_span_len(&self) -> Option<usize> {
-            None
-        }
-
+    impl PcmStream for Ramp {
         fn channels(&self) -> ChannelCount {
-            NonZero::new(2).unwrap_or(ChannelCount::MIN)
+            channel_count(2)
         }
 
         fn sample_rate(&self) -> SampleRate {
-            NonZero::new(1000).unwrap_or(SampleRate::MIN)
+            sample_rate(1000)
         }
 
         fn total_duration(&self) -> Option<Duration> {
