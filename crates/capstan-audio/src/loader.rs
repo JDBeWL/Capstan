@@ -14,18 +14,19 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use crate::decode::TrackDecoder;
 use crate::error::{AudioError, Result};
 use crate::mix::{MixPlan, NextTrack};
+use crate::net::MediaInput;
 use crate::pipeline::{PreparedNext, PreparedTrack};
 
 pub(crate) enum LoadRequest {
     Load {
         generation: u64,
-        path: PathBuf,
+        input: MediaInput,
         start: Duration,
         autoplay: bool,
     },
     Seek {
         generation: u64,
-        path: PathBuf,
+        input: MediaInput,
         position: Duration,
     },
     Preload {
@@ -46,7 +47,7 @@ pub(crate) enum LoadRequest {
 pub(crate) enum LoadResponse {
     Loaded {
         generation: u64,
-        path: PathBuf,
+        input: MediaInput,
         autoplay: bool,
         result: Result<Box<PreparedTrack>>,
     },
@@ -149,10 +150,12 @@ impl Drop for AudioLoader {
     }
 }
 
-fn prepare_track(path: &Path, start: Duration) -> Result<PreparedTrack> {
-    let mut decoder = TrackDecoder::open(path)?;
+pub(crate) fn prepare_input(input: &MediaInput, start: Duration) -> Result<PreparedTrack> {
+    let mut decoder = TrackDecoder::open_input(input)?;
     let duration = decoder.total_duration().unwrap_or(Duration::ZERO);
-    let target = if duration > Duration::ZERO {
+    let target = if input.is_live() {
+        Duration::ZERO
+    } else if duration > Duration::ZERO {
         start.min(duration)
     } else {
         start
@@ -162,11 +165,15 @@ fn prepare_track(path: &Path, start: Duration) -> Result<PreparedTrack> {
     }
     decoder.prefill()?;
     Ok(PreparedTrack {
-        path: path.to_path_buf(),
+        path: input.display_path(),
         decoder,
         duration,
         start: target,
     })
+}
+
+fn prepare_track(path: &Path, start: Duration) -> Result<PreparedTrack> {
+    prepare_input(&MediaInput::local(path), start)
 }
 
 fn run_loader(
@@ -179,33 +186,33 @@ fn run_loader(
         match request {
             LoadRequest::Load {
                 generation,
-                path,
+                input,
                 start,
                 autoplay,
             } => {
                 if latest_load.load(Ordering::Acquire) != generation {
                     continue;
                 }
-                let result = prepare_track(&path, start).map(Box::new);
+                let result = prepare_input(&input, start).map(Box::new);
                 if latest_load.load(Ordering::Acquire) != generation {
                     continue;
                 }
                 let _ = tx.send(LoadResponse::Loaded {
                     generation,
-                    path,
+                    input,
                     autoplay,
                     result,
                 });
             }
             LoadRequest::Seek {
                 generation,
-                path,
+                input,
                 position,
             } => {
                 if latest_load.load(Ordering::Acquire) != generation {
                     continue;
                 }
-                let result = prepare_track(&path, position).map(Box::new);
+                let result = prepare_input(&input, position).map(Box::new);
                 if latest_load.load(Ordering::Acquire) != generation {
                     continue;
                 }

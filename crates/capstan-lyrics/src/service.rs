@@ -1,7 +1,11 @@
-use crate::provider::{LyricCandidate, LyricProvider, SearchQuery};
+use crate::provider::{
+    DynamicLyricCandidate, ExternalLyricProvider, LyricCandidate, LyricProvider, LyricProviderId,
+    SearchQuery,
+};
 use crate::{Endpoints, HttpClient, LyricDocument, LyricsError, RequestControl};
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::fmt;
+use std::sync::{Arc, Mutex, RwLock};
 use wana_kana::IsJapaneseChar;
 
 #[cfg(test)]
@@ -50,11 +54,95 @@ impl AccessKeys {
     }
 }
 
+/// 动态歌词提供方注册表。内置三源始终可用，插件源通过 [`Self::register`] 动态挂载与卸载。
+#[derive(Default)]
+pub struct LyricProviderRegistry {
+    external: RwLock<Vec<Arc<dyn ExternalLyricProvider>>>,
+}
+
+impl fmt::Debug for LyricProviderRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self
+            .external
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        f.debug_struct("LyricProviderRegistry")
+            .field("external_count", &count)
+            .finish()
+    }
+}
+
+impl LyricProviderRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 注册或按同 ID 替换一个外部歌词提供方。
+    pub fn register(&self, provider: Arc<dyn ExternalLyricProvider>) {
+        let mut guard = self
+            .external
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|existing| existing.id() != provider.id());
+        guard.push(provider);
+    }
+
+    /// 卸载指定 ID 的外部歌词提供方，返回是否确实存在并移除。
+    pub fn unregister(&self, id: &LyricProviderId) -> bool {
+        let mut guard = self
+            .external
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.len();
+        guard.retain(|existing| existing.id() != id);
+        guard.len() != before
+    }
+
+    #[must_use]
+    pub fn get(&self, id: &LyricProviderId) -> Option<Arc<dyn ExternalLyricProvider>> {
+        self.external
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|provider| provider.id() == id)
+            .cloned()
+    }
+
+    /// 返回所有可用提供方（内置三源在前，外部插件源按注册顺序接续）。
+    #[must_use]
+    pub fn list(&self) -> Vec<(LyricProviderId, String)> {
+        let mut out: Vec<(LyricProviderId, String)> = LyricProvider::all()
+            .into_iter()
+            .map(|builtin| (builtin.into(), builtin.label().to_owned()))
+            .collect();
+        let guard = self
+            .external
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for provider in guard.iter() {
+            out.push((provider.id().clone(), provider.label().to_owned()));
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn label_of(&self, id: &LyricProviderId) -> String {
+        if let Some(builtin) = id.as_builtin() {
+            return builtin.label().to_owned();
+        }
+        self.get(id)
+            .map_or_else(|| id.as_str().to_owned(), |p| p.label().to_owned())
+    }
+}
+
 /// UI-free facade shared by automatic fetching and the manual picker.
 #[derive(Debug)]
 pub struct LyricsService {
     http: HttpClient,
     kugou_accesskeys: Mutex<AccessKeys>,
+    registry: LyricProviderRegistry,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -63,11 +151,19 @@ pub struct SearchResults {
     pub errors: Vec<(LyricProvider, LyricsError)>,
 }
 
+/// 面向内置 + 插件动态歌词源的搜索结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DynamicSearchResults {
+    pub candidates: Vec<DynamicLyricCandidate>,
+    pub errors: Vec<(LyricProviderId, LyricsError)>,
+}
+
 impl LyricsService {
     pub fn new() -> Result<Self, LyricsError> {
         Ok(Self {
             http: HttpClient::new()?,
             kugou_accesskeys: Mutex::new(AccessKeys::default()),
+            registry: LyricProviderRegistry::new(),
         })
     }
 
@@ -75,7 +171,25 @@ impl LyricsService {
         Self {
             http: HttpClient::for_test_endpoints(endpoints),
             kugou_accesskeys: Mutex::new(AccessKeys::default()),
+            registry: LyricProviderRegistry::new(),
         }
+    }
+
+    pub fn registry(&self) -> &LyricProviderRegistry {
+        &self.registry
+    }
+
+    pub fn register_provider(&self, provider: Arc<dyn ExternalLyricProvider>) {
+        self.registry.register(provider);
+    }
+
+    pub fn unregister_provider(&self, id: &LyricProviderId) -> bool {
+        self.registry.unregister(id)
+    }
+
+    #[must_use]
+    pub fn registered_providers(&self) -> Vec<(LyricProviderId, String)> {
+        self.registry.list()
     }
 
     pub fn search(&self, query: &SearchQuery, providers: &[LyricProvider]) -> SearchResults {
@@ -192,6 +306,86 @@ impl LyricsService {
     ) -> Result<LyricDocument, LyricsError> {
         let document = self.fetch_with_control(candidate, control)?;
         Ok(self.supplement_romaji(document, candidate, query, providers, control))
+    }
+
+    /// 跨内置源与外部插件源并行检索歌词，单个提供方失败或 panic 不影响其余提供方。
+    pub fn search_dynamic(
+        &self,
+        query: &SearchQuery,
+        providers: &[LyricProviderId],
+        control: &RequestControl,
+    ) -> DynamicSearchResults {
+        let mut selected: Vec<LyricProviderId> = Vec::new();
+        for provider in providers {
+            if !selected.contains(provider) {
+                selected.push(provider.clone());
+            }
+        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = selected
+                .into_iter()
+                .map(|provider_id| {
+                    let service = &self;
+                    let query = &query;
+                    let id_clone = provider_id.clone();
+                    (
+                        provider_id,
+                        scope.spawn(move || -> Result<Vec<(DynamicLyricCandidate, Option<String>)>, LyricsError> {
+                            if let Some(builtin) = id_clone.as_builtin() {
+                                let res = service.search_with_control(query, &[builtin], control);
+                                if let Some((_, err)) = res.errors.into_iter().next() {
+                                    return Err(err);
+                                }
+                                return Ok(res
+                                    .candidates
+                                    .into_iter()
+                                    .map(|c| (DynamicLyricCandidate::from(c), None))
+                                    .collect());
+                            }
+                            let Some(external) = service.registry.get(&id_clone) else {
+                                return Err(LyricsError::NotFound);
+                            };
+                            external
+                                .search(query, control)
+                                .map(|items| items.into_iter().map(|c| (c, None)).collect())
+                        }),
+                    )
+                })
+                .collect();
+
+            let mut results = DynamicSearchResults::default();
+            for (provider_id, handle) in handles {
+                match handle.join() {
+                    Ok(Ok(items)) => {
+                        for (candidate, _) in items {
+                            results.candidates.push(candidate);
+                        }
+                    }
+                    Ok(Err(error)) => results.errors.push((provider_id, error)),
+                    Err(_) => results.errors.push((
+                        provider_id,
+                        LyricsError::InvalidPayload("provider task panicked".into()),
+                    )),
+                }
+            }
+            results
+        })
+    }
+
+    /// 拉取动态候选歌词：内置源走原路径，外部源分派至注册的 [`ExternalLyricProvider`]。
+    pub fn fetch_dynamic(
+        &self,
+        candidate: &DynamicLyricCandidate,
+        control: &RequestControl,
+    ) -> Result<LyricDocument, LyricsError> {
+        if let Some(builtin) = candidate.to_builtin() {
+            return self.fetch_with_control(&builtin, control);
+        }
+        let external = self
+            .registry
+            .get(&candidate.provider)
+            .ok_or(LyricsError::NotFound)?;
+        external.fetch(candidate, control)
     }
 
     fn supplement_romaji(

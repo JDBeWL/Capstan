@@ -646,3 +646,94 @@ fn empty_provider_results_and_empty_lyrics_have_distinct_errors() {
         Err(crate::LyricsError::NoLyrics)
     ));
 }
+
+#[test]
+fn dynamic_registry_registers_searches_fetches_and_isolates_external_providers() {
+    use crate::{
+        DocumentMetadata, DynamicLyricCandidate, ExternalLyricProvider, LyricDocument,
+        LyricProviderId, LyricsError, RequestControl, SearchQuery,
+    };
+    use std::sync::Arc;
+
+    struct StubProvider {
+        id: LyricProviderId,
+        should_panic: bool,
+    }
+
+    impl ExternalLyricProvider for StubProvider {
+        fn id(&self) -> &LyricProviderId {
+            &self.id
+        }
+
+        fn label(&self) -> &'static str {
+            "Navidrome 歌词"
+        }
+
+        fn search(
+            &self,
+            query: &SearchQuery,
+            _control: &RequestControl,
+        ) -> Result<Vec<DynamicLyricCandidate>, LyricsError> {
+            assert!(!self.should_panic, "simulated plugin crash");
+            Ok(vec![DynamicLyricCandidate {
+                provider: self.id.clone(),
+                provider_song_id: "nv-42".to_owned(),
+                title: query.title.clone(),
+                artists: query.artists.clone(),
+                album: query.album.clone(),
+                duration: query.duration,
+                score: 98,
+            }])
+        }
+
+        fn fetch(
+            &self,
+            candidate: &DynamicLyricCandidate,
+            _control: &RequestControl,
+        ) -> Result<LyricDocument, LyricsError> {
+            let lyrics = capstan_core::lyrics::parse("[00:01.00]Plugin lyric line");
+            let meta = DocumentMetadata {
+                title: Some(candidate.title.clone()),
+                artist: None,
+                album: candidate.album.clone(),
+            };
+            Ok(crate::document::build(
+                &lyrics,
+                SourceFormat::Lrc,
+                self.label(),
+                &meta,
+            ))
+        }
+    }
+
+    let server = TestServer::start();
+    let service = super::LyricsService::for_test(Endpoints::for_test(&server.uri()));
+    let good_id = LyricProviderId::new("plugin.navidrome");
+    let bad_id = LyricProviderId::new("plugin.crashy");
+
+    service.register_provider(Arc::new(StubProvider {
+        id: good_id.clone(),
+        should_panic: false,
+    }));
+    service.register_provider(Arc::new(StubProvider {
+        id: bad_id.clone(),
+        should_panic: true,
+    }));
+
+    let listed = service.registered_providers();
+    assert_eq!(listed.len(), 5, "3 built-in + 2 external");
+    assert_eq!(service.registry().label_of(&good_id), "Navidrome 歌词");
+
+    let control = RequestControl::new();
+    let res = service.search_dynamic(&query(), &[good_id.clone(), bad_id.clone()], &control);
+    assert_eq!(res.candidates.len(), 1);
+    assert_eq!(res.candidates[0].provider, good_id);
+    assert_eq!(res.errors.len(), 1);
+    assert_eq!(res.errors[0].0, bad_id);
+
+    let doc = service.fetch_dynamic(&res.candidates[0], &control).unwrap();
+    assert_eq!(doc.lyrics.lines[0].text, "Plugin lyric line");
+
+    assert!(service.unregister_provider(&bad_id));
+    assert_eq!(service.registered_providers().len(), 4);
+}

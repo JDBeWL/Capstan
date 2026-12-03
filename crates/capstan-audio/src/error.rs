@@ -40,6 +40,9 @@ pub enum AudioError {
     #[error("读取音频数据失败：{0}")]
     ReadPacket(String),
 
+    #[error("网络媒体失败：{0}")]
+    Network(String),
+
     #[error("解码失败：{0}")]
     Decode(String),
 

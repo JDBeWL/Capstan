@@ -34,7 +34,8 @@ impl Transport {
             |this, _, event: &PlaybackEvent, cx| match event {
                 PlaybackEvent::StateChanged
                 | PlaybackEvent::TrackChanged
-                | PlaybackEvent::Restored => {
+                | PlaybackEvent::Restored
+                | PlaybackEvent::BufferingChanged => {
                     let playback = this.playback.read(cx);
                     this.playing = playback.is_playing();
                     this.has_track = playback.current().is_some();

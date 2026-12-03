@@ -854,13 +854,17 @@ dependencies = [
  "log",
  "opus-pure",
  "oxideav-wavpack",
+ "reqwest",
  "rtrb",
  "rubato",
  "serde",
  "symphonia",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "url",
  "wasapi",
+ "wiremock",
 ]
 
 [[package]]
@@ -889,6 +893,7 @@ dependencies = [
  "encoding_rs",
  "lofty",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "walkdir",
 ]

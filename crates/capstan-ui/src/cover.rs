@@ -72,21 +72,29 @@ enum Slot {
 pub enum CoverKey {
     Track(TrackId, u32),
     File(TrackId, u32),
+    /// 远程封面。`TrackId` 由 URL 派生，网络下载由后续封面加载器处理。
+    Remote(TrackId, u32),
 }
 
 impl CoverKey {
     /// 这张图代表哪首曲目或哪个图片文件。视图用它在封面完成时判断要不要重绘。
     pub fn track_id(self) -> TrackId {
         match self {
-            Self::Track(id, _) | Self::File(id, _) => id,
+            Self::Track(id, _) | Self::File(id, _) | Self::Remote(id, _) => id,
         }
     }
 
     /// 位图档位。任务栏只关心最高档，拿事件时可先按它过滤。
     pub const fn bucket(self) -> u32 {
         match self {
-            Self::Track(_, bucket) | Self::File(_, bucket) => bucket,
+            Self::Track(_, bucket) | Self::File(_, bucket) | Self::Remote(_, bucket) => bucket,
         }
+    }
+
+    /// 远程封面键。
+    #[must_use]
+    pub fn remote(url: &str, bucket: u32) -> Self {
+        Self::Remote(TrackId::from_remote(url), bucket)
     }
 }
 
@@ -169,6 +177,71 @@ impl CoverCache {
     /// 逻辑尺寸到档位的换算。缓存内所有查询与请求都经它计算，键与档位因此始终一致。
     fn bucket(&self, size: f32) -> u32 {
         bucket_for(size, self.scale.get())
+    }
+
+    /// 远程 URL 封面是否已就绪。
+    pub fn ready_remote(&self, url: &str, size: f32) -> Option<Arc<RenderImage>> {
+        self.slot(CoverKey::remote(url, self.bucket(size)))
+    }
+
+    /// 远程 URL 封面是否已确认缺失或拉取失败。
+    pub fn is_remote_missing(&self, url: &str, size: f32) -> bool {
+        matches!(
+            self.slots.get(&CoverKey::remote(url, self.bucket(size))),
+            Some(Slot::Missing)
+        )
+    }
+
+    /// 按需下载并缓存一张远程封面图（按 URL 归档）。
+    pub fn request_remote(&mut self, url: String, size: f32, cx: &mut Context<Self>) {
+        let key = CoverKey::remote(&url, self.bucket(size));
+        if self.slots.contains_key(&key) {
+            return;
+        }
+        self.slots.insert(key, Slot::Loading);
+        cx.notify();
+
+        let bucket = bucket_of(&key);
+        let registry = Arc::clone(&self.registry);
+        let index = Arc::clone(&self.index);
+        let cache_dir = self.cache_dir.clone();
+        Self::decode_later(
+            key,
+            registry,
+            index,
+            cache_dir,
+            move |registry, index, dir| load_remote(&url, bucket, registry, index, dir),
+            cx,
+        );
+    }
+
+    /// 按曲目槽位拉取远程封面，便于所有按 `TrackId` 查封面的视图透明复用。
+    pub fn request_track_remote(
+        &mut self,
+        id: TrackId,
+        url: String,
+        size: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let key = CoverKey::Track(id, self.bucket(size));
+        if self.slots.contains_key(&key) {
+            return;
+        }
+        self.slots.insert(key, Slot::Loading);
+        cx.notify();
+
+        let bucket = bucket_of(&key);
+        let registry = Arc::clone(&self.registry);
+        let index = Arc::clone(&self.index);
+        let cache_dir = self.cache_dir.clone();
+        Self::decode_later(
+            key,
+            registry,
+            index,
+            cache_dir,
+            move |registry, index, dir| load_remote(&url, bucket, registry, index, dir),
+            cx,
+        );
     }
 
     /// 歌单等独立图片文件是否已就绪。`size` 是界面槽位的逻辑像素边长。

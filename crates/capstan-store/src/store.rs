@@ -18,7 +18,7 @@ use crate::persist;
 
 pub const DB_FILE: &str = "capstan.db";
 /// 尚未发布，当前结构即首版。以后真正发版时再从这里开始递增。
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS tracks (
@@ -26,6 +26,9 @@ CREATE TABLE IF NOT EXISTS tracks (
     path        TEXT NOT NULL UNIQUE,
     import_seq  INTEGER NOT NULL,
     payload     TEXT NOT NULL,
+    source_kind TEXT NOT NULL DEFAULT 'local',
+    source_url  TEXT,
+    is_live     INTEGER NOT NULL DEFAULT 0,
     title       TEXT NOT NULL DEFAULT '',
     artist      TEXT,
     album       TEXT,
@@ -34,9 +37,6 @@ CREATE TABLE IF NOT EXISTS tracks (
     stamp_size  INTEGER,
     bpm_tag     REAL
 );
-CREATE INDEX IF NOT EXISTS tracks_import_seq_idx ON tracks(import_seq);
-CREATE INDEX IF NOT EXISTS tracks_artist_idx ON tracks(artist);
-CREATE INDEX IF NOT EXISTS tracks_album_idx ON tracks(album);
 CREATE TABLE IF NOT EXISTS analysis_summary (
     track_id     INTEGER PRIMARY KEY NOT NULL,
     version      INTEGER NOT NULL,
@@ -61,7 +61,6 @@ CREATE TABLE IF NOT EXISTS recents (
     track_id INTEGER PRIMARY KEY NOT NULL,
     position INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS recents_position_idx ON recents(position);
 CREATE TABLE IF NOT EXISTS collections (
     id      INTEGER PRIMARY KEY CHECK (id = 1),
     payload TEXT NOT NULL
@@ -72,6 +71,13 @@ CREATE TABLE IF NOT EXISTS cover_index (
     size     INTEGER,
     hash     INTEGER NOT NULL
 );
+";
+
+const INDEXES: &str = r"
+CREATE INDEX IF NOT EXISTS tracks_import_seq_idx ON tracks(import_seq);
+CREATE INDEX IF NOT EXISTS tracks_artist_idx ON tracks(artist);
+CREATE INDEX IF NOT EXISTS tracks_album_idx ON tracks(album);
+CREATE INDEX IF NOT EXISTS recents_position_idx ON recents(position);
 ";
 
 #[derive(Debug, thiserror::Error)]
@@ -137,8 +143,9 @@ impl Store {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
 
-        // 尚未发版：结构以当前代码为准。旧测试库缺少新列时就地补齐，不背迁移链。
+        // 旧库可能缺少后加的结构化列；先补列，再建依赖这些列的索引。
         ensure_track_columns(&conn)?;
+        conn.execute_batch(INDEXES)?;
         migrate_legacy_analysis(&conn)?;
         let found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if found != 0 && found != SCHEMA_VERSION {
@@ -480,6 +487,9 @@ struct TrackColumns {
     stamp_mtime: Option<i64>,
     stamp_size: Option<i64>,
     bpm_tag: Option<f64>,
+    source_kind: String,
+    source_url: Option<String>,
+    is_live: i64,
 }
 
 fn track_columns(track: &Track) -> TrackColumns {
@@ -496,6 +506,9 @@ fn track_columns(track: &Track) -> TrackColumns {
             .and_then(|value| i64::try_from(value).ok()),
         stamp_size: track.stamp.size.and_then(|value| i64::try_from(value).ok()),
         bpm_tag: track.bpm_tag.map(f64::from),
+        source_kind: if track.is_remote() { "remote" } else { "local" }.to_owned(),
+        source_url: track.stream_url().map(str::to_owned),
+        is_live: i64::from(track.is_live()),
     }
 }
 

@@ -37,6 +37,6 @@ pub use scanner::{
     is_decodable_extension, scan_into_tracks, scan_into_tracks_with, sibling_index, signature_of,
 };
 pub use track::{
-    AudioInfo, FieldSource, FieldSources, FileStamp, Quality, Track, TrackId, format_duration,
-    same_album_consecutive,
+    AudioInfo, FieldSource, FieldSources, FileStamp, Quality, Track, TrackId, TrackSource,
+    format_duration, same_album_consecutive,
 };

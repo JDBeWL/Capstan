@@ -12,6 +12,7 @@ use super::scope::Scope;
 
 /// 队列推进的结论，由 `RootView` 翻译成对 `PlaybackEntity` 的实际操作。
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Step {
     /// 该开始播这一首了。队列推进已经跳过引擎播不了的曲目，所以这里一定是能播的。
     Play(Track),

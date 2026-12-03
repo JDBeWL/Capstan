@@ -50,6 +50,9 @@ mod test_support;
 pub use document::{DocumentMetadata, LyricDocument};
 pub use http::{Endpoints, HttpClient, Limits, RequestControl};
 pub use r#match::{auto_candidates, auto_eligible, score};
-pub use provider::{LyricCandidate, LyricProvider, SearchQuery, SourceFormat};
-pub use service::{LyricsService, SearchResults};
+pub use provider::{
+    DynamicLyricCandidate, ExternalLyricProvider, LyricCandidate, LyricProvider, LyricProviderId,
+    SearchQuery, SourceFormat,
+};
+pub use service::{DynamicSearchResults, LyricProviderRegistry, LyricsService, SearchResults};
 pub use sidecar::{ReplaceMode, write_sidecar, write_sidecar_with};

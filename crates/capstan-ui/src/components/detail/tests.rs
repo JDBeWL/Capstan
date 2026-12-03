@@ -9,6 +9,8 @@ fn track(id: u64, title: &str, album: &str, artist: &str, secs: Option<u64>) -> 
     Track {
         id: TrackId(id),
         path: std::path::PathBuf::from(format!("/music/{id}.mp3")),
+        source: capstan_core::TrackSource::Local,
+        temporary: false,
         title: title.to_string(),
         artist: Some(artist.to_string()),
         album: Some(album.to_string()),

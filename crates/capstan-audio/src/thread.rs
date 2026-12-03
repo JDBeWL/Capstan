@@ -11,8 +11,9 @@ use crate::device::{self, AudioDeviceInfo};
 use crate::device_monitor::DeviceSignal;
 use crate::error::{AudioError, Result};
 use crate::event::{EventSender, OutputMode, PlaybackState, PlayerEvent};
-use crate::loader::{AudioLoader, LoadRequest, LoadResponse};
+use crate::loader::{self, AudioLoader, LoadRequest, LoadResponse};
 use crate::mix::NextTrack;
+use crate::net::MediaInput;
 use crate::pipeline::resolve_effective_plan;
 use crate::snapshot::Snapshot;
 
@@ -34,9 +35,15 @@ enum DeferredNext {
 }
 
 struct PendingLoad {
-    path: PathBuf,
+    input: MediaInput,
     autoplay: bool,
     deferred_next: DeferredNext,
+}
+
+impl PendingLoad {
+    fn display_path(&self) -> PathBuf {
+        self.input.display_path()
+    }
 }
 
 pub(crate) fn run(
@@ -133,7 +140,7 @@ struct AudioThread {
     output_mode: OutputMode,
     /// 最近一次成功装载的曲目。切输出模式之后要用它把播放接回原位置。
     /// 位置与播放状态本身从快照读，不另存一份，以免两份状态各自漂移。
-    current: Option<PathBuf>,
+    current: Option<MediaInput>,
     /// 用户选定的输出设备；`None` 表示跟随系统默认，拔掉时不清空。
     /// 这是用户意图，插回来要自动切回；设备不在时由 [`AudioThread::target_now`] 用系统默认设备。
     device: Option<String>,
@@ -218,17 +225,102 @@ impl AudioThread {
         }
     }
 
+    fn set_buffering(&self, active: bool, ratio: Option<f32>) {
+        if self.snapshot.is_buffering() == active && self.snapshot.buffered_ratio() == ratio {
+            return;
+        }
+        self.snapshot.set_buffering(active, ratio);
+        let _ = self.events.send(PlayerEvent::Buffering { active, ratio });
+    }
+
+    fn load_media_input(&mut self, input: MediaInput, autoplay: bool) {
+        // 用户显式装载。上一次打不开不代表这次也不行，必须先给设备一次机会。
+        self.open_failed = false;
+        self.loader.cancel_preload();
+        if self.use_async_loader() {
+            let generation = self.loader.next_load_gen();
+            let remote = input.is_remote();
+            self.pending_load = Some(PendingLoad {
+                input: input.clone(),
+                autoplay,
+                deferred_next: DeferredNext::Unset,
+            });
+            if remote {
+                self.set_buffering(true, None);
+            } else {
+                self.set_buffering(false, None);
+            }
+            if self.loader.send(LoadRequest::Load {
+                generation,
+                input,
+                start: Duration::ZERO,
+                autoplay,
+            }) {
+                return;
+            }
+            self.pending_load = None;
+            self.set_buffering(false, None);
+            return;
+        }
+
+        let path = input.display_path();
+        let outcome = if let MediaInput::Local(local) = &input {
+            self.backend().map(|backend| backend.load(local, autoplay))
+        } else {
+            self.set_buffering(true, None);
+            let prepared = loader::prepare_input(&input, Duration::ZERO);
+            self.set_buffering(false, None);
+            match prepared {
+                Ok(track) => self
+                    .backend()
+                    .map(|backend| backend.load_prepared(track, autoplay)),
+                Err(err) => Some(Err(err)),
+            }
+        };
+
+        let Some(outcome) = outcome else {
+            self.emit_state();
+            return;
+        };
+
+        match outcome {
+            Ok(duration) => {
+                self.current = Some(input);
+                self.seen_content = false;
+                self.ended_reported = false;
+                self.snapshot.begin_track(
+                    Duration::ZERO,
+                    duration,
+                    if autoplay {
+                        PlaybackState::Playing
+                    } else {
+                        PlaybackState::Paused
+                    },
+                );
+                let _ = self.events.send(PlayerEvent::Loaded { path, duration });
+                self.emit_state();
+                self.announce_output();
+            }
+            Err(err) => {
+                self.snapshot.set_state(PlaybackState::Idle);
+                let _ = self.events.send(PlayerEvent::Error(err.to_string()));
+                self.emit_state();
+            }
+        }
+    }
+
     fn handle_loader_response(&mut self, resp: LoadResponse) {
         match resp {
             LoadResponse::Loaded {
                 generation,
-                path,
+                input,
                 autoplay,
                 result,
             } => {
                 if self.loader.current_load_gen() != generation {
                     return;
                 }
+                self.set_buffering(false, None);
                 let pending = self.pending_load.take();
                 let effective_autoplay = pending.as_ref().map_or(autoplay, |p| p.autoplay);
                 let deferred_next = pending.map_or(DeferredNext::Unset, |p| p.deferred_next);
@@ -242,6 +334,7 @@ impl AudioThread {
                         return;
                     }
                 };
+                let path = input.display_path();
                 let start = prepared.start;
                 let outcome = self
                     .backend()
@@ -252,7 +345,7 @@ impl AudioThread {
                 };
                 match outcome {
                     Ok(duration) => {
-                        self.current = Some(path.clone());
+                        self.current = Some(input);
                         self.seen_content = false;
                         self.ended_reported = false;
                         self.snapshot.begin_track(
@@ -367,7 +460,7 @@ impl AudioThread {
                 };
                 match outcome {
                     Ok(duration) => {
-                        self.current = Some(from_path.clone());
+                        self.current = Some(MediaInput::local(from_path.clone()));
                         self.seen_content = false;
                         self.ended_reported = false;
                         self.snapshot
@@ -505,7 +598,7 @@ impl AudioThread {
 
     /// 换完输出流之后把当前曲目接回原来的位置与播放状态。
     fn restore_after_switch(&mut self) {
-        let Some(path) = self.current.clone() else {
+        let Some(input) = self.current.clone() else {
             return;
         };
         let state = self.snapshot.state();
@@ -513,19 +606,31 @@ impl AudioThread {
             return;
         }
 
-        let position = self.snapshot.position();
+        let position = if input.is_live() {
+            Duration::ZERO
+        } else {
+            self.snapshot.position()
+        };
         let duration = self.snapshot.duration();
         let playing = state.is_playing();
 
-        let outcome = self.backend().map(|backend| {
-            backend.load(&path, false).and_then(|_| {
-                if position.is_zero() {
-                    Ok(())
-                } else {
-                    backend.seek(position)
-                }
-            })
-        });
+        let outcome = match &input {
+            MediaInput::Local(path) => self.backend().map(|backend| {
+                backend.load(path, false).and_then(|_| {
+                    if position.is_zero() {
+                        Ok(())
+                    } else {
+                        backend.seek(position)
+                    }
+                })
+            }),
+            _ => match loader::prepare_input(&input, position) {
+                Ok(prepared) => self
+                    .backend()
+                    .map(|backend| backend.load_prepared(prepared, false).map(|_| ())),
+                Err(err) => Some(Err(err)),
+            },
+        };
 
         match outcome {
             Some(Ok(())) => {
@@ -835,7 +940,7 @@ impl AudioThread {
                 if self.use_async_loader() {
                     let generation = self.loader.next_load_gen();
                     self.pending_load = Some(PendingLoad {
-                        path: from.clone(),
+                        input: MediaInput::local(from.clone()),
                         autoplay: true,
                         deferred_next: DeferredNext::Unset,
                     });
@@ -860,7 +965,7 @@ impl AudioThread {
                 };
                 match outcome {
                     Ok(duration) => {
-                        self.current = Some(from.clone());
+                        self.current = Some(MediaInput::local(from.clone()));
                         self.seen_content = false;
                         self.ended_reported = false;
                         self.snapshot
@@ -881,68 +986,17 @@ impl AudioThread {
             }
 
             PlayerCommand::Load { path, autoplay } => {
-                // 用户显式装载。上一次打不开不代表这次也不行，必须先给设备一次机会。
-                self.open_failed = false;
-                self.loader.cancel_preload();
-                if self.use_async_loader() {
-                    let generation = self.loader.next_load_gen();
-                    self.pending_load = Some(PendingLoad {
-                        path: path.clone(),
-                        autoplay,
-                        deferred_next: DeferredNext::Unset,
-                    });
-                    if self.loader.send(LoadRequest::Load {
-                        generation,
-                        path,
-                        start: Duration::ZERO,
-                        autoplay,
-                    }) {
-                        return;
-                    }
-                    self.pending_load = None;
-                    return;
-                }
+                self.load_media_input(MediaInput::local(path), autoplay);
+            }
 
-                let outcome = self.backend().map(|backend| backend.load(&path, autoplay));
-
-                let Some(outcome) = outcome else {
-                    // `backend()` 已上报具体原因，并将快照退回 Idle；此处仅把状态同步给界面，
-                    // 否则 `PlaybackEntity::load` 乐观设成的播放状态会一直悬挂。
-                    self.emit_state();
-                    return;
-                };
-
-                match outcome {
-                    Ok(duration) => {
-                        self.current = Some(path.clone());
-                        self.seen_content = false;
-                        self.ended_reported = false;
-                        self.snapshot.begin_track(
-                            Duration::ZERO,
-                            duration,
-                            if autoplay {
-                                PlaybackState::Playing
-                            } else {
-                                PlaybackState::Paused
-                            },
-                        );
-                        let _ = self.events.send(PlayerEvent::Loaded { path, duration });
-                        self.emit_state();
-                        // 独占会按这一首的口径重开流，协商结果要跟上，否则界面显示的还是上一首的。
-                        self.announce_output();
-                    }
-                    Err(err) => {
-                        self.snapshot.set_state(PlaybackState::Idle);
-                        let _ = self.events.send(PlayerEvent::Error(err.to_string()));
-                        self.emit_state();
-                    }
-                }
+            PlayerCommand::LoadInput { input, autoplay } => {
+                self.load_media_input(input, autoplay);
             }
 
             PlayerCommand::SetNext { after, next } => {
                 // 若主曲目仍在异步加载中且目标路径吻合，暂存预载，待主曲装载落地后立刻下发。
                 if let Some(pending) = self.pending_load.as_mut()
-                    && pending.path == after
+                    && pending.display_path() == after
                 {
                     pending.deferred_next = match next {
                         Some(track) => DeferredNext::Set(Box::new(track)),
@@ -1036,6 +1090,7 @@ impl AudioThread {
             PlayerCommand::Stop => {
                 self.loader.cancel_all();
                 self.pending_load = None;
+                self.set_buffering(false, None);
                 let ok = self.backend().map(AudioBackend::stop).is_some();
                 if ok {
                     self.seen_content = false;
@@ -1049,17 +1104,21 @@ impl AudioThread {
             PlayerCommand::Seek(position) => {
                 // 若主曲刚下发异步装载（例如启动续播 Load + Seek），直接合并为单次带偏移的装载。
                 if let Some(pending) = self.pending_load.take() {
+                    if pending.input.is_live() {
+                        self.pending_load = Some(pending);
+                        return;
+                    }
                     let generation = self.loader.next_load_gen();
-                    let path = pending.path;
+                    let input = pending.input;
                     let autoplay = pending.autoplay;
                     self.pending_load = Some(PendingLoad {
-                        path: path.clone(),
+                        input: input.clone(),
                         autoplay,
                         deferred_next: pending.deferred_next,
                     });
                     let _ = self.loader.send(LoadRequest::Load {
                         generation,
-                        path,
+                        input,
                         start: position,
                         autoplay,
                     });
@@ -1067,14 +1126,17 @@ impl AudioThread {
                     self.ended_reported = false;
                     return;
                 }
+                if self.current.as_ref().is_some_and(MediaInput::is_live) {
+                    return;
+                }
                 if self.use_async_loader()
-                    && let Some(path) = self.current.clone()
+                    && let Some(input) = self.current.clone()
                 {
                     self.loader.cancel_preload();
                     let generation = self.loader.next_load_gen();
                     let _ = self.loader.send(LoadRequest::Seek {
                         generation,
-                        path,
+                        input,
                         position,
                     });
                     self.snapshot.set_position(position);
@@ -1154,7 +1216,7 @@ impl AudioThread {
                 } => {
                     // 音频已经连续过渡，此处只更换元信息。播放或暂停状态保持不变，
                     // 因为用户恰在边界按下暂停时，下一段并未真正开始出声。
-                    self.current = Some(path.clone());
+                    self.current = Some(MediaInput::local(path.clone()));
                     self.ended_reported = false;
                     let state = self.snapshot.state();
                     self.snapshot.begin_track(start, duration, state);

@@ -223,7 +223,7 @@ fn an_advanced_notice_moves_metadata_without_ending_playback() {
         notices: Arc::clone(&notices),
         finished: false,
     }));
-    thread.current = Some(std::path::PathBuf::from("/music/a.flac"));
+    thread.current = Some(crate::MediaInput::local("/music/a.flac"));
     thread.seen_content = true;
     snapshot.set_state(PlaybackState::Playing);
 
@@ -238,8 +238,8 @@ fn an_advanced_notice_moves_metadata_without_ending_playback() {
     thread.tick();
 
     assert_eq!(
-        thread.current.as_deref(),
-        Some(Path::new("/music/b.flac")),
+        thread.current.as_ref().map(crate::MediaInput::display_path),
+        Some(std::path::PathBuf::from("/music/b.flac")),
         "音频线程要跟着换当前曲目"
     );
     assert_eq!(snapshot.duration(), Duration::from_secs(42));

@@ -51,6 +51,10 @@ impl SeekBar {
     /// 结束拖动并把预览位置真正下发。条内松手和条外松手都走这里，两条路径必须等价。
     /// `drag` 为 `None` 时什么都不做，`on_mouse_up_out` 会被窗口里任何一次无关点击触发。
     fn commit_drag(&mut self, cx: &mut Context<Self>) {
+        if self.playback.read(cx).is_live() {
+            self.drag = None;
+            return;
+        }
         if let Some(preview) = self.drag.take() {
             let duration = self.playback.read(cx).duration();
             self.playback.update(cx, |playback, cx| {
@@ -63,25 +67,31 @@ impl SeekBar {
 
 impl Render for SeekBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (playing_ratio, position, duration, mixing) = {
+        let (playing_ratio, position, duration, mixing, live, buffering) = {
             let playback = self.playback.read(cx);
             (
                 playback.progress(),
                 playback.position(),
                 playback.duration(),
                 playback.is_mixing() && playback.is_playing(),
+                playback.is_live(),
+                playback.is_buffering(),
             )
         };
         let reduce = cx.reduce_motion();
 
-        let ratio = self.drag.unwrap_or(playing_ratio);
+        let ratio = if live {
+            1.0
+        } else {
+            self.drag.unwrap_or(playing_ratio)
+        };
         let shown = match self.drag {
             Some(preview) => duration.mul_f32(preview),
             None => position,
         };
 
         let shittim = theme::is_textured();
-        let active = self.hovered || self.drag.is_some();
+        let active = !live && (self.hovered || self.drag.is_some());
         let track_height = if active { TRACK_H_ACTIVE } else { TRACK_H };
 
         let weak = cx.entity().downgrade();
@@ -95,14 +105,23 @@ impl Render for SeekBar {
             .tab_index(crate::common::button::TAB_STOP)
             .focus_visible(theme::focus_ring)
             .role(Role::Slider)
-            .aria_label("播放进度")
+            .aria_label(if live {
+                "直播流"
+            } else if buffering {
+                "正在缓冲"
+            } else {
+                "播放进度"
+            })
             .relative()
             .w_full()
             .h(px(HIT_H))
-            .cursor_pointer()
+            .when(!live, Styled::cursor_pointer)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    if this.playback.read(cx).is_live() {
+                        return;
+                    }
                     this.drag = Some(this.ratio_at(event.position.x));
                     cx.notify();
                 }),

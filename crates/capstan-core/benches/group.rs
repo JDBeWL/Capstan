@@ -19,6 +19,8 @@ fn synthetic_library(albums: usize, per_album: usize) -> Vec<Track> {
             tracks.push(Track {
                 id: TrackId::from_path(Path::new(&path)),
                 path: path.into(),
+                source: capstan_core::TrackSource::Local,
+                temporary: false,
                 title: format!("曲目 {n}"),
                 artist: Some(format!("艺术家 {}", album % 97)),
                 album: Some(format!("专辑 {album:04}")),
@@ -58,6 +60,8 @@ fn wide_album(tracks: usize) -> Vec<Track> {
         .map(|n| Track {
             id: TrackId::from_path(Path::new(&format!("/music/wide/{n:04}.flac"))),
             path: format!("/music/wide/{n:04}.flac").into(),
+            source: capstan_core::TrackSource::Local,
+            temporary: false,
             title: format!("曲目 {n}"),
             artist: Some(format!("客串 {n:04}")),
             album: Some("群星合辑".to_owned()),
@@ -78,6 +82,8 @@ fn many_albums_by_one_artist(albums: usize) -> Vec<Track> {
         .map(|n| Track {
             id: TrackId::from_path(Path::new(&format!("/music/deep/{n:04}.flac"))),
             path: format!("/music/deep/{n:04}.flac").into(),
+            source: capstan_core::TrackSource::Local,
+            temporary: false,
             title: format!("曲目 {n}"),
             artist: Some("陈屿".to_owned()),
             album: Some(format!("专辑 {n:04}")),

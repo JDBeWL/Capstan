@@ -49,7 +49,9 @@ impl Drop for DecodeSlot {
 /// 否则缓存里会存进一张尺寸对不上的图。
 pub(super) fn bucket_of(key: &CoverKey) -> u32 {
     match key {
-        CoverKey::Track(_, bucket) | CoverKey::File(_, bucket) => *bucket,
+        CoverKey::Track(_, bucket) | CoverKey::File(_, bucket) | CoverKey::Remote(_, bucket) => {
+            *bucket
+        }
     }
 }
 
@@ -257,6 +259,35 @@ pub(super) fn load_file(
     if let (Some((modified, size)), Some(dir)) = (stamp, cache_dir) {
         let hash = fnv1a(&bytes);
         index.record(id, modified, size, hash);
+        if let Decoded::Fresh { frame, .. } = &decoded {
+            write_thumb(dir, hash, bucket, frame);
+        }
+    }
+    Some(decoded)
+}
+
+/// 拉取远程封面并复用 L2 磁盘缩略图缓存、内容哈希去重与软件降采样。
+pub(super) fn load_remote(
+    url: &str,
+    bucket: u32,
+    registry: &SharedImages,
+    index: &CoverIndex,
+    cache_dir: Option<&Path>,
+) -> Option<Decoded> {
+    const MAX_REMOTE_COVER_BYTES: usize = 16 * 1024 * 1024;
+    let id = TrackId::from_remote(url);
+    if let Some(dir) = cache_dir
+        && let Some(hash) = index.lookup(id, None, None)
+        && let Some(decoded) = load_thumb(dir, hash, bucket, registry)
+    {
+        return Some(decoded);
+    }
+
+    let bytes = capstan_audio::fetch_remote_bytes(url, &[], MAX_REMOTE_COVER_BYTES).ok()?;
+    let decoded = load_bytes(&bytes, bucket, registry)?;
+    if let Some(dir) = cache_dir {
+        let hash = fnv1a(&bytes);
+        index.record(id, None, None, hash);
         if let Decoded::Fresh { frame, .. } = &decoded {
             write_thumb(dir, hash, bucket, frame);
         }

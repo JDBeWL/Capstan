@@ -11,8 +11,8 @@ pub(crate) fn write_track_delta(
     if !upserts.is_empty() {
         let mut insert = conn.prepare(
             "INSERT INTO tracks
-                 (id, path, import_seq, payload, title, artist, album, duration_ms, stamp_mtime, stamp_size, bpm_tag)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 (id, path, import_seq, payload, title, artist, album, duration_ms, stamp_mtime, stamp_size, bpm_tag, source_kind, source_url, is_live)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
                  path = excluded.path,
                  import_seq = excluded.import_seq,
@@ -23,14 +23,17 @@ pub(crate) fn write_track_delta(
                  duration_ms = excluded.duration_ms,
                  stamp_mtime = excluded.stamp_mtime,
                  stamp_size = excluded.stamp_size,
-                 bpm_tag = excluded.bpm_tag",
+                 bpm_tag = excluded.bpm_tag,
+                 source_kind = excluded.source_kind,
+                 source_url = excluded.source_url,
+                 is_live = excluded.is_live",
         )?;
         for (track, seq) in upserts {
             let payload = serde_json::to_string(track)?;
             let cols = track_columns(track);
             insert.execute(params![
                 id_to_sql(track.id),
-                track.path.to_string_lossy(),
+                track.storage_key().as_ref(),
                 seq,
                 payload,
                 cols.title,
@@ -39,7 +42,10 @@ pub(crate) fn write_track_delta(
                 cols.duration_ms,
                 cols.stamp_mtime,
                 cols.stamp_size,
-                cols.bpm_tag
+                cols.bpm_tag,
+                cols.source_kind,
+                cols.source_url,
+                cols.is_live
             ])?;
             bytes += payload.len();
         }
@@ -73,6 +79,9 @@ pub(crate) fn ensure_track_columns(conn: &Connection) -> Result<(), StoreError> 
             ("stamp_mtime", "stamp_mtime INTEGER"),
             ("stamp_size", "stamp_size INTEGER"),
             ("bpm_tag", "bpm_tag REAL"),
+            ("source_kind", "source_kind TEXT NOT NULL DEFAULT 'local'"),
+            ("source_url", "source_url TEXT"),
+            ("is_live", "is_live INTEGER NOT NULL DEFAULT 0"),
         ];
         for (name, ddl) in columns {
             if !names.contains(name) {
@@ -93,8 +102,9 @@ pub(crate) fn ensure_track_columns(conn: &Connection) -> Result<(), StoreError> 
         {
             let mut update = conn.prepare(
                 "UPDATE tracks SET title = ?1, artist = ?2, album = ?3, duration_ms = ?4,
-                     stamp_mtime = ?5, stamp_size = ?6, bpm_tag = ?7
-                 WHERE id = ?8",
+                     stamp_mtime = ?5, stamp_size = ?6, bpm_tag = ?7,
+                     source_kind = ?8, source_url = ?9, is_live = ?10
+                 WHERE id = ?11",
             )?;
             for (raw_id, payload) in rows {
                 let Ok(track) = serde_json::from_str::<Track>(&payload) else {
@@ -109,6 +119,9 @@ pub(crate) fn ensure_track_columns(conn: &Connection) -> Result<(), StoreError> 
                     cols.stamp_mtime,
                     cols.stamp_size,
                     cols.bpm_tag,
+                    cols.source_kind,
+                    cols.source_url,
+                    cols.is_live,
                     raw_id
                 ])?;
             }
@@ -157,8 +170,8 @@ pub(crate) fn write_tracks(
     {
         let mut insert = conn.prepare(
             "INSERT INTO tracks
-                 (id, path, import_seq, payload, title, artist, album, duration_ms, stamp_mtime, stamp_size, bpm_tag)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 (id, path, import_seq, payload, title, artist, album, duration_ms, stamp_mtime, stamp_size, bpm_tag, source_kind, source_url, is_live)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
                  path = excluded.path,
                  import_seq = excluded.import_seq,
@@ -169,7 +182,10 @@ pub(crate) fn write_tracks(
                  duration_ms = excluded.duration_ms,
                  stamp_mtime = excluded.stamp_mtime,
                  stamp_size = excluded.stamp_size,
-                 bpm_tag = excluded.bpm_tag",
+                 bpm_tag = excluded.bpm_tag,
+                 source_kind = excluded.source_kind,
+                 source_url = excluded.source_url,
+                 is_live = excluded.is_live",
         )?;
         for (seq, id) in import_seq.iter().enumerate() {
             let Some(track) = by_id.get(id).copied() else {
@@ -188,7 +204,7 @@ pub(crate) fn write_tracks(
             let cols = track_columns(track);
             insert.execute(params![
                 id_to_sql(*id),
-                track.path.to_string_lossy(),
+                track.storage_key().as_ref(),
                 seq,
                 payload,
                 cols.title,
@@ -197,7 +213,10 @@ pub(crate) fn write_tracks(
                 cols.duration_ms,
                 cols.stamp_mtime,
                 cols.stamp_size,
-                cols.bpm_tag
+                cols.bpm_tag,
+                cols.source_kind,
+                cols.source_url,
+                cols.is_live
             ])?;
             bytes += payload.len();
         }

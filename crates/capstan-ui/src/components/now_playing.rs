@@ -105,6 +105,7 @@ impl NowPlaying {
                 PlaybackEvent::Finished
                 | PlaybackEvent::TrackStarted { .. }
                 | PlaybackEvent::Sought
+                | PlaybackEvent::BufferingChanged
                 | PlaybackEvent::VolumeChanged
                 | PlaybackEvent::DevicesChanged
                 | PlaybackEvent::OutputModeChanged

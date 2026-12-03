@@ -37,6 +37,15 @@ impl TrackDecoder {
         }
     }
 
+    /// 从统一媒体入口打开。APE/WavPack/Opus 专用解码器仍只支持本地文件；
+    /// HTTP/HLS 交给 Symphonia，网络内容不猜容器。
+    pub fn open_input(input: &crate::net::MediaInput) -> Result<Self> {
+        if let crate::net::MediaInput::Local(path) = input {
+            return Self::open(path);
+        }
+        Ok(Self::Symphonia(SymphoniaDecoder::new_with_input(input)?))
+    }
+
     /// 解码器名，只用于日志。
     pub const fn kind(&self) -> &'static str {
         match self {

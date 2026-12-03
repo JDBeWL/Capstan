@@ -12,6 +12,7 @@ pub mod error;
 pub mod event;
 mod loader;
 pub mod mix;
+mod net;
 pub mod pipeline;
 pub mod push;
 pub mod ring;
@@ -31,6 +32,10 @@ pub use event::{
 };
 pub use mix::{
     Automation, ControlPoint, CurvePreset, MixKind, MixPlan, MixStyle, NextTrack, TempoMode,
+};
+pub use net::{
+    BufferedHttpMediaSource, HlsMediaSource, LiveHttpMediaSource, MediaInput, STREAM_CACHE_BUDGET,
+    UrlRefresher, fetch_remote_bytes, prune_stream_cache,
 };
 pub use pipeline::{
     LoadedTrack, MixPipeline, OutputFormat, PreparedNext, PreparedTrack, ProducerSync,

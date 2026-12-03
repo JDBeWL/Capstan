@@ -38,6 +38,7 @@ pub use scan::ScanProgress;
 pub use scope::{FAVORITES_NAME, Scope, ScopeKind};
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum LibraryEvent {
     Play(Track),
     /// 键盘光标移到了第 `usize` 行。滚动是副作用，不能放在 render 里做，只能用事件推到明确时机。
@@ -430,15 +431,35 @@ impl LibraryEntity {
         removed
     }
 
-    /// 把曲库按导入顺序写盘。曲目集合变化的每个出口都要调一次；排序与播放模式不落盘。
+    /// 把曲库按导入顺序写盘。曲目集合变化的每个出口都要调一次；排序、播放模式与临时浏览曲目不落盘。
     fn persist(&self) {
         if self.catalog_state.loading.get() {
             return;
         }
-        self.persistence.save_library(
-            self.playlist.tracks_arc(),
-            self.playlist.import_seq().to_vec(),
-        );
+        let all = self.playlist.tracks_arc();
+        if all.iter().any(Track::is_temporary) {
+            let persistent: Vec<Track> = all
+                .iter()
+                .filter(|track| !track.is_temporary())
+                .cloned()
+                .collect();
+            let seq: Vec<TrackId> = self
+                .playlist
+                .import_seq()
+                .iter()
+                .copied()
+                .filter(|id| {
+                    self.playlist
+                        .by_id(*id)
+                        .is_some_and(|track| !track.is_temporary())
+                })
+                .collect();
+            self.persistence
+                .save_library(std::sync::Arc::new(persistent), seq);
+        } else {
+            self.persistence
+                .save_library(all, self.playlist.import_seq().to_vec());
+        }
     }
 
     /// 把当前显式队列写盘。`queue()` 为 `None`（跟着曲库走）时写 `null`。

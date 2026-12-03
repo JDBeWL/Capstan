@@ -3,6 +3,9 @@ use std::time::Duration;
 
 use crate::event::PlaybackState;
 
+/// 缓冲进度未知时的哨兵值（如正在建立连接或直播流）。
+const BUFFERED_UNKNOWN: u16 = u16::MAX;
+
 /// 一致性快照视图，经由无锁序列锁（seqlock）一次读出，杜绝切歌瞬间读到
 /// 「新曲 duration 配旧曲 position」的跨曲撕裂帧。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -14,6 +17,8 @@ pub struct SnapshotView {
     pub volume: f32,
     pub mixing: bool,
     pub mix_progress: f32,
+    pub buffering: bool,
+    pub buffered_ratio: Option<f32>,
 }
 
 impl SnapshotView {
@@ -44,6 +49,10 @@ pub struct Snapshot {
     mixing: AtomicBool,
     /// 混音已走比例，千分比存整数，`0..=1000`。未混音时为 0。
     mix_progress_milli: AtomicU16,
+    /// 当前是否正在缓冲远程/慢速媒体。
+    buffering: AtomicBool,
+    /// 缓冲比例千分比，`0..=1000`；[`BUFFERED_UNKNOWN`] 表示不确定。
+    buffered_milli: AtomicU16,
 }
 
 impl Default for Snapshot {
@@ -57,6 +66,8 @@ impl Default for Snapshot {
             volume_bits: AtomicU32::new(1.0f32.to_bits()),
             mixing: AtomicBool::new(false),
             mix_progress_milli: AtomicU16::new(0),
+            buffering: AtomicBool::new(false),
+            buffered_milli: AtomicU16::new(BUFFERED_UNKNOWN),
         }
     }
 }
@@ -84,6 +95,9 @@ impl Snapshot {
             self.state.store(state.as_u8(), Ordering::Relaxed);
             self.mixing.store(false, Ordering::Relaxed);
             self.mix_progress_milli.store(0, Ordering::Relaxed);
+            self.buffering.store(false, Ordering::Relaxed);
+            self.buffered_milli
+                .store(BUFFERED_UNKNOWN, Ordering::Relaxed);
         });
         epoch
     }
@@ -126,6 +140,8 @@ impl Snapshot {
             volume: f32::from_bits(self.volume_bits.load(Ordering::Relaxed)),
             mixing: self.mixing.load(Ordering::Relaxed),
             mix_progress: f32::from(self.mix_progress_milli.load(Ordering::Relaxed)) / 1000.0,
+            buffering: self.buffering.load(Ordering::Relaxed),
+            buffered_ratio: decode_buffered(self.buffered_milli.load(Ordering::Relaxed)),
         }
     }
 
@@ -186,10 +202,37 @@ impl Snapshot {
         self.mix_progress_milli.store(milli, Ordering::Relaxed);
     }
 
+    pub fn is_buffering(&self) -> bool {
+        self.buffering.load(Ordering::Relaxed)
+    }
+
+    pub fn buffered_ratio(&self) -> Option<f32> {
+        decode_buffered(self.buffered_milli.load(Ordering::Relaxed))
+    }
+
+    pub fn set_buffering(&self, active: bool, ratio: Option<f32>) {
+        let raw = encode_buffered(ratio);
+        self.write_locked(|| {
+            self.buffering.store(active, Ordering::Relaxed);
+            self.buffered_milli.store(raw, Ordering::Relaxed);
+        });
+    }
+
     /// 已播比例，`0.0..=1.0`。通过一致性视图计算，避免切歌瞬间新旧曲目错配。
     pub fn progress(&self) -> f32 {
         self.read_consistent().progress()
     }
+}
+
+fn encode_buffered(ratio: Option<f32>) -> u16 {
+    match ratio {
+        Some(value) if value.is_finite() => (value.clamp(0.0, 1.0) * 1000.0).round() as u16,
+        _ => BUFFERED_UNKNOWN,
+    }
+}
+
+fn decode_buffered(raw: u16) -> Option<f32> {
+    (raw != BUFFERED_UNKNOWN).then(|| f32::from(raw.min(1000)) / 1000.0)
 }
 
 #[cfg(test)]
@@ -251,5 +294,31 @@ mod tests {
         assert_eq!(view.duration, Duration::from_secs(240));
         assert_eq!(view.state, PlaybackState::Playing);
         assert!((view.progress() - 0.05).abs() < 1e-6);
+        assert!(!view.buffering);
+        assert_eq!(view.buffered_ratio, None);
+    }
+
+    #[test]
+    fn buffering_round_trips_and_clears_on_new_track() {
+        let s = Snapshot::default();
+        assert!(!s.is_buffering());
+        assert_eq!(s.buffered_ratio(), None);
+
+        s.set_buffering(true, Some(0.42));
+        let view = s.read_consistent();
+        assert!(view.buffering);
+        assert!((view.buffered_ratio.unwrap() - 0.42).abs() < 0.002);
+
+        s.set_buffering(true, None);
+        assert!(s.is_buffering());
+        assert_eq!(s.buffered_ratio(), None);
+
+        s.begin_track(
+            Duration::ZERO,
+            Duration::from_secs(10),
+            PlaybackState::Playing,
+        );
+        assert!(!s.is_buffering());
+        assert_eq!(s.buffered_ratio(), None);
     }
 }

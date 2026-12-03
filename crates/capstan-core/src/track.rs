@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -30,10 +31,20 @@ pub fn normalize_path_key(path: &Path) -> String {
 
 impl TrackId {
     pub fn from_path(path: &Path) -> Self {
+        // 本地曲目保持原有 FNV-1a 口径，确保既有数据库中的收藏、歌单与分析缓存零迁移失效。
+        Self::hash("", &normalize_path_key(path))
+    }
+
+    /// 远程曲目使用独立命名空间，避免同一字符串在本地路径与 URL 之间碰撞。
+    pub fn from_remote(url: &str) -> Self {
+        Self::hash("remote:", url.trim())
+    }
+
+    fn hash(prefix: &str, value: &str) -> Self {
         // FNV-1a 64 位。
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in normalize_path_key(path).as_bytes() {
-            hash ^= u64::from(*byte);
+        for byte in prefix.bytes().chain(value.bytes()) {
+            hash ^= u64::from(byte);
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
         Self(hash)
@@ -140,11 +151,60 @@ impl FileStamp {
     }
 }
 
+/// 曲目的来源。本地文件与远程流共用 [`Track`]，但解码入口不同。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TrackSource {
+    #[default]
+    Local,
+    Remote {
+        url: String,
+        #[serde(default)]
+        live: bool,
+        #[serde(default)]
+        cover_url: Option<String>,
+    },
+}
+
+impl TrackSource {
+    #[must_use]
+    pub const fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote { .. })
+    }
+
+    #[must_use]
+    pub const fn is_live(&self) -> bool {
+        matches!(self, Self::Remote { live: true, .. })
+    }
+
+    #[must_use]
+    pub fn url(&self) -> Option<&str> {
+        match self {
+            Self::Local => None,
+            Self::Remote { url, .. } => Some(url),
+        }
+    }
+
+    #[must_use]
+    pub fn cover_url(&self) -> Option<&str> {
+        match self {
+            Self::Local => None,
+            Self::Remote { cover_url, .. } => cover_url.as_deref(),
+        }
+    }
+}
+
 /// 一首曲目的元信息。封面字节不在里面，只记 `has_cover`，按需走 [`crate::metadata::read_cover`]。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Track {
     pub id: TrackId,
     pub path: PathBuf,
+    /// 本地文件或远程流。旧 `library.json` 没有该字段时按本地读取。
+    #[serde(default)]
+    pub source: TrackSource,
+    /// 插件浏览页临时生成的曲目，不应写入曲库。
+    #[serde(default)]
+    pub temporary: bool,
     pub title: String,
     pub artist: Option<String>,
     pub album: Option<String>,
@@ -178,6 +238,8 @@ impl Track {
         Self {
             id: TrackId::from_path(path),
             path: path.to_path_buf(),
+            source: TrackSource::Local,
+            temporary: false,
             title,
             artist: None,
             album: None,
@@ -192,6 +254,82 @@ impl Track {
             },
             stamp: FileStamp::of(path),
             bpm_tag: None,
+        }
+    }
+
+    /// 远程流曲目。`path` 留空，显示与请求都走 `source`。
+    pub fn remote(url: impl Into<String>, title: impl Into<String>, live: bool) -> Self {
+        let url = url.into();
+        Self {
+            id: TrackId::from_remote(&url),
+            path: PathBuf::new(),
+            source: TrackSource::Remote {
+                url,
+                live,
+                cover_url: None,
+            },
+            temporary: true,
+            title: title.into(),
+            artist: None,
+            album: None,
+            track_no: None,
+            duration: None,
+            has_cover: false,
+            audio: AudioInfo::default(),
+            sources: FieldSources {
+                title: FieldSource::Manual,
+                artist: FieldSource::Manual,
+                album: FieldSource::Manual,
+            },
+            stamp: FileStamp::default(),
+            bpm_tag: None,
+        }
+    }
+
+    /// 为远程曲目挂上封面 URL 并标记 `has_cover`。本地曲目调用无效果。
+    pub fn with_cover_url(mut self, url: impl Into<String>) -> Self {
+        if let TrackSource::Remote { cover_url, .. } = &mut self.source {
+            let url = url.into();
+            if !url.trim().is_empty() {
+                *cover_url = Some(url);
+                self.has_cover = true;
+            }
+        }
+        self
+    }
+
+    #[must_use]
+    pub const fn is_remote(&self) -> bool {
+        self.source.is_remote()
+    }
+
+    #[must_use]
+    pub const fn is_live(&self) -> bool {
+        self.source.is_live()
+    }
+
+    #[must_use]
+    pub fn stream_url(&self) -> Option<&str> {
+        self.source.url()
+    }
+
+    #[must_use]
+    pub fn cover_url(&self) -> Option<&str> {
+        self.source.cover_url()
+    }
+
+    #[must_use]
+    pub const fn is_temporary(&self) -> bool {
+        self.temporary
+    }
+
+    /// SQLite `tracks.path` 列的唯一键：本地用路径字符串，远程用 `remote:<url>`，
+    /// 避免多首远程曲目因空 `path` 触发 `UNIQUE` 约束冲突。
+    #[must_use]
+    pub fn storage_key(&self) -> Cow<'_, str> {
+        match &self.source {
+            TrackSource::Local => self.path.to_string_lossy(),
+            TrackSource::Remote { url, .. } => Cow::Owned(format!("remote:{url}")),
         }
     }
 
@@ -231,8 +369,13 @@ impl Track {
         }
     }
 
-    /// 小写扩展名，用于格式小标签；无扩展名返回 `None`。
+    /// 小写扩展名，用于格式小标签；无扩展名返回 `None`。远程流从 URL 末段取。
     pub fn format(&self) -> Option<String> {
+        if let Some(url) = self.stream_url() {
+            let path = url.split(['?', '#']).next().unwrap_or(url);
+            let ext = path.rsplit('/').next()?.rsplit_once('.')?.1;
+            return (!ext.is_empty()).then(|| ext.to_ascii_lowercase());
+        }
         let ext = self.path.extension()?.to_str()?;
         if ext.is_empty() {
             return None;
@@ -250,6 +393,9 @@ impl Track {
     /// 见 [`crate::scanner::UNSUPPORTED_EXTENSIONS`]；与 [`Self::is_lossless`] 不同。
     /// WMA 有损且引擎解不了，APE 无损且能播。
     pub fn is_playable(&self) -> bool {
+        if self.is_remote() {
+            return true;
+        }
         self.format()
             .is_none_or(|ext| crate::scanner::is_decodable_extension(&ext))
     }
@@ -341,6 +487,29 @@ mod tests {
     fn track_id_is_stable_for_same_path() {
         let p = Path::new("/music/夜航西飞.flac");
         assert_eq!(TrackId::from_path(p), TrackId::from_path(p));
+    }
+
+    #[test]
+    fn remote_track_ids_use_a_separate_domain() {
+        let url = "https://example.test/stream/夜航西飞.flac";
+        let remote = Track::remote(url, "夜航西飞", false);
+        assert_eq!(remote.id, TrackId::from_remote(url));
+        assert_ne!(remote.id, TrackId::from_path(Path::new(url)));
+        assert!(remote.is_remote());
+        assert!(remote.is_temporary());
+        assert!(!remote.is_live());
+        assert_eq!(remote.stream_url(), Some(url));
+        assert_eq!(remote.format().as_deref(), Some("flac"));
+    }
+
+    #[test]
+    fn legacy_local_tracks_default_to_local_source() {
+        let track: Track = serde_json::from_str(
+            r#"{"id":1,"path":"/m/a.flac","title":"a","duration":null,"has_cover":false}"#,
+        )
+        .expect("旧 JSON 应兼容");
+        assert_eq!(track.source, TrackSource::Local);
+        assert!(!track.is_remote());
     }
 
     #[test]

@@ -2,12 +2,18 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::mix::{MixPlan, NextTrack};
+use crate::net::MediaInput;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlayerCommand {
-    /// 装载一首曲目。`autoplay` 为假时装载后停在开头。
+    /// 装载本地曲目。`autoplay` 为假时装载后停在开头。
     Load {
         path: PathBuf,
+        autoplay: bool,
+    },
+    /// 装载统一媒体输入（本地文件、HTTP 流或 HLS 流）。
+    LoadInput {
+        input: MediaInput,
         autoplay: bool,
     },
     /// 预载下一首及可选混音计划。`after` 是调用方记录的当前曲目，不匹配即丢弃。

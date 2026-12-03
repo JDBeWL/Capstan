@@ -62,9 +62,9 @@ fn min_lead(mode: OutputMode) -> Duration {
     }
 }
 
-/// 单曲循环不触发混音；其余情况由预载键去重。
+/// 单曲循环或涉及远程流时不触发离线混音；其余情况由预载键去重。
 fn should_plan_mix(enabled: bool, after: &Track, next: &Track) -> bool {
-    enabled && next.id != after.id
+    enabled && next.id != after.id && !after.is_remote() && !next.is_remote()
 }
 
 fn preload_key(current: &Track, next: Option<&Track>, payload: Option<&NextTrack>) -> PreloadKey {
@@ -196,23 +196,29 @@ impl AppController {
 
         let prefs = self.settings.read(cx).settings().auto_mix;
 
-        // 仅在启用自动混音时按需投递当前曲与接下来两首的分析任务。
+        // 仅在启用自动混音时按需投递本地曲目的分析任务；远程流无法离线扫描，优雅跳过。
         if prefs.enabled
             && let Some(after) = current.as_ref()
         {
             let upcoming = self.library.read(cx).upcoming(3);
             let analysis = self.analysis.read(cx);
-            analysis.request(after, AnalysisPriority::High);
-            for track in upcoming.iter().skip(1) {
-                analysis.request(track, AnalysisPriority::Medium);
+            if !after.is_remote() {
+                analysis.request(after, AnalysisPriority::High);
             }
-            if let Some(next_track) = next.as_ref() {
+            for track in upcoming.iter().skip(1) {
+                if !track.is_remote() {
+                    analysis.request(track, AnalysisPriority::Medium);
+                }
+            }
+            if let Some(next_track) = next.as_ref()
+                && !next_track.is_remote()
+            {
                 analysis.request(next_track, AnalysisPriority::Medium);
             }
         }
 
         let next_payload = match (current.as_ref(), next.as_ref()) {
-            (Some(after), Some(next_track)) => {
+            (Some(after), Some(next_track)) if !after.is_remote() && !next_track.is_remote() => {
                 // 单曲循环（下一首仍是同一曲目）不触发混音，保持无缝直连。
                 let plan = if should_plan_mix(prefs.enabled, after, next_track) {
                     let (an_a, an_b) = {
@@ -299,9 +305,17 @@ impl AppController {
         }
     }
 
-    /// 将整库可播曲目按低优先级投递给分析线程。
+    /// 将整库可播本地曲目按低优先级投递给分析线程（远程流不参与离线分析）。
     pub(super) fn enqueue_background_analysis(&self, cx: &App) {
-        let tracks: Vec<_> = self.library.read(cx).playlist().tracks().to_vec();
+        let tracks: Vec<_> = self
+            .library
+            .read(cx)
+            .playlist()
+            .tracks()
+            .iter()
+            .filter(|track| !track.is_remote())
+            .cloned()
+            .collect();
         self.analysis
             .read(cx)
             .request_batch(&tracks, AnalysisPriority::Low);

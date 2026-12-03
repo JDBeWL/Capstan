@@ -8,7 +8,7 @@ use lofty::tag::ItemKey;
 
 use crate::error::{CoreError, Result};
 use crate::filename::{self, FolderContext};
-use crate::track::{AudioInfo, FieldSource, FieldSources, FileStamp, Track, TrackId};
+use crate::track::{AudioInfo, FieldSource, FieldSources, FileStamp, Track, TrackId, TrackSource};
 
 /// 内嵌封面的原始字节。解码成位图是渲染层的事，内核只负责把字节拿出来。
 #[derive(Clone, Debug)]
@@ -104,6 +104,8 @@ pub fn infer(path: &Path, folder: &FolderContext<'_>) -> Track {
     Track {
         id: TrackId::from_path(path),
         path: path.to_path_buf(),
+        source: TrackSource::Local,
+        temporary: false,
         title,
         artist,
         album,

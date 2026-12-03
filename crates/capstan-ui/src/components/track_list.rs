@@ -58,6 +58,7 @@ const ALBUM_MIN_W: f32 = 64.0;
 
 /// 列表向上层汇报的事件。用事件而不是回调字段，列表不持有 `RootView`。
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum TrackListEvent {
     /// 移除了一首，附原曲目与原行号（撤销要用）
     Removed(Track, usize),

@@ -120,7 +120,8 @@ impl RootView {
                 }
                 PlaybackEvent::VolumeChanged
                 | PlaybackEvent::MixingChanged
-                | PlaybackEvent::MixProgress => {}
+                | PlaybackEvent::MixProgress
+                | PlaybackEvent::BufferingChanged => {}
             }
         });
 

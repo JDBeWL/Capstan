@@ -126,6 +126,8 @@ mod tests {
         Track {
             id: TrackId(id),
             path: std::path::PathBuf::from(format!("/music/{id}.mp3")),
+            source: capstan_core::TrackSource::Local,
+            temporary: false,
             title: title.to_string(),
             artist: artist.map(ToOwned::to_owned),
             album: album.map(ToOwned::to_owned),

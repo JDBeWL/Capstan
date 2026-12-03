@@ -76,6 +76,11 @@ pub fn cover_state(
     size: f32,
     cx: &mut App,
 ) -> Cover {
+    enum CoverSource {
+        Local(std::path::PathBuf),
+        Remote(String),
+    }
+
     let cached = covers.read(cx).ready(id, size);
     if let Some(image) = cached {
         return Cover::Ready(image);
@@ -86,15 +91,28 @@ pub fn cover_state(
     }
 
     // 每个可见行都要走一次，所以必须是哈希查表而不是线性扫。
-    let path = App::update_entity(cx, library, |library, _| {
-        library.playlist().by_id(id).map(|track| track.path.clone())
+    let source = App::update_entity(cx, library, |library, _| {
+        let track = library.playlist().by_id(id)?;
+        if let Some(url) = track.cover_url() {
+            Some(CoverSource::Remote(url.to_owned()))
+        } else if !track.path.as_os_str().is_empty() {
+            Some(CoverSource::Local(track.path.clone()))
+        } else {
+            None
+        }
     });
-    match path {
-        Some(path) => {
+    match source {
+        Some(CoverSource::Local(path)) => {
             covers.update(cx, |covers, cx| covers.request(id, path, size, cx));
             Cover::Pending
         }
-        // 曲库里查不到这首。没有可解码的来源，直接判缺失。
+        Some(CoverSource::Remote(url)) => {
+            covers.update(cx, |covers, cx| {
+                covers.request_track_remote(id, url, size, cx);
+            });
+            Cover::Pending
+        }
+        // 曲库里查不到这首或远程曲目未提供封面 URL，直接判缺失。
         None => Cover::Missing,
     }
 }

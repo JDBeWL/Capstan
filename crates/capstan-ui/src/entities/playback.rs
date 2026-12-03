@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use capstan_audio::{
-    AudioDeviceInfo, AudioHandle, MixPlan, NextTrack, OutputMode, PlaybackState, PlayerCommand,
-    PlayerEvent, Snapshot,
+    AudioDeviceInfo, AudioHandle, MediaInput, MixPlan, NextTrack, OutputMode, PlaybackState,
+    PlayerCommand, PlayerEvent, Snapshot,
 };
-use capstan_core::Track;
+use capstan_core::{Track, TrackSource};
 
 use crate::platform::*;
 
@@ -46,6 +46,8 @@ pub enum PlaybackEvent {
     MixProgress,
     /// 用户执行了跳转。后端重建链路会清除预载，上层必须重新下发。
     Sought,
+    /// 网络流缓冲状态发生变化。
+    BufferingChanged,
     /// 出声失败。同一句话连续失败只发一次，以免反复重置提示条计时。
     Failed(String),
     /// 出声未中断、但偏离用户所选设备的降级（设备被拔掉、独占退回共享）。
@@ -99,6 +101,10 @@ pub struct PlaybackEntity {
     output_mode: OutputMode,
     /// 独占协商到的口径，由音频线程报上来。
     output_detail: String,
+    /// 当前是否正在缓冲远程流。
+    buffering: bool,
+    /// 远程流缓冲进度（`None` 表示不定，如直播或建连中）。
+    buffered_ratio: Option<f32>,
 
     /// 事件任务。持有它任务才不会被提前中断。
     _events: Task<()>,
@@ -184,6 +190,8 @@ impl PlaybackEntity {
             exclusive_wanted: false,
             output_mode: OutputMode::Shared,
             output_detail: String::new(),
+            buffering: false,
+            buffered_ratio: None,
             _events: events_task,
             progress: None,
             progress_live: false,
@@ -288,6 +296,19 @@ impl PlaybackEntity {
         self.state.is_playing()
     }
 
+    pub fn is_buffering(&self) -> bool {
+        self.buffering || self.snapshot.is_buffering()
+    }
+
+    pub fn buffered_ratio(&self) -> Option<f32> {
+        self.buffered_ratio
+            .or_else(|| self.snapshot.buffered_ratio())
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.current.as_ref().is_some_and(Track::is_live)
+    }
+
     pub fn current(&self) -> Option<&Track> {
         self.current.as_ref()
     }
@@ -344,6 +365,8 @@ impl PlaybackEntity {
     /// 装载曲目。`current` 与状态乐观更新，时长稍后由 `PlayerEvent::Loaded` 校正。
     pub fn load(&mut self, track: Track, autoplay: bool, cx: &mut Context<Self>) {
         self.error = None;
+        self.buffering = track.is_remote();
+        self.buffered_ratio = None;
         self.state = if autoplay {
             PlaybackState::Playing
         } else {
@@ -351,10 +374,7 @@ impl PlaybackEntity {
         };
         self.duration = track.duration.unwrap_or(Duration::ZERO);
 
-        self.send(PlayerCommand::Load {
-            path: track.path.clone(),
-            autoplay,
-        });
+        self.send(load_command_for(&track, autoplay));
         self.current = Some(track);
 
         self.track_seq = self.track_seq.wrapping_add(1);
@@ -367,15 +387,18 @@ impl PlaybackEntity {
     /// 0 秒写回 `resume.json`。
     pub fn restore(&mut self, track: Track, position: Duration, cx: &mut Context<Self>) {
         self.error = None;
+        self.buffering = track.is_remote();
+        self.buffered_ratio = None;
         self.state = PlaybackState::Paused;
         self.duration = track.duration.unwrap_or(Duration::ZERO);
+        let live = track.is_live();
         // 乐观写入恢复进度，确保紧随其后的首曲混音规划按真实续播位置计算提前量。
-        self.snapshot.set_position(position);
-        self.send(PlayerCommand::Load {
-            path: track.path.clone(),
-            autoplay: false,
-        });
-        self.send(PlayerCommand::Seek(position));
+        self.snapshot
+            .set_position(if live { Duration::ZERO } else { position });
+        self.send(load_command_for(&track, false));
+        if !live {
+            self.send(PlayerCommand::Seek(position));
+        }
         self.current = Some(track);
         self.track_seq = self.track_seq.wrapping_add(1);
         cx.emit(PlaybackEvent::Restored);
@@ -410,6 +433,9 @@ impl PlaybackEntity {
     /// 跳到指定位置。只在「用户松开进度条」时调用：
     /// 重建式跳转在拖动中连续调用会频繁重建解码链并引入多余延迟。
     pub fn seek(&mut self, position: Duration, cx: &mut Context<Self>) {
+        if self.is_live() {
+            return;
+        }
         self.send(PlayerCommand::Seek(position));
         // 后端重建链路会一并丢弃预载，上层收到此事件后重新计算下一首。
         cx.emit(PlaybackEvent::Sought);
@@ -570,11 +596,21 @@ impl PlaybackEntity {
                 }
             }
 
+            PlayerEvent::Buffering { active, ratio } => {
+                if self.buffering != active || self.buffered_ratio != ratio {
+                    self.buffering = active;
+                    self.buffered_ratio = ratio;
+                    emitted.push(PlaybackEvent::BufferingChanged);
+                }
+            }
+
             PlayerEvent::Error(message) => {
                 // 同一个故障连着报（设备失联的每一拍都会来一次）只提示一次，
                 // 否则提示条的 6 秒计时会不断重新开始。
                 let repeated = self.error.as_deref() == Some(message.as_str());
                 self.error = Some(message.clone());
+                self.buffering = false;
+                self.buffered_ratio = None;
                 self.state = PlaybackState::Idle;
                 emitted.push(PlaybackEvent::StateChanged);
                 if !repeated {
@@ -591,6 +627,29 @@ impl PlaybackEntity {
     /// 把音频线程连同未消费的命令一起截断。句柄离开作用域后不再接受新命令。
     pub fn shutdown(&mut self) {
         self.handle = None;
+    }
+}
+
+fn load_command_for(track: &Track, autoplay: bool) -> PlayerCommand {
+    match &track.source {
+        TrackSource::Local => PlayerCommand::Load {
+            path: track.path.clone(),
+            autoplay,
+        },
+        TrackSource::Remote { url, live, .. } => {
+            let cache_dir = crate::persist::data_dir().map_or_else(
+                || std::env::temp_dir().join("capstan-stream-cache"),
+                |dir| dir.join("stream-cache"),
+            );
+            let path_part = url.split(['?', '#']).next().unwrap_or(url);
+            let is_hls = path_part.to_ascii_lowercase().ends_with(".m3u8");
+            let input = if is_hls {
+                MediaInput::hls(url.clone(), cache_dir).with_live(*live)
+            } else {
+                MediaInput::http(url.clone(), cache_dir).with_live(*live)
+            };
+            PlayerCommand::LoadInput { input, autoplay }
+        }
     }
 }
 
@@ -615,6 +674,8 @@ impl PlaybackEntity {
             exclusive_wanted: false,
             output_mode: OutputMode::Shared,
             output_detail: String::new(),
+            buffering: false,
+            buffered_ratio: None,
             _events: Task::ready(()),
             progress: None,
             progress_live: false,
@@ -635,6 +696,8 @@ mod tests {
         Track {
             id: TrackId::from_path(Path::new(path)),
             path: PathBuf::from(path),
+            source: capstan_core::TrackSource::Local,
+            temporary: false,
             title: path.to_owned(),
             artist: None,
             album: None,
@@ -687,5 +750,62 @@ mod tests {
             Some("b.flac")
         );
         assert!(handoff_track(None, Some(&previous), true, 0.1).is_none());
+    }
+
+    #[test]
+    fn remote_tracks_build_http_and_hls_load_commands() {
+        let http = Track::remote("https://example.test/song.flac?sig=1", "Song", false);
+        match super::load_command_for(&http, true) {
+            super::PlayerCommand::LoadInput {
+                input: super::MediaInput::Http { url, live, .. },
+                autoplay,
+            } => {
+                assert_eq!(url, "https://example.test/song.flac?sig=1");
+                assert!(!live);
+                assert!(autoplay);
+            }
+            other => panic!("expected HTTP LoadInput, got {other:?}"),
+        }
+
+        let hls = Track::remote("https://example.test/radio/index.M3U8", "Radio", true);
+        match super::load_command_for(&hls, false) {
+            super::PlayerCommand::LoadInput {
+                input: super::MediaInput::Hls { url, live, .. },
+                autoplay,
+            } => {
+                assert_eq!(url, "https://example.test/radio/index.M3U8");
+                assert!(live);
+                assert!(!autoplay);
+            }
+            other => panic!("expected HLS LoadInput, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn buffering_event_updates_playback_state() {
+        let mut playback = super::PlaybackEntity::for_test();
+        let mut emitted = Vec::new();
+        playback.apply(
+            super::PlayerEvent::Buffering {
+                active: true,
+                ratio: Some(0.5),
+            },
+            &mut emitted,
+        );
+        assert!(playback.is_buffering());
+        assert_eq!(playback.buffered_ratio(), Some(0.5));
+        assert_eq!(emitted, vec![super::PlaybackEvent::BufferingChanged]);
+
+        emitted.clear();
+        playback.apply(
+            super::PlayerEvent::Buffering {
+                active: false,
+                ratio: None,
+            },
+            &mut emitted,
+        );
+        assert!(!playback.is_buffering());
+        assert_eq!(playback.buffered_ratio(), None);
+        assert_eq!(emitted, vec![super::PlaybackEvent::BufferingChanged]);
     }
 }

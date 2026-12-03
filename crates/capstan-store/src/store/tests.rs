@@ -78,6 +78,73 @@ fn track_ids_round_trip_through_sql_integers() {
 }
 
 #[test]
+fn remote_tracks_round_trip_source_fields() {
+    let dir = temp_dir("remote-source");
+    let path = dir.join("test.db");
+    let mut store = Store::open(&path).unwrap();
+    let live = capstan_core::Track::remote("https://example.test/live/stream.m3u8", "Live", true)
+        .with_cover_url("https://example.test/cover/live.jpg");
+    let vod = capstan_core::Track::remote("https://example.test/vod/song.flac", "Song", false);
+    let tracks = [live.clone(), vod.clone()];
+    store.replace_tracks(&tracks, &[live.id, vod.id]).unwrap();
+    let loaded = store.load_tracks().unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert!(loaded[0].is_remote());
+    assert!(loaded[0].is_live());
+    assert_eq!(
+        loaded[0].stream_url(),
+        Some("https://example.test/live/stream.m3u8")
+    );
+    assert_eq!(
+        loaded[0].cover_url(),
+        Some("https://example.test/cover/live.jpg")
+    );
+    assert!(loaded[1].is_remote());
+    assert!(!loaded[1].is_live());
+    assert_eq!(
+        loaded[1].stream_url(),
+        Some("https://example.test/vod/song.flac")
+    );
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn schema_v2_migrates_a_v1_tracks_table() {
+    let dir = temp_dir("schema-v1");
+    let path = dir.join("test.db");
+    let payload = serde_json::to_string(&track("/m/old.flac")).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tracks (
+                 id INTEGER PRIMARY KEY NOT NULL,
+                 path TEXT NOT NULL UNIQUE,
+                 import_seq INTEGER NOT NULL,
+                 payload TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tracks (id, path, import_seq, payload) VALUES (1, '/m/old.flac', 0, ?1)",
+            [&payload],
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    let loaded = store.load_tracks().unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].source, capstan_core::TrackSource::Local);
+    let version: i64 = store
+        .connection()
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn tracks_keep_import_order_and_skip_unchanged_rows() {
     let dir = temp_dir("tracks");
     let path = dir.join("test.db");
@@ -217,6 +284,8 @@ fn track(path: &str) -> Track {
     Track {
         id: TrackId::from_path(Path::new(path)),
         path: PathBuf::from(path),
+        source: capstan_core::TrackSource::Local,
+        temporary: false,
         title: "曲名".to_owned(),
         artist: Some("歌手".to_owned()),
         album: None,

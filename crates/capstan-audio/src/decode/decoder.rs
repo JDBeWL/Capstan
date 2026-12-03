@@ -1,21 +1,21 @@
 //! Symphonia 解码器。逐样本输出交错 f32，不依赖 GPUI，也不依赖输出设备。
 
-use std::fs::File;
-use std::io::{Read, Seek};
-use std::path::{Path, PathBuf};
+use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::path::Path;
 use std::time::Duration;
 
 use symphonia::core::audio::{Channels, GenericAudioBufferRef};
 use symphonia::core::codecs::CodecParameters;
-use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::Timestamp;
 
 use crate::error::{AudioError, Result};
+use crate::net::MediaInput;
 
 use super::dsp::{self, LfeConfig};
 
@@ -117,14 +117,50 @@ impl AudioBuffer {
     }
 }
 
+/// 不可 seek 流（如直播电台）在探测完魔数后，把已读前缀拼回流头，避免二次建立连接。
+struct PrefixedMediaSource {
+    prefix: Cursor<Vec<u8>>,
+    inner: Box<dyn MediaSource>,
+}
+
+impl Read for PrefixedMediaSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let from_prefix = self.prefix.read(buf)?;
+        if from_prefix > 0 {
+            return Ok(from_prefix);
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl Seek for PrefixedMediaSource {
+    fn seek(&mut self, _pos: SeekFrom) -> std::io::Result<u64> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "stream is not seekable",
+        ))
+    }
+}
+
+impl MediaSource for PrefixedMediaSource {
+    fn is_seekable(&self) -> bool {
+        false
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.inner.byte_len()
+    }
+}
+
 /// 一个音轨的 symphonia 解码器。实现 [`Iterator`]，逐样本输出交错 f32，声道数与声源一致。
 pub struct SymphoniaDecoder {
-    path: PathBuf,
     sample_rate: u32,
     total_duration: Option<Duration>,
+    seekable: bool,
     state: DecoderState,
     buffer: AudioBuffer,
     scratch: Vec<f32>,
+    codec_params: Option<AudioCodecParameters>,
     decoder: Option<Box<dyn symphonia::core::codecs::audio::AudioDecoder>>,
     format: Option<Box<dyn FormatReader>>,
     track_id: Option<u32>,
@@ -138,25 +174,39 @@ pub struct SymphoniaDecoder {
 
 impl SymphoniaDecoder {
     pub fn new(path: &Path) -> Result<Self> {
-        let mut file = File::open(path).map_err(AudioError::FileOpen)?;
+        Self::new_with_input(&MediaInput::local(path))
+    }
+
+    /// 从本地路径、HTTP 或 HLS 输入建立解码器。整段链路只打开媒体源一次，
+    /// 探测得到的 `FormatReader` 直接留待 `initialize` 复用。
+    pub fn new_with_input(input: &MediaInput) -> Result<Self> {
+        let mut source = input.open()?;
+        let seekable = source.is_seekable();
 
         // 可识别魔数的文件在格式探测前拦截。改名后的 APE、WavPack 与 Ogg-Opus
         // 会被 symphonia 当作可播放文件，实际输出满刻度噪声或全零。
-        // `initialize` 只由这里建出的实例调用。
         let mut head = Vec::with_capacity(capstan_core::SIGNATURE_PROBE_LEN);
-        (&mut file)
+        (&mut source)
             .take(capstan_core::SIGNATURE_PROBE_LEN as u64)
             .read_to_end(&mut head)
             .map_err(AudioError::FileOpen)?;
         if let Some(signature) = capstan_core::signature_of(&head) {
             return Err(AudioError::Unsupported(signature.label().to_owned()));
         }
-        file.rewind().map_err(AudioError::FileOpen)?;
+        let media_source: Box<dyn MediaSource> = if seekable {
+            source.rewind().map_err(AudioError::FileOpen)?;
+            source
+        } else {
+            Box::new(PrefixedMediaSource {
+                prefix: Cursor::new(head),
+                inner: source,
+            })
+        };
 
-        let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+        let mss = MediaSourceStream::new(media_source, MediaSourceStreamOptions::default());
 
         let mut hint = Hint::new();
-        if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        if let Some(ext) = input.extension() {
             hint.with_extension(ext);
         }
 
@@ -172,12 +222,14 @@ impl SymphoniaDecoder {
         let track = format
             .default_track(TrackType::Audio)
             .ok_or(AudioError::NoAudioTrack)?;
+        let track_id = track.id;
 
         let params = track
             .codec_params
             .as_ref()
             .and_then(CodecParameters::audio)
-            .ok_or(AudioError::MissingCodecParams)?;
+            .ok_or(AudioError::MissingCodecParams)?
+            .clone();
 
         // 报 0 的畸形采样率（`Some(0)`）按「没写」同样退默认值。0 让缓冲尺寸算成 0，除法变 inf。
         let stated_rate = params.sample_rate.filter(|rate| *rate > 0);
@@ -187,11 +239,15 @@ impl SymphoniaDecoder {
 
         // 时长只按容器声明的采样率算。用 CD 级的 44.1kHz 推断未知采样率的流，
         // 会得到一个看似合理、实际错误的秒数。`try_from_secs_f64` 拦截的是 inf / NaN。
-        let total_duration = match (track.num_frames, stated_rate) {
-            (Some(frames), Some(rate)) => {
-                Duration::try_from_secs_f64(frames as f64 / f64::from(rate)).ok()
+        let total_duration = if seekable {
+            match (track.num_frames, stated_rate) {
+                (Some(frames), Some(rate)) => {
+                    Duration::try_from_secs_f64(frames as f64 / f64::from(rate)).ok()
+                }
+                _ => None,
             }
-            _ => None,
+        } else {
+            None
         };
 
         // 按声源的原始声道数解码，下混不在这里做。目标声道数由输出设备决定，
@@ -200,15 +256,16 @@ impl SymphoniaDecoder {
         let capacity = buffer_samples(sample_rate, source_channels, buffer_duration_ms);
 
         Ok(Self {
-            path: path.to_path_buf(),
             sample_rate,
             total_duration,
+            seekable,
             state: DecoderState::Uninitialized,
             buffer: AudioBuffer::new(capacity, sample_rate, source_channels),
             scratch: Vec::with_capacity(4096),
+            codec_params: Some(params),
             decoder: None,
-            format: None,
-            track_id: None,
+            format: Some(format),
+            track_id: Some(track_id),
             current_sample: 0,
             skip_samples: 0,
             source_channels,
@@ -281,8 +338,11 @@ impl SymphoniaDecoder {
         Ok(())
     }
 
-    /// 跳到指定位置。解码器还没初始化时只记录目标位置。
+    /// 跳到指定位置。解码器还没初始化时只记录目标位置；不可 seek 流直接返回错误。
     pub fn seek(&mut self, time: Duration) -> Result<()> {
+        if !self.seekable {
+            return Err(AudioError::Seek("直播流不支持跳转".to_owned()));
+        }
         let target_ts = (time.as_secs_f64() * f64::from(self.sample_rate)) as u64;
 
         if let (Some(format), Some(decoder), Some(track_id)) =
@@ -317,41 +377,21 @@ impl SymphoniaDecoder {
     }
 
     fn initialize(&mut self) -> Result<()> {
-        let file = File::open(&self.path).map_err(AudioError::FileOpen)?;
-        let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
-
-        let mut hint = Hint::new();
-        if let Some(ext) = self.path.extension().and_then(|s| s.to_str()) {
-            hint.with_extension(ext);
-        }
-
-        let mut format = symphonia::default::get_probe()
-            .probe(
-                &hint,
-                mss,
-                FormatOptions::default(),
-                MetadataOptions::default(),
-            )
-            .map_err(|err| AudioError::Probe(err.to_string()))?;
-
-        let track = format
-            .default_track(TrackType::Audio)
-            .ok_or(AudioError::NoAudioTrack)?;
-        let track_id = track.id;
-        let params = track
-            .codec_params
-            .as_ref()
-            .and_then(CodecParameters::audio)
-            .ok_or(AudioError::MissingCodecParams)?
-            .clone();
+        let (Some(format), Some(track_id), Some(params)) = (
+            self.format.as_mut(),
+            self.track_id,
+            self.codec_params.as_ref(),
+        ) else {
+            return Err(AudioError::NotInitialized);
+        };
 
         // 让编码器在头尾写入的补静音被切除，连播时曲间无缝。
         let options = AudioDecoderOptions::default().gapless(true);
         let mut decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(&params, &options)
+            .make_audio_decoder(params, &options)
             .map_err(|err| AudioError::DecoderCreate(err.to_string()))?;
 
-        if self.current_sample > 0 {
+        if self.current_sample > 0 && self.seekable {
             let seek_to = SeekTo::Timestamp {
                 ts: Timestamp::new(timestamp_of(self.current_sample)),
                 track_id,
@@ -369,9 +409,7 @@ impl SymphoniaDecoder {
             }
         }
 
-        self.format = Some(format);
         self.decoder = Some(decoder);
-        self.track_id = Some(track_id);
         self.state = DecoderState::Ready;
         Ok(())
     }
