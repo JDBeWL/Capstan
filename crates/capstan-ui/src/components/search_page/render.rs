@@ -27,7 +27,7 @@ impl Render for SearchPage {
             .pt(px(header_top))
             .pb(px(theme::GAP_MD))
             .px(px(theme::PAGE_PAD))
-            .when(theme::is_endfield(), |el| {
+            .when(theme::is_industrial(), |el| {
                 el.child(crate::common::section::eyebrow("Search / 搜索"))
             })
             .child(crate::common::section::page_title("搜索"))
@@ -98,7 +98,7 @@ impl SearchPage {
 
         let library = self.library.clone();
 
-        let endfield = theme::is_endfield();
+        let endfield = theme::is_industrial();
 
         div()
             .flex_none()
@@ -182,7 +182,7 @@ impl SearchPage {
             grid = grid.child(col);
         }
 
-        let endfield = theme::is_endfield();
+        let endfield = theme::is_industrial();
 
         div()
             .flex_none()
@@ -223,7 +223,7 @@ impl SearchPage {
         let id = group.representative;
         let library = self.library.clone();
         let shell = self.shell.clone();
-        let endfield = theme::is_endfield();
+        let endfield = theme::is_industrial();
 
         div()
             .id(("search-browse", index))
@@ -532,7 +532,7 @@ impl SearchPage {
             .gap(px(theme::GAP_MD))
             .p(px(theme::GAP_MD))
             .bg(theme::elevated())
-            .when(theme::is_shittim(), |el| {
+            .when(theme::is_textured(), |el| {
                 el.rounded(px(theme::radius_lg()))
                     .border_1()
                     .border_color(theme::border())
@@ -843,7 +843,9 @@ fn history_chip(index: usize, query: String, library: &Entity<LibraryEntity>) ->
         .items_center()
         .h(px(26.))
         .px(px(theme::GAP_SM))
-        .when(theme::is_shittim(), |el| el.rounded(px(theme::radius_sm())))
+        .when(theme::is_textured(), |el| {
+            el.rounded(px(theme::radius_sm()))
+        })
         .bg(theme::elevated())
         .cursor_pointer()
         .text_size(px(theme::FONT_CAPTION))
@@ -894,7 +896,7 @@ fn no_results(
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
-    let shittim = theme::is_shittim();
+    let shittim = theme::is_textured();
     let dark = theme::mode().is_dark();
     div()
         .relative()

@@ -22,7 +22,7 @@ pub(super) fn show_album_column(breakpoint_allows: bool, kind: ScopeKind) -> boo
 /// 列头。三处分隔线可拖，每根线管它左边那一列（NO.、标题与专辑）。
 /// 主区多余宽度落在时长右侧的空白里，拖一列不会牵动别的列。
 pub(super) fn column_header(env: &RowEnv, list: WeakEntity<TrackList>) -> impl IntoElement {
-    let plain = theme::is_default();
+    let plain = theme::is_plain();
     let mut row = div()
         .flex_none()
         .h(px(theme::COLUMN_HEADER_H))
@@ -181,7 +181,9 @@ impl RowState {
         // `默认` 与 `Shittim` 整行采用主题柔色底标记播放行，`Endfield` 保持透明配首列黄块。
         match self {
             Self::Focused => theme::cursor(),
-            Self::Playing | Self::PlayingFocused if !theme::is_endfield() => theme::active_row_bg(),
+            Self::Playing | Self::PlayingFocused if !theme::is_industrial() => {
+                theme::active_row_bg()
+            }
             Self::Playing | Self::PlayingFocused | Self::Idle => theme::transparent(),
         }
     }
@@ -193,7 +195,7 @@ impl RowState {
     }
 
     pub(super) fn title_color(self) -> Rgba {
-        if self.is_playing() && !theme::is_endfield() {
+        if self.is_playing() && !theme::is_industrial() {
             theme::active_row_fg()
         } else {
             theme::text()
@@ -244,8 +246,8 @@ pub(super) fn row(
     let idle = matches!(state, RowState::Idle);
     let liked = library.read(cx).is_liked(cx, track_id);
 
-    let plain = theme::is_default();
-    let endfield = theme::is_endfield();
+    let plain = theme::is_plain();
+    let endfield = theme::is_industrial();
     let row_radius = if plain { theme::radius_md() } else { 0.0 };
 
     let mut element = div()
@@ -326,7 +328,7 @@ pub(super) fn row(
                 .text_color(theme::active_row_fg())
                 .child(format!("{}", index + 1))
                 .into_any_element()
-        } else if theme::is_shittim() {
+        } else if theme::is_textured() {
             div()
                 .relative()
                 .flex()

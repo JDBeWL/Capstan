@@ -125,7 +125,7 @@ pub(super) fn floating_back(
     let id = ElementId::from(FLOATING_BACK_ID);
 
     // 终末地保留工业风切角方块与黄块擦入。
-    if theme::is_endfield() {
+    if theme::is_industrial() {
         let hover = crate::common::hover::progress(id.clone(), window, cx);
         // 黄底擦入到一半时图标跨在黑与黄之间，颜色必须跟随进度，避免短暂失去可读性。
         let glyph_color = theme::text_on_control().blend(theme::text_on_accent().opacity(hover));
@@ -259,7 +259,7 @@ pub fn nav_click(
 
 /// 浮动返回按钮的直径。默认与蔚蓝档案是 32px 轻量圆钮，终末地保留 40px 工业方块。
 pub fn back_btn() -> f32 {
-    if theme::is_endfield() { 40.0 } else { 32.0 }
+    if theme::is_industrial() { 40.0 } else { 32.0 }
 }
 
 /// 按钮离主区卡片顶端的距离，与页头标题行同高。

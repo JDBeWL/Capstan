@@ -103,7 +103,7 @@ pub(crate) fn card_play_button(
         .aria_label(format!("播放《{title}》"));
 
     // 默认风格的卡片播放键一直是盖在封面正中，其余主题放在右下角。
-    if theme::is_default() {
+    if theme::is_plain() {
         div()
             .absolute()
             .inset_0()

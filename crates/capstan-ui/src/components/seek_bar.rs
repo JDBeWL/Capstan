@@ -80,7 +80,7 @@ impl Render for SeekBar {
             None => position,
         };
 
-        let shittim = theme::is_shittim();
+        let shittim = theme::is_textured();
         let active = self.hovered || self.drag.is_some();
         let track_height = if active { TRACK_H_ACTIVE } else { TRACK_H };
 

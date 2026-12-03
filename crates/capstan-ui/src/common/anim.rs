@@ -68,7 +68,7 @@ pub fn page_enter<E>(id: impl Into<ElementId>, el: E) -> AnimationElement<E>
 where
     E: Styled + ParentElement + IntoElement + 'static,
 {
-    let shittim = theme::is_shittim();
+    let shittim = theme::is_textured();
     el.with_animation(
         id,
         Animation::new(Duration::from_millis(theme::motion_page_ms()))
@@ -167,10 +167,10 @@ fn slide(
 
 /// 切歌时封面交叉淡化的时长。蔚蓝档案轻快，终末地更硬更快，默认居中。
 pub fn cover_fade_ms() -> u64 {
-    match theme::style() {
-        theme::UiStyle::Shittim => 200,
-        theme::UiStyle::Endfield => 160,
-        theme::UiStyle::Default => 240,
+    match theme::flavor() {
+        theme::Flavor::Textured => 200,
+        theme::Flavor::Industrial => 160,
+        theme::Flavor::Plain => 240,
     }
 }
 
@@ -690,7 +690,7 @@ where
         delay_ms,
         offset,
     } = motion;
-    let horizontal = theme::is_endfield();
+    let horizontal = theme::is_industrial();
     let offset = if horizontal { 10.0 } else { offset };
     let shift = f32::from(dir) * offset;
     let mut animations = Vec::with_capacity(2);
@@ -803,7 +803,7 @@ pub fn unknown_progress_with_motion(reduce: bool) -> AnyElement {
     const CELLS: usize = 24;
     const RUN: usize = 6;
 
-    if theme::is_shittim() {
+    if theme::is_textured() {
         let bar = if reduce {
             div()
                 .flex_1()

@@ -13,7 +13,7 @@ use crate::theme;
 
 /// 无封面占位的底色。Endfield 为墨色块配反白字，Shittim 为学院主色块配反色字。
 pub fn monogram_color(_initial: char) -> Rgba {
-    if theme::is_shittim() {
+    if theme::is_textured() {
         theme::accent()
     } else {
         theme::text()

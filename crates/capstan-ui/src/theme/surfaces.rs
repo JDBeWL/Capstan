@@ -397,6 +397,12 @@ mod tests {
 
     #[test]
     fn focus_ring_is_trace_and_visible() {
+        let _guard = super::runtime::test_lock();
+        super::runtime::set_builtin(
+            super::Flavor::Plain,
+            Appearance::Light,
+            super::ShittimSchool::Schale,
+        );
         for (mode, p) in modes() {
             let ring = trace_for(p);
             let base = color(p.panel);
@@ -417,8 +423,8 @@ mod tests {
         let ring: Rgba = super::focus_ring_color().into();
         assert_same_color(
             ring,
-            trace_for(super::palette_for_style(
-                super::UiStyle::Default,
+            trace_for(super::palette_for_flavor(
+                super::Flavor::Plain,
                 Appearance::Light,
                 super::ShittimSchool::Schale,
             )),
@@ -429,11 +435,8 @@ mod tests {
     #[test]
     fn default_palettes_pass_aa_and_active_row_contrast() {
         for mode in [Appearance::Light, Appearance::Dark] {
-            let p = super::palette_for_style(
-                super::UiStyle::Default,
-                mode,
-                super::ShittimSchool::Schale,
-            );
+            let p =
+                super::palette_for_flavor(super::Flavor::Plain, mode, super::ShittimSchool::Schale);
             let base = color(p.panel);
 
             for (layer_name, layer) in [
@@ -560,7 +563,7 @@ mod tests {
     fn shittim_palettes_pass_aa_and_have_no_pure_black_across_all_22_variants() {
         for mode in [Appearance::Light, Appearance::Dark] {
             for &school in super::ShittimSchool::ALL {
-                let p = super::palette_for_style(super::UiStyle::Shittim, mode, school);
+                let p = super::palette_for_flavor(super::Flavor::Textured, mode, school);
                 let ex = super::shittim::extras(mode, school);
                 let base = color(p.panel);
 

@@ -131,7 +131,7 @@ impl Render for ToastEntity {
         let action_label = pending.action_label;
         let has_action = !leaving && pending.action.is_some() && !action_label.is_empty();
 
-        let shittim = theme::is_shittim();
+        let shittim = theme::is_textured();
         let action_button = has_action.then(|| {
             let entity = cx.entity().downgrade();
             let mut btn = div()

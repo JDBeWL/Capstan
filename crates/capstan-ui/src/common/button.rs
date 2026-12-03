@@ -79,7 +79,7 @@ impl IconButton {
     /// 选中态。`默认` 用柔和主题蓝高亮，`Shittim` 与 `Endfield` 用强调色底板。
     pub fn active(mut self, active: bool) -> Self {
         if active {
-            if theme::is_default() {
+            if theme::is_plain() {
                 self.base_bg = theme::active_row_bg();
                 self.hover_fill = theme::active_row_bg();
                 self.color = theme::active_row_fg();
@@ -121,7 +121,7 @@ impl IconButton {
 
         let effective_color = if enabled { color } else { theme::text_faint() };
         let hover_id = id.clone();
-        let shittim = theme::is_shittim();
+        let shittim = theme::is_textured();
         let has_hover = hover.is_some();
 
         let mut element = div()
@@ -135,7 +135,7 @@ impl IconButton {
             .text_color(effective_color);
 
         if let Some(progress) = hover {
-            if theme::is_endfield() {
+            if theme::is_industrial() {
                 element = element.child(
                     div()
                         .absolute()
@@ -158,7 +158,7 @@ impl IconButton {
             }
         }
 
-        if !theme::is_endfield() {
+        if !theme::is_industrial() {
             element = element.rounded(px(if shittim {
                 theme::radius_controls()
             } else {
@@ -238,7 +238,7 @@ pub enum ButtonKind {
 impl ButtonKind {
     /// 常态底色、常态文字色、悬停底色与悬停文字色。
     fn colors(self) -> (Rgba, Rgba, Rgba, Rgba) {
-        if theme::is_default() {
+        if theme::is_plain() {
             return match self {
                 Self::Primary => (
                     theme::active_row_bg(),
@@ -307,13 +307,13 @@ fn button_shell_with_hover(
     kind: ButtonKind,
     hover: Option<f32>,
 ) -> Stateful<Div> {
-    if theme::is_shittim() {
+    if theme::is_textured() {
         return shittim_button_shell(id, kind, hover);
     }
 
     let (base_bg, base_color, hover_fill, hover_color) = kind.colors();
     let id = id.into();
-    let plain = theme::is_default();
+    let plain = theme::is_plain();
 
     let mut shell = div()
         .id(id.clone())
@@ -461,7 +461,7 @@ fn shittim_button_shell(
 
 pub fn chip_colors(active: bool) -> (Rgba, Rgba) {
     if active {
-        if theme::is_default() {
+        if theme::is_plain() {
             (theme::active_row_bg(), theme::active_row_fg())
         } else {
             (theme::accent(), theme::text_on_accent())
@@ -478,12 +478,12 @@ pub fn toggle_chip(
     label: impl Into<SharedString>,
     active: bool,
 ) -> Stateful<Div> {
-    if theme::is_shittim() {
+    if theme::is_textured() {
         return shittim_chip_shell(id, glyph, label, active, theme::accent());
     }
 
     let label: SharedString = label.into();
-    let plain = theme::is_default();
+    let plain = theme::is_plain();
     let (base_bg, base_color) = chip_colors(active);
     let (hover_fill, hover_ink) = if plain {
         (theme::active_row_bg(), theme::active_row_fg())
@@ -532,7 +532,7 @@ pub fn bond_chip(
     label: impl Into<SharedString>,
     active: bool,
 ) -> Stateful<Div> {
-    if !theme::is_shittim() || !active {
+    if !theme::is_textured() || !active {
         return toggle_chip(id, glyph, label, active);
     }
     let rose = if theme::mode().is_dark() {

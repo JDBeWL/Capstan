@@ -290,7 +290,9 @@ fn mode_badge(
         .gap(px(theme::GAP_XS))
         .px(px(theme::GAP_SM))
         .py(px(3.))
-        .when(theme::is_shittim(), |el| el.rounded(px(theme::radius_sm())))
+        .when(theme::is_textured(), |el| {
+            el.rounded(px(theme::radius_sm()))
+        })
         .bg(if active {
             theme::control()
         } else {
@@ -646,7 +648,7 @@ fn index_cell(
             .items_center()
             .justify_end()
             .pr(px(theme::ROW_INDEX_GAP))
-            .child(if theme::is_shittim() {
+            .child(if theme::is_textured() {
                 div()
                     .relative()
                     .flex()

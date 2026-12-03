@@ -1,4 +1,4 @@
-//! 安装暂存与提交。下载的 ZIP 先解压到隔离目录，完成清单、权限、资产与 WCAG 验收后，
+//! 安装暂存与提交。下载的 ZIP 先解压到隔离目录，完成清单、权限与资产验收后，
 //! 才一次性改名进 `themes/` 或 `plugins/`。任何一步失败都清理暂存，不留下半装状态。
 //!
 //! 真正的网络下载在宿主：本模块只接收一个已落盘的 ZIP，因此可用本地文件完整测试。
@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use capstan_plugin_api::{PermissionSet, PluginId, PluginManifest};
 use capstan_theme::{ThemeId, ThemePackage};
 
-use crate::digest::sha256_file;
+use crate::digest::{sha256_file, sha256_tree};
 use crate::error::PkgError;
 use crate::safe_zip::{ExtractLimits, extract_zip, find_package_root};
 use crate::source::SourceRecord;
@@ -26,8 +26,6 @@ pub enum PackageSummary {
         id: ThemeId,
         name: String,
         version: String,
-        /// 例如「64 项 WCAG 检查，0 项未达标」。
-        audit_summary: String,
     },
     Plugin {
         id: PluginId,
@@ -73,14 +71,6 @@ impl PackageSummary {
         match self {
             Self::Theme { .. } => None,
             Self::Plugin { permissions, .. } => Some(permissions),
-        }
-    }
-
-    #[must_use]
-    pub fn audit_summary(&self) -> Option<&str> {
-        match self {
-            Self::Theme { audit_summary, .. } => Some(audit_summary),
-            Self::Plugin { .. } => None,
         }
     }
 }
@@ -157,17 +147,10 @@ fn stage_inner(
     let summary = match kind {
         PackageKind::Theme => {
             let package = ThemePackage::load_dir(&root)?;
-            let audits = package.audit_all();
-            let checks: usize = audits.iter().map(|(_, _, audit)| audit.checks.len()).sum();
-            let failures: usize = audits
-                .iter()
-                .map(|(_, _, audit)| audit.failure_count())
-                .sum();
             PackageSummary::Theme {
                 id: package.manifest.id.clone(),
                 name: package.manifest.name.clone(),
                 version: package.manifest.version.to_string(),
-                audit_summary: format!("{checks} 项 WCAG 检查，{failures} 项未达标"),
             }
         }
         PackageKind::Plugin => {
@@ -219,6 +202,195 @@ fn stage_inner(
         summary,
         sha256,
     })
+}
+
+/// 从本地目录安装：先把包根复制进隔离暂存目录，再走与 ZIP 相同的验收。
+/// 不移动用户目录，安装失败时源文件夹保持原样。
+pub fn stage_dir(
+    root: &Path,
+    work_root: &Path,
+    kind: PackageKind,
+    subpath: Option<&str>,
+    host_api: &str,
+    host_capstan: &str,
+) -> Result<StagedPackage, PkgError> {
+    let canonical = root.canonicalize().map_err(|source| PkgError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    let package_root = if canonical.join(kind.manifest_name()).is_file() {
+        canonical
+    } else {
+        find_package_root(&canonical, subpath, kind.manifest_name())?
+    };
+    fs::create_dir_all(work_root).map_err(|source| PkgError::Io {
+        path: work_root.to_path_buf(),
+        source,
+    })?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let staging_dir = work_root.join(format!("staging-{}-{stamp}", std::process::id()));
+    let content = staging_dir.join("content").join("package");
+    let result = (|| {
+        copy_tree(&package_root, &content, &ExtractLimits::for_kind(kind))?;
+        let summary = inspect_root(&content, kind, host_api, host_capstan)?;
+        let sha256 = sha256_tree(&package_root)?;
+        Ok(StagedPackage {
+            staging_dir: staging_dir.clone(),
+            root: content,
+            kind,
+            summary,
+            sha256,
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    result
+}
+
+fn inspect_root(
+    root: &Path,
+    kind: PackageKind,
+    host_api: &str,
+    host_capstan: &str,
+) -> Result<PackageSummary, PkgError> {
+    match kind {
+        PackageKind::Theme => {
+            let package = ThemePackage::load_dir(root)?;
+            Ok(PackageSummary::Theme {
+                id: package.manifest.id.clone(),
+                name: package.manifest.name.clone(),
+                version: package.manifest.version.to_string(),
+            })
+        }
+        PackageKind::Plugin => {
+            let canonical_root = root.canonicalize().map_err(|source| PkgError::Io {
+                path: root.to_path_buf(),
+                source,
+            })?;
+            let manifest_path = root.join("manifest.toml");
+            let metadata = fs::metadata(&manifest_path).map_err(|source| PkgError::Io {
+                path: manifest_path.clone(),
+                source,
+            })?;
+            if metadata.len() > MAX_PLUGIN_MANIFEST_BYTES {
+                return Err(PkgError::ZipLimit(format!(
+                    "manifest.toml 体积 {} 超过上限 {MAX_PLUGIN_MANIFEST_BYTES}",
+                    metadata.len()
+                )));
+            }
+            let source = fs::read_to_string(&manifest_path).map_err(|source| PkgError::Io {
+                path: manifest_path,
+                source,
+            })?;
+            let manifest = PluginManifest::parse(&source)?;
+            let permissions = manifest.validate(host_api, host_capstan)?;
+            let entry = root.join(&manifest.entrypoint);
+            let entry = entry.canonicalize().map_err(|_| {
+                PkgError::Plugin(capstan_plugin_api::PluginError::Manifest(format!(
+                    "入口文件 {:?} 不存在",
+                    manifest.entrypoint
+                )))
+            })?;
+            if !entry.starts_with(&canonical_root) || !entry.is_file() {
+                return Err(PkgError::Plugin(capstan_plugin_api::PluginError::Manifest(
+                    "入口文件指向包外或不是普通文件".to_owned(),
+                )));
+            }
+            Ok(PackageSummary::Plugin {
+                id: manifest.id.clone(),
+                name: manifest.name.clone(),
+                version: manifest.version.to_string(),
+                permissions,
+            })
+        }
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path, limits: &ExtractLimits) -> Result<(), PkgError> {
+    let mut files = 0usize;
+    let mut total = 0u64;
+    copy_tree_inner(from, from, to, limits, &mut files, &mut total)
+}
+
+fn copy_tree_inner(
+    root: &Path,
+    from: &Path,
+    to: &Path,
+    limits: &ExtractLimits,
+    files: &mut usize,
+    total: &mut u64,
+) -> Result<(), PkgError> {
+    fs::create_dir_all(to).map_err(|source| PkgError::Io {
+        path: to.to_path_buf(),
+        source,
+    })?;
+    let entries = fs::read_dir(from).map_err(|source| PkgError::Io {
+        path: from.to_path_buf(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| PkgError::Io {
+            path: from.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|source| PkgError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if file_type.is_symlink() {
+            return Err(PkgError::UnsafeEntry(format!(
+                "{} 是符号链接，安装包不允许链接",
+                path.display()
+            )));
+        }
+        let relative = path.strip_prefix(root).unwrap_or(&path);
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        if !capstan_theme::is_safe_relative_path(&relative) {
+            return Err(PkgError::UnsafeEntry(relative));
+        }
+        if file_type.is_dir() {
+            copy_tree_inner(
+                root,
+                &path,
+                &to.join(entry.file_name()),
+                limits,
+                files,
+                total,
+            )?;
+        } else if file_type.is_file() {
+            *files += 1;
+            if *files > limits.max_files {
+                return Err(PkgError::ZipLimit("文件数超过上限".to_owned()));
+            }
+            let size = entry
+                .metadata()
+                .map_err(|source| PkgError::Io {
+                    path: path.clone(),
+                    source,
+                })?
+                .len();
+            if size > limits.max_file_bytes {
+                return Err(PkgError::ZipLimit(format!(
+                    "{} 超过单文件上限",
+                    path.display()
+                )));
+            }
+            *total = total.saturating_add(size);
+            if *total > limits.max_total_bytes {
+                return Err(PkgError::ZipLimit("包体积超过上限".to_owned()));
+            }
+            let target = to.join(entry.file_name());
+            fs::copy(&path, &target).map_err(|source| PkgError::Io {
+                path: target,
+                source,
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// 把暂存包原子改名到目标目录。目标已存在时拒绝，升级由上层先卸载或使用替换流程。
@@ -320,7 +492,6 @@ network = ["api.example.com"]
         .expect("应能暂存");
         assert_eq!(staged.summary.id(), "test.stage");
         assert_eq!(staged.kind, PackageKind::Theme);
-        assert!(staged.summary.audit_summary().is_some());
 
         let dest = commit(&staged, &temp.path().join("themes")).expect("应能提交");
         assert!(dest.join("theme.toml").is_file());

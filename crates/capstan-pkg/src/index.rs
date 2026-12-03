@@ -161,4 +161,18 @@ path = "packages/plugins/navidrome"
         let future = SAMPLE.replace("schema_version = 1", "schema_version = 2");
         assert!(RepoIndex::parse(&future).is_err());
     }
+
+    #[test]
+    fn repository_index_points_at_loadable_packages() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let source = std::fs::read_to_string(root.join("capstan-repo.toml"))
+            .expect("仓库根目录应有 capstan-repo.toml");
+        let index = RepoIndex::parse(&source).expect("官方索引应合法");
+        assert_eq!(index.packages.len(), 2);
+        for entry in &index.packages {
+            let package = capstan_theme::ThemePackage::load_dir(&root.join(&entry.path))
+                .unwrap_or_else(|error| panic!("{} 加载失败：{error}", entry.id));
+            assert_eq!(package.manifest.id.as_str(), entry.id);
+        }
+    }
 }

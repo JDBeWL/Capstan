@@ -172,7 +172,7 @@ fn nav_item_shell(item: NavItem, on_hover: Option<HoverEnter>) -> Stateful<Div> 
         item.w(px(theme::SIDEBAR_ITEM_H)).justify_center()
     };
 
-    let shittim = theme::is_shittim();
+    let shittim = theme::is_textured();
     let selected_fg = theme::text_on_accent();
 
     let mut item = item

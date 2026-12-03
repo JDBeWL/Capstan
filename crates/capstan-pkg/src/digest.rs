@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -62,6 +62,62 @@ pub fn parse_sha256sums(text: &str) -> BTreeMap<String, String> {
         out.insert(name.to_owned(), digest.to_ascii_lowercase());
     }
     out
+}
+
+/// 目录包的确定性摘要：按相对路径排序，把路径、长度与内容依次喂给 SHA-256。
+/// 跳过 `source.json`，重复安装同一目录时摘要保持稳定。
+pub fn sha256_tree(root: &Path) -> Result<String, PkgError> {
+    let mut files = Vec::new();
+    collect_files(root, root, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = Sha256::new();
+    for (relative, path) in files {
+        hasher.update(relative.as_bytes());
+        hasher.update([0]);
+        let bytes = std::fs::read(&path).map_err(|source| PkgError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn collect_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), PkgError> {
+    let entries = std::fs::read_dir(dir).map_err(|source| PkgError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| PkgError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|source| PkgError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if file_type.is_dir() {
+            collect_files(root, &path, out)?;
+        } else if file_type.is_file() {
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if relative == "source.json" {
+                continue;
+            }
+            out.push((relative, path));
+        }
+    }
+    Ok(())
 }
 
 /// 校验文件摘要。大小写不敏感，允许调用方传入带空格的大写值。

@@ -182,7 +182,7 @@ pub(super) fn field_separator() -> Div {
 
 /// 空状态眉标，沿用 [`crate::common::section::eyebrow`] 样式并增大字号。
 pub(super) fn notice_eyebrow(text: &'static str) -> Div {
-    if theme::is_shittim() {
+    if theme::is_textured() {
         return div()
             .flex_none()
             .flex()
@@ -473,7 +473,7 @@ pub(super) fn lyric_row(
         .max_w(px(inner_max(budget)))
         .min_w_0()
         .child(pill)
-        .when(!theme::is_default(), |el| el.child(marker));
+        .when(!theme::is_plain(), |el| el.child(marker));
 
     div()
         .id(SharedString::from(format!("lyric-{index}")))

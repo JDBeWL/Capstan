@@ -57,7 +57,7 @@ impl Render for TopBar {
             LEFT_MIN
         };
 
-        let shittim = theme::is_shittim();
+        let shittim = theme::is_textured();
         // 窄窗口下页签须避让左右固定控件，右侧搜索与窗口控件会压缩居中空间。
         // 几乎没有余量。左对齐后，中间整段都能用来拖窗口。
         let compact_nav = width < COMPACT_NAV_MIN_W;
@@ -76,7 +76,7 @@ impl Render for TopBar {
             // 分界线用绝对定位的细线，不用 `border_b_1`：边框占掉的是 64px 高度里的
             // 1px，栏内所有元素（导航圆钮、页签、搜索框、窗口控件）会整体上移 0.5px，
             // 三套风格就对不齐了。底栏的 1px 抖动也是同一个原因。
-            .when(theme::is_endfield(), |bar| {
+            .when(theme::is_industrial(), |bar| {
                 bar.child(crate::common::ornament::rule_b(theme::border()))
             })
             .when(shittim, |bar| {
@@ -275,7 +275,7 @@ fn top_tab(
         })
         .child(label);
 
-    if active && theme::is_endfield() {
+    if active && theme::is_industrial() {
         // 下划线也用绝对定位。`border_b_2` 会让页签盒子高 2px，在 `items_center` 里
         // 文字随之上移 1px——切换页签时标题会轻微跳一下。两端内缩避开圆角。
         tab = tab.child(
@@ -387,12 +387,12 @@ fn settings_button(
     library: Entity<LibraryEntity>,
     active: bool,
 ) -> AnyElement {
-    let active_bg = if theme::is_default() {
+    let active_bg = if theme::is_plain() {
         theme::active_row_bg()
     } else {
         theme::accent()
     };
-    let active_text = if theme::is_default() {
+    let active_text = if theme::is_plain() {
         theme::active_row_fg()
     } else {
         theme::text_on_accent()

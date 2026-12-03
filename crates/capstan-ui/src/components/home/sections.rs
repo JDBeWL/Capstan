@@ -85,7 +85,7 @@ impl RowEdges {
 }
 
 pub(super) fn section_title(index: usize, english: &'static str, text: &'static str) -> Div {
-    let endfield = theme::is_endfield();
+    let endfield = theme::is_industrial();
     div()
         .relative()
         .flex_none()
@@ -98,7 +98,7 @@ pub(super) fn section_title(index: usize, english: &'static str, text: &'static 
 
 /// 区块标题。`Endfield` 附编号眉标，其余风格直接呈献粗体标题。
 fn section_heading(index: usize, english: &'static str, text: &'static str) -> impl IntoElement {
-    let endfield = theme::is_endfield();
+    let endfield = theme::is_industrial();
     div()
         .flex()
         .flex_col()
@@ -268,7 +268,7 @@ fn section_header(
         .items_end()
         .justify_between()
         .pb(px(theme::GAP_SM))
-        .when(theme::is_endfield(), |el| {
+        .when(theme::is_industrial(), |el| {
             el.child(crate::common::ornament::rule_b(theme::border()))
         })
         .child(section_heading(index, english, title))
@@ -585,7 +585,7 @@ pub(super) fn showcase_frame(
     covers: &Entity<CoverCache>,
     cx: &mut App,
 ) -> AnyElement {
-    let shittim = theme::is_shittim();
+    let shittim = theme::is_textured();
     let radius = theme::radius_lg();
     let shadow = div()
         .absolute()

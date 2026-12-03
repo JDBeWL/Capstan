@@ -124,7 +124,7 @@ pub(super) fn toolbar(
     let title = header_title(filtering, scope.as_deref());
     let meta = header_meta(filtering, count, total);
     let eyebrow = header_eyebrow(filtering, kind, from_list);
-    let plain = theme::is_default();
+    let plain = theme::is_plain();
 
     let library_actions = shows_actions(scoped, in_search);
     let bar = div()
@@ -349,7 +349,7 @@ fn scan_counts(found: usize, total: usize) -> String {
 
 /// 扫描进度指示。状态块 + 墨字 = 需要注意，不用红绿。
 fn scan_indicator(progress: ScanProgress) -> impl IntoElement {
-    let mark = if theme::is_shittim() {
+    let mark = if theme::is_textured() {
         crate::common::shittim::halo_spinner("scan-halo", 14.0, true).into_any_element()
     } else {
         div()

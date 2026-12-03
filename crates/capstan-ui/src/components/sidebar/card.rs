@@ -62,7 +62,7 @@ impl Sidebar {
             }
         };
 
-        let shittim = theme::is_shittim();
+        let shittim = theme::is_textured();
         let mut rail = div().flex_none().relative().flex().flex_col();
         if let Some(index) = active_index(section, scoped) {
             let slide = anim::nav_slide(SharedString::from("side-nav"), index, window, cx);
@@ -228,7 +228,7 @@ impl Sidebar {
             .gap(px(gap))
             .pb(px(theme::GAP_SM));
 
-        let shittim = theme::is_shittim();
+        let shittim = theme::is_textured();
         let dark = theme::mode().is_dark();
         let radius = theme::radius_sm();
         for index in 0..3 {
@@ -361,7 +361,7 @@ impl Sidebar {
                 .left_0()
                 .top(px(slide * step))
                 .size(px(theme::SIDEBAR_ITEM_H));
-            let marker = if theme::is_shittim() {
+            let marker = if theme::is_textured() {
                 marker.child(crate::common::shittim_assets::slice3(
                     crate::common::shittim_assets::AssetId::NavigatorBg,
                     crate::common::shittim_assets::plate_bake(),
@@ -447,7 +447,7 @@ fn brand_mark() -> impl IntoElement {
                 .ml(px(dot_offset))
                 .size(px(BRAND_DOT))
                 .rounded_full()
-                .bg(if theme::is_shittim() {
+                .bg(if theme::is_textured() {
                     theme::cyan()
                 } else {
                     theme::accent()
@@ -457,7 +457,7 @@ fn brand_mark() -> impl IntoElement {
 
 /// 侧栏顶部的字标。C 作首字母，点留在开口里，Shittim 下左附夏莱徽章、右附当前学院名牌。
 fn brand_row() -> AnyElement {
-    let shittim = theme::is_shittim();
+    let shittim = theme::is_textured();
     let crest_color = theme::accent_rgb();
 
     div()

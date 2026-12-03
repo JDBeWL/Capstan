@@ -158,7 +158,7 @@ pub(super) fn data_section(library: &LibrarySnapshot) -> Div {
         stats = stats.child(stat_cell(label, thousands(count)));
     }
 
-    let shittim = theme::is_shittim();
+    let shittim = theme::is_textured();
     let dark = theme::mode().is_dark();
     let mut content = div()
         .relative()
@@ -366,16 +366,55 @@ pub(super) fn pretty_keys(raw: &str) -> String {
 /// 设置的持有者。改动一律经 `update_and_save` 落盘，绕过它就等于改了不保存。
 pub struct SettingsEntity {
     settings: Settings,
+    /// 启动时扫描一次已安装主题包；安装/卸载后由 `refresh_themes` 重建。
+    catalog: crate::theme::catalog::ThemeCatalog,
+    /// 最近一次观测到的系统明暗档，用于「跟随系统」模式。
+    system_appearance: theme::Appearance,
 }
 
 impl SettingsEntity {
     pub fn new(settings: Settings, cx: &mut Context<Self>) -> Self {
         let _ = cx;
-        Self { settings }
+        let catalog =
+            crate::theme::catalog::ThemeCatalog::scan_many(&crate::theme::runtime::theme_roots());
+        Self {
+            settings,
+            catalog,
+            system_appearance: theme::Appearance::Light,
+        }
     }
 
     pub fn settings(&self) -> Settings {
         self.settings.clone()
+    }
+
+    pub fn theme_catalog(&self) -> &crate::theme::catalog::ThemeCatalog {
+        &self.catalog
+    }
+
+    pub fn refresh_theme_catalog(&mut self, cx: &mut Context<Self>) {
+        self.catalog =
+            crate::theme::catalog::ThemeCatalog::scan_many(&crate::theme::runtime::theme_roots());
+        cx.notify();
+    }
+
+    /// 卸载主题包。若删的是当前主题，自动回退 Default。
+    pub fn uninstall_theme(&mut self, id: &str, cx: &mut Context<Self>) {
+        match crate::theme::runtime::uninstall(id) {
+            Ok(was_active) => {
+                if was_active {
+                    self.update_and_save(cx, |settings| {
+                        settings.theme_id = crate::theme::runtime::BUILTIN_ID.into();
+                        settings.theme_variant = None;
+                    });
+                }
+                self.refresh_theme_catalog(cx);
+                if was_active {
+                    self.apply_and_refresh(cx);
+                }
+            }
+            Err(error) => log::warn!("{error}"),
+        }
     }
 
     /// 歌词字号。换档时只取一个枚举，不必为此把整份设置克隆一遍。
@@ -389,27 +428,113 @@ impl SettingsEntity {
         cx.notify();
     }
 
+    #[must_use]
+    pub fn effective_appearance(&self) -> theme::Appearance {
+        let raw = self.settings.effective_appearance(self.system_appearance);
+        if let Some(installed) = self.catalog.find(&self.settings.theme_id) {
+            let mode = if raw.is_dark() {
+                capstan_theme::Appearance::Dark
+            } else {
+                capstan_theme::Appearance::Light
+            };
+            if !crate::theme::catalog::theme_supports_mode(&installed.package.manifest, mode) {
+                return if raw.is_dark() {
+                    theme::Appearance::Light
+                } else {
+                    theme::Appearance::Dark
+                };
+            }
+        }
+        raw
+    }
+
+    pub fn set_system_appearance_silent(&mut self, system: theme::Appearance) {
+        self.system_appearance = system;
+    }
+
+    pub fn set_system_appearance(&mut self, system: theme::Appearance, cx: &mut Context<Self>) {
+        if self.system_appearance == system {
+            return;
+        }
+        self.system_appearance = system;
+        if self.settings.follow_system {
+            self.apply_and_refresh(cx);
+            cx.notify();
+        }
+    }
+
     pub fn set_appearance(&mut self, appearance: theme::Appearance, cx: &mut Context<Self>) {
-        self.update_and_save(cx, |settings| settings.appearance = appearance);
+        self.update_and_save(cx, |settings| {
+            settings.follow_system = false;
+            settings.appearance = appearance;
+        });
         self.apply_and_refresh(cx);
     }
 
-    pub fn set_ui_style(&mut self, style: theme::UiStyle, cx: &mut Context<Self>) {
-        self.update_and_save(cx, |settings| settings.ui_style = style);
+    pub fn set_follow_system(&mut self, follow: bool, cx: &mut Context<Self>) {
+        self.update_and_save(cx, |settings| settings.follow_system = follow);
+        self.apply_and_refresh(cx);
+    }
+
+    /// 选择主题包。`variant` 为空时使用包内第一个变体（若有）。
+    pub fn set_theme(&mut self, theme_id: String, variant: Option<String>, cx: &mut Context<Self>) {
+        let installed = self.catalog.find(&theme_id).cloned();
+        let variant = variant.or_else(|| {
+            installed.as_ref().and_then(|theme| {
+                theme
+                    .package
+                    .manifest
+                    .variants
+                    .first()
+                    .map(|variant| variant.id.clone())
+            })
+        });
+        self.update_and_save(cx, |settings| {
+            settings.theme_id = theme_id;
+            settings.theme_variant = variant;
+            if !settings.follow_system
+                && let Some(theme) = &installed
+            {
+                let mode = if settings.appearance.is_dark() {
+                    capstan_theme::Appearance::Dark
+                } else {
+                    capstan_theme::Appearance::Light
+                };
+                if !crate::theme::catalog::theme_supports_mode(&theme.package.manifest, mode) {
+                    settings.appearance = if settings.appearance.is_dark() {
+                        theme::Appearance::Light
+                    } else {
+                        theme::Appearance::Dark
+                    };
+                }
+            }
+        });
+        self.apply_and_refresh(cx);
+    }
+
+    pub fn set_theme_variant(&mut self, variant: String, cx: &mut Context<Self>) {
+        self.update_and_save(cx, |settings| settings.theme_variant = Some(variant));
         self.apply_and_refresh(cx);
     }
 
     pub fn set_shittim_school(&mut self, school: theme::ShittimSchool, cx: &mut Context<Self>) {
-        self.update_and_save(cx, |settings| settings.shittim_school = school);
+        let slug = theme::runtime::school_slug(school).to_owned();
+        let is_shittim = self.settings.theme_id == "official.shittim";
+        self.update_and_save(cx, |settings| {
+            settings.shittim_school = school;
+            if is_shittim {
+                settings.theme_variant = Some(slug);
+            }
+        });
         self.apply_and_refresh(cx);
     }
 
     /// 主题任一维度改动后立即同步本应用色板与组件库主题，并触发全窗重绘。
     fn apply_and_refresh(&self, cx: &mut Context<Self>) {
         crate::platform::apply_theme(
-            self.settings.ui_style,
-            self.settings.appearance,
-            self.settings.shittim_school,
+            &self.settings.theme_id,
+            self.settings.theme_variant.as_deref(),
+            self.effective_appearance(),
             cx,
         );
         cx.refresh_windows();

@@ -10,7 +10,7 @@ use crate::components::sidebar::Listing;
 use crate::entities::RepeatState;
 use crate::persist;
 use crate::shell::{Density, NavSection, PanelTab, SidebarState};
-use crate::theme::{Appearance, ShittimSchool, UiStyle};
+use crate::theme::{Appearance, Flavor, ShittimSchool};
 
 const FILE: &str = "settings.json";
 
@@ -132,9 +132,16 @@ impl TrackColumns {
 pub struct Settings {
     /// 浅色与深色。旧存档没有这个字段时按默认的浅色补齐。
     pub appearance: Appearance,
-    /// 视觉风格。默认沿用既有的终末地风格。
-    pub ui_style: UiStyle,
-    /// 蔚蓝档案风格下的学院配色，默认夏莱。
+    /// 是否跟随系统明暗变化。
+    pub follow_system: bool,
+    /// 当前主题包 ID。`builtin.default` 是唯一内置主题。
+    pub theme_id: String,
+    /// 主题包的子配色变体（例如蔚蓝档案的学院）。
+    pub theme_variant: Option<String>,
+    /// 旧版视觉风格，仅用于迁移旧存档；新存档以 `theme_id` 为准。
+    #[serde(alias = "ui_style")]
+    pub flavor: Flavor,
+    /// 旧版蔚蓝档案学院配色，仅用于迁移；新存档写入 `theme_variant`。
     pub shittim_school: ShittimSchool,
     pub density: Density,
     pub default_view: NavSection,
@@ -191,7 +198,10 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             appearance: Appearance::Light,
-            ui_style: UiStyle::Default,
+            follow_system: false,
+            theme_id: crate::theme::runtime::BUILTIN_ID.to_owned(),
+            theme_variant: None,
+            flavor: Flavor::Plain,
             shittim_school: ShittimSchool::Schale,
             density: Density::Comfortable,
             default_view: NavSection::Home,
@@ -228,7 +238,38 @@ impl Settings {
         let mut settings: Self = persist::load_or_default(FILE);
         settings.default_view = settings.default_view.as_default_view();
         settings.normalize_lyrics();
+        settings.migrate_theme();
         settings
+    }
+
+    /// 结合系统明暗解析当前实际生效的明暗档。
+    #[must_use]
+    pub const fn effective_appearance(&self, system: Appearance) -> Appearance {
+        if self.follow_system {
+            system
+        } else {
+            self.appearance
+        }
+    }
+
+    /// 旧存档只有 `ui_style` / `shittim_school`。首次读取时映射成主题包 ID，
+    /// 原字段保留一版用于回退，保存后不再写旧值。
+    fn migrate_theme(&mut self) {
+        if self.theme_id.is_empty() {
+            self.theme_id = crate::theme::runtime::BUILTIN_ID.into();
+        }
+        if self.theme_id != crate::theme::runtime::BUILTIN_ID {
+            return;
+        }
+        match self.flavor {
+            Flavor::Plain => {}
+            Flavor::Industrial => self.theme_id = "official.endfield".into(),
+            Flavor::Textured => {
+                self.theme_id = "official.shittim".into();
+                self.theme_variant =
+                    Some(crate::theme::runtime::school_slug(self.shittim_school).into());
+            }
+        }
     }
 
     /// 设置变更与旧配置兼容共用同一套约束：来源去重保序，自动获取不能没有来源。
@@ -272,7 +313,7 @@ mod tests {
     use super::{LyricSize, Settings, TrackColumns, WindowRect};
     use crate::entities::RepeatState;
     use crate::shell::{Density, NavSection, PanelTab, SidebarState};
-    use crate::theme::{Appearance, ShittimSchool, UiStyle};
+    use crate::theme::{Appearance, Flavor, ShittimSchool};
     use capstan_core::SortKey;
     use capstan_lyrics::LyricProvider;
 
@@ -361,7 +402,7 @@ mod tests {
     fn defaults_are_the_conservative_choice() {
         let settings = Settings::default();
         assert_eq!(settings.appearance, Appearance::Light, "默认浅色");
-        assert_eq!(settings.ui_style, UiStyle::Default, "默认风格");
+        assert_eq!(settings.flavor, Flavor::Plain, "默认风格");
         assert_eq!(
             settings.shittim_school,
             ShittimSchool::Schale,
@@ -444,10 +485,32 @@ mod tests {
     }
 
     #[test]
+    fn legacy_ui_style_migrates_to_theme_packages() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"ui_style":"Shittim","shittim_school":"Millennium"}"#)
+                .unwrap();
+        settings.migrate_theme();
+        assert_eq!(settings.theme_id, "official.shittim");
+        assert_eq!(settings.theme_variant.as_deref(), Some("millennium"));
+
+        let mut settings: Settings = serde_json::from_str(r#"{"ui_style":"Endfield"}"#).unwrap();
+        settings.migrate_theme();
+        assert_eq!(settings.theme_id, "official.endfield");
+        assert_eq!(settings.theme_variant, None);
+
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        settings.migrate_theme();
+        assert_eq!(settings.theme_id, crate::theme::runtime::BUILTIN_ID);
+    }
+
+    #[test]
     fn round_trips_through_json() {
         let settings = Settings {
             appearance: Appearance::Dark,
-            ui_style: UiStyle::Shittim,
+            follow_system: true,
+            theme_id: "official.shittim".to_owned(),
+            theme_variant: Some("millennium".to_owned()),
+            flavor: Flavor::Textured,
             shittim_school: ShittimSchool::Millennium,
             density: Density::Comfortable,
             default_view: NavSection::Albums,
@@ -501,7 +564,7 @@ mod tests {
         assert_eq!(back.density, Density::Compact);
         assert_eq!(back.default_view, NavSection::Tracks);
         assert!(back.recursive_import);
-        assert_eq!(back.ui_style, UiStyle::Default);
+        assert_eq!(back.flavor, Flavor::Plain);
     }
 
     #[test]

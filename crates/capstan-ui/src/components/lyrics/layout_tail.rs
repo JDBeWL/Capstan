@@ -423,7 +423,7 @@ impl Render for LyricsView {
             .flex_col()
             .overflow_hidden()
             .bg(theme::bg())
-            .when(!theme::is_endfield(), |el| {
+            .when(!theme::is_industrial(), |el| {
                 el.child(div().absolute().inset_0().bg(linear_gradient(
                     180.0,
                     linear_color_stop(theme::active_row_bg().opacity(0.45), 0.0),

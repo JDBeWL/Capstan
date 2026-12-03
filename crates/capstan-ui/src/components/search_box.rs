@@ -322,8 +322,8 @@ impl Render for SearchBox {
         let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         let show_panel = self.open && focused && !self.candidates.is_empty();
 
-        let plain = theme::is_default();
-        let shittim = theme::is_shittim();
+        let plain = theme::is_plain();
+        let shittim = theme::is_textured();
         // Shittim 不参与这套描边（框线来自贴图），下面统一置为透明。
         let border_color = if plain {
             theme::transparent()
@@ -503,7 +503,7 @@ impl SearchBox {
             .flex()
             .flex_col()
             .rounded(px(theme::radius_md()))
-            .bg(if theme::is_shittim() {
+            .bg(if theme::is_textured() {
                 theme::panel()
             } else {
                 theme::elevated()
@@ -626,14 +626,14 @@ mod tests {
             "输入文字色与主题明暗对不上：亮色文字压在亮底、或深色文字压在深底上"
         );
 
-        let arona = rgb(theme::palette_for_style(
-            theme::UiStyle::Shittim,
+        let arona = rgb(theme::palette_for_flavor(
+            theme::Flavor::Textured,
             Appearance::Light,
             theme::ShittimSchool::Schale,
         )
         .panel);
-        let plana = rgb(theme::palette_for_style(
-            theme::UiStyle::Shittim,
+        let plana = rgb(theme::palette_for_flavor(
+            theme::Flavor::Textured,
             Appearance::Dark,
             theme::ShittimSchool::Schale,
         )

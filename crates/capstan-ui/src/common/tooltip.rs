@@ -9,7 +9,7 @@ pub struct TextTooltip {
 
 impl Render for TextTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let shittim = theme::is_shittim();
+        let shittim = theme::is_textured();
         div()
             .px(px(theme::GAP_SM))
             .py(px(theme::GAP_XS))

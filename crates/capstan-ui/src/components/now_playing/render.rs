@@ -27,7 +27,7 @@ impl Render for NowPlaying {
             )
         };
 
-        let shittim = theme::is_shittim();
+        let shittim = theme::is_textured();
         let cover_radius = theme::radius_lg();
         let canvas = div()
             .relative()
@@ -340,7 +340,7 @@ fn card() -> Div {
         .bg(theme::surface())
         .border_1()
         .border_color(theme::border())
-        .when(theme::is_shittim(), |el| el.shadow(theme::card_shadow()))
+        .when(theme::is_textured(), |el| el.shadow(theme::card_shadow()))
         .p(px(theme::GAP_MD))
 }
 
@@ -362,7 +362,7 @@ fn about_artist(
     library: &Entity<LibraryEntity>,
     shell: &Entity<ShellEntity>,
 ) -> AnyElement {
-    let shittim = theme::is_shittim();
+    let shittim = theme::is_textured();
     let mut card = div()
         .w_full()
         .flex()

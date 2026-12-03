@@ -1,12 +1,18 @@
+use super::runtime;
 use super::*;
+use capstan_theme::{Rgba8, ThemeTokens};
 
-/// 界面视觉风格。存档里写 `"Default"` / `"Endfield"` / `"Shittim"`。
+/// 主题能力族。由主题包的几何与槽位推导，不再是主题名。
+/// 旧存档里的 `Default` / `Endfield` / `Shittim` 仍能反序列化。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum UiStyle {
+pub enum Flavor {
     #[default]
-    Default,
-    Endfield,
-    Shittim,
+    #[serde(alias = "Default")]
+    Plain,
+    #[serde(alias = "Endfield")]
+    Industrial,
+    #[serde(alias = "Shittim")]
+    Textured,
 }
 
 /// 界面明暗。存档里写 `"Light"` / `"Dark"`。
@@ -177,86 +183,104 @@ const DEFAULT_DARK: Palette = Palette {
 };
 
 /// 打包存储当前主题态，避免切换风格、明暗与学院时读到半更新组合。
-/// bit 0 = dark，bits 1..=2 = style（0=默认, 1=Endfield, 2=Shittim），bits 3..=6 = school。
-pub(super) static THEME_STATE: AtomicU32 = AtomicU32::new(0);
-
-fn pack_state(style: UiStyle, mode: Appearance, school: ShittimSchool) -> u32 {
-    let dark_bit = u32::from(mode.is_dark());
-    let style_bits = match style {
-        UiStyle::Default => 0u32,
-        UiStyle::Endfield => 1u32,
-        UiStyle::Shittim => 2u32,
-    } << 1;
-    let school_bits = u32::from(school.as_u8()) << 3;
-    dark_bit | style_bits | school_bits
-}
-
 pub fn mode() -> Appearance {
-    if THEME_STATE.load(Ordering::Relaxed) & 1 == 1 {
-        Appearance::Dark
-    } else {
-        Appearance::Light
-    }
+    runtime::active().appearance
 }
 
-pub fn style() -> UiStyle {
-    match (THEME_STATE.load(Ordering::Relaxed) >> 1) & 0x03 {
-        1 => UiStyle::Endfield,
-        2 => UiStyle::Shittim,
-        _ => UiStyle::Default,
-    }
+pub fn flavor() -> Flavor {
+    runtime::active().flavor
 }
 
 pub fn school() -> ShittimSchool {
-    let raw = ((THEME_STATE.load(Ordering::Relaxed) >> 3) & 0x0f) as u8;
-    ShittimSchool::from_u8(raw)
+    runtime::active().school
 }
 
-pub fn is_default() -> bool {
-    matches!(style(), UiStyle::Default)
+pub fn is_plain() -> bool {
+    matches!(flavor(), Flavor::Plain)
 }
 
-pub fn is_endfield() -> bool {
-    matches!(style(), UiStyle::Endfield)
+pub fn is_industrial() -> bool {
+    matches!(flavor(), Flavor::Industrial)
 }
 
-pub fn is_shittim() -> bool {
-    matches!(style(), UiStyle::Shittim)
+pub fn is_textured() -> bool {
+    matches!(flavor(), Flavor::Textured)
 }
 
-pub fn set_mode(mode: Appearance) {
-    set_theme(style(), mode, school());
+pub(crate) fn tokens() -> ThemeTokens {
+    runtime::active().tokens
 }
 
-pub fn set_theme(style: UiStyle, mode: Appearance, school: ShittimSchool) {
-    THEME_STATE.store(pack_state(style, mode, school), Ordering::Relaxed);
+fn palette() -> Palette {
+    palette_from_tokens(&tokens())
 }
 
-fn palette() -> &'static Palette {
-    palette_for_style(style(), mode(), school())
+fn rgb24(color: Rgba8) -> u32 {
+    (u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b)
 }
 
-pub(crate) fn palette_for_style(
-    style: UiStyle,
+fn palette_from_tokens(tokens: &ThemeTokens) -> Palette {
+    Palette {
+        paper: rgb24(tokens.paper),
+        panel: rgb24(tokens.panel),
+        ink: rgb24(tokens.ink),
+        ink2: rgb24(tokens.ink2),
+        faint: rgb24(tokens.faint),
+        rule: rgb24(tokens.rule),
+        rule_soft: rgb24(tokens.rule_soft),
+        chip: rgb24(tokens.chip),
+        signal: rgb24(tokens.signal),
+        on_signal: rgb24(tokens.on_signal),
+        accent_hover: rgb24(tokens.accent_hover),
+        mark_color: rgb24(tokens.mark),
+        mark_alpha: tokens.mark.alpha_f32(),
+        hover: rgb24(tokens.hover),
+        cursor: rgb24(tokens.cursor),
+        tag_bg: rgb24(tokens.tag_bg),
+        tag_fg: rgb24(tokens.tag_fg),
+        scrim: rgb24(tokens.scrim),
+        scrim_alpha: tokens.scrim.alpha_f32(),
+        danger: rgb24(tokens.danger),
+        on_danger: rgb24(tokens.on_danger),
+        control: rgb24(tokens.control),
+        on_control: rgb24(tokens.on_control),
+        control_hover: rgb24(tokens.control_hover),
+        on_control_hover: rgb24(tokens.on_control_hover),
+        trace: rgb24(tokens.trace),
+    }
+}
+
+/// 每个 Rgba8 转成 gpui 的 `Rgba`，alpha 一并保留。
+pub(super) fn rgba8(color: Rgba8) -> Rgba {
+    rgba(
+        (u32::from(color.r) << 24)
+            | (u32::from(color.g) << 16)
+            | (u32::from(color.b) << 8)
+            | u32::from(color.a),
+    )
+}
+
+pub(crate) fn palette_for_flavor(
+    style: Flavor,
     mode: Appearance,
     school: ShittimSchool,
 ) -> &'static Palette {
     match style {
-        UiStyle::Default => match mode {
+        Flavor::Plain => match mode {
             Appearance::Light => &DEFAULT_LIGHT,
             Appearance::Dark => &DEFAULT_DARK,
         },
-        UiStyle::Endfield => match mode {
+        Flavor::Industrial => match mode {
             Appearance::Light => &LIGHT,
             Appearance::Dark => &DARK,
         },
-        UiStyle::Shittim => shittim::palette(mode, school),
+        Flavor::Textured => shittim::palette(mode, school),
     }
 }
 
 #[cfg(test)]
 pub(crate) fn palette_for(mode: Appearance) -> &'static Palette {
-    palette_for_style(UiStyle::Endfield, mode, ShittimSchool::Schale)
+    palette_for_flavor(Flavor::Industrial, mode, ShittimSchool::Schale)
 }
 
 pub(super) fn c(value: u32) -> Rgba {
@@ -313,18 +337,9 @@ pub fn accent_soft() -> Rgba {
     accent().opacity(if mode().is_dark() { 0.20 } else { 0.12 })
 }
 
-/// 强调色按钮底部 2px 压边的深调色。Shittim 取学院深调 / Plana 压边色，其余主题比强调色再深一档。
+/// 强调色按钮底部 2px 压边的深调色。
 pub fn accent_press() -> Rgba {
-    if is_shittim() {
-        let t = school().tokens();
-        if mode().is_dark() {
-            c(t.plana_bevel)
-        } else {
-            c(t.deep)
-        }
-    } else {
-        accent_hover()
-    }
+    rgba8(tokens().accent_press)
 }
 /// 列表行的悬停底色，退回纸色。像被按下去一层。
 pub fn hover() -> Rgba {
@@ -348,7 +363,7 @@ pub fn border_soft() -> Rgba {
 
 /// 标出「这里」的线。Endfield 下浅色用墨、深色用黄；Shittim 下用学院主色。
 pub fn trace() -> Rgba {
-    trace_for(palette())
+    trace_for(&palette())
 }
 
 pub(crate) fn trace_for(palette: &Palette) -> Rgba {
@@ -397,8 +412,7 @@ pub fn text_on_accent() -> Rgba {
 }
 /// 荧光笔。输入框里选中的文字、搜索命中的片段。
 pub fn mark() -> Rgba {
-    let p = palette();
-    c(p.mark_color).opacity(p.mark_alpha)
+    rgba8(tokens().mark)
 }
 
 /// 主控件的填充色。播放键、进度条已播段、勾选框。
@@ -440,13 +454,13 @@ pub fn tag_fg() -> Rgba {
     c(palette().tag_fg)
 }
 
-/// 盖在内容上的遮罩。两套主题都是暗的，不从墨色派生。
+/// 盖在内容上的遮罩。
 pub fn scrim() -> Rgba {
-    veil(palette().scrim, palette().scrim_alpha)
+    rgba8(tokens().scrim)
 }
 /// 拖放提示这类全窗遮罩，比 [`scrim`] 更重。颜色仍跟着 `scrim` 走。
 pub fn scrim_heavy() -> Rgba {
-    veil(palette().scrim, 0.85)
+    veil(rgb24(tokens().scrim), 0.85)
 }
 
 pub(super) fn veil(color: u32, alpha: f32) -> Rgba {
@@ -465,90 +479,46 @@ pub fn shittim_extras() -> ShittimExtras {
 
 /// 战术高亮黄。Shittim 下严格限用于 ≤ 2% 的主起播按钮与实时混音徽章，Endfield 退回 `accent`。
 pub fn tactical() -> Rgba {
-    if is_shittim() {
-        c(shittim_extras().tactical)
-    } else {
-        accent()
-    }
+    rgba8(tokens().tactical)
 }
 
 pub fn tactical_bright() -> Rgba {
-    if is_shittim() {
-        c(shittim_extras().tactical_bright)
-    } else {
-        accent_hover()
-    }
+    rgba8(tokens().tactical_bright)
 }
 
 pub fn tactical_deep() -> Rgba {
-    if is_shittim() {
-        c(shittim_extras().tactical_deep)
-    } else {
-        accent_hover()
-    }
+    rgba8(tokens().tactical_deep)
 }
 
 pub fn text_on_tactical() -> Rgba {
-    if is_shittim() {
-        c(shittim_extras().on_tactical)
-    } else {
-        text_on_accent()
-    }
+    rgba8(tokens().on_tactical)
 }
 
 /// 冰青辅助高亮，用于 Shittim 光环、进度高光与聚焦指示。
 pub fn cyan() -> Rgba {
-    if is_shittim() {
-        c(shittim_extras().cyan)
-    } else {
-        accent()
-    }
+    rgba8(tokens().cyan)
 }
 
 pub fn cyan_bright() -> Rgba {
-    if is_shittim() {
-        c(shittim_extras().cyan_bright)
-    } else {
-        accent_hover()
-    }
+    rgba8(tokens().cyan_bright)
 }
 
 pub fn border_strong() -> Rgba {
-    if is_shittim() {
-        c(shittim_extras().border_strong)
-    } else {
-        border()
-    }
+    rgba8(tokens().border_strong)
 }
 
 pub fn topbar_bg() -> Rgba {
-    if is_shittim() {
-        c(shittim_extras().topbar)
-    } else {
-        chrome()
-    }
+    rgba8(tokens().topbar_bg)
 }
 
 pub fn stripe_color() -> Rgba {
-    if is_shittim() {
-        rgba(shittim_extras().stripe_rgba)
-    } else {
-        text().opacity(0.05)
-    }
+    rgba8(tokens().stripe)
 }
 
 pub fn shadow_color() -> Rgba {
-    if is_shittim() {
-        rgba(shittim_extras().shadow_rgba)
-    } else {
-        transparent()
-    }
+    rgba8(tokens().shadow)
 }
 
 pub fn dialogue_bg() -> Rgba {
-    if is_shittim() {
-        rgba(shittim_extras().dialogue_bg_rgba)
-    } else {
-        control()
-    }
+    rgba8(tokens().dialogue_bg)
 }

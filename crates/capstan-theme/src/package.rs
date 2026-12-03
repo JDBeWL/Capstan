@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use crate::error::ThemeError;
 use crate::manifest::{Theme, ThemeManifest, is_safe_relative_path};
 use crate::tokens::Appearance;
-use crate::wcag::ThemeAudit;
 
 /// 主题包解压后总体积上限。
 pub const MAX_THEME_PACKAGE_BYTES: u64 = 32 * 1024 * 1024;
@@ -128,23 +127,6 @@ impl ThemePackage {
         let preview = self.manifest.preview.as_ref()?;
         self.asset_path(preview).ok()
     }
-
-    /// 对明暗两档与所有变体跑一遍体检。CI 与安装确认卡都用这一份。
-    #[must_use]
-    pub fn audit_all(&self) -> Vec<(Appearance, Option<String>, ThemeAudit)> {
-        let mut out = Vec::with_capacity(2 + self.manifest.variants.len() * 2);
-        for appearance in [Appearance::Light, Appearance::Dark] {
-            if let Ok(theme) = self.theme(appearance, None) {
-                out.push((appearance, None, theme.audit));
-            }
-            for variant in &self.manifest.variants {
-                if let Ok(theme) = self.theme(appearance, Some(&variant.id)) {
-                    out.push((appearance, Some(variant.id.clone()), theme.audit));
-                }
-            }
-        }
-        out
-    }
 }
 
 fn resolve_within(root: &Path, relative: &str) -> Result<PathBuf, ThemeError> {
@@ -211,7 +193,6 @@ borders = [8, 0, 8, 0]
             theme.tokens.signal,
             crate::color::Rgba8::parse("#335eea").expect("颜色")
         );
-        assert_eq!(package.audit_all().len(), 2, "无变体时只有明暗两档");
     }
 
     #[test]

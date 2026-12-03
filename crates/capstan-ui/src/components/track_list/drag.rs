@@ -103,12 +103,12 @@ impl Render for DragGhost {
             .rounded(px(theme::radius_md()))
             .bg(theme::panel())
             .border_1()
-            .border_color(if theme::is_shittim() {
+            .border_color(if theme::is_textured() {
                 theme::border_strong()
             } else {
                 theme::border()
             })
-            .when(theme::is_shittim(), |el| el.shadow(theme::card_shadow()))
+            .when(theme::is_textured(), |el| el.shadow(theme::card_shadow()))
             .text_size(px(theme::FONT_TRACK))
             .text_color(theme::text())
             .child(icon(Glyph::Grip, 12., theme::text_muted()))

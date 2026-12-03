@@ -39,4 +39,6 @@ pub enum PkgError {
     AlreadyInstalled(PathBuf),
     #[error("source.json 解析失败：{0}")]
     Source(String),
+    #[error("网络请求失败：{0}")]
+    Network(String),
 }

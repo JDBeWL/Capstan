@@ -13,7 +13,6 @@ use crate::color::Rgba8;
 use crate::error::ThemeError;
 use crate::id::ThemeId;
 use crate::tokens::{Appearance, ThemeTokens, TokenOverrides};
-use crate::wcag::ThemeAudit;
 
 /// 当前主题包清单格式版本。
 pub const THEME_SCHEMA_VERSION: u32 = 1;
@@ -792,7 +791,6 @@ impl ThemeManifest {
             overrides = overrides.merged(&variant.overrides_for(appearance));
         }
         let tokens = overrides.resolve(&ThemeTokens::builtin(appearance));
-        let audit = ThemeAudit::evaluate(&tokens);
         Ok(Theme {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -805,7 +803,6 @@ impl ThemeManifest {
             typography: self.typography.clone(),
             slots: self.slots.clone(),
             variants: self.variants.clone(),
-            audit,
         })
     }
 }
@@ -824,7 +821,6 @@ pub struct Theme {
     pub typography: Typography,
     pub slots: BTreeMap<String, Slot>,
     pub variants: Vec<ThemeVariant>,
-    pub audit: ThemeAudit,
 }
 
 impl Theme {
@@ -1039,7 +1035,6 @@ swatch_light = "#4B7BEC"
             super::Rgba8::parse("#0076DC").expect("颜色")
         );
         assert_eq!(theme.variant_id.as_deref(), Some("schale"));
-        assert_eq!(theme.audit.failure_count(), 0, "样例主题应通过对比度体检");
     }
 
     #[test]

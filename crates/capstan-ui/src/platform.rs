@@ -79,15 +79,21 @@ pub fn init(cx: &mut App) {
     set_appearance(crate::theme::Appearance::Light, cx);
 }
 
-/// 一次切换全部视觉主题维度。先写入本项目的风格、明暗与学院状态，再同步组件库的 `ThemeMode` 与配色。
+/// 激活指定主题包，并同步组件库的 `ThemeMode` 与配色。
 /// 窗口已经开着时，调用方还要 `cx.refresh_windows()`，否则缓存过的元素不会重画。
 pub fn apply_theme(
-    style: crate::theme::UiStyle,
+    theme_id: &str,
+    variant: Option<&str>,
     appearance: crate::theme::Appearance,
-    school: crate::theme::ShittimSchool,
     cx: &mut App,
 ) {
-    crate::theme::set_theme(style, appearance, school);
+    if let Err(error) = crate::theme::runtime::activate(theme_id, variant, appearance) {
+        log::warn!("激活主题 {theme_id} 失败，已回退 Default：{error}");
+    }
+    sync_component_theme(appearance, cx);
+}
+
+fn sync_component_theme(appearance: crate::theme::Appearance, cx: &mut App) {
     let mode = if appearance.is_dark() {
         ThemeMode::Dark
     } else {
@@ -98,7 +104,7 @@ pub fn apply_theme(
     Theme::update(cx, |theme| {
         theme.radius = px(crate::theme::radius_sm());
         theme.radius_lg = px(crate::theme::radius_lg());
-        theme.shadow = !crate::theme::is_endfield();
+        theme.shadow = crate::theme::runtime::active().geometry.card_shadow.enabled;
         theme.font_family = crate::theme::ui_font_family().into();
         theme.mono_font_family = crate::theme::field_font_family().into();
         theme.font_size = px(crate::theme::FONT_BODY);
@@ -127,12 +133,17 @@ pub fn apply_theme(
 
 /// 兼容既有的仅明暗切换入口，保留当前视觉风格与学院选择。
 pub fn set_appearance(appearance: crate::theme::Appearance, cx: &mut App) {
-    apply_theme(
-        crate::theme::style(),
-        appearance,
-        crate::theme::school(),
-        cx,
-    );
+    let theme = crate::theme::runtime::active();
+    apply_theme(&theme.id, theme.variant.as_deref(), appearance, cx);
+}
+
+/// 读取窗口当前对应的系统明暗档。
+#[must_use]
+pub fn window_appearance(window: &Window) -> crate::theme::Appearance {
+    match window.appearance() {
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => crate::theme::Appearance::Dark,
+        WindowAppearance::Light | WindowAppearance::VibrantLight => crate::theme::Appearance::Light,
+    }
 }
 
 pub fn rooted<T: Render + 'static>(

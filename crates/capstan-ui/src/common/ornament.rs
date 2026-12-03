@@ -14,7 +14,7 @@ const TRI_MINT: u32 = 0x00ffa2;
 
 /// 3px 顶部三色强调条，仅在 `Endfield` 风格绘制。
 pub fn tri_strip() -> AnyElement {
-    if !theme::is_endfield() {
+    if !theme::is_industrial() {
         return div().into_any_element();
     }
 
@@ -31,7 +31,7 @@ pub fn tri_strip() -> AnyElement {
 
 /// 启动首帧的顶部强调条，从左往右扫满，只播一次。
 pub fn tri_strip_sweep() -> AnyElement {
-    if !theme::is_endfield() {
+    if !theme::is_industrial() {
         return div().into_any_element();
     }
     let duration_ms = crate::common::anim::MOTION_SWEEP_MS;
@@ -58,7 +58,7 @@ pub fn tri_strip_sweep() -> AnyElement {
 
 /// 右下角切角。`backdrop` 是块所在容器的底色，用来盖掉三角区域；仅 `Endfield` 绘制。
 pub fn cut_br(size: f32, backdrop: Rgba) -> AnyElement {
-    if !theme::is_endfield() {
+    if !theme::is_industrial() {
         // 不画的时候也必须离流：这个空 div 会作为 flex 子项参与排布，父级设了 `gap` 的话
         // 就会在末尾多出一格，把前面的内容整体推偏（按钮里正好是 4px）。
         return div().absolute().into_any_element();
@@ -85,7 +85,7 @@ pub fn cut_br(size: f32, backdrop: Rgba) -> AnyElement {
 
 /// 左上角切角，仅 `Endfield` 风格绘制。
 pub fn cut_tl(size: f32, backdrop: Rgba) -> AnyElement {
-    if !theme::is_endfield() {
+    if !theme::is_industrial() {
         // 同 `cut_br`：不画时也要离流，别给父级的 `gap` 留下一个空位。
         return div().absolute().into_any_element();
     }
@@ -126,10 +126,10 @@ pub fn rule_b(color: Rgba) -> AnyElement {
 /// 斜线纹（`/` 方向），铺满所在容器。`Endfield` 为 45° 工业细纹，`Shittim` 为 37° 斜纹，`默认` 不绘制。
 /// 容器要 `relative`；作为背景层时放在第一个子元素。
 pub fn hatch_fill(color: Rgba) -> AnyElement {
-    if theme::is_default() {
+    if theme::is_plain() {
         return div().into_any_element();
     }
-    if theme::is_shittim() {
+    if theme::is_textured() {
         return crate::common::shittim::stripe_37_fill(theme::stripe_color(), 3.0, 12.0)
             .into_any_element();
     }
@@ -421,10 +421,10 @@ fn stamp(
 
 /// 页面背景。`默认` 保持纯净底色，`Endfield` 为双角等高线，`Shittim` 为轻量角饰。
 pub fn page_backdrop() -> AnyElement {
-    if theme::is_default() {
+    if theme::is_plain() {
         return div().into_any_element();
     }
-    if theme::is_shittim() {
+    if theme::is_textured() {
         return crate::common::shittim::backdrop();
     }
     div()

@@ -131,7 +131,7 @@ impl Render for Sidebar {
             .border_r_1()
             .border_color(theme::border())
             .child(self.home_card(state, counts, window, cx))
-            .child(if theme::is_shittim() {
+            .child(if theme::is_textured() {
                 div()
                     .flex_none()
                     .px(px(8.))

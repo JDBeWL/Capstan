@@ -173,7 +173,7 @@ pub(super) fn build_views(
     let settings_panel = cx.new(|cx| {
         let snapshot =
             settings_data::collect(&library, &playback, shell.read(cx).center_width(), cx);
-        SettingsPanel::new(settings.clone(), snapshot, cx)
+        SettingsPanel::new(settings.clone(), snapshot, window, cx)
     });
     let bottom_bar = cx.new(|cx| {
         BottomBar::new(

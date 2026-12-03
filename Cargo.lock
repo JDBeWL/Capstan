@@ -914,10 +914,11 @@ dependencies = [
 
 [[package]]
 name = "capstan-pkg"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "capstan-plugin-api",
  "capstan-theme",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -963,7 +964,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-theme"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "semver",
  "serde",
@@ -974,15 +975,17 @@ dependencies = [
 
 [[package]]
 name = "capstan-ui"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "async-channel",
  "capstan-analysis",
  "capstan-audio",
  "capstan-core",
  "capstan-lyrics",
+ "capstan-pkg",
  "capstan-store",
  "capstan-taskbar",
+ "capstan-theme",
  "chrono",
  "gpui-base",
  "gpui-component",
@@ -995,6 +998,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "toml 1.1.8+spec-1.1.0",
 ]
 
 [[package]]

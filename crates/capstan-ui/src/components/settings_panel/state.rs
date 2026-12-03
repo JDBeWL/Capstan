@@ -4,6 +4,13 @@ use super::*;
 
 pub struct SettingsPanel {
     pub(super) settings: Entity<SettingsEntity>,
+    /// 主题包安装输入框与状态。
+    pub(super) theme_input: Entity<InputState>,
+    pub(super) installing_theme: bool,
+    pub(super) theme_install_status: Option<String>,
+    pub(super) install_task: Option<Task<()>>,
+    /// 拖放主题包到设置页时的悬停高亮态。
+    pub(super) drop_active: bool,
     /// 根视图推入的只读快照：输出格式、窗口宽度与曲库统计。
     pub(super) snapshot: SettingsSnapshot,
     /// 快捷键卡的展开态，本地状态、不落盘。
@@ -20,16 +27,217 @@ impl SettingsPanel {
     pub fn new(
         settings: Entity<SettingsEntity>,
         snapshot: SettingsSnapshot,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let theme_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("https://github.com/user/repo 或 github:user/repo")
+        });
         let sub = cx.observe(&settings, |_, _, cx| cx.notify());
         Self {
             settings,
+            theme_input,
+            installing_theme: false,
+            theme_install_status: None,
+            install_task: None,
+            drop_active: false,
             snapshot,
             shortcuts_open: false,
             scroll: ScrollHandle::new(),
             _subs: vec![sub],
         }
+    }
+
+    /// 后台安装主题包。输入可以是仓库链接/直链，也可以是本地目录或包文件路径。
+    pub(super) fn install_theme(&mut self, cx: &mut Context<Self>) {
+        if self.installing_theme {
+            return;
+        }
+        let input = self.theme_input.read(cx).value().trim().to_owned();
+        if input.is_empty() {
+            self.theme_install_status = Some("请先填写仓库链接".to_owned());
+            cx.notify();
+            return;
+        }
+        let remote = input.starts_with("http://")
+            || input.starts_with("https://")
+            || input.starts_with("github:")
+            || input.starts_with("gitlab:")
+            || input.starts_with("codeberg:")
+            || input.starts_with("gitea:");
+        self.start_theme_install(input, remote, cx);
+    }
+
+    /// 调起系统文件/目录选择器导入本地主题包。
+    pub(super) fn pick_local_theme(&mut self, cx: &mut Context<Self>) {
+        if self.installing_theme {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from("导入主题")),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            if let Some(path) = paths.into_iter().next() {
+                let _ = this.update(cx, |panel, cx| {
+                    panel.install_theme_from_local_path(&path, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn install_theme_from_local_path(
+        &mut self,
+        path: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        if self.installing_theme {
+            return;
+        }
+        self.start_theme_install(path.to_string_lossy().into_owned(), false, cx);
+    }
+
+    /// 检查已安装主题包的远端更新（依据 `source.json` 溯源记录）。
+    pub(super) fn check_theme_update(&mut self, theme_id: &str, cx: &mut Context<Self>) {
+        if self.installing_theme {
+            return;
+        }
+        let Some(installed) = self
+            .settings
+            .read(cx)
+            .theme_catalog()
+            .find(theme_id)
+            .cloned()
+        else {
+            return;
+        };
+        let current_version = installed.version();
+        let pkg_root = installed.package.root().to_path_buf();
+        let record = match capstan_pkg::SourceRecord::load(&pkg_root) {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                self.theme_install_status = Some(format!(
+                    "「{}」为本地导入主题，无远端来源记录",
+                    installed.name()
+                ));
+                cx.notify();
+                return;
+            }
+            Err(error) => {
+                self.theme_install_status = Some(format!("读取来源记录失败：{error}"));
+                cx.notify();
+                return;
+            }
+        };
+        let Some(themes_root) = crate::theme::runtime::themes_dir() else {
+            self.theme_install_status = Some("没有可写的主题目录".to_owned());
+            cx.notify();
+            return;
+        };
+        self.installing_theme = true;
+        self.theme_install_status = Some(format!("正在检查「{}」更新…", installed.name()));
+        let settings = self.settings.clone();
+        let executor = cx.background_executor().clone();
+        let repo_url = record.repo_url;
+        let target_id = theme_id.to_owned();
+        let theme_name = installed.name().to_owned();
+        self.install_task = Some(cx.spawn(async move |this, cx| {
+            let result = executor
+                .spawn(async move { capstan_pkg::install_themes_from_link(&repo_url, &themes_root) })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.installing_theme = false;
+                match result {
+                    Ok(updated) => {
+                        let matched = updated.iter().find(|t| t.id == target_id);
+                        if let Some(theme) = matched {
+                            if theme.version == current_version {
+                                panel.theme_install_status = Some(format!(
+                                    "「{theme_name}」已是最新版本（v{current_version}）"
+                                ));
+                            } else {
+                                panel.theme_install_status = Some(format!(
+                                    "「{theme_name}」已更新至 v{}",
+                                    theme.version
+                                ));
+                            }
+                        } else {
+                            panel.theme_install_status = Some(format!("「{theme_name}」检查完成"));
+                        }
+                        settings.update(cx, |settings, cx| {
+                            settings.refresh_theme_catalog(cx);
+                            settings.set_theme(target_id, None, cx);
+                        });
+                    }
+                    Err(error) => {
+                        panel.theme_install_status = Some(format!("检查更新失败：{error}"));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn start_theme_install(&mut self, input: String, remote: bool, cx: &mut Context<Self>) {
+        let Some(root) = crate::theme::runtime::themes_dir() else {
+            self.theme_install_status = Some("没有可写的主题目录".to_owned());
+            cx.notify();
+            return;
+        };
+        self.installing_theme = true;
+        self.theme_install_status = Some(if remote {
+            "正在下载并校验…".to_owned()
+        } else {
+            "正在校验并复制…".to_owned()
+        });
+        let settings = self.settings.clone();
+        let executor = cx.background_executor().clone();
+        self.install_task = Some(cx.spawn(async move |this, cx| {
+            let result = executor
+                .spawn(async move {
+                    if remote {
+                        capstan_pkg::install_themes_from_link(&input, &root)
+                    } else {
+                        capstan_pkg::install_theme_from_path(&input, &root).map(|theme| vec![theme])
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.installing_theme = false;
+                match result {
+                    Ok(installed) => {
+                        let names: Vec<String> = installed
+                            .iter()
+                            .map(|theme| format!("{} {}", theme.id, theme.version))
+                            .collect();
+                        panel.theme_install_status = Some(format!(
+                            "已安装 {} 个主题：{}",
+                            installed.len(),
+                            names.join("、")
+                        ));
+                        if let Some(last) = installed.last() {
+                            let id = last.id.clone();
+                            settings.update(cx, |settings, cx| {
+                                settings.refresh_theme_catalog(cx);
+                                settings.set_theme(id, None, cx);
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        panel.theme_install_status = Some(format!("安装失败：{error}"));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     /// 根视图在播放、外壳或曲库变化时推入新快照；内容不变则不重绘。
@@ -62,12 +270,13 @@ impl SettingsPanel {
 
 impl Render for SettingsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let settings = self.settings.read(cx).settings();
+        let settings_entity = self.settings.read(cx);
+        let settings = settings_entity.settings();
+        let catalog = settings_entity.theme_catalog().clone();
+        let effective_appearance = settings_entity.effective_appearance();
 
         // `on_pick` 要求 `'static`，每个闭包各捕获一份句柄克隆，不能共用外层变量。
-        let (for_ui_style, for_appearance, for_density, for_view, for_recursive) = (
-            self.settings.clone(),
-            self.settings.clone(),
+        let (for_density, for_view, for_recursive) = (
             self.settings.clone(),
             self.settings.clone(),
             self.settings.clone(),
@@ -105,24 +314,6 @@ impl Render for SettingsPanel {
             self.settings.clone(),
             self.settings.clone(),
         );
-
-        let ui_style: Picker = Rc::new(move |index: usize, cx: &mut App| {
-            let value = match index {
-                1 => theme::UiStyle::Endfield,
-                2 => theme::UiStyle::Shittim,
-                _ => theme::UiStyle::Default,
-            };
-            for_ui_style.update(cx, |this, cx| this.set_ui_style(value, cx));
-        });
-
-        let appearance: Picker = Rc::new(move |index: usize, cx: &mut App| {
-            let value = if index == 0 {
-                theme::Appearance::Light
-            } else {
-                theme::Appearance::Dark
-            };
-            for_appearance.update(cx, |this, cx| this.set_appearance(value, cx));
-        });
 
         let density: Picker = Rc::new(move |index: usize, cx: &mut App| {
             let value = if index == 0 {
@@ -263,51 +454,23 @@ impl Render for SettingsPanel {
         // 根视图已经把「中心区是否够宽」算进快照，面板不接触外壳实体。
         let wide = self.snapshot.wide;
 
-        let theme_labels = if settings.ui_style == theme::UiStyle::Shittim {
-            ("阿罗娜 · 浅", "普拉娜 · 深")
-        } else {
-            ("浅色", "深色")
-        };
-
-        let mut appearance_section = section("Appearance", "外观")
-            .child(choice_row(
-                window,
-                cx,
-                Glyph::Appearance,
-                "界面风格",
-                &[
-                    ("默认", settings.ui_style == theme::UiStyle::Default),
-                    ("终末地", settings.ui_style == theme::UiStyle::Endfield),
-                    ("蔚蓝档案", settings.ui_style == theme::UiStyle::Shittim),
-                ],
-                &ui_style,
-            ))
-            .child(choice_row(
-                window,
-                cx,
-                Glyph::Appearance,
-                "主题",
-                &[
-                    (
-                        theme_labels.0,
-                        settings.appearance == theme::Appearance::Light,
-                    ),
-                    (
-                        theme_labels.1,
-                        settings.appearance == theme::Appearance::Dark,
-                    ),
-                ],
-                &appearance,
-            ));
-        if settings.ui_style == theme::UiStyle::Shittim {
-            appearance_section = appearance_section.child(block_row(school_picker(
-                settings.shittim_school,
-                settings.appearance,
+        let appearance_section = section("Appearance", "外观")
+            .child(block_row(installed_theme_grid(
+                &catalog,
+                &settings.theme_id,
+                settings.theme_variant.as_deref(),
+                effective_appearance,
                 wide,
+                self.theme_install_status.as_deref(),
                 &self.settings,
-                cx,
+                &cx.entity(),
+            )))
+            .child(block_row(theme_config_card(
+                &settings,
+                &catalog,
+                effective_appearance,
+                &self.settings,
             )));
-        }
         let list_section = section("List", "列表").child(choice_row(
             window,
             cx,
@@ -590,6 +753,40 @@ impl Render for SettingsPanel {
                     .child(body),
             );
 
+        let drop_overlay = self.drop_active.then(|| {
+            div()
+                .absolute()
+                .inset(px(theme::GAP_MD))
+                .rounded(px(theme::radius_lg()))
+                .border_2()
+                .border_color(theme::accent())
+                .bg(theme::panel().opacity(0.92))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(theme::GAP_SM))
+                        .child(icon(Glyph::Folder, 24., theme::accent()))
+                        .child(
+                            div()
+                                .text_size(px(theme::FONT_SUBTITLE))
+                                .font_weight(theme::WEIGHT_TITLE)
+                                .text_color(theme::text())
+                                .child("松开以安装主题包"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::FONT_CAPTION))
+                                .text_color(theme::text_muted())
+                                .child("支持主题目录或 .capstan-theme 压缩包"),
+                        ),
+                )
+        });
+
         div()
             .flex_1()
             .min_w_0()
@@ -598,11 +795,35 @@ impl Render for SettingsPanel {
             .relative()
             .flex()
             .flex_col()
+            .on_drag_move::<ExternalPaths>(cx.listener(
+                |this, _: &DragMoveEvent<ExternalPaths>, _window, cx| {
+                    cx.stop_propagation();
+                    if !this.drop_active {
+                        this.drop_active = true;
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_file_drop_exit(cx.listener(|this, _event: &FileDropEvent, _window, cx| {
+                if this.drop_active {
+                    this.drop_active = false;
+                    cx.notify();
+                }
+            }))
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                cx.stop_propagation();
+                this.drop_active = false;
+                if let Some(path) = paths.paths().first() {
+                    this.install_theme_from_local_path(path, cx);
+                }
+                cx.notify();
+            }))
             .child(header(&cx.entity()))
             .child(scroll_area)
             .child(crate::common::scroll::scrollbar(
                 &self.scroll,
                 "settings-scrollbar",
             ))
+            .children(drop_overlay)
     }
 }

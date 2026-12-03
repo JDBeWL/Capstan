@@ -187,12 +187,12 @@ impl LibraryHub {
             })
             .collect();
 
-        let card_bg = if theme::is_endfield() {
+        let card_bg = if theme::is_industrial() {
             theme::elevated()
         } else {
             theme::active_row_bg()
         };
-        let title_color = if theme::is_endfield() {
+        let title_color = if theme::is_industrial() {
             theme::text()
         } else {
             theme::active_row_fg()
@@ -453,7 +453,7 @@ impl LibraryHub {
                     .text_size(px(theme::FONT_BODY))
                     .font_weight(FontWeight::BOLD)
                     .bg(if active {
-                        if theme::is_endfield() {
+                        if theme::is_industrial() {
                             theme::accent()
                         } else {
                             theme::active_row_bg()
@@ -462,7 +462,7 @@ impl LibraryHub {
                         theme::transparent()
                     })
                     .text_color(if active {
-                        if theme::is_endfield() {
+                        if theme::is_industrial() {
                             theme::text_on_accent()
                         } else {
                             theme::active_row_fg()
@@ -683,7 +683,7 @@ impl LibraryHub {
         if artists.is_empty() {
             return empty_tab("还没有艺术家");
         }
-        let round = !theme::is_endfield();
+        let round = !theme::is_industrial();
         let cards: Vec<AnyElement> = artists
             .iter()
             .take(60)

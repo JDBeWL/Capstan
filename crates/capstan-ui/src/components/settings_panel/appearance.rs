@@ -72,7 +72,7 @@ pub(super) fn header(panel: &Entity<SettingsPanel>) -> impl IntoElement {
         .pb(px(theme::GAP_LG))
         .px(px(theme::PAGE_PAD))
         .child(div().h(px(theme::GAP_LG)).flex().items_center().child(
-            crate::common::section::eyebrow(if theme::is_shittim() {
+            crate::common::section::eyebrow(if theme::is_textured() {
                 "Schale / Config"
             } else {
                 "Config / 设置"
@@ -191,7 +191,7 @@ pub(super) fn lyrics_providers_row(
         .gap(px(theme::GAP_SM));
     for provider in provider_display_order(selected) {
         let active = selected.contains(&provider);
-        let (background, foreground, border) = provider_chip_colors(active, theme::is_shittim());
+        let (background, foreground, border) = provider_chip_colors(active, theme::is_textured());
         let for_toggle = settings.clone();
         let chip = div()
             .id(SharedString::from(format!("lyrics-provider-{provider:?}")))
@@ -322,7 +322,7 @@ pub(super) fn segmented(
         cx,
     );
 
-    let shittim = theme::is_shittim();
+    let shittim = theme::is_textured();
     let radius = theme::radius_controls();
     let inner_radius = (radius - 2.0).max(0.0);
 
@@ -407,7 +407,935 @@ pub(super) fn segmented(
     track
 }
 
+fn rgba8_to_gpui(c: capstan_theme::Rgba8) -> Rgba {
+    rgba(
+        (u32::from(c.r) << 24)
+            | (u32::from(c.g) << 16)
+            | (u32::from(c.b) << 8)
+            | u32::from(c.a),
+    )
+}
+
+fn to_pkg_appearance(appearance: theme::Appearance) -> capstan_theme::Appearance {
+    if appearance.is_dark() {
+        capstan_theme::Appearance::Dark
+    } else {
+        capstan_theme::Appearance::Light
+    }
+}
+
+/// 打开主题包所在目录。
+pub(super) fn open_theme_dir(path: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
+/// 外观页的主题选择网格：内置 Default + 已安装主题包。
+/// 标题右侧提供 `[ + 安装主题 ]` 入口；卡片上半区用主题 Token 画微型骨架预览。
+pub(super) fn installed_theme_grid(
+    catalog: &theme::catalog::ThemeCatalog,
+    active_id: &str,
+    active_variant: Option<&str>,
+    effective_appearance: theme::Appearance,
+    wide: bool,
+    status: Option<&str>,
+    settings: &Entity<SettingsEntity>,
+    panel: &Entity<SettingsPanel>,
+) -> Div {
+    struct CardSpec {
+        id: String,
+        name: String,
+        meta: String,
+        builtin: bool,
+        active: bool,
+        removable: bool,
+        root: Option<PathBuf>,
+        tokens: capstan_theme::ThemeTokens,
+        geometry: capstan_theme::Geometry,
+    }
+
+    let header_panel = panel.clone();
+    let add_btn = button_shell("theme-open-install", ButtonKind::Ghost)
+        .on_click(move |_, window, cx| {
+            open_install_theme_dialog(&header_panel, window, cx);
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(icon(Glyph::Plus, 13., theme::text_muted()))
+                .child("安装主题"),
+        );
+
+    let header = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(theme::GAP_MD))
+        .child(sub_title("界面风格"))
+        .child(add_btn);
+
+    let pkg_mode = to_pkg_appearance(effective_appearance);
+    let mut cards = Vec::with_capacity(1 + catalog.themes().len());
+    cards.push(CardSpec {
+        id: theme::runtime::BUILTIN_ID.to_owned(),
+        name: "默认".to_owned(),
+        meta: "内置".to_owned(),
+        builtin: true,
+        active: active_id == theme::runtime::BUILTIN_ID,
+        removable: false,
+        root: None,
+        tokens: capstan_theme::ThemeTokens::builtin(pkg_mode),
+        geometry: capstan_theme::Geometry::default(),
+    });
+
+    for installed in catalog.themes() {
+        let active = installed.id().as_str() == active_id;
+        let removable = theme::runtime::is_managed(installed.package.root());
+        let meta = if installed.variant_count() > 0 {
+            format!("v{} · {} 变体", installed.version(), installed.variant_count())
+        } else {
+            format!("v{}", installed.version())
+        };
+        let variant_for_preview = if active {
+            active_variant
+        } else {
+            installed
+                .package
+                .manifest
+                .variants
+                .first()
+                .map(|v| v.id.as_str())
+        };
+        let preview_mode = if theme::catalog::theme_supports_mode(&installed.package.manifest, pkg_mode) {
+            pkg_mode
+        } else if pkg_mode == capstan_theme::Appearance::Dark {
+            capstan_theme::Appearance::Light
+        } else {
+            capstan_theme::Appearance::Dark
+        };
+        let resolved = installed
+            .package
+            .theme(preview_mode, variant_for_preview)
+            .ok();
+        let (tokens, geometry) = match resolved {
+            Some(t) => (t.tokens, t.geometry),
+            None => (
+                capstan_theme::ThemeTokens::builtin(preview_mode),
+                installed.package.manifest.geometry.clone(),
+            ),
+        };
+        cards.push(CardSpec {
+            id: installed.id().as_str().to_owned(),
+            name: installed.name().to_owned(),
+            meta,
+            builtin: false,
+            active,
+            removable,
+            root: Some(installed.package.root().to_path_buf()),
+            tokens,
+            geometry,
+        });
+    }
+
+    let cols = if wide { 3 } else { 2 };
+    let mut grid = div().w_full().flex().flex_col().gap(px(theme::GAP_MD));
+    for chunk in cards.chunks(cols) {
+        let mut row = div().w_full().flex().gap(px(theme::GAP_MD));
+        for card in chunk {
+            row = row.child(theme_card(
+                &card.id,
+                &card.name,
+                &card.meta,
+                card.builtin,
+                card.active,
+                card.removable,
+                card.root.as_deref(),
+                &card.tokens,
+                &card.geometry,
+                settings,
+                panel,
+            ));
+        }
+        for _ in chunk.len()..cols {
+            row = row.child(div().flex_1().min_w_0());
+        }
+        grid = grid.child(row);
+    }
+
+    let mut container = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(theme::GAP_MD))
+        .child(header)
+        .child(grid);
+    if let Some(status) = status {
+        container = container.child(
+            div()
+                .text_size(px(theme::FONT_CAPTION))
+                .text_color(theme::text_muted())
+                .child(status.to_owned()),
+        );
+    }
+    container
+}
+
+#[allow(clippy::too_many_arguments)]
+fn theme_card(
+    id: &str,
+    name: &str,
+    meta: &str,
+    builtin: bool,
+    active: bool,
+    removable: bool,
+    root: Option<&std::path::Path>,
+    tokens: &capstan_theme::ThemeTokens,
+    geometry: &capstan_theme::Geometry,
+    settings: &Entity<SettingsEntity>,
+    panel: &Entity<SettingsPanel>,
+) -> Stateful<Div> {
+    let select_settings = settings.clone();
+    let select_id = id.to_owned();
+
+    let paper = rgba8_to_gpui(tokens.paper);
+    let panel_bg = rgba8_to_gpui(tokens.panel);
+    let signal = rgba8_to_gpui(tokens.signal);
+    let on_signal = rgba8_to_gpui(tokens.on_signal);
+    let ink = rgba8_to_gpui(tokens.ink);
+    let rule_soft = rgba8_to_gpui(tokens.rule_soft);
+
+    let corner_cut = geometry.corner_cut.enabled;
+    let card_radius = if corner_cut {
+        0.0
+    } else {
+        geometry.radius.md.min(10.0)
+    };
+    let inner_radius = if corner_cut {
+        0.0
+    } else {
+        geometry.radius.sm.min(5.0)
+    };
+
+    // 微型骨架预览区：左侧迷你导航条 + 右侧表面色块与强调色条，直观区分主题色板与圆角/切角特征。
+    let mut preview = div()
+        .relative()
+        .w_full()
+        .h(px(74.))
+        .overflow_hidden()
+        .bg(paper)
+        .border_b_1()
+        .border_color(rule_soft)
+        .flex()
+        .child(
+            div()
+                .w(px(34.))
+                .h_full()
+                .bg(panel_bg)
+                .border_r_1()
+                .border_color(rule_soft)
+                .p(px(7.))
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .child(div().h(px(4.)).w_full().rounded(px(inner_radius)).bg(signal))
+                .child(
+                    div()
+                        .h(px(3.))
+                        .w(px(16.))
+                        .rounded(px(inner_radius))
+                        .bg(ink.opacity(0.28)),
+                )
+                .child(
+                    div()
+                        .h(px(3.))
+                        .w(px(12.))
+                        .rounded(px(inner_radius))
+                        .bg(ink.opacity(0.16)),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .p(px(8.))
+                .flex()
+                .flex_col()
+                .justify_between()
+                .child(
+                    div()
+                        .w_full()
+                        .p(px(6.))
+                        .rounded(px(inner_radius))
+                        .bg(panel_bg)
+                        .border_1()
+                        .border_color(rule_soft)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .h(px(4.))
+                                        .w(relative(0.65))
+                                        .rounded(px(inner_radius))
+                                        .bg(ink.opacity(0.45)),
+                                )
+                                .child(
+                                    div()
+                                        .h(px(3.))
+                                        .w(relative(0.42))
+                                        .rounded(px(inner_radius))
+                                        .bg(ink.opacity(0.20)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(18.))
+                                .h(px(8.))
+                                .rounded(px(inner_radius))
+                                .bg(signal),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(12.))
+                                .rounded(px(inner_radius))
+                                .bg(panel_bg)
+                                .border_1()
+                                .border_color(rule_soft),
+                        )
+                        .child(
+                            div()
+                                .w(px(28.))
+                                .h(px(12.))
+                                .rounded(px(inner_radius))
+                                .bg(signal.opacity(0.85)),
+                        ),
+                ),
+        );
+
+    // 切角主题在预览区左上角补三色条与切角特征，一眼区分工业风与圆角风。
+    if corner_cut {
+        preview = preview
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(2.5))
+                    .flex()
+                    .child(div().flex_1().h_full().bg(rgb(0xff00f0)))
+                    .child(div().flex_1().h_full().bg(signal))
+                    .child(div().flex_1().h_full().bg(rgb(0x00ffa2))),
+            )
+            .child(
+                canvas(
+                    |_bounds, _window, _cx| (),
+                    move |bounds, (), window, _cx| {
+                        let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                        let (w, h) = (
+                            f32::from(bounds.size.width),
+                            f32::from(bounds.size.height),
+                        );
+                        let mut path = Path::new(point(px(x), px(y + h)));
+                        path.line_to(point(px(x + w), px(y)));
+                        path.line_to(point(px(x + w), px(y + h)));
+                        window.paint_path(path, panel_bg);
+                    },
+                )
+                .absolute()
+                .bottom_0()
+                .right_0()
+                .size(px(9.)),
+            );
+    }
+
+    if active {
+        preview = preview.child(
+            div()
+                .absolute()
+                .top(px(6.))
+                .right(px(6.))
+                .h(px(18.))
+                .px(px(6.))
+                .rounded(px(inner_radius))
+                .bg(signal)
+                .text_color(on_signal)
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .text_size(px(10.))
+                .font_weight(theme::WEIGHT_TITLE)
+                .child(icon(Glyph::Check, 10., on_signal))
+                .child("ACTIVE"),
+        );
+    }
+
+    let mut footer_meta = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(theme::GAP_XS));
+
+    if builtin {
+        footer_meta = footer_meta.child(
+            div()
+                .h(px(18.))
+                .px(px(6.))
+                .rounded(px(theme::radius_sm()))
+                .bg(theme::sunken())
+                .border_1()
+                .border_color(theme::border())
+                .flex()
+                .items_center()
+                .text_size(px(10.))
+                .text_color(theme::text_muted())
+                .child("内置"),
+        );
+    } else {
+        footer_meta = footer_meta
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(theme::FONT_CAPTION))
+                    .text_color(theme::text_muted())
+                    .child(meta.to_owned()),
+            )
+            .children(root.map(|root_path| {
+                let open_path = root_path.to_path_buf();
+                let update_id = id.to_owned();
+                let update_panel = panel.clone();
+                let uninstall_id = id.to_owned();
+                let uninstall_settings = settings.clone();
+                let trigger = div()
+                    .id(SharedString::from(format!("theme-more-{id}")))
+                    .size(px(22.))
+                    .rounded(px(theme::radius_sm()))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::sunken()))
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .tooltip(crate::common::tooltip::builder("管理主题"))
+                    .child(icon(Glyph::More, 13., theme::text_muted()));
+
+                crate::common::menu::dropdown(trigger, Anchor::TopRight, move |menu, _window, _cx| {
+                    let open_path = open_path.clone();
+                    let update_id = update_id.clone();
+                    let update_panel = update_panel.clone();
+                    let mut menu = menu
+                        .item(PopupMenuItem::new("打开目录").on_click(move |_, _, _| {
+                            open_theme_dir(&open_path);
+                        }))
+                        .item(PopupMenuItem::new("检查更新").on_click(move |_, _, cx| {
+                            let id = update_id.clone();
+                            update_panel.update(cx, |this, cx| this.check_theme_update(&id, cx));
+                        }));
+                    if removable {
+                        let uninstall_id = uninstall_id.clone();
+                        let uninstall_settings = uninstall_settings.clone();
+                        menu = menu.separator().item(PopupMenuItem::new("卸载").on_click(
+                            move |_, _, cx| {
+                                let id = uninstall_id.clone();
+                                uninstall_settings.update(cx, |this, cx| {
+                                    this.uninstall_theme(&id, cx);
+                                });
+                            },
+                        ));
+                    }
+                    menu
+                })
+            }));
+    }
+
+    div()
+        .id(SharedString::from(format!("theme-pack-{id}")))
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .rounded(px(card_radius))
+        .border_1()
+        .border_color(if active { signal } else { theme::border() })
+        .bg(if active {
+            signal.opacity(0.08)
+        } else {
+            theme::raised()
+        })
+        .cursor_pointer()
+        .tab_index(TAB_STOP)
+        .focus_visible(theme::focus_ring)
+        .role(Role::Button)
+        .aria_selected(active)
+        .hover(move |style| {
+            if active {
+                style.border_color(signal)
+            } else {
+                style.border_color(theme::border_strong())
+            }
+        })
+        .on_click(move |_, _, cx| {
+            let id = select_id.clone();
+            select_settings.update(cx, |this, cx| this.set_theme(id, None, cx));
+        })
+        .flex()
+        .flex_col()
+        .child(preview)
+        .child(
+            div()
+                .w_full()
+                .px(px(theme::GAP_MD))
+                .py(px(theme::GAP_SM))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_size(px(theme::FONT_BODY))
+                        .font_weight(if active {
+                            theme::WEIGHT_TITLE
+                        } else {
+                            theme::WEIGHT_BUTTON
+                        })
+                        .text_color(theme::text())
+                        .child(name.to_owned()),
+                )
+                .child(footer_meta),
+        )
+}
+
+/// 当前主题配置子卡片：紧跟在主题网格下方，收归「色彩模式（浅色 | 深色 | 跟随系统）」与「主题变体」。
+pub(super) fn theme_config_card(
+    settings_data: &Settings,
+    catalog: &theme::catalog::ThemeCatalog,
+    effective_appearance: theme::Appearance,
+    settings: &Entity<SettingsEntity>,
+) -> Div {
+    let active_theme = catalog.find(&settings_data.theme_id);
+    let (light_supported, dark_supported, light_label, dark_label) = match active_theme {
+        Some(installed) => {
+            let manifest = &installed.package.manifest;
+            let light_ok = theme::catalog::theme_supports_mode(
+                manifest,
+                capstan_theme::Appearance::Light,
+            );
+            let dark_ok = theme::catalog::theme_supports_mode(
+                manifest,
+                capstan_theme::Appearance::Dark,
+            );
+            let l = manifest
+                .appearance_labels
+                .light
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("浅色")
+                .to_owned();
+            let d = manifest
+                .appearance_labels
+                .dark
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("深色")
+                .to_owned();
+            (light_ok, dark_ok, l, d)
+        }
+        None => (true, true, "浅色".to_owned(), "深色".to_owned()),
+    };
+
+    let selected_idx = if settings_data.follow_system {
+        2
+    } else {
+        usize::from(settings_data.appearance.is_dark())
+    };
+
+    let mode_options = [
+        (
+            light_label,
+            selected_idx == 0,
+            (!light_supported).then_some("当前主题未提供浅色配色"),
+        ),
+        (
+            dark_label,
+            selected_idx == 1,
+            (!dark_supported).then_some("当前主题未提供深色配色"),
+        ),
+        ("跟随系统".to_owned(), selected_idx == 2, None),
+    ];
+
+    let mode_picker = color_mode_segmented(&mode_options, settings);
+
+    let mut card = div()
+        .w_full()
+        .rounded(px(theme::radius_md()))
+        .bg(theme::sunken())
+        .border_1()
+        .border_color(theme::border())
+        .px(px(theme::GAP_LG))
+        .py(px(theme::GAP_MD))
+        .flex()
+        .flex_col()
+        .gap(px(theme::GAP_MD))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(theme::GAP_MD))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(theme::GAP_SM))
+                        .child(icon(Glyph::Appearance, 15., theme::text_muted()))
+                        .child(
+                            div()
+                                .text_size(px(theme::FONT_BODY))
+                                .text_color(theme::text())
+                                .child("色彩模式"),
+                        ),
+                )
+                .child(mode_picker),
+        );
+
+    if let Some(installed) = active_theme {
+        let variants = &installed.package.manifest.variants;
+        if !variants.is_empty() {
+            card = card
+                .child(div().w_full().h(px(1.)).bg(theme::border()))
+                .child(variant_picker(
+                    variants,
+                    settings_data.theme_variant.as_deref(),
+                    effective_appearance,
+                    settings,
+                ));
+        }
+    }
+
+    card
+}
+
+fn color_mode_segmented(
+    options: &[(String, bool, Option<&'static str>); 3],
+    settings: &Entity<SettingsEntity>,
+) -> Div {
+    let shittim = theme::is_textured();
+    let radius = theme::radius_controls();
+    let inner_radius = (radius - 2.0).max(0.0);
+
+    let mut track = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .p(px(3.))
+        .h(px(32.))
+        .rounded(px(radius))
+        .bg(theme::raised())
+        .border_1()
+        .border_color(theme::border());
+
+    let selected_bg = if shittim {
+        theme::sunken()
+    } else {
+        theme::control()
+    };
+    let selected_text = if shittim {
+        theme::accent()
+    } else {
+        theme::text_on_control()
+    };
+
+    for (index, (label, active, disabled_tip)) in options.iter().enumerate() {
+        let settings = settings.clone();
+        let disabled = disabled_tip.is_some();
+        let tip = disabled_tip.map_or_else(
+            || format!("色彩模式：{label}{}", if *active { "（已选中）" } else { "" }),
+            str::to_owned,
+        );
+        let mut btn = div()
+            .id(SharedString::from(format!("color-mode-{index}")))
+            .h(px(24.))
+            .px(px(theme::GAP_MD))
+            .rounded(px(inner_radius))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(theme::FONT_CAPTION))
+            .font_weight(if *active {
+                theme::WEIGHT_BUTTON
+            } else {
+                theme::WEIGHT_TRACK
+            })
+            .tooltip(crate::common::tooltip::builder(tip))
+            .child(label.clone());
+
+        if disabled {
+            btn = btn
+                .opacity(0.4)
+                .text_color(theme::text_muted())
+                .cursor_default();
+        } else if *active {
+            btn = btn
+                .bg(selected_bg)
+                .text_color(selected_text)
+                .cursor_pointer()
+                .tab_index(TAB_STOP)
+                .focus_visible(theme::focus_ring)
+                .role(Role::Button)
+                .aria_selected(true);
+        } else {
+            btn = btn
+                .text_color(theme::text_muted())
+                .cursor_pointer()
+                .tab_index(TAB_STOP)
+                .focus_visible(theme::focus_ring)
+                .role(Role::Button)
+                .aria_selected(false)
+                .hover(|s| s.text_color(theme::text()).bg(theme::sunken().opacity(0.6)))
+                .on_click(move |_, _, cx| {
+                    settings.update(cx, |this, cx| match index {
+                        0 => this.set_appearance(theme::Appearance::Light, cx),
+                        1 => this.set_appearance(theme::Appearance::Dark, cx),
+                        _ => this.set_follow_system(true, cx),
+                    });
+                });
+        }
+
+        track = track.child(btn);
+    }
+
+    track
+}
+
+/// 主题包声明的子配色变体。紧凑型带主色圆点的 Pill 标签列表。
+pub(super) fn variant_picker(
+    variants: &[capstan_theme::ThemeVariant],
+    current: Option<&str>,
+    appearance: theme::Appearance,
+    settings: &Entity<SettingsEntity>,
+) -> Div {
+    let mut pills = div().w_full().flex().flex_wrap().gap(px(theme::GAP_SM));
+    for variant in variants {
+        let active = current == Some(variant.id.as_str());
+        let swatch = variant
+            .swatch(to_pkg_appearance(appearance))
+            .unwrap_or_else(|| capstan_theme::Rgba8::rgb(0x33, 0x5e, 0xea));
+        let accent = rgba8_to_gpui(swatch);
+        let label = variant.label.pick("zh").to_owned();
+        let id = variant.id.clone();
+        let settings = settings.clone();
+        pills = pills.child(
+            div()
+                .id(SharedString::from(format!("theme-variant-{id}")))
+                .h(px(28.))
+                .px(px(theme::GAP_MD))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded(px(theme::radius_pill()))
+                .border_1()
+                .border_color(if active { accent } else { theme::border() })
+                .bg(if active {
+                    accent.opacity(0.14)
+                } else {
+                    theme::raised()
+                })
+                .cursor_pointer()
+                .tab_index(TAB_STOP)
+                .focus_visible(theme::focus_ring)
+                .role(Role::Button)
+                .aria_selected(active)
+                .hover(move |s| {
+                    s.border_color(accent).bg(if active {
+                        accent.opacity(0.16)
+                    } else {
+                        accent.opacity(0.06)
+                    })
+                })
+                .on_click(move |_, _, cx| {
+                    let id = id.clone();
+                    settings.update(cx, |this, cx| this.set_theme_variant(id, cx));
+                })
+                .child(div().flex_none().size(px(8.)).rounded_full().bg(accent))
+                .child(
+                    div()
+                        .text_size(px(theme::FONT_CAPTION))
+                        .font_weight(if active {
+                            theme::WEIGHT_BUTTON
+                        } else {
+                            theme::WEIGHT_TRACK
+                        })
+                        .text_color(if active { accent } else { theme::text() })
+                        .child(label),
+                ),
+        );
+    }
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(theme::GAP_SM))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(sub_title("主题变体"))
+                .child(
+                    div()
+                        .text_size(px(theme::FONT_CAPTION))
+                        .text_color(theme::text_muted())
+                        .child(format!("{} 个配色", variants.len())),
+                ),
+        )
+        .child(pills)
+}
+
+/// 打开「安装主题」轻量弹窗，拆分「本地导入」与「从仓库链接安装」两条路径。
+pub(super) fn open_install_theme_dialog(
+    panel: &Entity<SettingsPanel>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let panel = panel.clone();
+    let input = panel.read(cx).theme_input.clone();
+
+    window.open_dialog(cx, move |dialog, _window, cx| {
+        let panel_state = panel.read(cx);
+        let installing = panel_state.installing_theme;
+        let status = panel_state.theme_install_status.clone();
+
+        let pick_panel = panel.clone();
+        let url_panel = panel.clone();
+        let enter_panel = panel.clone();
+
+        let local_btn = button_shell("theme-pick-local", ButtonKind::Ghost)
+            .when(installing, |b| b.opacity(0.55))
+            .on_click(move |_, window, cx| {
+                if !pick_panel.read(cx).installing_theme {
+                    pick_panel.update(cx, |this, cx| {
+                        this.pick_local_theme(cx);
+                    });
+                    window.close_dialog(cx);
+                }
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(icon(Glyph::Folder, 14., theme::text_muted()))
+                    .child("选择目录或 .capstan-theme 文件"),
+            );
+
+        let install_btn = button_shell("theme-install-remote", ButtonKind::Primary)
+            .when(installing, |b| b.opacity(0.55))
+            .on_click(move |_, _, cx| {
+                url_panel.update(cx, SettingsPanel::install_theme);
+            })
+            .child(if installing { "安装中…" } else { "安装" });
+
+        let body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(theme::GAP_MD))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::GAP_SM))
+                    .child(sub_title("本地导入"))
+                    .child(
+                        div()
+                            .text_size(px(theme::FONT_CAPTION))
+                            .text_color(theme::text_muted())
+                            .child("选择主题包目录或 .capstan-theme 文件，也可直接将文件拖入设置页任意位置安装。"),
+                    )
+                    .child(div().flex().child(local_btn)),
+            )
+            .child(div().w_full().h(px(1.)).bg(theme::border()))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::GAP_SM))
+                    .child(sub_title("从仓库链接安装"))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(theme::GAP_SM))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(crate::common::button::BTN_H))
+                                    .px(px(theme::GAP_SM))
+                                    .flex()
+                                    .items_center()
+                                    .border_1()
+                                    .border_color(theme::border())
+                                    .rounded(px(theme::radius_sm()))
+                                    .child(Input::new(&input).appearance(false).cleanable(false)),
+                            )
+                            .child(install_btn),
+                    ),
+            )
+            .children(status.map(|msg| {
+                div()
+                    .text_size(px(theme::FONT_CAPTION))
+                    .text_color(theme::text_muted())
+                    .child(msg)
+            }));
+
+        dialog
+            .title("安装主题包")
+            .child(body)
+            .on_ok(move |_, _window, cx| {
+                enter_panel.update(cx, SettingsPanel::install_theme);
+                false
+            })
+    });
+}
+
 /// 蔚蓝档案风格下的 11 所学院配色选择器。按窗口宽度在两行与三行间折行。
+#[allow(dead_code)] // 通用变体选择器已接管设置页，保留旧函数供回退与测试。
 pub(super) fn school_picker(
     current: theme::ShittimSchool,
     appearance: theme::Appearance,

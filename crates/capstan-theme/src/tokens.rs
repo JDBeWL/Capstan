@@ -35,7 +35,7 @@ macro_rules! token_fields {
         #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
         #[serde(default)]
         pub struct TokenOverrides {
-            $(pub $name: Option<Rgba8>,)*
+            $(#[serde(skip_serializing_if = "Option::is_none")] pub $name: Option<Rgba8>,)*
         }
 
         /// 解析后的完整令牌，UI 只读这一份。
@@ -45,6 +45,14 @@ macro_rules! token_fields {
         }
 
         impl TokenOverrides {
+            /// 把一套完整令牌全部展开成显式覆写，用于导出主题包。
+            #[must_use]
+            pub fn from_tokens(tokens: &ThemeTokens) -> Self {
+                Self {
+                    $($name: Some(tokens.$name),)*
+                }
+            }
+
             /// 只写入显式给出的字段。
             pub fn apply_to(&self, base: &mut ThemeTokens) {
                 $(if let Some(value) = self.$name { base.$name = value; })*
@@ -119,6 +127,13 @@ token_fields!(
     tactical,
     on_tactical,
     secondary_accent,
+    tactical_bright,
+    tactical_deep,
+    cyan,
+    cyan_bright,
+    cyan_soft,
+    button_top,
+    button_bevel,
     border_strong,
     topbar_bg,
     dialogue_bg,
@@ -166,6 +181,13 @@ pub const fn token_names() -> &'static [&'static str] {
         "tactical",
         "on_tactical",
         "secondary_accent",
+        "tactical_bright",
+        "tactical_deep",
+        "cyan",
+        "cyan_bright",
+        "cyan_soft",
+        "button_top",
+        "button_bevel",
         "border_strong",
         "topbar_bg",
         "dialogue_bg",
@@ -216,6 +238,13 @@ pub const BUILTIN_LIGHT: ThemeTokens = ThemeTokens {
     tactical: c(0x0033_5eea, 255),
     on_tactical: c(0x00ff_ffff, 255),
     secondary_accent: c(0x0033_5eea, 255),
+    tactical_bright: c(0x0028_4fd4, 255),
+    tactical_deep: c(0x0028_4fd4, 255),
+    cyan: c(0x0033_5eea, 255),
+    cyan_bright: c(0x0028_4fd4, 255),
+    cyan_soft: c(0x00ee_f2ff, 255),
+    button_top: c(0x0033_5eea, 255),
+    button_bevel: c(0x0028_4fd4, 255),
     border_strong: c(0x00dc_dce4, 255),
     topbar_bg: c(0x00ff_ffff, 255),
     dialogue_bg: c(0x00ff_ffff, 255),
@@ -261,6 +290,13 @@ pub const BUILTIN_DARK: ThemeTokens = ThemeTokens {
     tactical: c(0x0033_5eea, 255),
     on_tactical: c(0x00ff_ffff, 255),
     secondary_accent: c(0x0033_5eea, 255),
+    tactical_bright: c(0x0028_4fd4, 255),
+    tactical_deep: c(0x0028_4fd4, 255),
+    cyan: c(0x0033_5eea, 255),
+    cyan_bright: c(0x0028_4fd4, 255),
+    cyan_soft: c(0x0026_314c, 255),
+    button_top: c(0x0033_5eea, 255),
+    button_bevel: c(0x0028_4fd4, 255),
     border_strong: c(0x0046_464b, 255),
     topbar_bg: c(0x0022_2222, 255),
     dialogue_bg: c(0x0022_2222, 255),
@@ -362,6 +398,24 @@ impl TokenOverrides {
         if self.secondary_accent.is_none() {
             out.secondary_accent = out.signal;
         }
+        if self.tactical_bright.is_none() {
+            out.tactical_bright = out.accent_hover;
+        }
+        if self.tactical_deep.is_none() {
+            out.tactical_deep = out.accent_hover;
+        }
+        if self.cyan.is_none() {
+            out.cyan = out.signal;
+        }
+        if self.cyan_bright.is_none() {
+            out.cyan_bright = out.accent_hover;
+        }
+        if self.button_top.is_none() {
+            out.button_top = out.control;
+        }
+        if self.button_bevel.is_none() {
+            out.button_bevel = out.accent_hover;
+        }
         if self.topbar_bg.is_none() {
             out.topbar_bg = out.paper;
         }
@@ -373,6 +427,9 @@ impl TokenOverrides {
         }
         if self.soft_tint.is_none() {
             out.soft_tint = out.hover;
+        }
+        if self.cyan_soft.is_none() {
+            out.cyan_soft = out.soft_tint;
         }
         if self.stripe.is_none() {
             out.stripe = out.signal.with_alpha(89);

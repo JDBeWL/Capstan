@@ -646,7 +646,7 @@ fn drop_hint() -> impl IntoElement {
         .justify_center()
         .bg(theme::scrim_heavy())
         .child({
-            let shittim = theme::is_shittim();
+            let shittim = theme::is_textured();
             let dark = theme::mode().is_dark();
             div()
                 .relative()

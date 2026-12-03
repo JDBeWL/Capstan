@@ -28,7 +28,7 @@ pub(super) fn entry_card(
         _ => "Browse",
     };
 
-    let shittim = theme::is_shittim();
+    let shittim = theme::is_textured();
 
     div()
         .id(id)

@@ -134,7 +134,7 @@ impl VolumeControl {
 
 impl Render for VolumeControl {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let shittim = theme::is_shittim();
+        let shittim = theme::is_textured();
         let volume = self.shown(cx);
         let muted = self.muted_from.is_some() || volume <= 0.01;
 

@@ -304,7 +304,7 @@ fn grid_header(
         _ => "Artists",
     };
     let hint = format!("每行 {columns} 个 │ 共 {} {noun}", thousands(count));
-    let endfield = theme::is_endfield();
+    let endfield = theme::is_industrial();
 
     let tabs = library_tabs(section, "grid-tab", library, shell);
 
@@ -430,7 +430,7 @@ fn card_item(
         format!("{} │ {}", card.title, card.artists.join(" / "))
     };
 
-    let artist_round = card.kind == NavSection::Artists && !theme::is_endfield();
+    let artist_round = card.kind == NavSection::Artists && !theme::is_industrial();
 
     div()
         // id 用标题而不是 `representative`。一首歌挂在多个艺术家下时，每个分组都选中同一首代表，
@@ -576,7 +576,7 @@ fn cover_cell(
     let id = card.id;
     let state = crate::common::cover::cover_state(covers, library, id, CARD_MAX_W, cx);
 
-    let artist_round = card.kind == NavSection::Artists && !theme::is_endfield();
+    let artist_round = card.kind == NavSection::Artists && !theme::is_industrial();
     let radius = if artist_round {
         height / 2.0
     } else {
@@ -588,7 +588,7 @@ fn cover_cell(
         .when(artist_round, |el| el.w(px(height)).rounded_full())
         .when(!artist_round, |el| {
             el.w_full()
-                .when(!theme::is_endfield(), |card| card.rounded(px(radius)))
+                .when(!theme::is_industrial(), |card| card.rounded(px(radius)))
         })
         .overflow_hidden()
         .flex()

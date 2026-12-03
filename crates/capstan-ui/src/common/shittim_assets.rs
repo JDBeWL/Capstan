@@ -55,7 +55,7 @@ struct AssetMeta {
 macro_rules! asset_meta {
     ($file:literal, $w:expr, $h:expr, [$l:expr, $t:expr, $r:expr, $b:expr]) => {
         AssetMeta {
-            bytes: include_bytes!(concat!("../../assets/shittim/", $file)),
+            bytes: crate::theme::runtime::asset_bytes(concat!("assets/", $file)).unwrap_or(&[]),
             w: $w,
             h: $h,
             borders: [$l, $t, $r, $b],
@@ -64,6 +64,26 @@ macro_rules! asset_meta {
 }
 
 impl AssetId {
+    /// 包内文件名。绘制原语与测试都按它以 `assets/<file>` 取字节。
+    #[must_use]
+    pub const fn file_name(self) -> &'static str {
+        match self {
+            Self::BgMosaic => "bg_mosaic.png",
+            Self::BgWave => "bg_wave.png",
+            Self::NavigatorBg => "navigator_bg.png",
+            Self::TabBg => "tab_bg.png",
+            Self::TabSelectedBg => "tab_selected_bg.png",
+            Self::DialogBg => "dialog_bg.png",
+            Self::DialogPlainBg => "dialog_plain_bg.png",
+            Self::OkBtn => "ok_btn.png",
+            Self::BtnPrimaryYellow => "btn_primary_yellow.png",
+            Self::ToastBg => "toast_bg.png",
+            Self::SearchField => "search_field.png",
+            Self::TitleDivider => "title_divider.png",
+            Self::SchaleCrest => "schale_crest.png",
+        }
+    }
+
     #[cfg(test)]
     const ALL: [Self; 13] = [
         Self::BgMosaic,
@@ -81,7 +101,7 @@ impl AssetId {
         Self::SchaleCrest,
     ];
 
-    const fn meta(self) -> AssetMeta {
+    fn meta(self) -> AssetMeta {
         match self {
             Self::BgMosaic => asset_meta!("bg_mosaic.png", 375, 316, [0, 0, 0, 0]),
             Self::BgWave => asset_meta!("bg_wave.png", 750, 442, [0, 0, 0, 0]),
@@ -102,7 +122,7 @@ impl AssetId {
     }
 }
 
-type CacheKey = (AssetId, BakeMode);
+type CacheKey = (u64, AssetId, BakeMode);
 
 thread_local! {
     static ASSET_CACHE: RefCell<Vec<(CacheKey, Arc<RenderImage>)>> =
@@ -423,7 +443,7 @@ fn decode_and_bake(asset: AssetId, bake: BakeMode) -> Option<Arc<RenderImage>> {
 }
 
 fn get_image(window: &mut Window, asset: AssetId, bake: BakeMode) -> Option<Arc<RenderImage>> {
-    let key = (asset, bake);
+    let key = (crate::theme::runtime::generation(), asset, bake);
     let hit = ASSET_CACHE.with(|cache| {
         cache
             .borrow()
@@ -715,14 +735,20 @@ mod tests {
     use super::{AssetId, BakeMode, bake_pixels, compute_3slice_rects, compute_9slice_rects};
 
     #[test]
-    fn all_13_embedded_pngs_decode_with_expected_dimensions() {
+    fn all_13_package_pngs_decode_with_expected_dimensions() {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/themes/shittim");
         assert_eq!(AssetId::ALL.len(), 13);
         for asset in AssetId::ALL {
-            let meta = asset.meta();
-            let decoded = match image::load_from_memory_with_format(meta.bytes, ImageFormat::Png) {
+            let path = root.join("assets").join(asset.file_name());
+            let bytes = std::fs::read(&path).unwrap_or_else(|error| {
+                panic!("theme asset {} read failed: {error}", path.display())
+            });
+            let decoded = match image::load_from_memory_with_format(&bytes, ImageFormat::Png) {
                 Ok(img) => img,
-                Err(err) => panic!("built-in shittim asset {asset:?} decode failed: {err}"),
+                Err(err) => panic!("theme asset {asset:?} decode failed: {err}"),
             };
+            let meta = asset.meta();
             assert_eq!(
                 (decoded.width(), decoded.height()),
                 (meta.w, meta.h),

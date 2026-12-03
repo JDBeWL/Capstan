@@ -36,7 +36,7 @@ impl Render for HomeView {
             .pb(px(theme::GAP_XL * 1.5));
 
         let center_width = self.shell.read(cx).center_width();
-        let endfield = theme::is_endfield();
+        let endfield = theme::is_industrial();
 
         if endfield {
             let stamp = chrono::Local::now().format("%Y.%m.%d").to_string();

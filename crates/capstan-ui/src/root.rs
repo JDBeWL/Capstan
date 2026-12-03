@@ -129,11 +129,12 @@ impl RootView {
     ) -> Self {
         // 先读盘，下面的实体按它初始化。
         let stored = Settings::load();
+        let sys_appearance = crate::platform::window_appearance(window);
         // 主题风格与明暗必须在建控件之前确定，组件库浮层按创建时的主题取色。
         crate::platform::apply_theme(
-            stored.ui_style,
-            stored.appearance,
-            stored.shittim_school,
+            &stored.theme_id,
+            stored.theme_variant.as_deref(),
+            stored.effective_appearance(sys_appearance),
             cx,
         );
 
@@ -163,7 +164,11 @@ impl RootView {
         // 封面 L2 放在独立目录，与用户自建歌单封面（covers/）隔离，可随时清空重建。
         let cover_dir = Some(persistence.data_dir().join("cover-cache"));
         let covers = cx.new(|_| CoverCache::new(cover_dir, Some(persistence.clone())));
-        let settings = cx.new(|cx| SettingsEntity::new(stored.clone(), cx));
+        let settings = cx.new(|cx| {
+            let mut entity = SettingsEntity::new(stored.clone(), cx);
+            entity.set_system_appearance_silent(sys_appearance);
+            entity
+        });
         let lyrics_entity = cx.new(|cx| LyricsEntity::new(playback.clone(), settings.clone(), cx));
         let lyric_picker =
             cx.new(|cx| LyricPicker::new(lyrics_entity.clone(), settings.clone(), window, cx));

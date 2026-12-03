@@ -156,7 +156,7 @@ impl Render for BottomBar {
             )
         };
 
-        let shittim = theme::is_shittim();
+        let shittim = theme::is_textured();
         let bar = div()
             .relative()
             .flex_none()
@@ -167,7 +167,7 @@ impl Render for BottomBar {
             } else {
                 theme::chrome()
             })
-            .when(theme::is_endfield(), |bar| {
+            .when(theme::is_industrial(), |bar| {
                 // 用绝对定位的细线，不用 `border_t_1`：边框占掉的是 64px 高度里的 1px，
                 // 底栏内容（进度条、封面、播控）会整体下移，和另外两套风格对不齐。
                 bar.child(

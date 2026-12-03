@@ -15,7 +15,7 @@ use crate::shell::{PanelTab, ShellEntity};
 use crate::theme;
 
 fn cover_size() -> f32 {
-    if theme::is_default() { 210.0 } else { 180.0 }
+    if theme::is_plain() { 210.0 } else { 180.0 }
 }
 
 const PLAY_BTN: f32 = 52.0;
@@ -271,7 +271,7 @@ pub fn hero(
         HeroKind::DailyMix => "Daily Mix",
     };
     let meta = info.meta.replace(" · ", " │ ");
-    let plain = theme::is_default();
+    let plain = theme::is_plain();
 
     div()
         .flex_none()
@@ -371,8 +371,8 @@ fn subtitle_row(
 /// 头图外框。`默认` 为大圆角（艺人正圆）配柔阴影，`Endfield` 为切角配斜线阴影，`Shittim` 为双层相框。
 fn framed_cover(cover: AnyElement, kind: HeroKind) -> AnyElement {
     let cover_px = cover_size();
-    let plain = theme::is_default();
-    let shittim = theme::is_shittim();
+    let plain = theme::is_plain();
+    let shittim = theme::is_textured();
     let radius = theme::radius_lg();
     if plain {
         let round = kind == HeroKind::Artist;
@@ -527,7 +527,7 @@ fn more_button(
     collection: Option<CollectionId>,
     multi_select: Option<MultiSelectAction>,
 ) -> AnyElement {
-    let plain = theme::is_default();
+    let plain = theme::is_plain();
     let trigger = div()
         .id("hero-more")
         .relative()
@@ -621,7 +621,7 @@ fn play_button(info: &HeroInfo, library: Entity<LibraryEntity>) -> AnyElement {
         HeroKind::DailyMix => "播放今日推荐".to_owned(),
     };
 
-    if theme::is_default() {
+    if theme::is_plain() {
         return div()
             .id("hero-play")
             .flex_none()
@@ -656,7 +656,7 @@ fn play_button(info: &HeroInfo, library: Entity<LibraryEntity>) -> AnyElement {
             .into_any_element();
     }
 
-    if theme::is_shittim() {
+    if theme::is_textured() {
         return div()
             .id("hero-play")
             .flex_none()

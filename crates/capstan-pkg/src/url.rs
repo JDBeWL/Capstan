@@ -76,6 +76,7 @@ pub enum Provider {
     Gitea,
     Codeberg,
     Direct,
+    Local,
 }
 
 impl Provider {
@@ -87,6 +88,7 @@ impl Provider {
             Self::Gitea => "gitea",
             Self::Codeberg => "codeberg",
             Self::Direct => "direct",
+            Self::Local => "local",
         }
     }
 
@@ -96,7 +98,7 @@ impl Provider {
             Self::GitHub => Some("github.com"),
             Self::GitLab => Some("gitlab.com"),
             Self::Codeberg => Some("codeberg.org"),
-            Self::Gitea | Self::Direct => None,
+            Self::Gitea | Self::Direct | Self::Local => None,
         }
     }
 }
@@ -169,7 +171,7 @@ impl RepoRef {
             Provider::Gitea | Provider::Codeberg => {
                 format!("https://{}/{}/archive/{git_ref}.zip", self.host, self.repo)
             }
-            Provider::Direct => String::new(),
+            Provider::Direct | Provider::Local => String::new(),
         }
     }
 
@@ -203,7 +205,7 @@ impl RepoRef {
                     self.host, self.repo
                 ),
             }),
-            Provider::Direct => None,
+            Provider::Direct | Provider::Local => None,
         }
     }
 
@@ -222,7 +224,7 @@ impl RepoRef {
                 "https://{}/{}/raw/branch/{git_ref}/{path}",
                 self.host, self.repo
             ),
-            Provider::Direct => String::new(),
+            Provider::Direct | Provider::Local => String::new(),
         }
     }
 
@@ -322,7 +324,7 @@ fn parse_http(raw: &str) -> Result<ParsedSource, PkgError> {
         Provider::GitHub => parse_github(&host, &segments),
         Provider::GitLab => parse_gitlab(&host, &segments),
         Provider::Gitea | Provider::Codeberg => parse_gitea(provider, &host, &segments),
-        Provider::Direct => unreachable!("Direct 不走仓库解析"),
+        Provider::Direct | Provider::Local => unreachable!("Direct/Local 不走仓库解析"),
     }
 }
 

@@ -46,6 +46,12 @@ impl RootView {
         let bounds_watch = cx.observe_window_bounds(window, |this, window, cx| {
             this.remember_window(window, cx);
         });
+        let appearance_watch = cx.observe_window_appearance(window, |this, window, cx| {
+            let system = crate::platform::window_appearance(window);
+            this.settings.update(cx, |settings, cx| {
+                settings.set_system_appearance(system, cx);
+            });
+        });
 
         let on_playback = cx.subscribe(&playback, |this, _, event: &PlaybackEvent, cx| {
             match event {
@@ -507,6 +513,7 @@ impl RootView {
             on_lyric_picker,
             on_quit,
             on_window_closed,
+            appearance_watch,
         ];
     }
 

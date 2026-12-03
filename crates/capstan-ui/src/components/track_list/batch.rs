@@ -49,7 +49,7 @@ pub(super) fn batch_bar(bar: BatchBar) -> impl IntoElement {
         .py(px(theme::GAP_XS))
         .rounded(px(theme::radius_card()))
         .bg(theme::surface())
-        .when(theme::is_shittim(), |el| {
+        .when(theme::is_textured(), |el| {
             el.border_1()
                 .border_color(theme::border_strong())
                 .shadow(theme::card_shadow())

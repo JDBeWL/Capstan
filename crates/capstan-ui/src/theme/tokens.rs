@@ -1,113 +1,65 @@
+use super::palette::{rgba8, tokens};
 use super::*;
 
 pub fn dialogue_fg() -> Rgba {
-    if is_shittim() {
-        c(shittim_extras().dialogue_fg)
-    } else {
-        text_on_control()
-    }
+    rgba8(tokens().dialogue_fg)
 }
 
-/// 收藏红心激活色。默认使用品牌强调色，Shittim 采用 `MomoTalk` 珊瑚粉，Endfield 沿用墨色。
+/// 收藏红心激活色。
 pub fn like_accent() -> Rgba {
-    if is_shittim() {
-        c(shittim_extras().momo_like)
-    } else if is_default() {
-        trace()
-    } else {
-        text()
-    }
+    rgba8(tokens().like_accent)
 }
 
 /// 正在播放曲目行与胶囊选中态的柔和底色。
 pub fn active_row_bg() -> Rgba {
-    if is_default() {
-        if mode().is_dark() {
-            c(0x26_31_4c)
-        } else {
-            c(0xea_ef_fd)
-        }
-    } else if is_shittim() {
-        accent().opacity(0.14)
-    } else {
-        transparent()
-    }
+    rgba8(tokens().active_row_bg)
 }
 
 /// 正在播放曲目行与胶囊选中态的高亮前景色。
 pub fn active_row_fg() -> Rgba {
-    if is_default() {
-        if mode().is_dark() {
-            c(0x82_a8_ff)
-        } else {
-            c(0x33_5e_ea)
-        }
-    } else if is_shittim() {
-        accent()
-    } else {
-        text()
-    }
+    rgba8(tokens().active_row_fg)
 }
 
-/// 关注按钮的背景、边框与前景色。Shittim 激活态使用 `MomoTalk` 羁绊粉，
-/// 默认使用柔和蓝底，Endfield 使用常规 chip。
+/// 关注按钮的背景、边框与前景色。激活态用主题包令牌，未激活态退回常规 chip。
 pub fn bond_colors(active: bool) -> (Rgba, Rgba, Rgba) {
-    if is_shittim() {
-        if active {
-            let ex = shittim_extras();
-            (
-                c(ex.momo_bond_bg),
-                c(ex.momo_bond_border),
-                c(ex.momo_bond_fg),
-            )
-        } else {
-            (panel(), border_strong(), text_muted())
-        }
-    } else if is_default() {
-        if active {
-            (active_row_bg(), active_row_bg(), active_row_fg())
-        } else {
-            (elevated(), elevated(), text_muted())
-        }
-    } else if active {
-        (accent(), accent(), text_on_accent())
+    if active {
+        let tokens = tokens();
+        (
+            rgba8(tokens.bond_bg),
+            rgba8(tokens.bond_border),
+            rgba8(tokens.bond_fg),
+        )
     } else {
-        (elevated(), elevated(), text_muted())
+        (elevated(), border_strong(), text_muted())
     }
 }
 
-/// 卡片柔和阴影。Endfield 不用阴影（返回空列表），默认与 Shittim 返回弥散柔和阴影。
+/// 卡片柔和阴影，参数来自主题包几何。
 pub fn card_shadow() -> Vec<BoxShadow> {
-    if is_endfield() {
+    let theme = runtime::active();
+    let shadow = &theme.geometry.card_shadow;
+    if !shadow.enabled {
         return Vec::new();
     }
-    if is_default() {
-        let shadow = if mode().is_dark() {
-            rgba(0x0000_0040)
-        } else {
-            rgba(0x0000_0016)
-        };
-        return vec![BoxShadow {
-            color: shadow.into(),
-            offset: point(px(0.0), px(8.0)),
-            blur_radius: px(20.0),
-            spread_radius: px(0.0),
-            inset: false,
-        }];
-    }
     vec![BoxShadow {
-        color: shadow_color().into(),
-        offset: point(px(0.0), px(4.0)),
-        blur_radius: px(12.0),
-        spread_radius: px(0.0),
+        color: rgba8(theme.tokens.shadow).into(),
+        offset: point(px(0.0), px(shadow.offset_y)),
+        blur_radius: px(shadow.blur),
+        spread_radius: px(shadow.spread),
         inset: false,
     }]
 }
 
-/// 切角内边距让位量。非 Endfield 风格无切角，右侧不额外留白。
+/// 切角内边距让位量。没有切角的主题返回 0。
 pub fn cut_inset(cut: f32) -> f32 {
-    if is_endfield() { cut } else { 0.0 }
+    if runtime::active().geometry.corner_cut.enabled {
+        cut
+    } else {
+        0.0
+    }
 }
+
+use super::runtime;
 
 /// 界面宽体拉丁。Saira，静态切到 100% 宽度。
 pub const FONT_UI: &str = "Saira";
@@ -116,18 +68,34 @@ pub const FONT_FIELD: &str = "Saira Field";
 /// 眉标与字标，Saira 125% 宽。
 pub const FONT_LABEL: &str = "Saira Label";
 
-pub fn ui_font_family() -> &'static str {
-    FONT_UI
+pub fn ui_font_family() -> String {
+    runtime::active()
+        .typography
+        .ui_font
+        .clone()
+        .unwrap_or_else(|| FONT_UI.to_owned())
 }
 
-pub fn field_font_family() -> &'static str {
-    FONT_FIELD
+pub fn field_font_family() -> String {
+    runtime::active()
+        .typography
+        .field_font
+        .clone()
+        .unwrap_or_else(|| FONT_FIELD.to_owned())
+}
+
+fn label_font_family() -> String {
+    runtime::active()
+        .typography
+        .label_font
+        .clone()
+        .unwrap_or_else(|| FONT_LABEL.to_owned())
 }
 
 /// 一套主题下的三种字体。构造一次后按主题态缓存，渲染路径只做廉价 clone。
 /// `Font` 内部是 `SharedString` / `Arc`，clone 不复制字体名与回退列表。
 struct FontBundle {
-    state: u32,
+    state: u64,
     ui: Font,
     field: Font,
     label: Font,
@@ -137,7 +105,7 @@ thread_local! {
     static FONT_BUNDLE: RefCell<Option<FontBundle>> = const { RefCell::new(None) };
 }
 
-fn build_fonts(state: u32) -> FontBundle {
+fn build_fonts(state: u64) -> FontBundle {
     let fallbacks = || Some(FontFallbacks::from_fonts(ui_fallbacks()));
     FontBundle {
         state,
@@ -156,7 +124,7 @@ fn build_fonts(state: u32) -> FontBundle {
             style: FontStyle::Normal,
         },
         label: Font {
-            family: FONT_LABEL.into(),
+            family: label_font_family().into(),
             features: FontFeatures::default(),
             fallbacks: fallbacks(),
             weight: FontWeight::SEMIBOLD,
@@ -167,7 +135,7 @@ fn build_fonts(state: u32) -> FontBundle {
 
 fn with_fonts<R>(read: impl FnOnce(&FontBundle) -> R) -> R {
     FONT_BUNDLE.with(|slot| {
-        let state = THEME_STATE.load(Ordering::Relaxed);
+        let state = runtime::generation();
         let mut slot = slot.borrow_mut();
         if slot.as_ref().is_none_or(|bundle| bundle.state != state) {
             *slot = Some(build_fonts(state));
@@ -195,36 +163,12 @@ pub fn label_font() -> Font {
 }
 
 fn ui_fallbacks() -> Vec<String> {
-    if is_shittim() {
-        shittim_fallbacks()
-    } else {
+    let theme = runtime::active();
+    let configured = theme.typography.fallbacks.for_current_platform();
+    if configured.is_empty() {
         cjk_fallbacks()
-    }
-}
-
-fn shittim_fallbacks() -> Vec<String> {
-    if cfg!(target_os = "windows") {
-        vec![
-            "Resource Han Rounded CN".to_owned(),
-            "Microsoft YaHei UI".to_owned(),
-            "Microsoft YaHei".to_owned(),
-            "Segoe UI".to_owned(),
-            "Noto Sans SC".to_owned(),
-        ]
-    } else if cfg!(target_os = "macos") {
-        vec![
-            "Resource Han Rounded CN".to_owned(),
-            "PingFang SC".to_owned(),
-            "Hiragino Sans GB".to_owned(),
-            "Noto Sans SC".to_owned(),
-        ]
     } else {
-        vec![
-            "Resource Han Rounded CN".to_owned(),
-            "Noto Sans CJK SC".to_owned(),
-            "WenQuanYi Micro Hei".to_owned(),
-            "Noto Sans SC".to_owned(),
-        ]
+        configured.to_vec()
     }
 }
 
@@ -294,35 +238,20 @@ pub const WEIGHT_TRACK: FontWeight = FontWeight::NORMAL;
 /// 形状圆角按风格分派。`默认` 依次为 8、12、16、999，
 /// `Shittim` 依次为 6、10、14、999，`Endfield` 均为 0。
 pub fn radius_sm() -> f32 {
-    match style() {
-        UiStyle::Default => 8.0,
-        UiStyle::Shittim => 6.0,
-        UiStyle::Endfield => 0.0,
-    }
+    runtime::active().geometry.radius.sm
 }
 
 /// 高频工具栏、分段器与色票使用的正交圆角：常规主题 8px，Endfield 保持直角。
 pub fn radius_controls() -> f32 {
-    match style() {
-        UiStyle::Endfield => 0.0,
-        UiStyle::Default | UiStyle::Shittim => 8.0,
-    }
+    runtime::active().geometry.radius.controls
 }
 
 pub fn radius_md() -> f32 {
-    match style() {
-        UiStyle::Default => 12.0,
-        UiStyle::Shittim => 10.0,
-        UiStyle::Endfield => 0.0,
-    }
+    runtime::active().geometry.radius.md
 }
 
 pub fn radius_lg() -> f32 {
-    match style() {
-        UiStyle::Default => 16.0,
-        UiStyle::Shittim => 14.0,
-        UiStyle::Endfield => 0.0,
-    }
+    runtime::active().geometry.radius.lg
 }
 
 pub fn radius_card() -> f32 {
@@ -330,7 +259,7 @@ pub fn radius_card() -> f32 {
 }
 
 pub fn radius_pill() -> f32 {
-    if is_endfield() { 0.0 } else { 999.0 }
+    runtime::active().geometry.radius.pill
 }
 
 /// 切角尺寸。可点的小块切右下角，抽屉切左上角。
@@ -434,29 +363,22 @@ pub fn ease_shittim() -> impl Fn(f32) -> f32 {
     cubic_bezier(0.2, 0.8, 0.2, 1.0)
 }
 
-/// 按当前风格分派主要交互曲线。终末地慢起硬停，蔚蓝档案轻快减速，默认保持柔和淡入。
+/// 按当前主题包分派主要交互曲线。
 pub fn ease_ui() -> impl Fn(f32) -> f32 {
-    match style() {
-        UiStyle::Endfield => cubic_bezier(0.7, 0.0, 0.2, 1.0),
-        // 蔚蓝档案轻快减速，默认保持柔和淡入。
-        UiStyle::Shittim | UiStyle::Default => cubic_bezier(0.2, 0.8, 0.2, 1.0),
-    }
+    let curve = runtime::active().motion.easing.mechanical;
+    cubic_bezier(curve[0], curve[1], curve[2], curve[3])
 }
 
-/// 按当前风格分派入场与行悬停曲线。
+/// 按当前主题包分派入场与行悬停曲线。
 pub fn ease_ui_snap() -> impl Fn(f32) -> f32 {
-    match style() {
-        UiStyle::Endfield => cubic_bezier(0.16, 1.0, 0.3, 1.0),
-        UiStyle::Shittim | UiStyle::Default => cubic_bezier(0.2, 0.8, 0.2, 1.0),
-    }
+    let curve = runtime::active().motion.easing.snap;
+    cubic_bezier(curve[0], curve[1], curve[2], curve[3])
 }
 
-/// 按当前风格分派常规渐变过渡曲线。
+/// 按当前主题包分派常规渐变过渡曲线。
 pub fn ease_ui_std() -> impl Fn(f32) -> f32 {
-    match style() {
-        UiStyle::Endfield => cubic_bezier(0.2, 0.7, 0.1, 1.0),
-        UiStyle::Shittim | UiStyle::Default => cubic_bezier(0.2, 0.8, 0.2, 1.0),
-    }
+    let curve = runtime::active().motion.easing.standard;
+    cubic_bezier(curve[0], curve[1], curve[2], curve[3])
 }
 
 /// 一次操作的回应急在 100–400ms；单个入场 ≤ 650ms。
@@ -474,68 +396,39 @@ pub const MOTION_TOAST_IN_MS: u64 = 280;
 pub const MOTION_TOAST_OUT_MS: u64 = 160;
 
 pub fn motion_hover_ms() -> u64 {
-    match style() {
-        UiStyle::Endfield => MOTION_HOVER_MS,
-        // 蔚蓝档案的悬停是瞬时亮起，比默认再快一档，避免拖影。
-        UiStyle::Shittim => 120,
-        UiStyle::Default => 150,
-    }
+    runtime::active().motion.durations_ms.hover
 }
 
 pub fn motion_hover_row_ms() -> u64 {
-    match style() {
-        UiStyle::Endfield => MOTION_HOVER_ROW_MS,
-        UiStyle::Shittim => 120,
-        UiStyle::Default => 140,
-    }
+    runtime::active().motion.durations_ms.hover_row
 }
 
 pub fn motion_panel_in_ms() -> u64 {
-    if is_endfield() {
-        MOTION_PANEL_IN_MS
-    } else {
-        180
-    }
+    runtime::active().motion.durations_ms.panel_in
 }
 
 pub fn motion_panel_out_ms() -> u64 {
-    if is_endfield() {
-        MOTION_PANEL_OUT_MS
-    } else {
-        150
-    }
+    runtime::active().motion.durations_ms.panel_out
 }
 
 pub fn motion_page_ms() -> u64 {
-    if is_endfield() { MOTION_PAGE_MS } else { 180 }
+    runtime::active().motion.durations_ms.page
 }
 
 pub fn motion_toast_in_ms() -> u64 {
-    if is_endfield() {
-        MOTION_TOAST_IN_MS
-    } else {
-        180
-    }
+    runtime::active().motion.durations_ms.toast_in
 }
 
 pub fn motion_toast_out_ms() -> u64 {
-    if is_endfield() {
-        MOTION_TOAST_OUT_MS
-    } else {
-        140
-    }
+    runtime::active().motion.durations_ms.toast_out
 }
 
 pub fn motion_seg_ms() -> u64 {
-    match style() {
-        UiStyle::Endfield => 280,
-        // 分段滑块的位移：蔚蓝档案 160ms 利落到位，默认同档。
-        UiStyle::Shittim | UiStyle::Default => 160,
-    }
+    runtime::active().motion.durations_ms.seg
 }
 
 pub fn motion_nav_ms() -> u64 {
-    if is_endfield() { 360 } else { 180 }
+    runtime::active().motion.durations_ms.nav
 }
 
 /// CSS `cubic-bezier(x1, y1, x2, y2)` 的求值。牛顿迭代解 x(u) = t，再取 y(u)。
