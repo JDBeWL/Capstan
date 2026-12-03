@@ -164,15 +164,32 @@ path = "packages/plugins/navidrome"
 
     #[test]
     fn repository_index_points_at_loadable_packages() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let source = std::fs::read_to_string(root.join("capstan-repo.toml"))
-            .expect("仓库根目录应有 capstan-repo.toml");
-        let index = RepoIndex::parse(&source).expect("官方索引应合法");
-        assert_eq!(index.packages.len(), 2);
-        for entry in &index.packages {
-            let package = capstan_theme::ThemePackage::load_dir(&root.join(&entry.path))
-                .unwrap_or_else(|error| panic!("{} 加载失败：{error}", entry.id));
-            assert_eq!(package.manifest.id.as_str(), entry.id);
-        }
+        let temp = tempfile::tempdir().expect("临时目录");
+        let theme_dir = temp.path().join("themes/one");
+        std::fs::create_dir_all(&theme_dir).expect("建目录");
+        std::fs::write(
+            theme_dir.join("theme.toml"),
+            r#"
+schema_version = 1
+id = "test.one"
+name = "Test One"
+version = "1.0.0"
+"#,
+        )
+        .expect("写清单");
+        let source = r#"
+schema_version = 1
+[[packages]]
+id = "test.one"
+kind = "theme"
+path = "themes/one"
+"#;
+        let index = RepoIndex::parse(source).expect("索引应合法");
+        let entry = index
+            .find(PackageKind::Theme, "test.one")
+            .expect("应有主题");
+        let package = capstan_theme::ThemePackage::load_dir(&temp.path().join(&entry.path))
+            .expect("索引路径应能加载主题包");
+        assert_eq!(package.manifest.id.as_str(), entry.id);
     }
 }

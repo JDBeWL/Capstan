@@ -159,8 +159,8 @@ pub fn theme_supports_mode(
 ) -> bool {
     let has_light = !manifest.palettes.light.is_empty()
         || manifest.variants.iter().any(|v| !v.light.is_empty());
-    let has_dark = !manifest.palettes.dark.is_empty()
-        || manifest.variants.iter().any(|v| !v.dark.is_empty());
+    let has_dark =
+        !manifest.palettes.dark.is_empty() || manifest.variants.iter().any(|v| !v.dark.is_empty());
     match mode {
         capstan_theme::Appearance::Light => has_light || !has_dark,
         capstan_theme::Appearance::Dark => has_dark || !has_light,
@@ -195,15 +195,15 @@ signal = "#335eea"
     }
 
     #[test]
-    fn scans_repository_packages() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/themes");
-        let catalog = ThemeCatalog::scan(&root);
+    fn scans_packages_from_a_directory() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        write_theme(temp.path(), "first", "test.first");
+        write_theme(temp.path(), "second", "test.second");
+        let catalog = ThemeCatalog::scan(temp.path());
         assert!(catalog.errors().is_empty(), "{:?}", catalog.errors());
         assert_eq!(catalog.themes().len(), 2);
-        let shittim = catalog.find("official.shittim").expect("应有蔚蓝档案");
-        assert_eq!(shittim.variant_count(), 11);
-        let endfield = catalog.find("official.endfield").expect("应有终末地");
-        assert_eq!(endfield.variant_count(), 0);
+        assert!(catalog.find("test.first").is_some());
+        assert!(catalog.find("test.second").is_some());
     }
 
     #[test]

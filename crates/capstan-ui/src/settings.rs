@@ -10,7 +10,7 @@ use crate::components::sidebar::Listing;
 use crate::entities::RepeatState;
 use crate::persist;
 use crate::shell::{Density, NavSection, PanelTab, SidebarState};
-use crate::theme::{Appearance, Flavor, ShittimSchool};
+use crate::theme::{Appearance, Flavor};
 
 const FILE: &str = "settings.json";
 
@@ -141,8 +141,9 @@ pub struct Settings {
     /// 旧版视觉风格，仅用于迁移旧存档；新存档以 `theme_id` 为准。
     #[serde(alias = "ui_style")]
     pub flavor: Flavor,
-    /// 旧版蔚蓝档案学院配色，仅用于迁移；新存档写入 `theme_variant`。
-    pub shittim_school: ShittimSchool,
+    /// 旧版学院配色，仅用于迁移；新存档写入 `theme_variant`。
+    #[serde(default, alias = "shittim_school", skip_serializing)]
+    pub legacy_shittim_school: Option<String>,
     pub density: Density,
     pub default_view: NavSection,
     pub recursive_import: bool,
@@ -202,7 +203,7 @@ impl Default for Settings {
             theme_id: crate::theme::runtime::BUILTIN_ID.to_owned(),
             theme_variant: None,
             flavor: Flavor::Plain,
-            shittim_school: ShittimSchool::Schale,
+            legacy_shittim_school: None,
             density: Density::Comfortable,
             default_view: NavSection::Home,
             recursive_import: true,
@@ -266,9 +267,33 @@ impl Settings {
             Flavor::Industrial => self.theme_id = "official.endfield".into(),
             Flavor::Textured => {
                 self.theme_id = "official.shittim".into();
-                self.theme_variant =
-                    Some(crate::theme::runtime::school_slug(self.shittim_school).into());
+                if self.theme_variant.is_none() {
+                    self.theme_variant = self
+                        .legacy_shittim_school
+                        .as_deref()
+                        .and_then(Self::legacy_variant_slug)
+                        .map(str::to_owned)
+                        .or_else(|| Some("schale".to_owned()));
+                }
             }
+        }
+    }
+
+    /// 旧存档里的学院名映射到主题包变体 slug。
+    fn legacy_variant_slug(raw: &str) -> Option<&'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "schale" => Some("schale"),
+            "abydos" => Some("abydos"),
+            "gehenna" => Some("gehenna"),
+            "millennium" => Some("millennium"),
+            "trinity" => Some("trinity"),
+            "hyakkiyako" => Some("hyakkiyako"),
+            "shanhaijing" => Some("shanhaijing"),
+            "redwinter" | "red-winter" => Some("red-winter"),
+            "valkyrie" => Some("valkyrie"),
+            "srt" => Some("srt"),
+            "arius" => Some("arius"),
+            _ => None,
         }
     }
 
@@ -313,7 +338,7 @@ mod tests {
     use super::{LyricSize, Settings, TrackColumns, WindowRect};
     use crate::entities::RepeatState;
     use crate::shell::{Density, NavSection, PanelTab, SidebarState};
-    use crate::theme::{Appearance, Flavor, ShittimSchool};
+    use crate::theme::{Appearance, Flavor};
     use capstan_core::SortKey;
     use capstan_lyrics::LyricProvider;
 
@@ -403,11 +428,7 @@ mod tests {
         let settings = Settings::default();
         assert_eq!(settings.appearance, Appearance::Light, "默认浅色");
         assert_eq!(settings.flavor, Flavor::Plain, "默认风格");
-        assert_eq!(
-            settings.shittim_school,
-            ShittimSchool::Schale,
-            "默认夏莱学院"
-        );
+        assert_eq!(settings.legacy_shittim_school, None, "新存档不写旧学院字段");
         assert_eq!(settings.density, Density::Comfortable);
         assert_eq!(settings.default_view, NavSection::Home);
         assert!(
@@ -511,7 +532,7 @@ mod tests {
             theme_id: "official.shittim".to_owned(),
             theme_variant: Some("millennium".to_owned()),
             flavor: Flavor::Textured,
-            shittim_school: ShittimSchool::Millennium,
+            legacy_shittim_school: None,
             density: Density::Comfortable,
             default_view: NavSection::Albums,
             recursive_import: false,

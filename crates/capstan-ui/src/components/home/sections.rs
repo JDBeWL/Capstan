@@ -711,7 +711,10 @@ pub(super) fn showcase_frame(
     let plate_bg = theme::dialogue_bg();
     let plate_ink = theme::dialogue_fg();
     let plate_eyebrow = if shittim {
-        format!("{} / RECENT", theme::school().label_en().to_uppercase())
+        theme::variant_label().map_or_else(
+            || "// RECENT / 最近".to_owned(),
+            |label| format!("{} / RECENT", label.to_uppercase()),
+        )
     } else {
         "// RECENT / 最近".to_owned()
     };

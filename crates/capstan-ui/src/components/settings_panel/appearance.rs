@@ -408,12 +408,7 @@ pub(super) fn segmented(
 }
 
 fn rgba8_to_gpui(c: capstan_theme::Rgba8) -> Rgba {
-    rgba(
-        (u32::from(c.r) << 24)
-            | (u32::from(c.g) << 16)
-            | (u32::from(c.b) << 8)
-            | u32::from(c.a),
-    )
+    rgba((u32::from(c.r) << 24) | (u32::from(c.g) << 16) | (u32::from(c.b) << 8) | u32::from(c.a))
 }
 
 fn to_pkg_appearance(appearance: theme::Appearance) -> capstan_theme::Appearance {
@@ -499,7 +494,11 @@ pub(super) fn installed_theme_grid(
         let active = installed.id().as_str() == active_id;
         let removable = theme::runtime::is_managed(installed.package.root());
         let meta = if installed.variant_count() > 0 {
-            format!("v{} · {} 变体", installed.version(), installed.variant_count())
+            format!(
+                "v{} · {} 变体",
+                installed.version(),
+                installed.variant_count()
+            )
         } else {
             format!("v{}", installed.version())
         };
@@ -513,13 +512,14 @@ pub(super) fn installed_theme_grid(
                 .first()
                 .map(|v| v.id.as_str())
         };
-        let preview_mode = if theme::catalog::theme_supports_mode(&installed.package.manifest, pkg_mode) {
-            pkg_mode
-        } else if pkg_mode == capstan_theme::Appearance::Dark {
-            capstan_theme::Appearance::Light
-        } else {
-            capstan_theme::Appearance::Dark
-        };
+        let preview_mode =
+            if theme::catalog::theme_supports_mode(&installed.package.manifest, pkg_mode) {
+                pkg_mode
+            } else if pkg_mode == capstan_theme::Appearance::Dark {
+                capstan_theme::Appearance::Light
+            } else {
+                capstan_theme::Appearance::Dark
+            };
         let resolved = installed
             .package
             .theme(preview_mode, variant_for_preview)
@@ -644,7 +644,13 @@ fn theme_card(
                 .flex()
                 .flex_col()
                 .gap(px(5.))
-                .child(div().h(px(4.)).w_full().rounded(px(inner_radius)).bg(signal))
+                .child(
+                    div()
+                        .h(px(4.))
+                        .w_full()
+                        .rounded(px(inner_radius))
+                        .bg(signal),
+                )
                 .child(
                     div()
                         .h(px(3.))
@@ -757,10 +763,7 @@ fn theme_card(
                     |_bounds, _window, _cx| (),
                     move |bounds, (), window, _cx| {
                         let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
-                        let (w, h) = (
-                            f32::from(bounds.size.width),
-                            f32::from(bounds.size.height),
-                        );
+                        let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
                         let mut path = Path::new(point(px(x), px(y + h)));
                         path.line_to(point(px(x + w), px(y)));
                         path.line_to(point(px(x + w), px(y + h)));
@@ -847,32 +850,37 @@ fn theme_card(
                     .tooltip(crate::common::tooltip::builder("管理主题"))
                     .child(icon(Glyph::More, 13., theme::text_muted()));
 
-                crate::common::menu::dropdown(trigger, Anchor::TopRight, move |menu, _window, _cx| {
-                    let open_path = open_path.clone();
-                    let update_id = update_id.clone();
-                    let update_panel = update_panel.clone();
-                    let mut menu = menu
-                        .item(PopupMenuItem::new("打开目录").on_click(move |_, _, _| {
-                            open_theme_dir(&open_path);
-                        }))
-                        .item(PopupMenuItem::new("检查更新").on_click(move |_, _, cx| {
-                            let id = update_id.clone();
-                            update_panel.update(cx, |this, cx| this.check_theme_update(&id, cx));
-                        }));
-                    if removable {
-                        let uninstall_id = uninstall_id.clone();
-                        let uninstall_settings = uninstall_settings.clone();
-                        menu = menu.separator().item(PopupMenuItem::new("卸载").on_click(
-                            move |_, _, cx| {
-                                let id = uninstall_id.clone();
-                                uninstall_settings.update(cx, |this, cx| {
-                                    this.uninstall_theme(&id, cx);
-                                });
-                            },
-                        ));
-                    }
-                    menu
-                })
+                crate::common::menu::dropdown(
+                    trigger,
+                    Anchor::TopRight,
+                    move |menu, _window, _cx| {
+                        let open_path = open_path.clone();
+                        let update_id = update_id.clone();
+                        let update_panel = update_panel.clone();
+                        let mut menu = menu
+                            .item(PopupMenuItem::new("打开目录").on_click(move |_, _, _| {
+                                open_theme_dir(&open_path);
+                            }))
+                            .item(PopupMenuItem::new("检查更新").on_click(move |_, _, cx| {
+                                let id = update_id.clone();
+                                update_panel
+                                    .update(cx, |this, cx| this.check_theme_update(&id, cx));
+                            }));
+                        if removable {
+                            let uninstall_id = uninstall_id.clone();
+                            let uninstall_settings = uninstall_settings.clone();
+                            menu = menu.separator().item(PopupMenuItem::new("卸载").on_click(
+                                move |_, _, cx| {
+                                    let id = uninstall_id.clone();
+                                    uninstall_settings.update(cx, |this, cx| {
+                                        this.uninstall_theme(&id, cx);
+                                    });
+                                },
+                            ));
+                        }
+                        menu
+                    },
+                )
             }));
     }
 
@@ -944,14 +952,10 @@ pub(super) fn theme_config_card(
     let (light_supported, dark_supported, light_label, dark_label) = match active_theme {
         Some(installed) => {
             let manifest = &installed.package.manifest;
-            let light_ok = theme::catalog::theme_supports_mode(
-                manifest,
-                capstan_theme::Appearance::Light,
-            );
-            let dark_ok = theme::catalog::theme_supports_mode(
-                manifest,
-                capstan_theme::Appearance::Dark,
-            );
+            let light_ok =
+                theme::catalog::theme_supports_mode(manifest, capstan_theme::Appearance::Light);
+            let dark_ok =
+                theme::catalog::theme_supports_mode(manifest, capstan_theme::Appearance::Dark);
             let l = manifest
                 .appearance_labels
                 .light
@@ -1079,7 +1083,12 @@ fn color_mode_segmented(
         let settings = settings.clone();
         let disabled = disabled_tip.is_some();
         let tip = disabled_tip.map_or_else(
-            || format!("色彩模式：{label}{}", if *active { "（已选中）" } else { "" }),
+            || {
+                format!(
+                    "色彩模式：{label}{}",
+                    if *active { "（已选中）" } else { "" }
+                )
+            },
             str::to_owned,
         );
         let mut btn = div()
@@ -1332,134 +1341,6 @@ pub(super) fn open_install_theme_dialog(
                 false
             })
     });
-}
-
-/// 蔚蓝档案风格下的 11 所学院配色选择器。按窗口宽度在两行与三行间折行。
-#[allow(dead_code)] // 通用变体选择器已接管设置页，保留旧函数供回退与测试。
-pub(super) fn school_picker(
-    current: theme::ShittimSchool,
-    appearance: theme::Appearance,
-    wide: bool,
-    settings: &Entity<SettingsEntity>,
-    cx: &App,
-) -> Div {
-    let _ = cx;
-    let cols = if wide { 6 } else { 4 };
-    let mut grid = div().w_full().flex().flex_col().gap(px(theme::GAP_SM));
-
-    for chunk in theme::ShittimSchool::ALL.chunks(cols) {
-        let mut row = div().w_full().flex().gap(px(theme::GAP_SM));
-        for &school in chunk {
-            let active = school == current;
-            let tokens = school.tokens();
-            let raw_hex = if appearance.is_dark() {
-                tokens.plana_primary
-            } else {
-                tokens.primary
-            };
-            let accent = rgb(raw_hex);
-            let soft = accent.opacity(if appearance.is_dark() { 0.20 } else { 0.12 });
-            let tip = format!(
-                "{} · {} / {}",
-                school.label_zh(),
-                school.label_en(),
-                school.label_ja()
-            );
-            let settings = settings.clone();
-            row = row.child(
-                div()
-                    .id(("school-pick", usize::from(school.as_u8())))
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(34.))
-                    .px(px(theme::GAP_MD))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .rounded(px(theme::radius_controls()))
-                    .border_1()
-                    .border_color(if active { accent } else { theme::border() })
-                    .bg(if active { soft } else { theme::raised() })
-                    .cursor_pointer()
-                    .tab_index(TAB_STOP)
-                    .focus_visible(theme::focus_ring)
-                    .role(Role::Button)
-                    .aria_selected(active)
-                    // 悬停时把边框点亮成该学院自己的颜色，底色极轻地染一点。
-                    .hover(move |style| {
-                        style.border_1().border_color(accent).bg(if active {
-                            soft
-                        } else {
-                            accent.opacity(0.06)
-                        })
-                    })
-                    .tooltip(crate::common::tooltip::builder(tip))
-                    .on_click(move |_, _, cx| {
-                        settings.update(cx, |this, cx| this.set_shittim_school(school, cx));
-                    })
-                    // 左侧色点 + 极淡同色光晕。
-                    .child(
-                        div()
-                            .relative()
-                            .flex_none()
-                            .size(px(14.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .absolute()
-                                    .size(px(14.))
-                                    .rounded_full()
-                                    .bg(accent.opacity(0.18)),
-                            )
-                            .child(div().size(px(10.)).rounded_full().bg(accent)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(theme::FONT_CAPTION))
-                            .font_weight(if active {
-                                theme::WEIGHT_TITLE
-                            } else {
-                                theme::WEIGHT_TRACK
-                            })
-                            .text_color(if active { accent } else { theme::text() })
-                            .child(school.label_zh()),
-                    )
-                    .when(active, |el| el.child(crate::common::mark::edge(5., 9.))),
-            );
-        }
-        // 末行不足一整行时补空白占位，保证所有学院胶囊等宽对齐。
-        for _ in chunk.len()..cols {
-            row = row.child(div().flex_1().min_w_0());
-        }
-        grid = grid.child(row);
-    }
-
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(theme::GAP_MD))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(theme::GAP_MD))
-                .child(sub_title("学院配色"))
-                .child(crate::common::section::field(format!(
-                    "{} · {}",
-                    current.label_en(),
-                    current.label_ja()
-                ))),
-        )
-        .child(grid)
 }
 
 /// 一行「名字 + 值」的只读信息（快捷键表、独占格式那类短值）。

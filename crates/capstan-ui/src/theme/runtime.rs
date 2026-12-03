@@ -14,7 +14,7 @@ use std::sync::{Arc, RwLock};
 use capstan_theme::{Geometry, Motion, Slot, ThemePackage, ThemeTokens, Typography};
 
 use super::spec;
-use super::{Appearance, Flavor, ShittimSchool};
+use super::{Appearance, Flavor};
 
 /// 唯一内置主题 ID。
 pub const BUILTIN_ID: &str = "builtin.default";
@@ -46,8 +46,8 @@ pub struct ActiveTheme {
     pub id: String,
     pub name: String,
     pub variant: Option<String>,
+    pub variant_label: Option<String>,
     pub appearance: Appearance,
-    pub school: ShittimSchool,
     /// 兼容旧组件布局的视觉家族；由几何与槽位推导，不来自主题名。
     pub flavor: Flavor,
     pub tokens: ThemeTokens,
@@ -88,13 +88,7 @@ pub fn active() -> Arc<ActiveTheme> {
         Ok(guard) => guard.clone(),
         Err(poison) => poison.into_inner().clone(),
     }
-    .unwrap_or_else(|| {
-        Arc::new(builtin(
-            Flavor::Plain,
-            Appearance::Light,
-            ShittimSchool::Schale,
-        ))
-    });
+    .unwrap_or_else(|| Arc::new(builtin(Appearance::Light)));
     CACHE.with(|cell| *cell.borrow_mut() = Some((generation, Arc::clone(&theme))));
     theme
 }
@@ -105,9 +99,9 @@ pub fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
 
-/// 激活内置风格。保留给设置迁移与「主题包缺失时回退」使用。
-pub fn set_builtin(flavor: Flavor, appearance: Appearance, school: ShittimSchool) {
-    store(Arc::new(builtin(flavor, appearance, school)));
+/// 激活内置 `Default`。保留给启动兜底与「主题包缺失」回退。
+pub fn set_builtin(appearance: Appearance) {
+    store(Arc::new(builtin(appearance)));
     clear_assets();
 }
 
@@ -117,15 +111,20 @@ pub fn themes_dir() -> Option<PathBuf> {
     capstan_store::persist::data_dir().map(|dir| dir.join("themes"))
 }
 
-/// 主题包搜索路径：用户数据目录，以及开发期的仓库 `packages/themes`。
+/// 主题包搜索路径：用户数据目录，以及显式指定的开发期目录。
+///
+/// 正式主题包独立发布；主仓库不内置 `packages/themes` 约定。
+/// 本地验收时设置 `CAPSTAN_THEME_DEV_ROOT` 指向临时主题根目录即可。
 #[must_use]
 pub fn theme_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(dir) = themes_dir() {
         roots.push(dir);
     }
-    if cfg!(debug_assertions) {
-        roots.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/themes"));
+    if cfg!(debug_assertions)
+        && let Some(root) = std::env::var_os("CAPSTAN_THEME_DEV_ROOT")
+    {
+        roots.push(PathBuf::from(root));
     }
     roots
 }
@@ -135,17 +134,17 @@ pub fn theme_roots() -> Vec<PathBuf> {
 /// 失败时回退 `builtin.default` 并返回原因；调用方负责提示用户。
 pub fn activate(id: &str, variant: Option<&str>, appearance: Appearance) -> Result<(), String> {
     if id == BUILTIN_ID {
-        set_builtin(Flavor::Plain, appearance, ShittimSchool::Schale);
+        set_builtin(appearance);
         return Ok(());
     }
     let Some(root) = locate_package(id) else {
-        set_builtin(Flavor::Plain, appearance, ShittimSchool::Schale);
+        set_builtin(appearance);
         return Err(format!("主题 {id} 未安装"));
     };
     match activate_from_dir(&root, variant, appearance) {
         Ok(()) => Ok(()),
         Err(error) => {
-            set_builtin(Flavor::Plain, appearance, ShittimSchool::Schale);
+            set_builtin(appearance);
             Err(error)
         }
     }
@@ -174,7 +173,7 @@ pub fn uninstall(id: &str) -> Result<bool, String> {
     fs::remove_dir_all(&root).map_err(|error| format!("删除 {} 失败：{error}", root.display()))?;
     let was_active = active().id == id;
     if was_active {
-        set_builtin(Flavor::Plain, active().appearance, ShittimSchool::Schale);
+        set_builtin(active().appearance);
     }
     Ok(was_active)
 }
@@ -239,15 +238,20 @@ pub fn activate_from_dir(
     } else {
         Flavor::Plain
     };
-    let school = variant
-        .and_then(school_from_slug)
-        .unwrap_or(ShittimSchool::Schale);
+    let variant_label = theme.variant_id.as_deref().and_then(|variant_id| {
+        package
+            .manifest
+            .variants
+            .iter()
+            .find(|variant| variant.id == variant_id)
+            .map(|variant| variant.label.pick("zh").to_owned())
+    });
     let active = ActiveTheme {
         id: theme.id.as_str().to_owned(),
         name: theme.name,
         variant: theme.variant_id,
+        variant_label,
         appearance,
-        school,
         flavor,
         tokens: theme.tokens,
         geometry: theme.geometry,
@@ -261,18 +265,18 @@ pub fn activate_from_dir(
     Ok(())
 }
 
-fn builtin(flavor: Flavor, appearance: Appearance, school: ShittimSchool) -> ActiveTheme {
+fn builtin(appearance: Appearance) -> ActiveTheme {
     ActiveTheme {
         id: BUILTIN_ID.to_owned(),
         name: "Default".to_owned(),
         variant: None,
+        variant_label: None,
         appearance,
-        school,
-        flavor,
-        tokens: spec::tokens_for(flavor, appearance, school),
-        geometry: spec::geometry(flavor),
-        motion: spec::motion(flavor),
-        typography: spec::typography(flavor),
+        flavor: Flavor::Plain,
+        tokens: spec::tokens(appearance),
+        geometry: spec::geometry(),
+        motion: spec::motion(),
+        typography: spec::typography(),
         slots: BTreeMap::new(),
         root: None,
     }
@@ -291,31 +295,6 @@ fn theme_appearance(mode: Appearance) -> capstan_theme::Appearance {
         capstan_theme::Appearance::Dark
     } else {
         capstan_theme::Appearance::Light
-    }
-}
-
-fn school_from_slug(slug: &str) -> Option<ShittimSchool> {
-    ShittimSchool::ALL
-        .iter()
-        .copied()
-        .find(|school| school_slug(*school) == slug)
-}
-
-/// 学院变体 ID。设置存档与主题包都使用这组稳定 slug。
-#[must_use]
-pub(crate) fn school_slug(school: ShittimSchool) -> &'static str {
-    match school {
-        ShittimSchool::Schale => "schale",
-        ShittimSchool::Abydos => "abydos",
-        ShittimSchool::Gehenna => "gehenna",
-        ShittimSchool::Millennium => "millennium",
-        ShittimSchool::Trinity => "trinity",
-        ShittimSchool::Hyakkiyako => "hyakkiyako",
-        ShittimSchool::Shanhaijing => "shanhaijing",
-        ShittimSchool::RedWinter => "red-winter",
-        ShittimSchool::Valkyrie => "valkyrie",
-        ShittimSchool::Srt => "srt",
-        ShittimSchool::Arius => "arius",
     }
 }
 
@@ -393,48 +372,111 @@ pub fn asset_bytes(relative: &str) -> Option<&'static [u8]> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::{activate_from_dir, active};
     use crate::theme::{Appearance, Flavor};
 
+    fn write_theme(root: &std::path::Path, body: &str) {
+        fs::create_dir_all(root.join("assets")).expect("建目录");
+        fs::write(root.join("theme.toml"), body).expect("写清单");
+    }
+
     #[test]
-    fn locates_packages_by_manifest_id_not_directory_name() {
+    fn activates_an_industrial_package_from_its_geometry() {
         let _guard = super::test_lock();
-        let root = super::locate_package("official.shittim").expect("应按 ID 找到蔚蓝档案");
-        assert!(
-            root.ends_with("shittim") || root.ends_with("official.shittim"),
-            "意外的目录：{}",
-            root.display()
+        let temp = tempfile::tempdir().expect("临时目录");
+        write_theme(
+            temp.path(),
+            r#"
+schema_version = 1
+id = "test.industrial"
+name = "Test Industrial"
+version = "1.0.0"
+
+[geometry.corner_cut]
+enabled = true
+size = 8.0
+"#,
         );
-        super::activate("official.shittim", Some("schale"), Appearance::Light)
-            .expect("按 ID 应能激活");
+        activate_from_dir(temp.path(), None, Appearance::Dark).expect("应能激活");
         let theme = active();
-        assert_eq!(theme.id, "official.shittim");
-        assert!(theme.is_textured());
-    }
-
-    #[test]
-    fn activates_the_exported_shittim_package() {
-        let _guard = super::test_lock();
-        let root =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/themes/shittim");
-        activate_from_dir(&root, Some("schale"), Appearance::Light).expect("应能激活");
-        let theme = active();
-        assert_eq!(theme.id, "official.shittim");
-        assert_eq!(theme.flavor, Flavor::Textured);
-        assert!(theme.is_textured());
-        assert!(!theme.geometry.corner_cut.enabled);
-        assert!(super::asset_bytes("assets/navigator_bg.png").is_some());
-    }
-
-    #[test]
-    fn activates_the_exported_endfield_package() {
-        let _guard = super::test_lock();
-        let root =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/themes/endfield");
-        activate_from_dir(&root, None, Appearance::Dark).expect("应能激活");
-        let theme = active();
+        assert_eq!(theme.id, "test.industrial");
         assert_eq!(theme.flavor, Flavor::Industrial);
         assert!(theme.geometry.corner_cut.enabled);
         assert!(!theme.is_textured());
+    }
+
+    #[test]
+    fn activates_a_textured_package_and_reads_its_variant() {
+        let _guard = super::test_lock();
+        let temp = tempfile::tempdir().expect("临时目录");
+        write_theme(
+            temp.path(),
+            r#"
+schema_version = 1
+id = "test.textured"
+name = "Test Textured"
+version = "1.0.0"
+
+[slots."nav.tab"]
+kind = "slice3"
+asset = "assets/tab.png"
+borders = [1, 0, 1, 0]
+
+[[variants]]
+id = "alpha"
+label = "Alpha"
+"#,
+        );
+        fs::write(temp.path().join("assets/tab.png"), b"png").expect("写贴图");
+        activate_from_dir(temp.path(), Some("alpha"), Appearance::Light).expect("应能激活");
+        let theme = active();
+        assert_eq!(theme.flavor, Flavor::Textured);
+        assert_eq!(theme.variant.as_deref(), Some("alpha"));
+        assert_eq!(theme.variant_label.as_deref(), Some("Alpha"));
+        assert!(theme.is_textured());
+        assert!(super::asset_bytes("assets/tab.png").is_some());
+    }
+
+    #[test]
+    fn falls_back_to_builtin_default() {
+        let _guard = super::test_lock();
+        super::activate("missing.theme", None, Appearance::Light).expect_err("缺包应报错");
+        assert_eq!(active().id, super::BUILTIN_ID);
+        assert_eq!(active().flavor, Flavor::Plain);
+    }
+
+    #[test]
+    fn loads_development_packages_from_an_explicit_root() {
+        let Some(root) = std::env::var_os("CAPSTAN_THEME_TEST_ROOT") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let entries = std::fs::read_dir(&root).expect("开发主题根目录应可读");
+        let mut loaded = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.join("theme.toml").is_file() {
+                continue;
+            }
+            let package = capstan_theme::ThemePackage::load_dir(&path)
+                .unwrap_or_else(|error| panic!("{} 加载失败：{error}", path.display()));
+            for mode in [Appearance::Light, Appearance::Dark] {
+                let pkg_mode = if mode.is_dark() {
+                    capstan_theme::Appearance::Dark
+                } else {
+                    capstan_theme::Appearance::Light
+                };
+                package.theme(pkg_mode, None).expect("默认变体应可解析");
+                for variant in &package.manifest.variants {
+                    package
+                        .theme(pkg_mode, Some(&variant.id))
+                        .expect("包内变体应可解析");
+                }
+            }
+            loaded += 1;
+        }
+        assert!(loaded > 0, "CAPSTAN_THEME_TEST_ROOT 下没有主题包");
     }
 }

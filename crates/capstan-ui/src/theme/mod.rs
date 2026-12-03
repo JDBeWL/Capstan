@@ -2,13 +2,10 @@
 //! 颜色、几何、动效与字体回退由当前主题包提供，内置 `Default` 兜底。
 
 pub mod catalog;
-#[cfg(test)]
-mod export;
 mod palette;
 pub mod runtime;
-mod shittim;
 mod spec;
-mod surfaces;
+mod surface;
 mod tokens;
 
 use std::cell::RefCell;
@@ -19,5 +16,5 @@ use serde::{Deserialize, Serialize};
 use crate::platform::*;
 
 pub use palette::*;
-pub use shittim::{ShittimExtras, ShittimSchool};
+pub use surface::SurfaceRenderer;
 pub use tokens::*;

@@ -84,22 +84,23 @@ impl AssetId {
         }
     }
 
-    #[cfg(test)]
-    const ALL: [Self; 13] = [
-        Self::BgMosaic,
-        Self::BgWave,
-        Self::NavigatorBg,
-        Self::TabBg,
-        Self::TabSelectedBg,
-        Self::DialogBg,
-        Self::DialogPlainBg,
-        Self::OkBtn,
-        Self::BtnPrimaryYellow,
-        Self::ToastBg,
-        Self::SearchField,
-        Self::TitleDivider,
-        Self::SchaleCrest,
-    ];
+    /// 该内嵌图对应的主题槽位名。槽位存在时优先走通用渲染器。
+    #[must_use]
+    pub const fn slot_name(self) -> Option<&'static str> {
+        match self {
+            Self::BgMosaic | Self::BgWave | Self::SchaleCrest => None,
+            Self::NavigatorBg => Some("nav.active_plate"),
+            Self::TabBg => Some("nav.tab"),
+            Self::TabSelectedBg => Some("nav.tab_selected"),
+            Self::DialogBg => Some("dialog"),
+            Self::DialogPlainBg => Some("dialog.plain"),
+            Self::OkBtn => Some("dialog.ok_button"),
+            Self::BtnPrimaryYellow => Some("button.primary"),
+            Self::ToastBg => Some("toast"),
+            Self::SearchField => Some("search.field"),
+            Self::TitleDivider => Some("section.divider"),
+        }
+    }
 
     fn meta(self) -> AssetMeta {
         match self {
@@ -471,6 +472,258 @@ fn get_image(window: &mut Window, asset: AssetId, bake: BakeMode) -> Option<Arc<
     Some(created)
 }
 
+type ThemeCacheKey = (u64, String, BakeMode, [u32; 4]);
+type ThemeImage = (Arc<RenderImage>, u32, u32);
+type ThemeCache = Vec<(ThemeCacheKey, ThemeImage)>;
+
+thread_local! {
+    static THEME_ASSET_CACHE: RefCell<ThemeCache> = const { RefCell::new(Vec::new()) };
+}
+
+fn decode_theme_asset(asset: &str, bake: BakeMode) -> Option<(Arc<RenderImage>, u32, u32)> {
+    let bytes = crate::theme::runtime::asset_bytes(asset)?;
+    let img = image::load_from_memory(bytes).ok()?;
+    let mut rgba = img.into_rgba8();
+    let (w, h) = (rgba.width(), rgba.height());
+    bake_pixels(rgba.as_mut(), bake);
+    let frame = image::Frame::new(rgba);
+    Some((Arc::new(RenderImage::new([frame])), w, h))
+}
+
+fn get_theme_image(
+    window: &mut Window,
+    asset: &str,
+    bake: BakeMode,
+    borders: [u32; 4],
+) -> Option<(Arc<RenderImage>, u32, u32)> {
+    let key = (
+        crate::theme::runtime::generation(),
+        asset.to_owned(),
+        bake,
+        borders,
+    );
+    let hit = THEME_ASSET_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, image)| image.clone())
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    let created = decode_theme_asset(asset, bake)?;
+    let evicted = THEME_ASSET_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.push((key, created.clone()));
+        if cache.len() > ASSET_CACHE_CAP {
+            Some(cache.remove(0).1.0)
+        } else {
+            None
+        }
+    });
+    if let Some(old) = evicted {
+        window.drop_image(old).ok();
+    }
+    Some(created)
+}
+
+/// 按主题槽位声明的资产路径与边框绘制 3-slice。
+pub fn slice3_asset(asset: &str, borders: [u32; 4], bake: BakeMode) -> AnyElement {
+    let asset = asset.to_owned();
+    canvas(
+        move |_bounds, _window, _cx| (),
+        move |bounds, (), window, _cx| {
+            let Some((img, w, h)) = get_theme_image(window, &asset, bake, borders) else {
+                return;
+            };
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            for rect in compute_3slice_rects(ox, oy, width, height, w, h, borders[0], borders[2]) {
+                paint_subrect(window, &img, rect);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+    .into_any_element()
+}
+
+/// 按主题槽位声明的资产路径与边框绘制 9-slice。
+pub fn slice9_asset(
+    asset: &str,
+    borders: [u32; 4],
+    bake: BakeMode,
+    corner_scale: f32,
+) -> AnyElement {
+    let asset = asset.to_owned();
+    canvas(
+        move |_bounds, _window, _cx| (),
+        move |bounds, (), window, _cx| {
+            let Some((img, w, h)) = get_theme_image(window, &asset, bake, borders) else {
+                return;
+            };
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            for rect in compute_9slice_rects(ox, oy, width, height, w, h, borders, corner_scale) {
+                paint_subrect(window, &img, rect);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+    .into_any_element()
+}
+
+/// 普通图片槽位。`cover` 目前按容器铺满处理，保留参数供后续裁切。
+pub fn image_asset(asset: &str, _cover: bool, opacity: f32) -> AnyElement {
+    let asset = asset.to_owned();
+    div()
+        .absolute()
+        .inset_0()
+        .opacity(opacity)
+        .child(
+            canvas(
+                move |_bounds, _window, _cx| (),
+                move |bounds, (), window, _cx| {
+                    let Some((img, _, _)) =
+                        get_theme_image(window, &asset, BakeMode::AsIs, [0, 0, 0, 0])
+                    else {
+                        return;
+                    };
+                    let ox = f32::from(bounds.origin.x);
+                    let oy = f32::from(bounds.origin.y);
+                    let w = f32::from(bounds.size.width);
+                    let h = f32::from(bounds.size.height);
+                    paint_subrect(
+                        window,
+                        &img,
+                        SubRect {
+                            dest_x: ox,
+                            dest_y: oy,
+                            dest_w: w,
+                            dest_h: h,
+                            u0: 0.0,
+                            v0: 0.0,
+                            u1: 1.0,
+                            v1: 1.0,
+                        },
+                    );
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// 指定尺寸的图片槽位；尺寸为 `None` 时铺满父容器。
+pub fn image_asset_sized(
+    asset: &str,
+    bake: BakeMode,
+    width: Option<f32>,
+    height: Option<f32>,
+) -> AnyElement {
+    let asset = asset.to_owned();
+    let mut canvas = canvas(
+        move |_bounds, _window, _cx| (),
+        move |bounds, (), window, _cx| {
+            let Some((img, _, _)) = get_theme_image(window, &asset, bake, [0, 0, 0, 0]) else {
+                return;
+            };
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            paint_subrect(
+                window,
+                &img,
+                SubRect {
+                    dest_x: ox,
+                    dest_y: oy,
+                    dest_w: w,
+                    dest_h: h,
+                    u0: 0.0,
+                    v0: 0.0,
+                    u1: 1.0,
+                    v1: 1.0,
+                },
+            );
+        },
+    )
+    .size_full();
+    if let Some(width) = width {
+        canvas = canvas.w(px(width));
+    }
+    if let Some(height) = height {
+        canvas = canvas.h(px(height));
+    }
+    canvas.into_any_element()
+}
+
+/// 按逻辑瓦片尺寸平铺主题包内的图片。
+pub fn tiled_asset(
+    asset: &str,
+    bake: BakeMode,
+    tile_w: f32,
+    tile_h: f32,
+    opacity: f32,
+) -> AnyElement {
+    let asset = asset.to_owned();
+    div()
+        .absolute()
+        .inset_0()
+        .opacity(opacity)
+        .child(
+            canvas(
+                move |_bounds, _window, _cx| (),
+                move |bounds, (), window, _cx| {
+                    let Some((img, _, _)) = get_theme_image(window, &asset, bake, [0, 0, 0, 0])
+                    else {
+                        return;
+                    };
+                    let ox = f32::from(bounds.origin.x);
+                    let oy = f32::from(bounds.origin.y);
+                    let w = f32::from(bounds.size.width);
+                    let h = f32::from(bounds.size.height);
+                    let tile_w = tile_w.max(1.0);
+                    let tile_h = tile_h.max(1.0);
+                    let mut y = 0.0;
+                    while y < h {
+                        let draw_h = tile_h.min(h - y);
+                        let mut x = 0.0;
+                        while x < w {
+                            let draw_w = tile_w.min(w - x);
+                            paint_subrect(
+                                window,
+                                &img,
+                                SubRect {
+                                    dest_x: ox + x,
+                                    dest_y: oy + y,
+                                    dest_w: draw_w,
+                                    dest_h: draw_h,
+                                    u0: 0.0,
+                                    v0: 0.0,
+                                    u1: draw_w / tile_w,
+                                    v1: draw_h / tile_h,
+                                },
+                            );
+                            x += tile_w;
+                        }
+                        y += tile_h;
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
 fn paint_subrect(window: &mut Window, img: &Arc<RenderImage>, rect: SubRect) {
     let du = rect.u1 - rect.u0;
     let dv = rect.v1 - rect.v0;
@@ -511,6 +764,11 @@ pub fn plate_bake() -> BakeMode {
 
 /// 铺满父容器的水平 3-slice 贴图绘制，保留斜边端帽不拉伸。
 pub fn slice3(asset: AssetId, bake: BakeMode) -> AnyElement {
+    if let Some(slot) = asset.slot_name()
+        && let Some(rendered) = crate::theme::SurfaceRenderer::slice3(slot)
+    {
+        return rendered;
+    }
     let meta = asset.meta();
     canvas(
         move |_bounds, _window, _cx| (),
@@ -544,6 +802,11 @@ pub fn slice3(asset: AssetId, bake: BakeMode) -> AnyElement {
 
 /// 铺满父容器的 9-slice 贴图绘制，适用于弹窗、说明卡与搜索框。
 pub fn slice9(asset: AssetId, bake: BakeMode, corner_scale: f32) -> AnyElement {
+    if let Some(slot) = asset.slot_name()
+        && let Some(rendered) = crate::theme::SurfaceRenderer::slice9(slot, corner_scale)
+    {
+        return rendered;
+    }
     let meta = asset.meta();
     canvas(
         move |_bounds, _window, _cx| (),
@@ -730,32 +993,7 @@ pub fn title_divider(_dark: bool) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use image::ImageFormat;
-
-    use super::{AssetId, BakeMode, bake_pixels, compute_3slice_rects, compute_9slice_rects};
-
-    #[test]
-    fn all_13_package_pngs_decode_with_expected_dimensions() {
-        let root =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/themes/shittim");
-        assert_eq!(AssetId::ALL.len(), 13);
-        for asset in AssetId::ALL {
-            let path = root.join("assets").join(asset.file_name());
-            let bytes = std::fs::read(&path).unwrap_or_else(|error| {
-                panic!("theme asset {} read failed: {error}", path.display())
-            });
-            let decoded = match image::load_from_memory_with_format(&bytes, ImageFormat::Png) {
-                Ok(img) => img,
-                Err(err) => panic!("theme asset {asset:?} decode failed: {err}"),
-            };
-            let meta = asset.meta();
-            assert_eq!(
-                (decoded.width(), decoded.height()),
-                (meta.w, meta.h),
-                "unexpected size for {asset:?}"
-            );
-        }
-    }
+    use super::{BakeMode, bake_pixels, compute_3slice_rects, compute_9slice_rects};
 
     #[test]
     fn three_slice_covers_wide_normal_and_narrow_widths_without_gaps() {

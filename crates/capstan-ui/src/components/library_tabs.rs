@@ -1,14 +1,13 @@
 use crate::entities::LibraryEntity;
 use crate::platform::*;
 use crate::shell::{NavSection, ShellEntity};
-use crate::theme::{self, Appearance, Flavor, ShittimSchool};
+use crate::theme::{self};
 
-fn hover_fill(style: Flavor, mode: Appearance, school: ShittimSchool) -> u32 {
-    let palette = theme::palette_for_flavor(style, mode, school);
-    if style == Flavor::Industrial {
-        palette.hover
+fn hover_fill() -> Rgba {
+    if theme::flavor() == theme::Flavor::Industrial {
+        theme::hover()
     } else {
-        palette.cursor
+        theme::cursor()
     }
 }
 
@@ -25,7 +24,7 @@ pub(crate) fn library_tabs(
         .max()
         .unwrap_or(1);
     let seg_w = max_chars as f32 * theme::FONT_BODY + 2.0 * theme::GAP_MD;
-    let hover = rgb(hover_fill(theme::flavor(), theme::mode(), theme::school()));
+    let hover = hover_fill();
 
     let mut tabs = div()
         .flex_none()
@@ -96,34 +95,4 @@ pub(crate) fn library_tabs(
         );
     }
     tabs
-}
-
-#[cfg(test)]
-mod tests {
-    use super::hover_fill;
-    use crate::theme::{Appearance, Flavor, ShittimSchool};
-
-    #[test]
-    fn hover_fill_is_visible_against_the_track_in_every_theme() {
-        for style in [Flavor::Plain, Flavor::Industrial, Flavor::Textured] {
-            for mode in [Appearance::Light, Appearance::Dark] {
-                for school in ShittimSchool::ALL {
-                    let palette = crate::theme::palette_for_flavor(style, mode, *school);
-                    let track = if mode.is_dark() {
-                        palette.panel
-                    } else {
-                        palette.chip
-                    };
-                    let hover = hover_fill(style, mode, *school);
-                    let distance = ((hover >> 16) & 0xff).abs_diff((track >> 16) & 0xff)
-                        + ((hover >> 8) & 0xff).abs_diff((track >> 8) & 0xff)
-                        + (hover & 0xff).abs_diff(track & 0xff);
-                    assert!(
-                        distance >= 24,
-                        "{style:?} {mode:?} {school:?} hover 与轨道色差仅 {distance}"
-                    );
-                }
-            }
-        }
-    }
 }

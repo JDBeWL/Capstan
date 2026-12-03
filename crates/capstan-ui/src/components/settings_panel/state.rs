@@ -31,7 +31,8 @@ impl SettingsPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let theme_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("https://github.com/user/repo 或 github:user/repo")
+            InputState::new(window, cx)
+                .placeholder("https://github.com/user/repo 或 github:user/repo")
         });
         let sub = cx.observe(&settings, |_, _, cx| cx.notify());
         Self {
@@ -149,7 +150,9 @@ impl SettingsPanel {
         let theme_name = installed.name().to_owned();
         self.install_task = Some(cx.spawn(async move |this, cx| {
             let result = executor
-                .spawn(async move { capstan_pkg::install_themes_from_link(&repo_url, &themes_root) })
+                .spawn(
+                    async move { capstan_pkg::install_themes_from_link(&repo_url, &themes_root) },
+                )
                 .await;
             let _ = this.update(cx, |panel, cx| {
                 panel.installing_theme = false;
@@ -162,10 +165,8 @@ impl SettingsPanel {
                                     "「{theme_name}」已是最新版本（v{current_version}）"
                                 ));
                             } else {
-                                panel.theme_install_status = Some(format!(
-                                    "「{theme_name}」已更新至 v{}",
-                                    theme.version
-                                ));
+                                panel.theme_install_status =
+                                    Some(format!("「{theme_name}」已更新至 v{}", theme.version));
                             }
                         } else {
                             panel.theme_install_status = Some(format!("「{theme_name}」检查完成"));

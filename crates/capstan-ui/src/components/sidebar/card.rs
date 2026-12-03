@@ -510,7 +510,7 @@ fn brand_row() -> AnyElement {
                             .text_size(px(theme::FONT_MICRO))
                             .font_weight(theme::WEIGHT_TITLE)
                             .text_color(theme::text_on_accent())
-                            .child(theme::school().label_en()),
+                            .child(theme::variant_label().unwrap_or_else(|| "RECENT".to_owned())),
                     ),
             )
         })

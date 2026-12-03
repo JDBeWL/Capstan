@@ -192,7 +192,6 @@ impl Render for ToastEntity {
         });
 
         let toast = if shittim {
-            let ex = theme::shittim_extras();
             let dark = theme::mode().is_dark();
             div()
                 .id("toast")
@@ -220,7 +219,7 @@ impl Render for ToastEntity {
                         .px(px(6.))
                         .py(px(1.))
                         .rounded(px(4.))
-                        .bg(rgb(ex.school_soft))
+                        .bg(theme::soft_tint())
                         .text_size(px(theme::FONT_MICRO))
                         .font_weight(theme::WEIGHT_TITLE)
                         .text_color(theme::accent())

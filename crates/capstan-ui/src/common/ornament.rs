@@ -8,25 +8,9 @@ use std::time::Duration;
 use crate::platform::*;
 use crate::theme;
 
-/// 三色条的品红与薄荷绿。中间一格永远跟着强调色。
-const TRI_MAGENTA: u32 = 0xff00f0;
-const TRI_MINT: u32 = 0x00ffa2;
-
-/// 3px 顶部三色强调条，仅在 `Endfield` 风格绘制。
+/// 3px 顶部三色强调条。槽位由主题包声明。
 pub fn tri_strip() -> AnyElement {
-    if !theme::is_industrial() {
-        return div().into_any_element();
-    }
-
-    div()
-        .flex_none()
-        .h(px(theme::TRI_H))
-        .w_full()
-        .flex()
-        .child(div().flex_1().h_full().bg(rgb(TRI_MAGENTA)))
-        .child(div().flex_1().h_full().bg(theme::accent()))
-        .child(div().flex_1().h_full().bg(rgb(TRI_MINT)))
-        .into_any_element()
+    crate::theme::SurfaceRenderer::top_strip()
 }
 
 /// 启动首帧的顶部强调条，从左往右扫满，只播一次。
@@ -123,32 +107,34 @@ pub fn rule_b(color: Rgba) -> AnyElement {
         .into_any_element()
 }
 
-/// 斜线纹（`/` 方向），铺满所在容器。`Endfield` 为 45° 工业细纹，`Shittim` 为 37° 斜纹，`默认` 不绘制。
+/// 斜线纹（`/` 方向），铺满所在容器。角度、线宽与间距来自 `section.eyebrow` 槽位。
 /// 容器要 `relative`；作为背景层时放在第一个子元素。
 pub fn hatch_fill(color: Rgba) -> AnyElement {
-    if theme::is_plain() {
-        return div().into_any_element();
-    }
-    if theme::is_textured() {
-        return crate::common::shittim::stripe_37_fill(theme::stripe_color(), 3.0, 12.0)
-            .into_any_element();
-    }
+    crate::theme::SurfaceRenderer::hatch(color)
+}
 
+/// 通用斜纹填充。角度取 0..90 度，超出范围时退回 45 度。
+pub fn stripe_fill(angle: f32, width: f32, gap: f32, color: Rgba) -> AnyElement {
+    let angle = if angle.is_finite() && angle > 0.0 && angle < 90.0 {
+        angle
+    } else {
+        45.0
+    };
+    let step = (width + gap).max(1.0);
     canvas(
         |_bounds, _window, _cx| (),
         move |bounds, (), window, _cx| {
             let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
             let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-            let step = 9.2;
-            let line = 1.5;
-            let mut path = Path::new(point(px(x), px(y)));
-            let mut start = -h;
-            while start < w {
-                let x0 = start;
-                path.move_to(point(px(x + x0), px(y + h)));
-                path.line_to(point(px(x + x0 + line), px(y + h)));
-                path.line_to(point(px(x + x0 + h + line), px(y)));
-                path.line_to(point(px(x + x0 + h), px(y)));
+            let slope = angle.to_radians().tan().max(0.05);
+            let shift = h / slope;
+            let mut start = -shift;
+            let mut path = Path::new(point(px(x), px(y + h)));
+            while start < w + shift {
+                path.move_to(point(px(x + start), px(y + h)));
+                path.line_to(point(px(x + start + width), px(y + h)));
+                path.line_to(point(px(x + start + shift + width), px(y)));
+                path.line_to(point(px(x + start + shift), px(y)));
                 start += step;
             }
             window.paint_path(path, color);
@@ -419,19 +405,9 @@ fn stamp(
     }
 }
 
-/// 页面背景。`默认` 保持纯净底色，`Endfield` 为双角等高线，`Shittim` 为轻量角饰。
+/// 页面背景。槽位决定等高线、堆叠贴图或纯色。
 pub fn page_backdrop() -> AnyElement {
-    if theme::is_plain() {
-        return div().into_any_element();
-    }
-    if theme::is_textured() {
-        return crate::common::shittim::backdrop();
-    }
-    div()
-        .absolute()
-        .inset_0()
-        .child(contour_fill())
-        .into_any_element()
+    crate::theme::SurfaceRenderer::backdrop()
 }
 
 /// 三色条必须是一条窄带，不能变成色块。

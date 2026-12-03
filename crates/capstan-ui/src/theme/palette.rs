@@ -63,67 +63,6 @@ pub(crate) struct Palette {
     pub(crate) trace: u32,
 }
 
-const LIGHT: Palette = Palette {
-    paper: 0xf4f4f2,
-    panel: 0xffffff,
-    ink: 0x161616,
-    ink2: 0x3f3f3f,
-    faint: 0x5c5c5c,
-    rule: 0xd9d9d6,
-    rule_soft: 0xe4e4e0,
-    chip: 0xe4e4e0,
-    signal: 0xfffa00,
-    on_signal: 0x161616,
-    accent_hover: 0xe6e100,
-    mark_color: 0xfffa00,
-    mark_alpha: 0.55,
-    hover: 0xf4f4f2,
-    cursor: 0xe4e4e0,
-    tag_bg: 0xe4e4e0,
-    tag_fg: 0x3f3f3f,
-    scrim: 0x161616,
-    scrim_alpha: 0.50,
-    danger: 0xb3_26_1e,
-    on_danger: 0xffffff,
-    control: 0x161616,
-    on_control: 0xffffff,
-    control_hover: 0xfffa00,
-    on_control_hover: 0x161616,
-    trace: 0x161616,
-};
-
-/// 深色主题为纸 #191919、板 #222222、墨 #EDEDED，黄不变。
-/// 三级文字留出一档台阶，ink → ink2 → faint 依次为 #EDEDED → #C0C0C0 → #A3A3A3；
-/// 遮罩 #000000 @ 0.63、荧光笔黄 @ 0.22 也在这里定值，不从墨色派生。
-const DARK: Palette = Palette {
-    paper: 0x191919,
-    panel: 0x222222,
-    ink: 0xededed,
-    ink2: 0xc0c0c0,
-    faint: 0xa3a3a3,
-    rule: 0x353535,
-    rule_soft: 0x2a2a2a,
-    chip: 0x2e2e2e,
-    signal: 0xfffa00,
-    on_signal: 0x161616,
-    accent_hover: 0xfff84d,
-    mark_color: 0xfffa00,
-    mark_alpha: 0.22,
-    hover: 0x191919,
-    cursor: 0x303030,
-    tag_bg: 0x3a3a3a,
-    tag_fg: 0xededed,
-    scrim: 0x000000,
-    scrim_alpha: 0.63,
-    danger: 0xff8a7a,
-    on_danger: 0x161616,
-    control: 0xededed,
-    on_control: 0x161616,
-    control_hover: 0xfffa00,
-    on_control_hover: 0x161616,
-    trace: 0xfffa00,
-};
-
 const DEFAULT_LIGHT: Palette = Palette {
     paper: 0xffffff,
     panel: 0xffffff,
@@ -191,8 +130,8 @@ pub fn flavor() -> Flavor {
     runtime::active().flavor
 }
 
-pub fn school() -> ShittimSchool {
-    runtime::active().school
+pub fn variant_label() -> Option<String> {
+    runtime::active().variant_label.clone()
 }
 
 pub fn is_plain() -> bool {
@@ -251,7 +190,7 @@ fn palette_from_tokens(tokens: &ThemeTokens) -> Palette {
 }
 
 /// 每个 Rgba8 转成 gpui 的 `Rgba`，alpha 一并保留。
-pub(super) fn rgba8(color: Rgba8) -> Rgba {
+pub(crate) fn rgba8(color: Rgba8) -> Rgba {
     rgba(
         (u32::from(color.r) << 24)
             | (u32::from(color.g) << 16)
@@ -260,27 +199,12 @@ pub(super) fn rgba8(color: Rgba8) -> Rgba {
     )
 }
 
-pub(crate) fn palette_for_flavor(
-    style: Flavor,
-    mode: Appearance,
-    school: ShittimSchool,
-) -> &'static Palette {
-    match style {
-        Flavor::Plain => match mode {
-            Appearance::Light => &DEFAULT_LIGHT,
-            Appearance::Dark => &DEFAULT_DARK,
-        },
-        Flavor::Industrial => match mode {
-            Appearance::Light => &LIGHT,
-            Appearance::Dark => &DARK,
-        },
-        Flavor::Textured => shittim::palette(mode, school),
+/// 内置 Default 的静态色板。主题包激活后 UI 读取 [`tokens`]，不再走这里。
+pub(crate) fn default_palette(mode: Appearance) -> &'static Palette {
+    match mode {
+        Appearance::Light => &DEFAULT_LIGHT,
+        Appearance::Dark => &DEFAULT_DARK,
     }
-}
-
-#[cfg(test)]
-pub(crate) fn palette_for(mode: Appearance) -> &'static Palette {
-    palette_for_flavor(Flavor::Industrial, mode, ShittimSchool::Schale)
 }
 
 pub(super) fn c(value: u32) -> Rgba {
@@ -472,9 +396,9 @@ pub fn transparent() -> Rgba {
     rgba(0x00000000)
 }
 
-/// 当前 Shittim 风格附属色板。在非 Shittim 模式下也可安全读取用于配色预览或兜底。
-pub fn shittim_extras() -> ShittimExtras {
-    shittim::extras(mode(), school())
+/// 当前主题的柔色底，供系统标签与胶囊使用。
+pub fn soft_tint() -> Rgba {
+    rgba8(tokens().soft_tint)
 }
 
 /// 战术高亮黄。Shittim 下严格限用于 ≤ 2% 的主起播按钮与实时混音徽章，Endfield 退回 `accent`。

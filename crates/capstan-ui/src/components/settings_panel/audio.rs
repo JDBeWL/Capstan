@@ -517,18 +517,6 @@ impl SettingsEntity {
         self.apply_and_refresh(cx);
     }
 
-    pub fn set_shittim_school(&mut self, school: theme::ShittimSchool, cx: &mut Context<Self>) {
-        let slug = theme::runtime::school_slug(school).to_owned();
-        let is_shittim = self.settings.theme_id == "official.shittim";
-        self.update_and_save(cx, |settings| {
-            settings.shittim_school = school;
-            if is_shittim {
-                settings.theme_variant = Some(slug);
-            }
-        });
-        self.apply_and_refresh(cx);
-    }
-
     /// 主题任一维度改动后立即同步本应用色板与组件库主题，并触发全窗重绘。
     fn apply_and_refresh(&self, cx: &mut Context<Self>) {
         crate::platform::apply_theme(
