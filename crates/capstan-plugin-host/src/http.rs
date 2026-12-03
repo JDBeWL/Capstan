@@ -1,0 +1,183 @@
+//! 插件宿主 HTTP 代理。请求先过域名白名单，再限制请求体、响应体与超时；
+//! 禁止自动重定向，防止 30x 绕过白名单。
+
+use std::io::Read;
+use std::time::Duration;
+
+use reqwest::blocking::Client;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+
+use crate::error::HostError;
+use crate::gate::PermissionGate;
+
+#[derive(Clone, Debug)]
+pub struct HttpLimits {
+    pub timeout: Duration,
+    pub max_request_bytes: usize,
+    pub max_response_bytes: usize,
+}
+
+impl Default for HttpLimits {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(15),
+            max_request_bytes: 8 * 1024 * 1024,
+            max_response_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HostRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HttpProxy {
+    gate: PermissionGate,
+    client: Client,
+    limits: HttpLimits,
+}
+
+impl HttpProxy {
+    pub fn new(gate: PermissionGate, limits: HttpLimits) -> Result<Self, HostError> {
+        let client = Client::builder()
+            .timeout(limits.timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("Capstan-Plugin-Host/0.1")
+            .build()
+            .map_err(|error| HostError::Network(error.to_string()))?;
+        Ok(Self {
+            gate,
+            client,
+            limits,
+        })
+    }
+
+    pub fn fetch(&self, request: HostRequest) -> Result<HostResponse, HostError> {
+        let url = self.gate.authorize_url(&request.url)?;
+        if request
+            .body
+            .as_ref()
+            .is_some_and(|body| body.len() > self.limits.max_request_bytes)
+        {
+            return Err(HostError::BodyTooLarge(format!(
+                "请求体超过 {} 字节",
+                self.limits.max_request_bytes
+            )));
+        }
+        let method = reqwest::Method::from_bytes(request.method.as_bytes())
+            .map_err(|error| HostError::Network(error.to_string()))?;
+        let mut headers = HeaderMap::new();
+        for (name, value) in &request.headers {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|error| HostError::Network(error.to_string()))?;
+            let value = HeaderValue::from_str(value)
+                .map_err(|error| HostError::Network(error.to_string()))?;
+            headers.append(name, value);
+        }
+
+        let mut builder = self.client.request(method, url).headers(headers);
+        if let Some(body) = request.body {
+            builder = builder.body(body);
+        }
+        let response = builder
+            .send()
+            .map_err(|error| HostError::Network(error.to_string()))?;
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    value.to_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        let mut body = Vec::new();
+        response
+            .take(self.limits.max_response_bytes as u64 + 1)
+            .read_to_end(&mut body)
+            .map_err(|error| HostError::Network(error.to_string()))?;
+        if body.len() > self.limits.max_response_bytes {
+            return Err(HostError::BodyTooLarge(format!(
+                "响应体超过 {} 字节",
+                self.limits.max_response_bytes
+            )));
+        }
+        Ok(HostResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use capstan_plugin_api::{PermissionSet, PermissionSpec};
+
+    use super::{HostRequest, HttpLimits, HttpProxy};
+    use crate::error::HostError;
+    use crate::gate::PermissionGate;
+
+    fn proxy(network: &[&str]) -> HttpProxy {
+        let spec = PermissionSpec {
+            network: network.iter().map(|value| (*value).to_owned()).collect(),
+            ..PermissionSpec::default()
+        };
+        HttpProxy::new(
+            PermissionGate::new(
+                "com.example.test",
+                PermissionSet::from_spec(&spec).expect("权限"),
+            ),
+            HttpLimits {
+                timeout: Duration::from_secs(2),
+                max_request_bytes: 1024,
+                max_response_bytes: 1024,
+            },
+        )
+        .expect("代理")
+    }
+
+    #[test]
+    fn blocks_a_host_outside_the_whitelist_before_sending() {
+        let proxy = proxy(&["allowed.example.com"]);
+        let error = proxy
+            .fetch(HostRequest {
+                method: "GET".to_owned(),
+                url: "https://blocked.example.com/".to_owned(),
+                headers: Vec::new(),
+                body: None,
+            })
+            .expect_err("应拒绝");
+        assert!(matches!(error, HostError::NetworkDenied { .. }));
+    }
+
+    #[test]
+    fn enforces_request_size_limit() {
+        let proxy = proxy(&["allowed.example.com"]);
+        let error = proxy
+            .fetch(HostRequest {
+                method: "POST".to_owned(),
+                url: "https://allowed.example.com/upload".to_owned(),
+                headers: Vec::new(),
+                body: Some(vec![0; 2048]),
+            })
+            .expect_err("应拒绝超大请求体");
+        assert!(matches!(error, HostError::BodyTooLarge(_)));
+    }
+}

@@ -90,6 +90,9 @@ pub struct DetailView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompositeBlocks {
     pub blocks: Vec<Block>,
+    /// 页面级可选轮询间隔（毫秒），用于扫码登录等待确认等场景。
+    #[serde(default)]
+    pub poll_interval_ms: Option<u32>,
 }
 
 /// 组合块。只允许宿主已知的原语，插件无法注入任意布局。
@@ -131,6 +134,23 @@ pub enum Block {
     },
     CardGrid {
         cards: Vec<Card>,
+    },
+    /// 二维码区块：插件仅给出二维码内容文本，宿主原生绘制并按需定时轮询状态。
+    QrCode {
+        data: String,
+        #[serde(default)]
+        caption: Option<String>,
+        #[serde(default)]
+        poll_interval_ms: Option<u32>,
+    },
+    /// 图像区块：用于展示平台返回的验证码或二维码图片字节流。
+    Image {
+        bytes: Vec<u8>,
+        mime: String,
+        #[serde(default)]
+        alt: Option<String>,
+        #[serde(default)]
+        poll_interval_ms: Option<u32>,
     },
 }
 
@@ -179,5 +199,14 @@ mod tests {
         let json = serde_json::to_value(&block).expect("序列化");
         assert_eq!(json["type"], "banner");
         assert_eq!(json["tone"], "success");
+
+        let qr = Block::QrCode {
+            data: "https://music.example.com/qr?key=abc".to_owned(),
+            caption: Some("请扫码登录".to_owned()),
+            poll_interval_ms: Some(2000),
+        };
+        let qr_json = serde_json::to_value(&qr).expect("序列化二维码");
+        assert_eq!(qr_json["type"], "qr_code");
+        assert_eq!(qr_json["poll_interval_ms"], 2000);
     }
 }

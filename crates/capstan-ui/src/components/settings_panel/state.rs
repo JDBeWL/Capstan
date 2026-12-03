@@ -1,3 +1,8 @@
+use std::sync::Arc;
+
+use capstan_pkg::PendingPluginInstall;
+use capstan_plugin_host::PluginHostManager;
+
 use super::appearance::*;
 use super::audio::*;
 use super::*;
@@ -9,6 +14,15 @@ pub struct SettingsPanel {
     pub(super) installing_theme: bool,
     pub(super) theme_install_status: Option<String>,
     pub(super) install_task: Option<Task<()>>,
+    /// 插件宿主、安装输入框、确认卡、列表与状态。
+    pub(super) plugin_host: Option<Arc<PluginHostManager>>,
+    pub(super) plugin_input: Entity<InputState>,
+    pub(super) plugins: Vec<plugins::PluginRow>,
+    pub(super) pending_plugin: Option<PendingPluginInstall>,
+    pub(super) installing_plugin: bool,
+    pub(super) plugin_status: Option<String>,
+    pub(super) plugin_task: Option<Task<()>>,
+    pub(super) plugin_draft: Option<plugins::PluginDraft>,
     /// 拖放主题包到设置页时的悬停高亮态。
     pub(super) drop_active: bool,
     /// 根视图推入的只读快照：输出格式、窗口宽度与曲库统计。
@@ -27,6 +41,7 @@ impl SettingsPanel {
     pub fn new(
         settings: Entity<SettingsEntity>,
         snapshot: SettingsSnapshot,
+        plugin_host: Option<Arc<PluginHostManager>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -34,6 +49,10 @@ impl SettingsPanel {
             InputState::new(window, cx)
                 .placeholder("https://github.com/user/repo 或 github:user/repo")
         });
+        let plugin_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("插件仓库链接，或 .capstan-pkg / 本地目录")
+        });
+        let plugins = plugins::load_rows(plugin_host.as_deref());
         let sub = cx.observe(&settings, |_, _, cx| cx.notify());
         Self {
             settings,
@@ -41,6 +60,14 @@ impl SettingsPanel {
             installing_theme: false,
             theme_install_status: None,
             install_task: None,
+            plugin_host,
+            plugin_input,
+            plugins,
+            pending_plugin: None,
+            installing_plugin: false,
+            plugin_status: None,
+            plugin_task: None,
+            plugin_draft: None,
             drop_active: false,
             snapshot,
             shortcuts_open: false,
@@ -727,6 +754,15 @@ impl Render for SettingsPanel {
             // 右边多留一档。滚动条叠在滚动区上，不避让会压在数字和路径上。
             .p(px(theme::PAGE_PAD))
             .child(appearance_section)
+            .child(plugins::plugin_section(
+                self.plugin_host.as_deref(),
+                &self.plugin_input,
+                &self.plugins,
+                self.pending_plugin.as_ref(),
+                self.installing_plugin,
+                self.plugin_status.as_deref(),
+                &cx.entity(),
+            ))
             .child(list_section)
             .child(lyrics_section)
             .child(startup_section)

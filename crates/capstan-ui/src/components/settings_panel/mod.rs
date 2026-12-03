@@ -23,6 +23,7 @@ mod appearance;
 mod audio;
 mod automix;
 mod data;
+mod plugins;
 mod state;
 
 pub(crate) use appearance::WIDE_MIN;

@@ -436,6 +436,10 @@ pub enum SlotLayer {
         top: f32,
         #[serde(default)]
         right: f32,
+        #[serde(default = "default_watermark_light")]
+        alpha_light: f32,
+        #[serde(default = "default_watermark_dark")]
+        alpha_dark: f32,
     },
     Solid {
         color: ColorRef,
@@ -454,6 +458,14 @@ const fn default_gradient_light() -> f32 {
 
 const fn default_gradient_dark() -> f32 {
     0.06
+}
+
+const fn default_watermark_light() -> f32 {
+    22.0 / 255.0
+}
+
+const fn default_watermark_dark() -> f32 {
+    24.0 / 255.0
 }
 
 impl SlotLayer {
@@ -925,10 +937,24 @@ fn validate_slot_geometry(slot: &str, spec: &Slot) -> Result<(), ThemeError> {
                             )));
                         }
                     }
-                    SlotLayer::CornerWatermark { size, .. } => {
+                    SlotLayer::CornerWatermark {
+                        size,
+                        alpha_light,
+                        alpha_dark,
+                        ..
+                    } => {
                         if !size.is_finite() || *size <= 0.0 {
                             return Err(ThemeError::Manifest(format!(
                                 "槽位 {slot} 的水印尺寸必须为正"
+                            )));
+                        }
+                        if !alpha_light.is_finite()
+                            || !alpha_dark.is_finite()
+                            || !(0.0..=1.0).contains(alpha_light)
+                            || !(0.0..=1.0).contains(alpha_dark)
+                        {
+                            return Err(ThemeError::Manifest(format!(
+                                "槽位 {slot} 的水印不透明度必须在 0..=1 之间"
                             )));
                         }
                     }
@@ -1084,5 +1110,30 @@ swatch_light = "#4B7BEC"
         let wrapper = toml::from_str::<Wrapper>("label = \"夏莱\"").expect("解析");
         assert_eq!(wrapper.label.pick("zh-CN"), "夏莱");
         assert!(VariantLabel::default().is_empty());
+    }
+
+    #[test]
+    fn corner_watermark_defaults_to_subtle_opacity_and_validates_range() {
+        let manifest = ThemeManifest::parse(SAMPLE).expect("应能解析");
+        let Some(super::Slot::Stack { layers }) = manifest.slots.get("page.backdrop") else {
+            panic!("SAMPLE 应包含 page.backdrop 堆叠槽位");
+        };
+        let watermark = layers
+            .iter()
+            .find_map(|layer| match layer {
+                super::SlotLayer::CornerWatermark {
+                    alpha_light,
+                    alpha_dark,
+                    ..
+                } => Some((*alpha_light, *alpha_dark)),
+                _ => None,
+            })
+            .expect("应包含 CornerWatermark");
+        assert!((watermark.0 - 22.0 / 255.0).abs() < 1e-5);
+        assert!((watermark.1 - 24.0 / 255.0).abs() < 1e-5);
+
+        let bad_alpha = SAMPLE.replace("size = 176.0", "size = 176.0, alpha_light = 1.5");
+        let invalid = ThemeManifest::parse(&bad_alpha).expect("语法合法");
+        assert!(invalid.validate().is_err(), "超范围不透明度必须被拒绝");
     }
 }

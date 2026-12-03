@@ -105,17 +105,35 @@ impl SurfaceRenderer {
                     size,
                     top,
                     right,
-                } => div()
-                    .absolute()
-                    .top(px(*top))
-                    .right(px(*right))
-                    .child(shittim_assets::image_asset_sized(
-                        asset,
-                        ui_bake(*bake),
-                        Some(*size),
-                        Some(*size),
-                    ))
-                    .into_any_element(),
+                    alpha_light,
+                    alpha_dark,
+                } => {
+                    let alpha = if theme::mode().is_dark() {
+                        *alpha_dark
+                    } else {
+                        *alpha_light
+                    };
+                    let alpha_u8 = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+                    let baked = ui_bake_with_alpha(*bake, alpha_u8);
+                    let container = div()
+                        .absolute()
+                        .top(px(*top))
+                        .right(px(*right))
+                        .w(px(*size))
+                        .h(px(*size))
+                        .overflow_hidden()
+                        .child(shittim_assets::image_asset_sized(
+                            asset,
+                            baked,
+                            Some(*size),
+                            Some(*size),
+                        ));
+                    if matches!(baked, shittim_assets::BakeMode::Tint { .. }) {
+                        container.into_any_element()
+                    } else {
+                        container.opacity(alpha).into_any_element()
+                    }
+                }
                 SlotLayer::Solid { color } => {
                     let color = resolve(color).unwrap_or_else(theme::panel);
                     div().absolute().inset_0().bg(color).into_any_element()
@@ -213,11 +231,15 @@ fn resolve(color: &ColorRef) -> Option<Rgba> {
 }
 
 fn ui_bake(mode: ThemeBakeMode) -> shittim_assets::BakeMode {
+    ui_bake_with_alpha(mode, 255)
+}
+
+fn ui_bake_with_alpha(mode: ThemeBakeMode, alpha: u8) -> shittim_assets::BakeMode {
     match mode {
         ThemeBakeMode::None => shittim_assets::BakeMode::AsIs,
         ThemeBakeMode::Tint | ThemeBakeMode::TintAccent => shittim_assets::BakeMode::Tint {
             color: theme::accent_rgb(),
-            alpha: 255,
+            alpha,
         },
         ThemeBakeMode::CrystalTint | ThemeBakeMode::CrystalTintAccent => {
             shittim_assets::BakeMode::CrystalTint {

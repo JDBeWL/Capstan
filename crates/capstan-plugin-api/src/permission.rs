@@ -14,6 +14,8 @@ use crate::error::PluginError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Permission {
     Network,
+    MediaCdn,
+    PrivateNetwork,
     Secrets,
     Storage,
     PlaybackRead,
@@ -33,8 +35,10 @@ pub enum Permission {
 
 impl Permission {
     /// 固定顺序，用于权限卡、日志与测试的稳定输出。
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::Network,
+        Self::MediaCdn,
+        Self::PrivateNetwork,
         Self::Secrets,
         Self::Storage,
         Self::PlaybackRead,
@@ -56,6 +60,8 @@ impl Permission {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Network => "network",
+            Self::MediaCdn => "media.cdn",
+            Self::PrivateNetwork => "network.private",
             Self::Secrets => "secrets",
             Self::Storage => "storage",
             Self::PlaybackRead => "playback.read",
@@ -83,7 +89,9 @@ impl Permission {
     #[must_use]
     pub const fn label_zh(self) -> &'static str {
         match self {
-            Self::Network => "访问网络（仅限声明的域名）",
+            Self::Network => "访问网络 API（仅限声明的域名白名单）",
+            Self::MediaCdn => "由宿主拉取公开媒体 CDN 音频流与封面（防内网 SSRF）",
+            Self::PrivateNetwork => "访问局域网 / 本机自建服务地址（如 Navidrome / Jellyfin）",
             Self::Secrets => "读写系统凭据库中的账号令牌",
             Self::Storage => "读写本插件专属的数据目录",
             Self::PlaybackRead => "读取当前播放状态与进度",
@@ -108,6 +116,8 @@ impl Permission {
         matches!(
             self,
             Self::Network
+                | Self::MediaCdn
+                | Self::PrivateNetwork
                 | Self::Secrets
                 | Self::Storage
                 | Self::LibraryWrite
@@ -252,8 +262,14 @@ impl fmt::Display for DomainPattern {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PermissionSpec {
-    /// 允许访问的域名。空列表表示不申请网络权限。
+    /// 允许 `host-http` 主动访问的 API 域名。空列表表示不申请 API 网络权限。
     pub network: Vec<String>,
+    /// 允许宿主音频/封面引擎拉取公开媒体 CDN 地址（强制防 SSRF 拦截回环/私网）。
+    pub media_cdn: bool,
+    /// 允许宿主音频/封面引擎拉取的显式媒体域名通配列表（与 `media_cdn` 互补）。
+    pub media_domains: Vec<String>,
+    /// 显式放行局域网 / 本机自建服务（如 Navidrome / Jellyfin），否则一律防 SSRF 拦截。
+    pub allow_private_network: bool,
     pub secrets: bool,
     pub storage: bool,
     pub playback: PlaybackSpec,
@@ -319,6 +335,8 @@ pub enum PermissionSpecError {
 pub struct PermissionSet {
     granted: BTreeSet<Permission>,
     network_domains: Vec<DomainPattern>,
+    media_domains: Vec<DomainPattern>,
+    public_media_cdn: bool,
 }
 
 impl PermissionSet {
@@ -337,11 +355,24 @@ impl PermissionSet {
         if !domains.is_empty() {
             granted.insert(Permission::Network);
         }
+        let mut media_domains = Vec::new();
+        for raw in &spec.media_domains {
+            let parsed =
+                DomainPattern::parse(raw).map_err(|error| PermissionSpecError::Domain {
+                    entry: raw.clone(),
+                    reason: error.to_string(),
+                })?;
+            media_domains.push(parsed);
+        }
+        if spec.media_cdn || !media_domains.is_empty() {
+            granted.insert(Permission::MediaCdn);
+        }
         let mut add = |enabled: bool, permission: Permission| {
             if enabled {
                 granted.insert(permission);
             }
         };
+        add(spec.allow_private_network, Permission::PrivateNetwork);
         add(spec.secrets, Permission::Secrets);
         add(spec.storage, Permission::Storage);
         add(spec.playback.read, Permission::PlaybackRead);
@@ -360,6 +391,8 @@ impl PermissionSet {
         Ok(Self {
             granted,
             network_domains: domains,
+            media_domains,
+            public_media_cdn: spec.media_cdn,
         })
     }
 
@@ -380,10 +413,35 @@ impl PermissionSet {
         &self.network_domains
     }
 
-    /// 宿主 HTTP 代理的唯一放行判断。
+    #[must_use]
+    pub fn media_domains(&self) -> &[DomainPattern] {
+        &self.media_domains
+    }
+
+    /// 是否允许宿主拉取任意公网媒体 CDN（防内网 SSRF 由宿主 `PermissionGate` 兜底）。
+    #[must_use]
+    pub const fn allows_public_media_cdn(&self) -> bool {
+        self.public_media_cdn
+    }
+
+    /// 是否允许访问局域网 / 本机自建服务。
+    #[must_use]
+    pub fn allows_private_network(&self) -> bool {
+        self.granted.contains(&Permission::PrivateNetwork)
+    }
+
+    /// 宿主 HTTP 代理（API 层）的唯一放行判断。
     #[must_use]
     pub fn allows_host(&self, host: &str) -> bool {
         self.network_domains.iter().any(|rule| rule.matches(host))
+    }
+
+    /// 宿主媒体引擎（音频流 / 封面层）的域名匹配：命中 API 白名单、媒体白名单或公开 CDN 开关。
+    #[must_use]
+    pub fn allows_media_host(&self, host: &str) -> bool {
+        self.public_media_cdn
+            || self.allows_host(host)
+            || self.media_domains.iter().any(|rule| rule.matches(host))
     }
 
     /// 与旧版本对比，返回新增的权限与新增的域名。
@@ -399,19 +457,33 @@ impl PermissionSet {
             .filter(|domain| !older.network_domains.contains(domain))
             .cloned()
             .collect();
+        let added_media_domains = self
+            .media_domains
+            .iter()
+            .filter(|domain| !older.media_domains.contains(domain))
+            .cloned()
+            .collect();
+        let added_public_media_cdn = self.public_media_cdn && !older.public_media_cdn;
         PermissionDelta {
             added,
             added_domains,
+            added_media_domains,
+            added_public_media_cdn,
         }
     }
 
     #[must_use]
     pub fn is_subset_of(&self, other: &Self) -> bool {
         self.granted.is_subset(&other.granted)
+            && (!self.public_media_cdn || other.public_media_cdn)
             && self
                 .network_domains
                 .iter()
                 .all(|domain| other.network_domains.contains(domain))
+            && self
+                .media_domains
+                .iter()
+                .all(|domain| other.media_domains.contains(domain))
     }
 }
 
@@ -432,6 +504,21 @@ impl fmt::Display for PermissionSet {
                     write!(f, "{domain}")?;
                 }
                 f.write_str(")")?;
+            } else if permission == Permission::MediaCdn {
+                write!(f, "media.cdn(")?;
+                let mut wrote = false;
+                if self.public_media_cdn {
+                    f.write_str("public")?;
+                    wrote = true;
+                }
+                for domain in &self.media_domains {
+                    if wrote {
+                        f.write_str("; ")?;
+                    }
+                    write!(f, "{domain}")?;
+                    wrote = true;
+                }
+                f.write_str(")")?;
             } else {
                 write!(f, "{permission}")?;
             }
@@ -448,18 +535,26 @@ impl fmt::Display for PermissionSet {
 pub struct PermissionDelta {
     pub added: Vec<Permission>,
     pub added_domains: Vec<DomainPattern>,
+    pub added_media_domains: Vec<DomainPattern>,
+    pub added_public_media_cdn: bool,
 }
 
 impl PermissionDelta {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.added.is_empty() && self.added_domains.is_empty()
+        self.added.is_empty()
+            && self.added_domains.is_empty()
+            && self.added_media_domains.is_empty()
+            && !self.added_public_media_cdn
     }
 
     /// 是否需要二次确认。
     #[must_use]
     pub fn requires_confirmation(&self) -> bool {
-        !self.added_domains.is_empty() || self.added.iter().any(|p| p.is_sensitive())
+        !self.added_domains.is_empty()
+            || !self.added_media_domains.is_empty()
+            || self.added_public_media_cdn
+            || self.added.iter().any(|p| p.is_sensitive())
     }
 
     /// 权限卡上的一行摘要。
@@ -471,8 +566,21 @@ impl PermissionDelta {
         let mut parts: Vec<String> = self.added.iter().map(ToString::to_string).collect();
         if !self.added_domains.is_empty() {
             parts.push(format!(
-                "新增域名：{}",
+                "新增 API 域名：{}",
                 self.added_domains
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ));
+        }
+        if self.added_public_media_cdn {
+            parts.push("新增公开媒体 CDN 拉取权限".to_owned());
+        }
+        if !self.added_media_domains.is_empty() {
+            parts.push(format!(
+                "新增媒体域名：{}",
+                self.added_media_domains
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()

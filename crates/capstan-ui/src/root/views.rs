@@ -41,6 +41,7 @@ pub(super) fn build_views(
     lyrics_entity: &Entity<LyricsEntity>,
     lyric_picker: &Entity<LyricPicker>,
     overrides: &Entity<MixOverridesEntity>,
+    plugin_host: Option<Arc<capstan_plugin_host::PluginHostManager>>,
     cx: &mut App,
 ) -> ViewEntities {
     let playback = playback.clone();
@@ -173,7 +174,7 @@ pub(super) fn build_views(
     let settings_panel = cx.new(|cx| {
         let snapshot =
             settings_data::collect(&library, &playback, shell.read(cx).center_width(), cx);
-        SettingsPanel::new(settings.clone(), snapshot, window, cx)
+        SettingsPanel::new(settings.clone(), snapshot, plugin_host, window, cx)
     });
     let bottom_bar = cx.new(|cx| {
         BottomBar::new(

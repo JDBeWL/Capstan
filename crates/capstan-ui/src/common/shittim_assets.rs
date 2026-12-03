@@ -472,7 +472,7 @@ fn get_image(window: &mut Window, asset: AssetId, bake: BakeMode) -> Option<Arc<
     Some(created)
 }
 
-type ThemeCacheKey = (u64, String, BakeMode, [u32; 4]);
+type ThemeCacheKey = (u64, String, BakeMode, [u32; 4], Option<(u32, u32)>);
 type ThemeImage = (Arc<RenderImage>, u32, u32);
 type ThemeCache = Vec<(ThemeCacheKey, ThemeImage)>;
 
@@ -480,10 +480,59 @@ thread_local! {
     static THEME_ASSET_CACHE: RefCell<ThemeCache> = const { RefCell::new(Vec::new()) };
 }
 
-fn decode_theme_asset(asset: &str, bake: BakeMode) -> Option<(Arc<RenderImage>, u32, u32)> {
+/// 高倍放大上限（物理像素），避免小图标按极端窗口尺寸无限扩张。
+const MAX_UPSCALE_PX: u32 = 1024;
+
+/// 在预乘 alpha 空间使用 `Lanczos3` 放大位图，避免直通 alpha 插值产生暗边，
+/// 同时显著缓解低分辨率贴图直接交由 GPU 双线性拉伸造成的发糊。
+fn upscale_premultiplied(
+    rgba: &image::RgbaImage,
+    target_w: u32,
+    target_h: u32,
+) -> image::RgbaImage {
+    let mut premul = rgba.clone();
+    let premul_bytes: &mut [u8] = premul.as_mut();
+    let (chunks, _) = premul_bytes.as_chunks_mut::<4>();
+    for px in chunks {
+        let a = u16::from(px[3]);
+        px[0] = ((u16::from(px[0]) * a + 127) / 255) as u8;
+        px[1] = ((u16::from(px[1]) * a + 127) / 255) as u8;
+        px[2] = ((u16::from(px[2]) * a + 127) / 255) as u8;
+    }
+    let mut resized = image::imageops::resize(
+        &premul,
+        target_w,
+        target_h,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let resized_bytes: &mut [u8] = resized.as_mut();
+    let (chunks, _) = resized_bytes.as_chunks_mut::<4>();
+    for px in chunks {
+        let a = u16::from(px[3]);
+        for ch in &mut px[..3] {
+            *ch = (u16::from(*ch) * 255 + a / 2)
+                .checked_div(a)
+                .map_or(0, |v| v.min(255) as u8);
+        }
+    }
+    resized
+}
+
+fn decode_theme_asset(
+    asset: &str,
+    bake: BakeMode,
+    target_size: Option<(u32, u32)>,
+) -> Option<(Arc<RenderImage>, u32, u32)> {
     let bytes = crate::theme::runtime::asset_bytes(asset)?;
     let img = image::load_from_memory(bytes).ok()?;
     let mut rgba = img.into_rgba8();
+    if let Some((tw, th)) = target_size {
+        let tw = tw.clamp(1, MAX_UPSCALE_PX);
+        let th = th.clamp(1, MAX_UPSCALE_PX);
+        if tw > rgba.width() || th > rgba.height() {
+            rgba = upscale_premultiplied(&rgba, tw.max(rgba.width()), th.max(rgba.height()));
+        }
+    }
     let (w, h) = (rgba.width(), rgba.height());
     bake_pixels(rgba.as_mut(), bake);
     let frame = image::Frame::new(rgba);
@@ -496,11 +545,22 @@ fn get_theme_image(
     bake: BakeMode,
     borders: [u32; 4],
 ) -> Option<(Arc<RenderImage>, u32, u32)> {
+    get_theme_image_scaled(window, asset, bake, borders, None)
+}
+
+fn get_theme_image_scaled(
+    window: &mut Window,
+    asset: &str,
+    bake: BakeMode,
+    borders: [u32; 4],
+    target_size: Option<(u32, u32)>,
+) -> Option<(Arc<RenderImage>, u32, u32)> {
     let key = (
         crate::theme::runtime::generation(),
         asset.to_owned(),
         bake,
         borders,
+        target_size,
     );
     let hit = THEME_ASSET_CACHE.with(|cache| {
         cache
@@ -512,7 +572,7 @@ fn get_theme_image(
     if hit.is_some() {
         return hit;
     }
-    let created = decode_theme_asset(asset, bake)?;
+    let created = decode_theme_asset(asset, bake, target_size)?;
     let evicted = THEME_ASSET_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         cache.push((key, created.clone()));
@@ -623,6 +683,8 @@ pub fn image_asset(asset: &str, _cover: bool, opacity: f32) -> AnyElement {
 }
 
 /// 指定尺寸的图片槽位；尺寸为 `None` 时铺满父容器。
+/// 按物理像素做 `Lanczos3` 预放大以缓解低分辨率贴图发糊，同时内缩 1.5 个源纹素，
+/// 避免 GPUI 图集边缘双线性采样渗出 1px 竖线或边框。
 pub fn image_asset_sized(
     asset: &str,
     bake: BakeMode,
@@ -633,13 +695,27 @@ pub fn image_asset_sized(
     let mut canvas = canvas(
         move |_bounds, _window, _cx| (),
         move |bounds, (), window, _cx| {
-            let Some((img, _, _)) = get_theme_image(window, &asset, bake, [0, 0, 0, 0]) else {
-                return;
-            };
             let ox = f32::from(bounds.origin.x);
             let oy = f32::from(bounds.origin.y);
             let w = f32::from(bounds.size.width);
             let h = f32::from(bounds.size.height);
+            if w <= 0.5 || h <= 0.5 {
+                return;
+            }
+            let scale = window.scale_factor().max(1.0);
+            let target_w = (w * scale).round().max(1.0) as u32;
+            let target_h = (h * scale).round().max(1.0) as u32;
+            let Some((img, tex_w, tex_h)) = get_theme_image_scaled(
+                window,
+                &asset,
+                bake,
+                [0, 0, 0, 0],
+                Some((target_w, target_h)),
+            ) else {
+                return;
+            };
+            let inset_u = 1.5 / (tex_w as f32).max(4.0);
+            let inset_v = 1.5 / (tex_h as f32).max(4.0);
             paint_subrect(
                 window,
                 &img,
@@ -648,10 +724,10 @@ pub fn image_asset_sized(
                     dest_y: oy,
                     dest_w: w,
                     dest_h: h,
-                    u0: 0.0,
-                    v0: 0.0,
-                    u1: 1.0,
-                    v1: 1.0,
+                    u0: inset_u,
+                    v0: inset_v,
+                    u1: 1.0 - inset_u,
+                    v1: 1.0 - inset_v,
                 },
             );
         },
@@ -1060,5 +1136,26 @@ mod tests {
         assert!((i16::from(b) - 0xB2).abs() <= 16, "b={b}");
         assert!((i16::from(g) - 0x8B).abs() <= 16, "g={g}");
         assert!((i16::from(r) - 0xF2).abs() <= 16, "r={r}");
+    }
+
+    #[test]
+    fn premultiplied_upscale_preserves_white_silhouette_without_dark_fringe() {
+        let mut src = image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 0]));
+        for y in 2..6 {
+            for x in 2..6 {
+                src.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+            }
+        }
+        let dst = super::upscale_premultiplied(&src, 24, 24);
+        assert_eq!((dst.width(), dst.height()), (24, 24));
+        for px in dst.pixels() {
+            if px[3] > 0 {
+                assert!(
+                    px[0] >= 250 && px[1] >= 250 && px[2] >= 250,
+                    "semi-transparent edge should stay white without dark halo: {:?}",
+                    px.0
+                );
+            }
+        }
     }
 }

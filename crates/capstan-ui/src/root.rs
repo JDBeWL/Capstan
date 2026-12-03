@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::common::toast::ToastEntity;
@@ -115,6 +116,8 @@ pub struct RootView {
     _smart_mix_task: Option<Task<()>>,
     /// 预载键、当前曲/下一曲判断与混音计划下发收在无视图协调层。
     controller: AppController,
+    /// 插件宿主管理器（由二进制装配层注入 WASM 后端；安全模式或降级时仍可用于查看与管理）。
+    plugin_host: Option<Arc<capstan_plugin_host::PluginHostManager>>,
     /// 上次触发预载的播放队列代次。收藏/关注等通知不再无条件重算预载。
     last_queue_revision: u64,
     _subscriptions: Vec<Subscription>,
@@ -125,6 +128,7 @@ impl RootView {
         window: &mut Window,
         exclusive_factory: capstan_audio::ExclusiveOpenFn,
         persistence: &crate::persist::PersistenceHandle,
+        plugin_host: Option<Arc<capstan_plugin_host::PluginHostManager>>,
         cx: &mut Context<Self>,
     ) -> Self {
         // 先读盘，下面的实体按它初始化。
@@ -214,6 +218,7 @@ impl RootView {
             &lyrics_entity,
             &lyric_picker,
             &overrides,
+            plugin_host.clone(),
             cx,
         );
         let ViewEntities {
@@ -296,9 +301,19 @@ impl RootView {
             _taskbar_pump: None,
             window_title: String::new(),
             controller,
+            plugin_host,
             last_queue_revision: 0,
             _subscriptions: Vec::new(),
         };
+
+        if let Some(host) = &view.plugin_host
+            && host.safe_mode().enabled
+        {
+            let reason = host.safe_mode().reason.as_deref().unwrap_or("安全模式");
+            view.toast.update(cx, |toast, cx| {
+                toast.show_plain(format!("已进入安全模式（{reason}），第三方插件已暂停"), cx);
+            });
+        }
 
         view.install_subscriptions(
             transport,

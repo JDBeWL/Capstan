@@ -26,7 +26,7 @@ pub use media::{
     TrackRef,
 };
 pub use permission::{
-    DomainPattern, Permission, PermissionSet, PermissionSpec, PermissionSpecError,
+    DomainPattern, Permission, PermissionDelta, PermissionSet, PermissionSpec, PermissionSpecError,
 };
 pub use ui::{
     Block, Card, CardGrid, CompositeBlocks, DetailHero, DetailView, NavPage, PageModel, Tab,
@@ -42,7 +42,7 @@ pub const WIT_SOURCE: &str = include_str!("../wit/capstan-plugin.wit");
 /// 单独抽成函数，既能在测试里断言，也能在宿主启动诊断里复用。
 #[must_use]
 pub fn wit_contract_issues() -> Vec<&'static str> {
-    const REQUIRED: [&str; 10] = [
+    const REQUIRED: [&str; 12] = [
         "interface media-source",
         "interface audio-decoder",
         "interface dsp",
@@ -51,8 +51,10 @@ pub fn wit_contract_issues() -> Vec<&'static str> {
         "interface ui-contribution",
         "interface events",
         "interface host-http",
+        "interface host-settings",
         "interface host-storage",
         "interface host-secrets",
+        "read-stream:",
     ];
     REQUIRED
         .into_iter()

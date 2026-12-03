@@ -1,0 +1,195 @@
+//! WIT 生成绑定的宿主实现。插件只能通过这里访问 HTTP、设置、存储、凭据与日志，
+//! 每个实例拿到的是已经按插件 ID 与 [`PermissionGate`] 严格隔离的 `HostState`。
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use capstan_plugin_api::Permission;
+use capstan_plugin_host::{
+    HostRequest, HttpProxy, PermissionGate, PluginConfig, PluginStorage, SecretVault,
+};
+
+use crate::bindings::capstan::plugin::host_http::{Host as HttpHost, Response};
+use crate::bindings::capstan::plugin::host_log::Host as LogHost;
+use crate::bindings::capstan::plugin::host_secrets::Host as SecretsHost;
+use crate::bindings::capstan::plugin::host_settings::Host as SettingsHost;
+use crate::bindings::capstan::plugin::host_storage::Host as StorageHost;
+use crate::bindings::capstan::plugin::types::Host as TypesHost;
+
+/// 单插件日志文件软上限（2 MiB），超限时截断重开避免刷爆磁盘。
+const MAX_PLUGIN_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
+/// 一次插件实例的宿主数据。`Store<HostState>` 持有它，插件无法绕过权限门控直接拿资源。
+pub struct HostState {
+    pub plugin_id: String,
+    gate: PermissionGate,
+    http: HttpProxy,
+    config: PluginConfig,
+    storage: PluginStorage,
+    secrets: Arc<dyn SecretVault>,
+    log_path: Option<PathBuf>,
+    logs: Vec<String>,
+}
+
+impl HostState {
+    #[must_use]
+    pub fn new(
+        plugin_id: impl Into<String>,
+        gate: PermissionGate,
+        http: HttpProxy,
+        config: PluginConfig,
+        storage: PluginStorage,
+        secrets: Arc<dyn SecretVault>,
+        log_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            plugin_id: plugin_id.into(),
+            gate,
+            http,
+            config,
+            storage,
+            secrets,
+            log_path,
+            logs: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn logs(&self) -> &[String] {
+        &self.logs
+    }
+
+    #[must_use]
+    pub fn into_logs(self) -> Vec<String> {
+        self.logs
+    }
+
+    fn append_log_file(&self, line: &str) {
+        let Some(path) = &self.log_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let truncate = fs::metadata(path).is_ok_and(|meta| meta.len() >= MAX_PLUGIN_LOG_BYTES);
+        let mut options = OpenOptions::new();
+        options.create(true).write(true);
+        if truncate {
+            options.truncate(true);
+        } else {
+            options.append(true);
+        }
+        if let Ok(mut file) = options.open(path) {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_secs());
+            let _ = writeln!(file, "{ts} {line}");
+        }
+    }
+}
+
+impl TypesHost for HostState {}
+
+impl HttpHost for HostState {
+    fn fetch(
+        &mut self,
+        method: String,
+        url: String,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    ) -> Result<Response, String> {
+        let response = self
+            .http
+            .fetch(HostRequest {
+                method,
+                url,
+                headers,
+                body,
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(Response {
+            status: response.status,
+            headers: response.headers,
+            body: response.body,
+        })
+    }
+}
+
+impl SettingsHost for HostState {
+    fn get(&mut self, key: String) -> Option<String> {
+        self.config.get_string(&key)
+    }
+
+    fn list_keys(&mut self) -> Vec<String> {
+        self.config.keys()
+    }
+}
+
+impl StorageHost for HostState {
+    fn read(&mut self, key: String) -> Result<Option<Vec<u8>>, String> {
+        self.gate
+            .require(Permission::Storage)
+            .map_err(|error| error.to_string())?;
+        self.storage.read(&key).map_err(|error| error.to_string())
+    }
+
+    fn write(&mut self, key: String, value: Vec<u8>) -> Result<(), String> {
+        self.gate
+            .require(Permission::Storage)
+            .map_err(|error| error.to_string())?;
+        self.storage
+            .write(&key, &value)
+            .map_err(|error| error.to_string())
+    }
+
+    fn remove(&mut self, key: String) -> Result<(), String> {
+        self.gate
+            .require(Permission::Storage)
+            .map_err(|error| error.to_string())?;
+        self.storage.remove(&key).map_err(|error| error.to_string())
+    }
+
+    fn list_keys(&mut self) -> Result<Vec<String>, String> {
+        self.gate
+            .require(Permission::Storage)
+            .map_err(|error| error.to_string())?;
+        self.storage.list().map_err(|error| error.to_string())
+    }
+}
+
+impl SecretsHost for HostState {
+    fn get(&mut self, key: String) -> Result<Option<String>, String> {
+        self.gate
+            .require(Permission::Secrets)
+            .map_err(|error| error.to_string())?;
+        self.secrets.get(&key)
+    }
+
+    fn set(&mut self, key: String, value: String) -> Result<(), String> {
+        self.gate
+            .require(Permission::Secrets)
+            .map_err(|error| error.to_string())?;
+        self.secrets.set(&key, &value)
+    }
+
+    fn delete(&mut self, key: String) -> Result<(), String> {
+        self.gate
+            .require(Permission::Secrets)
+            .map_err(|error| error.to_string())?;
+        self.secrets.delete(&key)
+    }
+}
+
+impl LogHost for HostState {
+    fn log(&mut self, level: String, message: String) {
+        let line = format!("[{level}] {message}");
+        if self.logs.len() >= 4096 {
+            self.logs.remove(0);
+        }
+        self.append_log_file(&line);
+        self.logs.push(line);
+    }
+}

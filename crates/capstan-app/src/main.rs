@@ -5,9 +5,13 @@
 mod keymap;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use capstan_audio::{AudioBackend, AudioError, ExclusiveOpenFn};
 use capstan_audio_exclusive::ExclusiveBackend;
+use capstan_plugin_api::API_VERSION;
+use capstan_plugin_host::{PluginHostManager, PluginRuntimeBackend, StartupCrashGuard};
+use capstan_plugin_wasm::{RuntimeConfig, WasmRuntimeBackend};
 use capstan_ui::RootView;
 use capstan_ui::platform::*;
 use capstan_ui::settings::{self, Settings};
@@ -53,6 +57,43 @@ fn main() {
             log::error!("找不到用户数据目录，无法启动持久化");
             return;
         };
+
+        // 安全模式与启动崩溃循环保护：连续异常退出或 `--safe-mode` 自动停用全部第三方插件。
+        let (startup_guard, safe_mode) =
+            StartupCrashGuard::begin_startup(&data_dir, std::env::args_os());
+        if safe_mode.enabled {
+            log::warn!(
+                "安全模式已激活（{}），第三方插件全部保持停用",
+                safe_mode.reason.as_deref().unwrap_or("未提供原因")
+            );
+        }
+
+        // 插件宿主与 WASM 运行时在二进制装配层构造并注入，UI 不直接依赖 wasmtime。
+        let wasm_backend: Option<Arc<dyn PluginRuntimeBackend>> = if safe_mode.enabled {
+            None
+        } else {
+            match WasmRuntimeBackend::new(&RuntimeConfig::default()) {
+                Ok(backend) => Some(Arc::new(backend)),
+                Err(err) => {
+                    log::error!("初始化 WASM 插件运行时失败（降级为仅本地模式）：{err}");
+                    None
+                }
+            }
+        };
+        let plugin_host = match PluginHostManager::open(
+            &data_dir,
+            API_VERSION,
+            env!("CARGO_PKG_VERSION"),
+            safe_mode,
+            wasm_backend,
+        ) {
+            Ok(manager) => Some(Arc::new(manager)),
+            Err(err) => {
+                log::error!("初始化插件宿主失败（降级为仅本地模式）：{err}");
+                None
+            }
+        };
+
         let persistence = match capstan_ui::persist::PersistenceHandle::open(data_dir) {
             Ok(handle) => handle,
             Err(err) => {
@@ -62,12 +103,15 @@ fn main() {
         };
 
         // 开窗失败只记日志退出，不 panic，release 下没有控制台。
-        if let Err(err) = cx.open_window(options, |window, cx| {
-            let view = cx.new(|cx| RootView::new(window, exclusive_factory(), &persistence, cx));
+        let open_result = cx.open_window(options, |window, cx| {
+            let view = cx.new(|cx| {
+                RootView::new(window, exclusive_factory(), &persistence, plugin_host, cx)
+            });
 
             // 命令行给的路径直接导入，也是「用本应用打开」的落点。
             let initial: Vec<PathBuf> = std::env::args_os()
                 .skip(1)
+                .filter(|arg| arg != "--safe-mode")
                 .map(PathBuf::from)
                 .filter(|path| path.exists())
                 .collect();
@@ -77,8 +121,10 @@ fn main() {
 
             // 窗口根必须包一层组件库的 Root，否则主题、浮层、焦点陷阱拿不到 Context。
             capstan_ui::platform::rooted(view, window, cx)
-        }) {
-            log::error!("打开主窗口失败：{err}");
+        });
+        match open_result {
+            Ok(_) => startup_guard.mark_healthy(),
+            Err(err) => log::error!("打开主窗口失败：{err}"),
         }
     });
 }

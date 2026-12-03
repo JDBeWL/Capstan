@@ -7,6 +7,7 @@ pub mod digest;
 pub mod error;
 pub mod index;
 pub mod install;
+pub mod release;
 pub mod safe_zip;
 pub mod source;
 pub mod stage;
@@ -16,9 +17,13 @@ pub use digest::{parse_sha256sums, sha256_bytes, sha256_file, sha256_tree, verif
 pub use error::PkgError;
 pub use index::{PackageEntry, REPO_INDEX_FILE, RepoIndex};
 pub use install::{
-    InstalledTheme, MAX_THEME_DOWNLOAD_BYTES, download, install_theme_from_link,
-    install_theme_from_path, install_themes_from_link,
+    InstalledPlugin, InstalledTheme, MAX_PLUGIN_DOWNLOAD_BYTES, MAX_THEME_DOWNLOAD_BYTES,
+    PendingPluginInstall, PluginUpdateCheck, check_and_prepare_plugin_update,
+    commit_prepared_plugin, download, install_plugin_from_link, install_plugin_from_path,
+    install_theme_from_link, install_theme_from_path, install_themes_from_link,
+    prepare_plugin_from_link, prepare_plugin_from_path, prepare_plugin_from_release_api,
 };
+pub use release::{ReleaseAssets, fetch_expected_sha256, fetch_release_assets};
 pub use safe_zip::{ExtractLimits, ExtractOutcome, ExtractedFile, extract_zip, find_package_root};
 pub use source::SourceRecord;
 pub use stage::{PackageSummary, StagedPackage, commit, stage_zip};

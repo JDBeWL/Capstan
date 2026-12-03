@@ -9,15 +9,20 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::digest::verify_sha256;
 use crate::error::PkgError;
 use crate::index::RepoIndex;
+use crate::release::{fetch_expected_sha256, fetch_release_assets};
 use crate::safe_zip::{ExtractLimits, extract_zip, find_package_root};
 use crate::source::SourceRecord;
-use crate::stage::{commit_with_source, stage_dir, stage_zip};
+use crate::stage::{StagedPackage, commit_with_source, stage_dir, stage_zip};
 use crate::url::{PackageKind, ParsedSource, Provider, parse_source};
+use capstan_plugin_api::{PermissionDelta, PermissionSet, PluginManifest};
 
 /// 主题包下载体积上限。
 pub const MAX_THEME_DOWNLOAD_BYTES: u64 = 32 * 1024 * 1024;
+/// 插件包下载体积上限。
+pub const MAX_PLUGIN_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 
 /// 安装完成后的摘要。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +30,70 @@ pub struct InstalledTheme {
     pub id: String,
     pub version: String,
     pub path: PathBuf,
+}
+
+/// 插件安装完成后的摘要。
+#[derive(Clone, Debug)]
+pub struct InstalledPlugin {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub path: PathBuf,
+    pub permissions: PermissionSet,
+}
+
+/// 两阶段插件安装的「暂存等待确认」句柄。
+///
+/// 供 UI 渲染安装/升级确认卡（来源、版本、SHA-256 指纹、权限列表与升级新增权限 diff）；
+/// 若用户取消（结构体被 `Drop` 且未调用 [`commit_prepared_plugin`]），会自动清理暂存目录与临时压缩包。
+#[derive(Debug)]
+pub struct PendingPluginInstall {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub sha256: String,
+    pub sha256_verified: bool,
+    pub source_url: String,
+    pub permissions: PermissionSet,
+    pub existing_version: Option<String>,
+    pub permission_delta: Option<PermissionDelta>,
+    staged: StagedPackage,
+    record: SourceRecord,
+    temporary: Option<PathBuf>,
+    committed: bool,
+}
+
+impl PendingPluginInstall {
+    #[must_use]
+    pub fn is_upgrade(&self) -> bool {
+        self.existing_version.is_some()
+    }
+
+    /// 是否需要因为新增敏感权限/域名而在升级时二次弹窗确认。
+    #[must_use]
+    pub fn requires_permission_reconfirm(&self) -> bool {
+        self.permission_delta
+            .as_ref()
+            .is_some_and(PermissionDelta::requires_confirmation)
+    }
+}
+
+impl Drop for PendingPluginInstall {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_dir_all(&self.staged.staging_dir);
+            if let Some(temporary) = &self.temporary {
+                let _ = fs::remove_file(temporary);
+            }
+        }
+    }
+}
+
+/// 检查插件更新的结果。
+#[derive(Debug)]
+pub enum PluginUpdateCheck {
+    UpToDate { version: String },
+    Available(Box<PendingPluginInstall>),
 }
 
 /// 从用户粘贴的链接安装或更新主题包。
@@ -46,20 +115,26 @@ pub fn install_theme_from_link(
             (Provider::Direct, None, None, vec![url.clone()])
         }
         ParsedSource::Repo(repo) => {
+            let mut urls = Vec::new();
+            let mut resolved_ref = repo.git_ref.clone().or_else(|| repo.release_tag.clone());
+            // 主题包优先尝试 Release 的 `.capstan-theme` 资产；无 Release 时自动回退分支源码归档。
+            if repo.subpath.is_none()
+                && repo.git_ref.is_none()
+                && let Some(api_url) = repo.release_api_url()
+                && let Ok(assets) =
+                    fetch_release_assets(&api_url, repo.provider, PackageKind::Theme)
+            {
+                urls.push(assets.download_url);
+                if resolved_ref.is_none() {
+                    resolved_ref = assets.tag;
+                }
+            }
             let refs: Vec<String> = match (&repo.git_ref, &repo.release_tag) {
                 (Some(reference), _) | (_, Some(reference)) => vec![reference.clone()],
                 _ => vec!["main".to_owned(), "master".to_owned()],
             };
-            let urls = refs
-                .iter()
-                .map(|reference| repo.archive_url(reference))
-                .collect();
-            (
-                repo.provider,
-                repo.git_ref.clone().or_else(|| repo.release_tag.clone()),
-                repo.subpath.clone(),
-                urls,
-            )
+            urls.extend(refs.iter().map(|reference| repo.archive_url(reference)));
+            (repo.provider, resolved_ref, repo.subpath.clone(), urls)
         }
     };
 
@@ -114,6 +189,525 @@ pub fn install_theme_from_link(
         permissions: Vec::new(),
     };
     finish_install(&staged, themes_root, &record, Some(&zip_path))
+}
+
+/// 两阶段安装（第一步）：从独立仓库链接或 `.capstan-pkg` 直链下载、校验并暂存插件，
+/// 返回等待用户确认权限卡的 [`PendingPluginInstall`]。
+///
+/// - 仓库链接优先通过托管平台 Release API 查找预编译 `.capstan-pkg` 资产及可选 `SHA256SUMS` / `.sha256`；
+/// - 若仓库未发布预编译 `.capstan-pkg`，直接返回可操作提示，绝不在用户机器上执行任意构建脚本；
+/// - 若目标插件已安装，自动读取旧清单计算 [`PermissionDelta`] 供升级二次确认。
+pub fn prepare_plugin_from_link(
+    input: &str,
+    plugins_root: &Path,
+    host_api: &str,
+    host_capstan: &str,
+) -> Result<PendingPluginInstall, PkgError> {
+    let parsed = parse_source(input)?;
+    match &parsed {
+        ParsedSource::Direct { url, kind } => {
+            if *kind != PackageKind::Plugin {
+                return Err(PkgError::UnknownKind(
+                    "插件安装只接受 .capstan-pkg 直链或独立插件仓库链接".to_owned(),
+                ));
+            }
+            prepare_plugin_from_download(
+                input,
+                url,
+                Provider::Direct,
+                None,
+                None,
+                None,
+                plugins_root,
+                host_api,
+                host_capstan,
+            )
+        }
+        ParsedSource::Repo(repo) => {
+            let api_url = repo.release_api_url().ok_or_else(|| {
+                PkgError::UnsupportedUrl(format!(
+                    "平台 {} 不支持 Release 查询，请改用 .capstan-pkg 直链或本地包",
+                    repo.provider.as_str()
+                ))
+            })?;
+            prepare_plugin_from_release_api(
+                input,
+                &api_url,
+                repo.provider,
+                repo.subpath.as_deref(),
+                plugins_root,
+                host_api,
+                host_capstan,
+            )
+        }
+    }
+}
+
+/// 通过指定 Release API 地址拉取预编译 `.capstan-pkg`（含可选 `SHA256SUMS` 校验）并暂存。
+/// 单独公开以便集成测试使用 `wiremock` 覆盖完整网络与校验流程。
+pub fn prepare_plugin_from_release_api(
+    source_input: &str,
+    release_api_url: &str,
+    provider: Provider,
+    subpath: Option<&str>,
+    plugins_root: &Path,
+    host_api: &str,
+    host_capstan: &str,
+) -> Result<PendingPluginInstall, PkgError> {
+    let assets = fetch_release_assets(release_api_url, provider, PackageKind::Plugin)?;
+    let expected_sha = match &assets.checksum_url {
+        Some(url) => fetch_expected_sha256(url, &assets.asset_name)?,
+        None => None,
+    };
+    prepare_plugin_from_download(
+        source_input,
+        &assets.download_url,
+        provider,
+        assets.tag,
+        subpath.map(ToOwned::to_owned),
+        expected_sha.as_deref(),
+        plugins_root,
+        host_api,
+        host_capstan,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_plugin_from_download(
+    source_input: &str,
+    download_url: &str,
+    provider: Provider,
+    ref_spec: Option<String>,
+    subpath: Option<String>,
+    expected_sha256: Option<&str>,
+    plugins_root: &Path,
+    host_api: &str,
+    host_capstan: &str,
+) -> Result<PendingPluginInstall, PkgError> {
+    let staging_root = plugins_root.join(".staging");
+    for root in [plugins_root, staging_root.as_path()] {
+        fs::create_dir_all(root).map_err(|source| PkgError::Io {
+            path: root.to_path_buf(),
+            source,
+        })?;
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let zip_path = staging_root.join(format!("plugin-{}-{stamp}.zip", std::process::id()));
+    if let Err(error) = download(download_url, &zip_path, MAX_PLUGIN_DOWNLOAD_BYTES) {
+        let _ = fs::remove_file(&zip_path);
+        return Err(error);
+    }
+
+    let sha256_verified = if let Some(expected) = expected_sha256 {
+        if let Err(error) = verify_sha256(&zip_path, expected) {
+            let _ = fs::remove_file(&zip_path);
+            return Err(error);
+        }
+        true
+    } else {
+        false
+    };
+
+    let staged = match stage_zip(
+        &zip_path,
+        &staging_root,
+        PackageKind::Plugin,
+        subpath.as_deref(),
+        host_api,
+        host_capstan,
+    ) {
+        Ok(staged) => staged,
+        Err(error) => {
+            let _ = fs::remove_file(&zip_path);
+            return Err(error);
+        }
+    };
+    build_pending_plugin(
+        staged,
+        source_input,
+        provider,
+        ref_spec,
+        subpath,
+        sha256_verified,
+        Some(zip_path),
+        plugins_root,
+        host_api,
+        host_capstan,
+    )
+}
+
+/// 两阶段安装（第一步）：从本地目录、`.capstan-pkg` 或 `.zip` 暂存插件并计算升级权限 diff。
+pub fn prepare_plugin_from_path(
+    input: &str,
+    plugins_root: &Path,
+    host_api: &str,
+    host_capstan: &str,
+) -> Result<PendingPluginInstall, PkgError> {
+    let path = PathBuf::from(input.trim());
+    let metadata = fs::metadata(&path).map_err(|source| PkgError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    let staging_root = plugins_root.join(".staging");
+    fs::create_dir_all(&staging_root).map_err(|source| PkgError::Io {
+        path: staging_root.clone(),
+        source,
+    })?;
+    let staged = if metadata.is_dir() {
+        stage_dir(
+            &path,
+            &staging_root,
+            PackageKind::Plugin,
+            None,
+            host_api,
+            host_capstan,
+        )?
+    } else {
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default();
+        if !matches!(extension, "capstan-pkg" | "zip") {
+            return Err(PkgError::UnknownKind(format!(
+                "本地插件必须是 .capstan-pkg 或 .zip：{}",
+                path.display()
+            )));
+        }
+        stage_zip(
+            &path,
+            &staging_root,
+            PackageKind::Plugin,
+            None,
+            host_api,
+            host_capstan,
+        )?
+    };
+    build_pending_plugin(
+        staged,
+        input,
+        Provider::Local,
+        None,
+        None,
+        false,
+        None,
+        plugins_root,
+        host_api,
+        host_capstan,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pending_plugin(
+    staged: StagedPackage,
+    source_input: &str,
+    provider: Provider,
+    ref_spec: Option<String>,
+    subpath: Option<String>,
+    sha256_verified: bool,
+    temporary: Option<PathBuf>,
+    plugins_root: &Path,
+    host_api: &str,
+    host_capstan: &str,
+) -> Result<PendingPluginInstall, PkgError> {
+    let (id, name, version, permissions) = plugin_summary(&staged.summary)?;
+    let (existing_version, permission_delta) = inspect_existing_plugin(
+        &plugins_root.join(&id),
+        &permissions,
+        host_api,
+        host_capstan,
+    );
+    let record = SourceRecord {
+        schema_version: 1,
+        package_id: id.clone(),
+        kind: PackageKind::Plugin,
+        repo_url: source_input.to_owned(),
+        provider,
+        ref_spec,
+        subpath,
+        version: version.clone(),
+        sha256: staged.sha256.clone(),
+        installed_at_unix: SourceRecord::now_unix(),
+        permissions: permissions
+            .iter()
+            .map(|permission| permission.to_string())
+            .collect(),
+    };
+    Ok(PendingPluginInstall {
+        id,
+        name,
+        version,
+        sha256: staged.sha256.clone(),
+        sha256_verified,
+        source_url: source_input.to_owned(),
+        permissions,
+        existing_version,
+        permission_delta,
+        staged,
+        record,
+        temporary,
+        committed: false,
+    })
+}
+
+fn inspect_existing_plugin(
+    existing_dir: &Path,
+    new_permissions: &PermissionSet,
+    host_api: &str,
+    host_capstan: &str,
+) -> (Option<String>, Option<PermissionDelta>) {
+    let manifest_path = existing_dir.join("manifest.toml");
+    let Ok(source) = fs::read_to_string(&manifest_path) else {
+        return (None, None);
+    };
+    let Ok(manifest) = PluginManifest::parse(&source) else {
+        return (None, None);
+    };
+    let version = manifest.version.to_string();
+    let delta = manifest
+        .validate(host_api, host_capstan)
+        .ok()
+        .map(|old_permissions| new_permissions.delta_from(&old_permissions));
+    (Some(version), delta)
+}
+
+/// 两阶段安装（第二步）：用户确认权限卡后原子提交到 `plugins/<id>/`（升级失败自动回滚）。
+pub fn commit_prepared_plugin(
+    mut pending: PendingPluginInstall,
+    plugins_root: &Path,
+) -> Result<InstalledPlugin, PkgError> {
+    let path = finish_plugin_install(
+        &pending.staged,
+        plugins_root,
+        &pending.record,
+        pending.temporary.as_deref(),
+    )?;
+    pending.committed = true;
+    Ok(InstalledPlugin {
+        id: pending.id.clone(),
+        name: pending.name.clone(),
+        version: pending.version.clone(),
+        path,
+        permissions: pending.permissions.clone(),
+    })
+}
+
+/// 读取已安装插件旁的 `source.json`，检查远端是否有新版本或新包摘要；若有则返回待确认的暂存包。
+pub fn check_and_prepare_plugin_update(
+    plugin_dir: &Path,
+    plugins_root: &Path,
+    host_api: &str,
+    host_capstan: &str,
+) -> Result<PluginUpdateCheck, PkgError> {
+    let record = SourceRecord::load(plugin_dir)?.ok_or_else(|| {
+        PkgError::MissingRoot("该插件缺少 source.json 溯源记录，无法自动检查更新".to_owned())
+    })?;
+    if record.provider == Provider::Local {
+        return Err(PkgError::UnsupportedUrl(
+            "本地导入的插件没有远端仓库地址，请重新选择本地新包覆盖安装".to_owned(),
+        ));
+    }
+    let pending = prepare_plugin_from_link(&record.repo_url, plugins_root, host_api, host_capstan)?;
+    if pending.version == record.version && pending.sha256.eq_ignore_ascii_case(&record.sha256) {
+        let version = pending.version.clone();
+        drop(pending);
+        return Ok(PluginUpdateCheck::UpToDate { version });
+    }
+    Ok(PluginUpdateCheck::Available(Box::new(pending)))
+}
+
+/// 从仓库链接或 `.capstan-pkg` 直链直接安装插件（一步式封装：暂存后立即提交）。
+pub fn install_plugin_from_link(
+    input: &str,
+    plugins_root: &Path,
+    host_api: &str,
+    host_capstan: &str,
+) -> Result<InstalledPlugin, PkgError> {
+    let pending = prepare_plugin_from_link(input, plugins_root, host_api, host_capstan)?;
+    commit_prepared_plugin(pending, plugins_root)
+}
+
+/// 从本地目录、`.capstan-pkg` 或 `.zip` 直接安装插件（一步式封装：暂存后立即提交）。
+pub fn install_plugin_from_path(
+    input: &str,
+    plugins_root: &Path,
+    host_api: &str,
+    host_capstan: &str,
+) -> Result<InstalledPlugin, PkgError> {
+    let pending = prepare_plugin_from_path(input, plugins_root, host_api, host_capstan)?;
+    commit_prepared_plugin(pending, plugins_root)
+}
+
+fn plugin_summary(
+    summary: &crate::stage::PackageSummary,
+) -> Result<(String, String, String, PermissionSet), PkgError> {
+    match summary {
+        crate::stage::PackageSummary::Plugin {
+            id,
+            name,
+            version,
+            permissions,
+        } => Ok((
+            id.as_str().to_owned(),
+            name.clone(),
+            version.clone(),
+            permissions.clone(),
+        )),
+        crate::stage::PackageSummary::Theme { .. } => Err(PkgError::UnknownKind(
+            "链接指向主题包，不能按插件安装".to_owned(),
+        )),
+    }
+}
+
+fn finish_plugin_install(
+    staged: &crate::stage::StagedPackage,
+    plugins_root: &Path,
+    record: &SourceRecord,
+    temporary: Option<&Path>,
+) -> Result<PathBuf, PkgError> {
+    let id = staged.summary.id().to_owned();
+    let dest = plugins_root.join(&id);
+    let backup = if dest.exists() {
+        let backup = plugins_root.join(format!(".{id}.bak"));
+        let _ = fs::remove_dir_all(&backup);
+        fs::rename(&dest, &backup).map_err(|source| PkgError::Io {
+            path: dest.clone(),
+            source,
+        })?;
+        Some(backup)
+    } else {
+        None
+    };
+    let result = commit_with_source(staged, plugins_root, record);
+    if let Some(temporary) = temporary {
+        let _ = fs::remove_file(temporary);
+    }
+    match result {
+        Ok(path) => {
+            if let Some(backup) = backup {
+                let _ = fs::remove_dir_all(backup);
+            }
+            Ok(path)
+        }
+        Err(error) => {
+            if let Some(backup) = backup {
+                let _ = fs::rename(backup, &dest);
+            }
+            Err(error)
+        }
+    }
+}
+
+/// 从仓库链接安装仓库内声明的全部插件包。
+///
+/// 仓库根有 `capstan-repo.toml` 时按索引里的 `kind = "plugin"` 条目逐个暂存安装；
+/// 没有索引时退回单插件安装。
+pub fn install_plugins_from_link(
+    input: &str,
+    plugins_root: &Path,
+    host_api: &str,
+    host_capstan: &str,
+) -> Result<Vec<InstalledPlugin>, PkgError> {
+    let parsed = parse_source(input)?;
+    let ParsedSource::Repo(repo) = &parsed else {
+        return install_plugin_from_link(input, plugins_root, host_api, host_capstan)
+            .map(|plugin| vec![plugin]);
+    };
+    let refs: Vec<String> = match (&repo.git_ref, &repo.release_tag) {
+        (Some(reference), _) | (_, Some(reference)) => vec![reference.clone()],
+        _ => vec!["main".to_owned(), "master".to_owned()],
+    };
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let work = std::env::temp_dir().join(format!("capstan-plugin-repo-{stamp}"));
+    fs::create_dir_all(&work).map_err(|source| PkgError::Io {
+        path: work.clone(),
+        source,
+    })?;
+    let zip_path = work.join("repo.zip");
+    let mut last_error = None;
+    for reference in refs {
+        match download(
+            &repo.archive_url(&reference),
+            &zip_path,
+            MAX_PLUGIN_DOWNLOAD_BYTES,
+        ) {
+            Ok(()) => {
+                last_error = None;
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if let Some(error) = last_error {
+        let _ = fs::remove_dir_all(&work);
+        return Err(error);
+    }
+    let extracted = work.join("repo");
+    let result = (|| {
+        extract_zip(
+            &zip_path,
+            &extracted,
+            &ExtractLimits::for_kind(PackageKind::Plugin),
+        )?;
+        let index_path = find_named(&extracted, "capstan-repo.toml", 0)
+            .ok_or_else(|| PkgError::MissingRoot("capstan-repo.toml".to_owned()))?;
+        let source = fs::read_to_string(&index_path).map_err(|source| PkgError::Io {
+            path: index_path.clone(),
+            source,
+        })?;
+        let index = RepoIndex::parse(&source)?;
+        let reference = repo.git_ref.clone().or_else(|| repo.release_tag.clone());
+        let mut installed = Vec::new();
+        for entry in index
+            .packages
+            .iter()
+            .filter(|entry| entry.kind == PackageKind::Plugin)
+        {
+            let root = find_package_root(&extracted, Some(&entry.path), "manifest.toml")?;
+            let staged = stage_dir(
+                &root,
+                &plugins_root.join(".staging"),
+                PackageKind::Plugin,
+                None,
+                host_api,
+                host_capstan,
+            )?;
+            let (id, name, version, permissions) = plugin_summary(&staged.summary)?;
+            let record = SourceRecord {
+                schema_version: 1,
+                package_id: id.clone(),
+                kind: PackageKind::Plugin,
+                repo_url: input.to_owned(),
+                provider: repo.provider,
+                ref_spec: reference.clone(),
+                subpath: Some(entry.path.clone()),
+                version: version.clone(),
+                sha256: staged.sha256.clone(),
+                installed_at_unix: SourceRecord::now_unix(),
+                permissions: permissions
+                    .iter()
+                    .map(|permission| permission.to_string())
+                    .collect(),
+            };
+            let path = finish_plugin_install(&staged, plugins_root, &record, None)?;
+            installed.push(InstalledPlugin {
+                id,
+                name,
+                version,
+                path,
+                permissions,
+            });
+        }
+        if installed.is_empty() {
+            return Err(PkgError::MissingRoot("仓库索引里没有插件包".to_owned()));
+        }
+        Ok(installed)
+    })();
+    let _ = fs::remove_dir_all(&work);
+    result
 }
 
 /// 从仓库链接安装仓库内声明的全部主题包。
@@ -393,7 +987,9 @@ pub fn download(url: &str, dest: &Path, max_bytes: u64) -> Result<(), PkgError> 
 mod tests {
     use std::fs;
 
-    use super::{MAX_THEME_DOWNLOAD_BYTES, download, install_theme_from_path};
+    use super::{
+        MAX_THEME_DOWNLOAD_BYTES, download, install_plugin_from_path, install_theme_from_path,
+    };
     use crate::error::PkgError;
     use crate::source::SourceRecord;
 
@@ -406,6 +1002,58 @@ version = "1.0.0"
 [palettes.light]
 signal = "#335eea"
 "##;
+
+    const PLUGIN: &str = r#"
+schema_version = 1
+id = "com.example.test"
+name = "Test Plugin"
+version = "1.0.0"
+api_version = "0.1.0"
+entrypoint = "plugin.wasm"
+
+[permissions]
+network = ["api.example.com"]
+storage = true
+"#;
+
+    #[test]
+    fn installs_and_upgrades_a_plugin_directory_with_permission_metadata() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let source = temp.path().join("my-plugin");
+        fs::create_dir_all(&source).expect("建源目录");
+        fs::write(source.join("manifest.toml"), PLUGIN).expect("写清单");
+        fs::write(source.join("plugin.wasm"), b"\0asm").expect("写入口");
+        let plugins = temp.path().join("plugins");
+
+        let installed =
+            install_plugin_from_path(source.to_str().expect("路径"), &plugins, "0.1.0", "0.9.0")
+                .expect("插件应能安装");
+        assert_eq!(installed.id, "com.example.test");
+        assert_eq!(installed.name, "Test Plugin");
+        assert!(installed.permissions.allows_host("api.example.com"));
+        assert!(installed.path.join("source.json").is_file());
+        let record = SourceRecord::load(&installed.path)
+            .expect("读取来源")
+            .expect("应有 source.json");
+        assert_eq!(record.kind, crate::url::PackageKind::Plugin);
+        assert!(
+            record
+                .permissions
+                .iter()
+                .any(|p| p == "network(*.api.example.com)" || p.contains("network"))
+        );
+
+        fs::write(
+            source.join("manifest.toml"),
+            PLUGIN.replace("version = \"1.0.0\"", "version = \"1.1.0\""),
+        )
+        .expect("改版本");
+        let updated =
+            install_plugin_from_path(source.to_str().expect("路径"), &plugins, "0.1.0", "0.9.0")
+                .expect("重复安装应视为升级");
+        assert_eq!(updated.version, "1.1.0");
+        assert!(!plugins.join(".com.example.test.bak").exists());
+    }
 
     #[test]
     fn rejects_a_bad_scheme_without_panicking() {
@@ -454,6 +1102,233 @@ signal = "#335eea"
         assert!(
             !themes.join(".test.local.bak").exists(),
             "升级成功后备份目录不能残留"
+        );
+    }
+
+    fn build_plugin_zip_bytes(manifest: &str) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer
+                .start_file("manifest.toml", options)
+                .expect("manifest");
+            writer.write_all(manifest.as_bytes()).expect("write");
+            writer.start_file("plugin.wasm", options).expect("wasm");
+            writer.write_all(b"\0asm").expect("write");
+            writer.finish().expect("finish");
+        }
+        cursor.into_inner()
+    }
+
+    #[tokio::test]
+    async fn release_api_downloads_verifies_sha256sums_and_computes_upgrade_permission_delta() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let v1_bytes = build_plugin_zip_bytes(PLUGIN);
+        let v1_sha = crate::digest::sha256_bytes(&v1_bytes);
+        let v1_sums = format!("{v1_sha}  demo.capstan-pkg\n");
+
+        let release_v1 = serde_json::json!({
+            "tag_name": "v1.0.0",
+            "assets": [
+                {
+                    "name": "demo.capstan-pkg",
+                    "browser_download_url": format!("{}/downloads/v1/demo.capstan-pkg", server.uri()),
+                },
+                {
+                    "name": "SHA256SUMS",
+                    "browser_download_url": format!("{}/downloads/v1/SHA256SUMS", server.uri()),
+                }
+            ]
+        });
+
+        Mock::given(method("GET"))
+            .and(path("/api/v1/release"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(release_v1))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/downloads/v1/demo.capstan-pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(v1_bytes))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/downloads/v1/SHA256SUMS"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(v1_sums))
+            .mount(&server)
+            .await;
+
+        let temp = tempfile::tempdir().expect("临时目录");
+        let plugins = temp.path().join("plugins");
+        let api_v1 = format!("{}/api/v1/release", server.uri());
+        let plugins_for_v1 = plugins.clone();
+        let pending_v1 = tokio::task::spawn_blocking(move || {
+            super::prepare_plugin_from_release_api(
+                "https://github.com/example/demo",
+                &api_v1,
+                crate::url::Provider::GitHub,
+                None,
+                &plugins_for_v1,
+                "0.1.0",
+                "0.9.0",
+            )
+        })
+        .await
+        .expect("join")
+        .expect("v1 应通过 SHA256SUMS 校验并暂存");
+        assert!(pending_v1.sha256_verified);
+        assert!(!pending_v1.is_upgrade());
+        super::commit_prepared_plugin(pending_v1, &plugins).expect("提交 v1");
+
+        // v2 新增 secrets 与新域名，必须触发 permission_delta.requires_confirmation()
+        let plugin_v2 = r#"
+schema_version = 1
+id = "com.example.test"
+name = "Test Plugin"
+version = "1.1.0"
+api_version = "0.1.0"
+entrypoint = "plugin.wasm"
+
+[permissions]
+network = ["api.example.com", "cdn.example.com"]
+storage = true
+secrets = true
+"#;
+        let v2_bytes = build_plugin_zip_bytes(plugin_v2);
+        let release_v2 = serde_json::json!({
+            "tag_name": "v1.1.0",
+            "assets": [
+                {
+                    "name": "demo.capstan-pkg",
+                    "browser_download_url": format!("{}/downloads/v2/demo.capstan-pkg", server.uri()),
+                }
+            ]
+        });
+        Mock::given(method("GET"))
+            .and(path("/api/v2/release"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(release_v2))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/downloads/v2/demo.capstan-pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(v2_bytes))
+            .mount(&server)
+            .await;
+
+        let api_v2 = format!("{}/api/v2/release", server.uri());
+        let plugins_for_v2 = plugins.clone();
+        let pending_v2 = tokio::task::spawn_blocking(move || {
+            super::prepare_plugin_from_release_api(
+                "https://github.com/example/demo",
+                &api_v2,
+                crate::url::Provider::GitHub,
+                None,
+                &plugins_for_v2,
+                "0.1.0",
+                "0.9.0",
+            )
+        })
+        .await
+        .expect("join")
+        .expect("v2 暂存");
+        assert_eq!(pending_v2.existing_version.as_deref(), Some("1.0.0"));
+        assert!(pending_v2.requires_permission_reconfirm());
+        // 模拟用户取消确认：Drop 必须清理暂存目录
+        let staged_dir = pending_v2.staged.staging_dir.clone();
+        drop(pending_v2);
+        assert!(!staged_dir.exists(), "取消确认卡后必须自动清理暂存目录");
+    }
+
+    #[tokio::test]
+    async fn release_api_rejects_sha256_mismatch_and_missing_pkg_asset() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let bytes = build_plugin_zip_bytes(PLUGIN);
+        let bad_sums = format!("{}  demo.capstan-pkg\n", "0".repeat(64));
+        let release_bad = serde_json::json!({
+            "tag_name": "v1.0.0",
+            "assets": [
+                {
+                    "name": "demo.capstan-pkg",
+                    "browser_download_url": format!("{}/bad/demo.capstan-pkg", server.uri()),
+                },
+                {
+                    "name": "SHA256SUMS",
+                    "browser_download_url": format!("{}/bad/SHA256SUMS", server.uri()),
+                }
+            ]
+        });
+        let release_empty = serde_json::json!({
+            "tag_name": "v1.0.0",
+            "assets": []
+        });
+        Mock::given(method("GET"))
+            .and(path("/api/bad"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(release_bad))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bad/demo.capstan-pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bad/SHA256SUMS"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(bad_sums))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/empty"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(release_empty))
+            .mount(&server)
+            .await;
+
+        let temp = tempfile::tempdir().expect("临时目录");
+        let plugins = temp.path().join("plugins");
+
+        let api_bad = format!("{}/api/bad", server.uri());
+        let p1 = plugins.clone();
+        let mismatch = tokio::task::spawn_blocking(move || {
+            super::prepare_plugin_from_release_api(
+                "https://github.com/example/demo",
+                &api_bad,
+                crate::url::Provider::GitHub,
+                None,
+                &p1,
+                "0.1.0",
+                "0.9.0",
+            )
+        })
+        .await
+        .expect("join")
+        .expect_err("摘要不匹配必须拒绝");
+        assert!(matches!(mismatch, PkgError::DigestMismatch { .. }));
+
+        let api_empty = format!("{}/api/empty", server.uri());
+        let missing = tokio::task::spawn_blocking(move || {
+            super::prepare_plugin_from_release_api(
+                "https://github.com/example/demo",
+                &api_empty,
+                crate::url::Provider::GitHub,
+                None,
+                &plugins,
+                "0.1.0",
+                "0.9.0",
+            )
+        })
+        .await
+        .expect("join")
+        .expect_err("缺预编译资产必须拒绝");
+        assert!(
+            missing.to_string().contains(".capstan-pkg"),
+            "报错应明确提示缺少预编译 .capstan-pkg：{missing}"
         );
     }
 }

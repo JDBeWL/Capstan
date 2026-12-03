@@ -8,6 +8,8 @@ members = [
     "crates/capstan-store",
     "crates/capstan-analysis",
     "crates/capstan-plugin-api",
+    "crates/capstan-plugin-host",
+    "crates/capstan-plugin-wasm",
     "crates/capstan-theme",
     "crates/capstan-pkg",
     "crates/capstan-lyrics",
@@ -22,7 +24,7 @@ rust-version = "1.99.1"
 license = "MIT OR Apache-2.0"
 
 [workspace.metadata.product]
-version = "0.8.2"
+version = "0.8.3"
 
 [workspace.dependencies]
 capstan-core = { path = "crates/capstan-core" }
@@ -33,6 +35,8 @@ capstan-ui = { path = "crates/capstan-ui" }
 capstan-taskbar = { path = "crates/capstan-taskbar" }
 capstan-store = { path = "crates/capstan-store" }
 capstan-plugin-api = { path = "crates/capstan-plugin-api" }
+capstan-plugin-host = { path = "crates/capstan-plugin-host" }
+capstan-plugin-wasm = { path = "crates/capstan-plugin-wasm" }
 capstan-theme = { path = "crates/capstan-theme" }
 capstan-pkg = { path = "crates/capstan-pkg" }
 

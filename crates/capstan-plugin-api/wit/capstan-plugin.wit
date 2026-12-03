@@ -105,6 +105,10 @@ interface media-source {
   get-album: func(album-id: string) -> result<option<media-item>, plugin-error>;
   get-artist: func(artist-id: string) -> result<option<media-item>, plugin-error>;
   resolve-stream: func(item-id: string, quality: quality-preference) -> result<stream-spec, plugin-error>;
+  /// 配合 `stream-spec.custom-byte-stream` 使用：按句柄分块拉取/寻址/关闭字节流。
+  read-stream: func(handle: u64, max-bytes: u32) -> result<list<u8>, plugin-error>;
+  seek-stream: func(handle: u64, offset: u64) -> result<u64, plugin-error>;
+  close-stream: func(handle: u64) -> result<_, plugin-error>;
   sync-like: func(item-id: string, liked: bool) -> result<_, plugin-error>;
   report-play: func(item-id: string, played-ms: u64) -> result<_, plugin-error>;
 }
@@ -181,7 +185,7 @@ interface lyrics-provider {
 
   record lyric-document {
     lines: list<lyric-line>,
-    offset-ms: i32,
+    offset-ms: s32,
     synced: bool,
   }
 
@@ -236,6 +240,8 @@ interface ui-contribution {
     button,
     track-table,
     card-grid,
+    qr-code,
+    image,
   }
 
   record block {
@@ -243,6 +249,10 @@ interface ui-contribution {
     text: string,
     item-ids: list<string>,
     actions: list<action>,
+    /// 当 `kind == image` 时由宿主直接渲染的 PNG/WebP 字节流；`qr-code` 时直接用 `text` 绘制二维码。
+    image-bytes: option<list<u8>>,
+    /// 可选轮询刷新间隔（毫秒），用于扫码登录等异步状态更新场景。
+    poll-interval-ms: option<u32>,
   }
 
   pages: func() -> list<nav-page>;
@@ -276,7 +286,7 @@ interface host-storage {
   read: func(key: string) -> result<option<list<u8>>, string>;
   write: func(key: string, value: list<u8>) -> result<_, string>;
   remove: func(key: string) -> result<_, string>;
-  list: func() -> result<list<string>, string>;
+  list-keys: func() -> result<list<string>, string>;
 }
 
 /// 系统凭据库（Windows Credential Manager / macOS Keychain / Secret Service）。
@@ -286,13 +296,20 @@ interface host-secrets {
   delete: func(key: string) -> result<_, string>;
 }
 
-/// 宿主日志。写入 `plugins/<id>.log`，不污染 app.log。
+/// 宿主设置只读视图：让插件直接读取用户在设置页修改的声明式设置项（不含 secret 凭据）。
+interface host-settings {
+  get: func(key: string) -> option<string>;
+  list-keys: func() -> list<string>;
+}
+
+/// 宿主日志。写入 `logs/plugins/<id>.log`，不污染 app.log。
 interface host-log {
   log: func(level: string, message: string);
 }
 
 world plugin {
   import host-http;
+  import host-settings;
   import host-storage;
   import host-secrets;
   import host-log;

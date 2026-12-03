@@ -147,7 +147,13 @@ pub fn stripe_fill(angle: f32, width: f32, gap: f32, color: Rgba) -> AnyElement 
 
 /// 两角各一片极淡的等高线，不闭合。几何由 [`crate::common::contour`] 生成，
 /// 坡度叠加涟漪，只留横穿整片的开放线。
-pub fn contour_fill() -> impl IntoElement {
+///
+/// 纹理主题本身已有贴图背景，不再叠加等高线；切换主题时旧背景若被
+/// GPUI 复用，这里的短路也能避免旧主题的细线残留。
+pub fn contour_fill() -> AnyElement {
+    if theme::is_textured() {
+        return div().absolute().into_any_element();
+    }
     canvas(
         |_bounds, _window, _cx| (),
         move |bounds, (), window, _cx| {
@@ -184,6 +190,7 @@ pub fn contour_fill() -> impl IntoElement {
     )
     .absolute()
     .size_full()
+    .into_any_element()
 }
 
 /// 一整片等高线的墨色。只做底色质感，深色主题里同样是一层薄墨。
@@ -218,8 +225,36 @@ fn paint_patch(
         .ok();
 }
 
-/// 贴图缓存的键，由尺寸、种子、墨色与缩放组成；任一项变了才重烘。
-type PatchKey = (i32, i32, u32, u32, u16);
+/// 贴图缓存的键，由主题代次、量化尺寸、种子、墨色与缩放组成；任一项变了才重烘。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PatchKey {
+    generation: u64,
+    width_steps: i32,
+    height_steps: i32,
+    seed: u32,
+    ink: u32,
+    scale_pct: u16,
+}
+
+impl PatchKey {
+    fn new(generation: u64, extent: (f32, f32), seed: u32, scale: f32, ink: Rgba) -> Self {
+        Self {
+            generation,
+            width_steps: (extent.0 / PATCH_STEP).ceil().max(1.0) as i32,
+            height_steps: (extent.1 / PATCH_STEP).ceil().max(1.0) as i32,
+            seed,
+            ink: u32::from(ink),
+            scale_pct: (scale * 100.0).round() as u16,
+        }
+    }
+
+    fn bake_extent(self) -> (f32, f32) {
+        (
+            self.width_steps as f32 * PATCH_STEP,
+            self.height_steps as f32 * PATCH_STEP,
+        )
+    }
+}
 
 thread_local! {
     static PATCH_IMAGES: RefCell<Vec<(PatchKey, std::sync::Arc<RenderImage>)>> =
@@ -242,12 +277,12 @@ fn patch_image(
     ink: Rgba,
 ) -> Option<std::sync::Arc<RenderImage>> {
     // 向上取整，烘出的图不小于要贴的矩形，缩放只发生在档内，不会发糊。
-    let key: PatchKey = (
-        (extent.0 / PATCH_STEP).ceil() as i32,
-        (extent.1 / PATCH_STEP).ceil() as i32,
+    let key = PatchKey::new(
+        crate::theme::runtime::generation(),
+        extent,
         seed,
-        u32::from(ink),
-        (scale * 100.0).round() as u16,
+        scale,
+        ink,
     );
     let hit = PATCH_IMAGES.with(|cache| {
         cache
@@ -260,7 +295,7 @@ fn patch_image(
         return hit;
     }
 
-    let bake_extent = (key.0 as f32 * PATCH_STEP, key.1 as f32 * PATCH_STEP);
+    let bake_extent = key.bake_extent();
     let patched = crate::common::contour::patch(bake_extent.0, bake_extent.1, seed);
     let image = std::sync::Arc::new(RenderImage::new([bake(&patched, bake_extent, scale, ink)?]));
     let evicted = PATCH_IMAGES.with(|cache| {
@@ -406,9 +441,35 @@ fn stamp(
 }
 
 /// 页面背景。槽位决定等高线、堆叠贴图或纯色。
+///
+/// 以主题代次作为元素 ID：切主题时强制重建背景子树，避免旧主题的
+/// `canvas` 图层（尤其是等高线/水印）在新主题下残留成细线。
 pub fn page_backdrop() -> AnyElement {
-    crate::theme::SurfaceRenderer::backdrop()
+    div()
+        .id(SharedString::from(format!(
+            "page-backdrop-{}",
+            crate::theme::runtime::generation()
+        )))
+        .absolute()
+        .inset_0()
+        .child(crate::theme::SurfaceRenderer::backdrop())
+        .into_any_element()
 }
 
 /// 三色条必须是一条窄带，不能变成色块。
 const _: () = assert!(crate::theme::TRI_H <= 4.0);
+
+#[cfg(test)]
+mod tests {
+    // 不写 `use super::*`，`crate::platform::*` 带进来的 gpui `test` 宏会遮蔽内置 `#[test]`。
+    use super::PatchKey;
+    use crate::platform::Rgba;
+
+    #[test]
+    fn patch_key_bake_extent_uses_quantized_dimensions_not_theme_generation() {
+        let key = PatchKey::new(3, (460.0, 148.0), 42, 1.5, Rgba::default());
+        let (w, h) = key.bake_extent();
+        assert_eq!(w, 464.0, "宽度应按 16px 向上取整，不能受主题代次影响");
+        assert_eq!(h, 160.0, "高度应按 16px 向上取整，不能拿宽度当高度");
+    }
+}
