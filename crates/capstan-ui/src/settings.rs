@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::components::sidebar::Listing;
 use crate::entities::RepeatState;
 use crate::persist;
-use crate::shell::{Density, NavSection, PanelTab, SidebarState};
+use crate::shell::{Density, MusicSource, NavSection, PanelTab, SidebarState};
 use crate::theme::{Appearance, Flavor};
 
 const FILE: &str = "settings.json";
@@ -50,6 +50,64 @@ impl WindowRect {
             width,
             height,
         })
+    }
+}
+
+/// 统一缓存预算档位（涵盖封面位图内存 LRU、封面磁盘缩略图与远程流媒体磁盘缓存）。
+/// 引入网络流媒体源后默认给足 1 GB，避免封面与流媒体缓存频繁淘汰重刷。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CacheBudget {
+    Mb512,
+    #[default]
+    Gb1,
+    Gb2,
+    Gb4,
+}
+
+impl CacheBudget {
+    pub const ALL: [Self; 4] = [Self::Mb512, Self::Gb1, Self::Gb2, Self::Gb4];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mb512 => "512 MB",
+            Self::Gb1 => "1 GB",
+            Self::Gb2 => "2 GB",
+            Self::Gb4 => "4 GB",
+        }
+    }
+
+    #[must_use]
+    pub const fn total_bytes(self) -> u64 {
+        match self {
+            Self::Mb512 => 512 * 1024 * 1024,
+            Self::Gb1 => 1024 * 1024 * 1024,
+            Self::Gb2 => 2 * 1024 * 1024 * 1024,
+            Self::Gb4 => 4 * 1024 * 1024 * 1024,
+        }
+    }
+
+    /// 封面内存 LRU 预算（避免网络曲目 + 本地曲库同屏时反复淘汰闪烁）。
+    #[must_use]
+    pub const fn cover_memory_bytes(self) -> usize {
+        match self {
+            Self::Mb512 => 128 * 1024 * 1024,
+            Self::Gb1 => 256 * 1024 * 1024,
+            Self::Gb2 => 384 * 1024 * 1024,
+            Self::Gb4 => 512 * 1024 * 1024,
+        }
+    }
+
+    /// 封面磁盘二级缓存预算（占总缓存预算 25%）。
+    #[must_use]
+    pub const fn cover_disk_bytes(self) -> u64 {
+        self.total_bytes() / 4
+    }
+
+    /// 流媒体音频磁盘缓存预算（占总缓存预算 75%）。
+    #[must_use]
+    pub const fn stream_disk_bytes(self) -> u64 {
+        self.total_bytes() - self.cover_disk_bytes()
     }
 }
 
@@ -146,6 +204,8 @@ pub struct Settings {
     pub legacy_shittim_school: Option<String>,
     pub density: Density,
     pub default_view: NavSection,
+    /// 上次使用的音乐来源，启动加载音源插件后若仍可用则自动恢复。
+    pub active_source: MusicSource,
     pub recursive_import: bool,
     /// 启动时右面板停在哪一页，`None` 表示收起。窄一档一律收起，断点优先于偏好。
     pub default_panel: Option<PanelTab>,
@@ -163,6 +223,8 @@ pub struct Settings {
     pub lyrics_show_romaji: bool,
     /// 记住上次播放的位置，下次启动装回同一首的同一秒（落盘见 [`crate::resume`]）。
     pub resume_position: bool,
+    /// 统一缓存上限（封面内存/磁盘缓存 + 远程流媒体缓存），默认 1 GB。
+    pub cache_budget: CacheBudget,
     /// 用户要的音量，取值 0..=1。静音时这里存的仍是静音前的值，见 [`Settings::muted`]。
     pub volume: f32,
     /// 退出时是否处于静音。
@@ -206,6 +268,7 @@ impl Default for Settings {
             legacy_shittim_school: None,
             density: Density::Comfortable,
             default_view: NavSection::Home,
+            active_source: MusicSource::Local,
             recursive_import: true,
             default_panel: None,
             default_sidebar: None,
@@ -215,6 +278,7 @@ impl Default for Settings {
             lyrics_save_to_disk: true,
             lyrics_show_romaji: false,
             resume_position: true,
+            cache_budget: CacheBudget::default(),
             volume: 1.0,
             muted: false,
             preferred_device: None,
@@ -535,6 +599,9 @@ mod tests {
             legacy_shittim_school: None,
             density: Density::Comfortable,
             default_view: NavSection::Albums,
+            active_source: crate::shell::MusicSource::Plugin {
+                plugin_id: "community.netease".to_owned(),
+            },
             recursive_import: false,
             default_panel: Some(PanelTab::Queue),
             default_sidebar: Some(SidebarState::Icons),
@@ -543,6 +610,7 @@ mod tests {
             lyrics_providers: vec![LyricProvider::Kugou, LyricProvider::QqMusic],
             lyrics_save_to_disk: false,
             lyrics_show_romaji: true,
+            cache_budget: super::CacheBudget::Gb2,
             resume_position: false,
             volume: 0.35,
             muted: true,

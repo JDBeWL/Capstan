@@ -163,6 +163,14 @@ pub enum TrackSource {
         live: bool,
         #[serde(default)]
         cover_url: Option<String>,
+        #[serde(default)]
+        plugin_id: Option<String>,
+        #[serde(default)]
+        item_id: Option<String>,
+        #[serde(default)]
+        album_id: Option<String>,
+        #[serde(default)]
+        artist_links: Vec<(String, String)>,
     },
 }
 
@@ -190,6 +198,34 @@ impl TrackSource {
         match self {
             Self::Local => None,
             Self::Remote { cover_url, .. } => cover_url.as_deref(),
+        }
+    }
+
+    #[must_use]
+    pub fn plugin_origin(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Remote {
+                plugin_id: Some(plugin_id),
+                item_id: Some(item_id),
+                ..
+            } => Some((plugin_id.as_str(), item_id.as_str())),
+            Self::Local | Self::Remote { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn plugin_album_id(&self) -> Option<&str> {
+        match self {
+            Self::Remote { album_id, .. } => album_id.as_deref().filter(|s| !s.trim().is_empty()),
+            Self::Local => None,
+        }
+    }
+
+    #[must_use]
+    pub fn plugin_artist_links(&self) -> &[(String, String)] {
+        match self {
+            Self::Remote { artist_links, .. } => artist_links.as_slice(),
+            Self::Local => &[],
         }
     }
 }
@@ -267,6 +303,10 @@ impl Track {
                 url,
                 live,
                 cover_url: None,
+                plugin_id: None,
+                item_id: None,
+                album_id: None,
+                artist_links: Vec::new(),
             },
             temporary: true,
             title: title.into(),
@@ -284,6 +324,92 @@ impl Track {
             stamp: FileStamp::default(),
             bpm_tag: None,
         }
+    }
+
+    /// 插件来源的远程曲目：使用稳定的 `plugin://<plugin_id>/<item_id>` 派生 `TrackId`，
+    /// 避免短链签名变化导致队列高亮、封面缓存或歌词缓存错位。
+    pub fn remote_plugin(
+        plugin_id: impl Into<String>,
+        item_id: impl Into<String>,
+        url: impl Into<String>,
+        title: impl Into<String>,
+        live: bool,
+    ) -> Self {
+        let plugin_id = plugin_id.into();
+        let item_id = item_id.into();
+        let stable_key = format!("plugin://{plugin_id}/{item_id}");
+        let mut track = Self::remote(url, title, live);
+        track.id = TrackId::from_remote(&stable_key);
+        if let TrackSource::Remote {
+            plugin_id: slot_plugin,
+            item_id: slot_item,
+            ..
+        } = &mut track.source
+        {
+            *slot_plugin = Some(plugin_id);
+            *slot_item = Some(item_id);
+        }
+        track
+    }
+
+    #[must_use]
+    pub fn plugin_origin(&self) -> Option<(&str, &str)> {
+        self.source.plugin_origin()
+    }
+
+    #[must_use]
+    pub fn plugin_album_id(&self) -> Option<&str> {
+        self.source.plugin_album_id()
+    }
+
+    #[must_use]
+    pub fn plugin_artist_links(&self) -> &[(String, String)] {
+        self.source.plugin_artist_links()
+    }
+
+    /// 按艺术家名查找插件侧对应的远端艺术家节点 ID（大小写无关匹配）。
+    #[must_use]
+    pub fn plugin_artist_id_for(&self, name: &str) -> Option<&str> {
+        let needle = name.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        let links = self.plugin_artist_links();
+        if let Some((_, id)) = links
+            .iter()
+            .find(|(label, id)| !id.trim().is_empty() && label.trim().eq_ignore_ascii_case(needle))
+        {
+            return Some(id.as_str());
+        }
+        // 单人字段且插件只返回一条关联时，直接命中该唯一 ID，避免别名差异导致失配。
+        if links.len() == 1
+            && crate::artist_keys_str(self.artist.as_deref()).len() <= 1
+            && !links[0].1.trim().is_empty()
+        {
+            return Some(links[0].1.as_str());
+        }
+        None
+    }
+
+    /// 为插件远程曲目附带专辑与艺术家远端节点 ID，供底栏、正在播放、歌词与队列直达插件详情页。
+    pub fn with_plugin_nav(
+        mut self,
+        album_id: Option<String>,
+        artist_links: Vec<(String, String)>,
+    ) -> Self {
+        if let TrackSource::Remote {
+            album_id: slot_album,
+            artist_links: slot_artists,
+            ..
+        } = &mut self.source
+        {
+            *slot_album = album_id.filter(|s| !s.trim().is_empty());
+            *slot_artists = artist_links
+                .into_iter()
+                .filter(|(name, id)| !name.trim().is_empty() && !id.trim().is_empty())
+                .collect();
+        }
+        self
     }
 
     /// 为远程曲目挂上封面 URL 并标记 `has_cover`。本地曲目调用无效果。
@@ -766,5 +892,29 @@ mod tests {
             "缺指纹只是拿不准，不能当变化处理"
         );
         assert!(!no_stamp.replaced_by(&old), "老条目没有指纹，同样不算");
+    }
+
+    #[test]
+    fn remote_plugin_track_resolves_per_artist_and_album_ids() {
+        let mut track = Track::remote_plugin(
+            "com.capstan.netease",
+            "song:2001",
+            "",
+            "Fractured Skies",
+            false,
+        )
+        .with_plugin_nav(
+            Some("alb:333".to_owned()),
+            vec![
+                ("Flay!".to_owned(), "art:111".to_owned()),
+                ("yoominel".to_owned(), "art:222".to_owned()),
+            ],
+        );
+        track.artist = Some("Flay! / yoominel".to_owned());
+        assert_eq!(track.plugin_album_id(), Some("alb:333"));
+        assert_eq!(track.plugin_artist_id_for("Flay!"), Some("art:111"));
+        assert_eq!(track.plugin_artist_id_for("yoominel"), Some("art:222"));
+        assert_eq!(track.plugin_artist_id_for("YOOMINEL"), Some("art:222"));
+        assert_eq!(track.plugin_artist_id_for("unknown"), None);
     }
 }

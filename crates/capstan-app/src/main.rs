@@ -83,7 +83,7 @@ fn main() {
         let plugin_host = match PluginHostManager::open(
             &data_dir,
             API_VERSION,
-            env!("CARGO_PKG_VERSION"),
+            env!("CAPSTAN_PRODUCT_VERSION"),
             safe_mode,
             wasm_backend,
         ) {

@@ -8,13 +8,15 @@ use crate::components::SettingsEntity;
 use crate::entities::{PlaybackEntity, PlaybackEvent};
 use crate::platform::*;
 use crate::settings::Settings;
-use capstan_core::lyrics::load_for_audio_with_path;
+use capstan_core::lyrics::{LyricLine, LyricWord, Lyrics, load_for_audio_with_path};
 use capstan_core::{Track, TrackId, artist_keys_str, sidecar_path};
 use capstan_lyrics::{
-    DocumentMetadata, LyricCandidate, LyricDocument, LyricProvider, LyricsError, LyricsService,
-    ReplaceMode, RequestControl, SearchQuery, SearchResults, SourceFormat, auto_candidates,
-    auto_eligible, write_sidecar, write_sidecar_with,
+    DocumentMetadata, DynamicLyricCandidate, ExternalLyricProvider, LyricCandidate, LyricDocument,
+    LyricProvider, LyricProviderId, LyricsError, LyricsService, ReplaceMode, RequestControl,
+    SearchQuery, SearchResults, SourceFormat, auto_candidates, auto_eligible, write_sidecar,
+    write_sidecar_with,
 };
+use capstan_plugin_host::{PluginHostManager, PluginLyricDocument};
 
 const AUTO_BUDGET: Duration = Duration::from_secs(20);
 const MANUAL_BUDGET: Duration = Duration::from_secs(30);
@@ -45,6 +47,9 @@ pub enum LyricOrigin {
     Temporary {
         provider: LyricProvider,
     },
+    PluginTemporary {
+        provider_name: String,
+    },
     Downloaded {
         provider: LyricProvider,
         path: PathBuf,
@@ -56,9 +61,145 @@ impl std::fmt::Display for LyricOrigin {
         match self {
             Self::Sidecar { .. } => f.write_str("本地"),
             Self::Temporary { provider } => write!(f, "临时 · {provider}"),
+            Self::PluginTemporary { provider_name } => write!(f, "插件 · {provider_name}"),
             Self::Downloaded { provider, .. } => write!(f, "{provider}"),
         }
     }
+}
+
+/// 将已启用且声明 `lyrics.provider` 权限的插件桥接进 `capstan-lyrics` 动态注册表。
+struct PluginLyricAdapter {
+    id: LyricProviderId,
+    plugin_id: String,
+    label: String,
+    host: Arc<PluginHostManager>,
+}
+
+impl ExternalLyricProvider for PluginLyricAdapter {
+    fn id(&self) -> &LyricProviderId {
+        &self.id
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn search(
+        &self,
+        query: &SearchQuery,
+        control: &RequestControl,
+    ) -> Result<Vec<DynamicLyricCandidate>, LyricsError> {
+        control.check()?;
+        let artist = query.artists.join(", ");
+        let duration_ms = query.duration.map(|d| d.as_millis() as u64);
+        let ids = self
+            .host
+            .search_lyrics(
+                &self.plugin_id,
+                &query.title,
+                &artist,
+                query.album.as_deref(),
+                duration_ms,
+            )
+            .map_err(|error| LyricsError::InvalidPayload(error.to_string()))?;
+        Ok(ids
+            .into_iter()
+            .enumerate()
+            .map(|(idx, candidate_id)| DynamicLyricCandidate {
+                provider: self.id.clone(),
+                provider_song_id: candidate_id,
+                title: query.title.clone(),
+                artists: query.artists.clone(),
+                album: query.album.clone(),
+                duration: query.duration,
+                score: 90u8.saturating_sub((idx as u8).saturating_mul(5)),
+            })
+            .collect())
+    }
+
+    fn fetch(
+        &self,
+        candidate: &DynamicLyricCandidate,
+        control: &RequestControl,
+    ) -> Result<LyricDocument, LyricsError> {
+        control.check()?;
+        let raw = self
+            .host
+            .fetch_lyrics(&self.plugin_id, &candidate.provider_song_id)
+            .map_err(|error| LyricsError::InvalidPayload(error.to_string()))?;
+        plugin_lyric_to_document(&raw, &self.label, candidate)
+    }
+}
+
+fn plugin_lyric_to_document(
+    raw: &PluginLyricDocument,
+    label: &str,
+    candidate: &DynamicLyricCandidate,
+) -> Result<LyricDocument, LyricsError> {
+    let offset = i64::from(raw.offset_ms);
+    let shift = |ms: u32| -> Duration {
+        let adjusted = (i64::from(ms) + offset).max(0) as u64;
+        Duration::from_millis(adjusted)
+    };
+    let mut lines: Vec<LyricLine> = raw
+        .lines
+        .iter()
+        .map(|line| {
+            let text: String = line.words.iter().map(|w| w.text.as_str()).collect();
+            let words: Vec<LyricWord> = if line.words.len() > 1 {
+                line.words
+                    .iter()
+                    .map(|w| LyricWord {
+                        start: shift(w.start_ms),
+                        end: shift(w.end_ms),
+                        text: w.text.clone(),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            LyricLine {
+                start: shift(line.start_ms),
+                end: shift(line.end_ms),
+                text,
+                translation: line
+                    .translation
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                romaji: line
+                    .romaji
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                words,
+            }
+        })
+        .filter(|line| !line.text.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        return Err(LyricsError::NoLyrics);
+    }
+    lines.sort_by_key(|line| line.start);
+    let lyrics = Lyrics {
+        lines,
+        title: Some(candidate.title.clone()),
+        artist: (!candidate.artists.is_empty()).then(|| candidate.artists.join(", ")),
+        album: candidate.album.clone(),
+    };
+    let metadata = DocumentMetadata {
+        title: lyrics.title.clone(),
+        artist: lyrics.artist.clone(),
+        album: lyrics.album.clone(),
+    };
+    Ok(capstan_lyrics::document::build(
+        &lyrics,
+        SourceFormat::Lrc,
+        label,
+        &metadata,
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -87,7 +228,7 @@ impl EventEmitter<LyricsEvent> for LyricsEntity {}
 #[derive(Clone, Debug)]
 struct CacheEntry {
     document: Arc<LyricDocument>,
-    provider: LyricProvider,
+    origin: LyricOrigin,
 }
 
 /// 进程内临时歌词。最近使用移到尾部，超过 64 首时淘汰最久未用的一首。
@@ -105,12 +246,12 @@ impl TemporaryCache {
         self.entries.get(&id)
     }
 
-    fn insert(&mut self, id: TrackId, provider: LyricProvider, document: Arc<LyricDocument>) {
+    fn insert(&mut self, id: TrackId, origin: LyricOrigin, document: Arc<LyricDocument>) {
         if self.entries.contains_key(&id) {
             self.order.retain(|item| *item != id);
         }
         self.order.push_back(id);
-        self.entries.insert(id, CacheEntry { document, provider });
+        self.entries.insert(id, CacheEntry { document, origin });
         while self.order.len() > TEMP_CACHE_CAP {
             if let Some(oldest) = self.order.pop_front() {
                 self.entries.remove(&oldest);
@@ -340,11 +481,13 @@ fn check_auto_stage(cancel: &AtomicBool, started: Instant) -> Result<(), LyricsE
     budget_result(started, AUTO_BUDGET, Ok(()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_auto_network(
     track: &Track,
     config: &AutoConfig,
     service: Option<&Arc<LyricsService>>,
     service_error: Option<&str>,
+    plugin_host: Option<&Arc<PluginHostManager>>,
     cancel: &Arc<AtomicBool>,
     write_started: &AtomicBool,
     started: Instant,
@@ -352,15 +495,34 @@ fn run_auto_network(
 ) -> Result<Option<ResolvedLyrics>, LyricsError> {
     check_auto_stage(cancel, started)?;
     let control = RequestControl::from_flag(Arc::clone(cancel), Some(started + AUTO_BUDGET));
+    let query = track_query(track);
+
+    // 插件/流媒体曲目直接使用来源插件歌词，不受本地音乐歌词源设置开关约束。
+    if track.is_remote() {
+        if let (Some(host), Some((plugin_id, item_id))) = (plugin_host, track.plugin_origin())
+            && let Some(direct) = try_direct_plugin_lyrics(track, &query, host, plugin_id, item_id)
+        {
+            return Ok(Some(direct));
+        }
+        if let Some(service) = service
+            && let Some(plugin_hit) = try_plugin_auto_lyrics(track, &query, service, &control)
+        {
+            return Ok(Some(plugin_hit));
+        }
+        return Ok(None);
+    }
+
     let service = service.ok_or_else(|| {
         LyricsError::InvalidPayload(service_error.unwrap_or("歌词服务不可用").to_owned())
     })?;
-    let query = track_query(track);
     check_auto_stage(cancel, started)?;
     let results = service.search_with_control(&query, &config.providers, &control);
     check_auto_stage(cancel, started)?;
     let candidates = auto_candidates(&query, &results.candidates);
     if candidates.is_empty() {
+        if let Some(plugin_hit) = try_plugin_auto_lyrics(track, &query, service, &control) {
+            return Ok(Some(plugin_hit));
+        }
         return Err(auto_search_error(&results, &config.providers));
     }
     for candidate in candidates.into_iter().take(3) {
@@ -375,7 +537,7 @@ fn run_auto_network(
         }
         check_auto_stage(cancel, started)?;
         let document = Arc::new(document);
-        if !config.save_to_disk {
+        if !config.save_to_disk || track.is_remote() {
             return Ok(Some(ResolvedLyrics {
                 track_id: track.id,
                 document,
@@ -416,13 +578,88 @@ fn run_auto_network(
         }));
     }
     check_auto_stage(cancel, started)?;
+    if let Some(plugin_hit) = try_plugin_auto_lyrics(track, &query, service, &control) {
+        return Ok(Some(plugin_hit));
+    }
     Err(LyricsError::NotFound)
+}
+
+fn try_direct_plugin_lyrics(
+    track: &Track,
+    query: &SearchQuery,
+    host: &PluginHostManager,
+    plugin_id: &str,
+    item_id: &str,
+) -> Option<ResolvedLyrics> {
+    let provider_name = host
+        .lyrics_providers()
+        .into_iter()
+        .find(|(id, _)| id == plugin_id)
+        .map(|(_, name)| name)?;
+    let raw = host.fetch_lyrics(plugin_id, item_id).ok()?;
+    let candidate = DynamicLyricCandidate {
+        provider: LyricProviderId::new(format!("plugin:{plugin_id}")),
+        provider_song_id: item_id.to_owned(),
+        title: query.title.clone(),
+        artists: query.artists.clone(),
+        album: query.album.clone(),
+        duration: query.duration,
+        score: 100,
+    };
+    let document = plugin_lyric_to_document(&raw, &provider_name, &candidate).ok()?;
+    (!document.lyrics.is_empty()).then(|| ResolvedLyrics {
+        track_id: track.id,
+        document: Arc::new(document),
+        origin: LyricOrigin::PluginTemporary { provider_name },
+    })
+}
+
+fn try_plugin_auto_lyrics(
+    track: &Track,
+    query: &SearchQuery,
+    service: &LyricsService,
+    control: &RequestControl,
+) -> Option<ResolvedLyrics> {
+    let preferred_provider = track
+        .plugin_origin()
+        .map(|(plugin_id, _)| LyricProviderId::new(format!("plugin:{plugin_id}")));
+    let mut external_ids: Vec<(LyricProviderId, String)> = service
+        .registered_providers()
+        .into_iter()
+        .filter(|(id, _)| id.as_builtin().is_none())
+        .collect();
+    if external_ids.is_empty() {
+        return None;
+    }
+    if let Some(pref) = &preferred_provider
+        && let Some(pos) = external_ids.iter().position(|(id, _)| id == pref)
+    {
+        let item = external_ids.remove(pos);
+        external_ids.insert(0, item);
+    }
+    let ids: Vec<LyricProviderId> = external_ids.iter().map(|(id, _)| id.clone()).collect();
+    let results = service.search_dynamic(query, &ids, control);
+    for candidate in results.candidates.into_iter().take(3) {
+        if let Ok(document) = service.fetch_dynamic(&candidate, control)
+            && !document.lyrics.is_empty()
+        {
+            let provider_name = service.registry().label_of(&candidate.provider);
+            return Some(ResolvedLyrics {
+                track_id: track.id,
+                document: Arc::new(document),
+                origin: LyricOrigin::PluginTemporary { provider_name },
+            });
+        }
+    }
+    None
 }
 
 /// 歌词任务唯一所有者。网络、本地解析和磁盘写入都不在 UI/音频线程执行。
 pub struct LyricsEntity {
     service: Option<Arc<LyricsService>>,
     service_error: Option<String>,
+    plugin_host: Option<Arc<PluginHostManager>>,
+    registered_plugin_ids: Vec<LyricProviderId>,
     write_lock: Arc<Mutex<()>>,
     cache: TemporaryCache,
     state: LyricsState,
@@ -495,6 +732,8 @@ impl LyricsEntity {
         Self {
             service,
             service_error,
+            plugin_host: None,
+            registered_plugin_ids: Vec::new(),
             write_lock: Arc::new(Mutex::new(())),
             cache: TemporaryCache::default(),
             state: LyricsState::Idle,
@@ -522,6 +761,35 @@ impl LyricsEntity {
 
     pub fn state(&self) -> &LyricsState {
         &self.state
+    }
+
+    /// 绑定插件宿主管理器，并立即把已启用的歌词插件注册到 [`LyricsService`]。
+    pub fn set_plugin_host(&mut self, host: Option<Arc<PluginHostManager>>) {
+        self.plugin_host = host;
+        self.sync_plugin_providers();
+    }
+
+    /// 根据当前插件启停状态同步 `LyricProviderRegistry` 中的插件歌词提供方。
+    pub fn sync_plugin_providers(&mut self) {
+        let Some(service) = &self.service else {
+            return;
+        };
+        for old in self.registered_plugin_ids.drain(..) {
+            service.unregister_provider(&old);
+        }
+        let Some(host) = &self.plugin_host else {
+            return;
+        };
+        for (plugin_id, plugin_name) in host.lyrics_providers() {
+            let provider_id = LyricProviderId::new(format!("plugin:{plugin_id}"));
+            service.register_provider(Arc::new(PluginLyricAdapter {
+                id: provider_id.clone(),
+                plugin_id,
+                label: plugin_name,
+                host: Arc::clone(host),
+            }));
+            self.registered_plugin_ids.push(provider_id);
+        }
     }
 
     pub const fn current_track_id(&self) -> Option<TrackId> {
@@ -576,9 +844,7 @@ impl LyricsEntity {
             self.state = LyricsState::Ready(Arc::new(ResolvedLyrics {
                 track_id: track.id,
                 document: Arc::clone(&entry.document),
-                origin: LyricOrigin::Temporary {
-                    provider: entry.provider,
-                },
+                origin: entry.origin.clone(),
             }));
             cx.emit(LyricsEvent::Changed);
             cx.notify();
@@ -615,6 +881,11 @@ impl LyricsEntity {
                 cx.notify();
             });
         }));
+        // 远程/插件曲目跳过本地侧文件扫描与本地音乐歌词开关，直接向来源插件请求歌词。
+        if track.is_remote() {
+            self.start_auto_network(track, generation, started, write_started, cx);
+            return;
+        }
         let executor = cx.background_executor().clone();
         let local_track = track.clone();
         let local_write_started = Arc::clone(&write_started);
@@ -678,6 +949,7 @@ impl LyricsEntity {
         let executor = cx.background_executor().clone();
         let service = self.service.clone();
         let service_error = self.service_error.clone();
+        let plugin_host = self.plugin_host.clone();
         let write_lock = Arc::clone(&self.write_lock);
         let cancel = Arc::new(AtomicBool::new(false));
         self.auto_cancel = Some(Arc::clone(&cancel));
@@ -692,6 +964,7 @@ impl LyricsEntity {
                         &config,
                         service.as_ref(),
                         service_error.as_deref(),
+                        plugin_host.as_ref(),
                         &worker_cancel,
                         &write_started,
                         started,
@@ -733,9 +1006,15 @@ impl LyricsEntity {
         }
         match result {
             Ok(Some(resolved)) => {
-                if let LyricOrigin::Temporary { provider } = &resolved.origin {
-                    self.cache
-                        .insert(track_id, *provider, Arc::clone(&resolved.document));
+                if matches!(
+                    &resolved.origin,
+                    LyricOrigin::Temporary { .. } | LyricOrigin::PluginTemporary { .. }
+                ) {
+                    self.cache.insert(
+                        track_id,
+                        resolved.origin.clone(),
+                        Arc::clone(&resolved.document),
+                    );
                 }
                 self.state = LyricsState::Ready(Arc::new(resolved));
             }
@@ -908,12 +1187,14 @@ impl LyricsEntity {
         provider: LyricProvider,
         track_id: TrackId,
     ) -> bool {
-        self.cache.insert(track_id, provider, Arc::clone(&document));
+        let origin = LyricOrigin::Temporary { provider };
+        self.cache
+            .insert(track_id, origin.clone(), Arc::clone(&document));
         if self.current_track_id == Some(track_id) {
             self.state = LyricsState::Ready(Arc::new(ResolvedLyrics {
                 track_id,
                 document,
-                origin: LyricOrigin::Temporary { provider },
+                origin,
             }));
             true
         } else {

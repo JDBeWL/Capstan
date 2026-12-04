@@ -10,9 +10,10 @@ use crate::common::toast::ToastEntity;
 use crate::components::{
     AlbumGrid, BottomBar, GridEvent, HomeView, LibraryHub, LyricPicker, LyricPickerEvent,
     LyricsView, MiniNowPlaying, MiniPlayerEvent, MixEditor, MixEditorEvent, NowPlaying,
-    NowPlayingEvent, QueuePanel, QueuePanelEvent, SearchBox, SearchBoxEvent, SearchPage, SeekBar,
-    SettingsEntity, SettingsPanel, Sidebar, TopBar, TrackList, TrackListEvent, Transport,
-    TransportEvent, VolumeControl,
+    NowPlayingEvent, PluginCenterEvent, PluginCenterView, PluginDetailView, PluginPageView,
+    QueuePanel, QueuePanelEvent, SearchBox, SearchBoxEvent, SearchPage, SeekBar, SettingsEntity,
+    SettingsPanel, Sidebar, TopBar, TrackList, TrackListEvent, Transport, TransportEvent,
+    VolumeControl,
 };
 use crate::cover::{CoverCache, CoverCacheEvent};
 // `Scope` 必须显式导入。`platform::*` 里带着 `gpui::Scope<'_>`，靠 glob 引进来会撞名。
@@ -24,7 +25,7 @@ use crate::mix_overrides::{MixOverrides, MixOverridesEntity};
 use crate::platform::*;
 use crate::settings::Settings;
 use crate::shell::{NavSection, PanelTab, ShellEntity};
-use capstan_core::TrackId;
+use capstan_core::{Track, TrackId};
 
 mod actions;
 mod controller;
@@ -41,7 +42,8 @@ use views::{ViewEntities, build_views};
 use controller::AppController;
 
 pub use nav::{
-    BACK_INSET_TOP, NavDirection, back_btn, header_back_inset, nav_click, toggle_settings,
+    BACK_INSET_TOP, NavDirection, back_btn, back_hint_for, header_back_inset, inline_back_button,
+    nav_click, toggle_settings,
 };
 
 pub struct RootView {
@@ -65,6 +67,9 @@ pub struct RootView {
     bottom_bar: Entity<BottomBar>,
     top_bar: Entity<TopBar>,
     settings_panel: Entity<SettingsPanel>,
+    plugin_center: Entity<PluginCenterView>,
+    plugin_page: Entity<PluginPageView>,
+    plugin_detail: Entity<PluginDetailView>,
     /// 只在落盘前读「恢复播放位置」开关，不 observe。
     settings: Entity<SettingsEntity>,
     /// 歌词加载、搜索与写盘任务的唯一所有者。
@@ -118,6 +123,8 @@ pub struct RootView {
     controller: AppController,
     /// 插件宿主管理器（由二进制装配层注入 WASM 后端；安全模式或降级时仍可用于查看与管理）。
     plugin_host: Option<Arc<capstan_plugin_host::PluginHostManager>>,
+    /// 启动/安装后刷新插件导航页的后台任务。
+    plugin_pages_task: Option<Task<()>>,
     /// 上次触发预载的播放队列代次。收藏/关注等通知不再无条件重算预载。
     last_queue_revision: u64,
     _subscriptions: Vec<Subscription>,
@@ -173,7 +180,11 @@ impl RootView {
             entity.set_system_appearance_silent(sys_appearance);
             entity
         });
-        let lyrics_entity = cx.new(|cx| LyricsEntity::new(playback.clone(), settings.clone(), cx));
+        let lyrics_entity = cx.new(|cx| {
+            let mut entity = LyricsEntity::new(playback.clone(), settings.clone(), cx);
+            entity.set_plugin_host(plugin_host.clone());
+            entity
+        });
         let lyric_picker =
             cx.new(|cx| LyricPicker::new(lyrics_entity.clone(), settings.clone(), window, cx));
         let analysis = cx.new(|cx| AnalysisEntity::new(persistence.clone(), cx));
@@ -218,7 +229,7 @@ impl RootView {
             &lyrics_entity,
             &lyric_picker,
             &overrides,
-            plugin_host.clone(),
+            plugin_host.as_ref(),
             cx,
         );
         let ViewEntities {
@@ -239,6 +250,9 @@ impl RootView {
             queue_panel,
             mix_editor,
             settings_panel,
+            plugin_center,
+            plugin_page,
+            plugin_detail,
             bottom_bar,
             top_bar,
             toast,
@@ -271,6 +285,9 @@ impl RootView {
             toast,
             top_bar,
             settings_panel,
+            plugin_center,
+            plugin_page,
+            plugin_detail,
             settings,
             lyrics_entity,
             lyric_picker,
@@ -302,6 +319,7 @@ impl RootView {
             window_title: String::new(),
             controller,
             plugin_host,
+            plugin_pages_task: None,
             last_queue_revision: 0,
             _subscriptions: Vec::new(),
         };
@@ -327,7 +345,120 @@ impl RootView {
             cx,
         );
         view.attach_taskbar(window, cx);
+        view.apply_cache_budget(cx);
+        view.refresh_plugin_pages(cx);
         view
+    }
+
+    /// 把用户选择的统一缓存上限同步到封面内存/磁盘缓存与流媒体磁盘缓存。
+    fn apply_cache_budget(&self, cx: &mut Context<Self>) {
+        let budget = self.settings.read(cx).settings().cache_budget;
+        capstan_audio::set_stream_cache_budget(budget.stream_disk_bytes());
+        self.covers.update(cx, |covers, cx| {
+            covers.set_budget(budget.cover_memory_bytes(), budget.cover_disk_bytes(), cx);
+        });
+    }
+
+    /// 在后台读取已启用插件的导航页与音乐来源，再把结果写回外壳并刷新插件中心摘要。
+    fn refresh_plugin_pages(&mut self, cx: &mut Context<Self>) {
+        let Some(host) = self.plugin_host.clone() else {
+            return;
+        };
+        let shell = self.shell.clone();
+        let plugin_center = self.plugin_center.clone();
+        let sidebar = self.sidebar.clone();
+        let executor = cx.background_executor().clone();
+        self.plugin_pages_task = Some(cx.spawn(async move |_, cx| {
+            let (entries, source_entries) = executor
+                .spawn(async move {
+                    let _ = host.refresh_ui_pages();
+                    (host.ui_pages(), host.music_sources())
+                })
+                .await;
+            let pages: Vec<crate::shell::PluginPageRef> = entries
+                .into_iter()
+                .map(|entry| crate::shell::PluginPageRef {
+                    plugin_id: entry.plugin_id,
+                    plugin_name: entry.plugin_name,
+                    page_id: entry.page.id,
+                    title: entry.page.title,
+                    icon: entry.page.icon,
+                })
+                .collect();
+            let sources: Vec<crate::shell::MusicSourceInfo> = source_entries
+                .into_iter()
+                .map(|source| {
+                    let source_pages = source
+                        .pages
+                        .into_iter()
+                        .map(|page| crate::shell::PluginPageRef {
+                            plugin_id: source.plugin_id.clone(),
+                            plugin_name: source.name.clone(),
+                            page_id: page.id,
+                            title: page.title,
+                            icon: page.icon,
+                        })
+                        .collect();
+                    crate::shell::MusicSourceInfo {
+                        plugin_id: source.plugin_id,
+                        name: source.name,
+                        description: source.description,
+                        icon_path: source.icon_path,
+                        accent_color: source.accent_color,
+                        connected: source.status.connected,
+                        supports_auth: source.status.supports_auth,
+                        status_summary: source.status.summary,
+                        account_name: source.status.account_name,
+                        pages: source_pages,
+                    }
+                })
+                .collect();
+            shell.update(cx, |shell, cx| {
+                shell.set_plugin_catalog(pages, sources, cx);
+            });
+            plugin_center.update(cx, PluginCenterView::refresh_rows);
+            sidebar.update(cx, Sidebar::invalidate_remote);
+        }));
+    }
+
+    /// 插件安装、启停、登录或客制化变更后的统一刷新入口。
+    fn on_plugins_changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_plugin_pages(cx);
+        self.plugin_page
+            .update(cx, PluginPageView::invalidate_cache);
+        self.plugin_detail
+            .update(cx, PluginDetailView::invalidate_cache);
+        self.sidebar.update(cx, Sidebar::invalidate_remote);
+        self.lyrics_entity
+            .update(cx, |lyrics, _| lyrics.sync_plugin_providers());
+    }
+
+    /// 把播放生命周期事件投递给已启用插件。WASM 调用放到背景执行器，绝不阻塞 UI 帧。
+    fn dispatch_plugin_event(&self, kind: &str, payload: &str, cx: &mut Context<Self>) {
+        let Some(host) = self.plugin_host.clone() else {
+            return;
+        };
+        let kind = kind.to_owned();
+        let payload = payload.to_owned();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |_, _| {
+            executor
+                .spawn(async move { host.dispatch_event(&kind, &payload) })
+                .await;
+        })
+        .detach();
+    }
+
+    /// 插件事件里的曲目摘要。
+    fn plugin_track_payload(track: &Track) -> String {
+        serde_json::json!({
+            "title": track.title,
+            "artist": track.artist,
+            "album": track.album,
+            "duration_ms": track.duration.map(|duration| duration.as_millis() as u64),
+            "is_live": track.is_live(),
+        })
+        .to_string()
     }
 
     /// 把播放、外壳与曲库的只读状态压成快照交给设置面板。
@@ -370,6 +501,10 @@ impl RootView {
             }
             SettingsPanelEvent::RefreshTags => {
                 self.library.update(cx, LibraryEntity::refresh_tags);
+            }
+            SettingsPanelEvent::OpenPluginCenter => {
+                self.shell
+                    .update(cx, |shell, cx| shell.open_plugin_center(None, cx));
             }
         }
     }
@@ -547,16 +682,33 @@ const WINDOW_SAVE_DELAY_MS: u64 = 600;
 
 /// 窗口在窗口态下的位置与尺寸。最大化与全屏时 gpui 报的是还原尺寸，存下来会让下次
 /// 以窗口态开局，与用户关窗时的状态不符，因此只认窗口态。
-/// 副标题里的一份迷你信息被点了一下：封面与歌名进歌词，艺术家名进对应详情。
+/// 副标题里的一份迷你信息被点了一下：封面与歌名进歌词，艺术家名与专辑名按来源进对应详情。
 fn handle_mini_player_event(this: &mut RootView, event: &MiniPlayerEvent, cx: &mut App) {
     match event {
         MiniPlayerEvent::OpenNowPlaying => open_lyrics(this, cx),
         MiniPlayerEvent::OpenArtist(name) => {
+            let current = this.playback.read(cx).current().cloned();
             this.shell.update(cx, ShellEntity::close_lyrics);
-            crate::shell::enter_scope_from_here(
-                Scope::Artist(name.clone()),
+            crate::components::plugin_page::open_track_artist(
+                current.as_ref(),
+                name,
+                this.plugin_host.clone(),
                 &this.shell,
                 &this.library,
+                Some(&this.toast),
+                cx,
+            );
+        }
+        MiniPlayerEvent::OpenAlbum(title) => {
+            let current = this.playback.read(cx).current().cloned();
+            this.shell.update(cx, ShellEntity::close_lyrics);
+            crate::components::plugin_page::open_track_album(
+                current.as_ref(),
+                title,
+                this.plugin_host.clone(),
+                &this.shell,
+                &this.library,
+                Some(&this.toast),
                 cx,
             );
         }

@@ -24,8 +24,7 @@ impl LyricsView {
         let mut placeholder =
             crate::common::cover::monogram(Some('♪'), cover_px, theme::radius_lg());
         if let Some(t) = current {
-            let state =
-                crate::common::cover::cover_state(&self.covers, &self.library, t.id, cover_px, cx);
+            let state = crate::common::cover::cover_state_for_track(&self.covers, t, cover_px, cx);
             let initial = crate::common::cover::initial_of(&t.title);
             match state {
                 crate::common::cover::Cover::Ready(image) => {
@@ -121,9 +120,12 @@ impl LyricsView {
 
         let artist_el: AnyElement = navigable_artist_field(
             "lyrics-split-artist",
+            display,
             artist_raw.as_deref(),
             &self.library,
             &self.shell,
+            &self.toast,
+            self.plugin_host.as_ref(),
         )
         .text_size(px(theme::FONT_SUBTITLE))
         .text_color(theme::text_muted())
@@ -142,6 +144,9 @@ impl LyricsView {
             Some(album) => {
                 let nav_lib = self.library.clone();
                 let nav_shell = self.shell.clone();
+                let nav_toast = self.toast.clone();
+                let nav_host = self.plugin_host.clone();
+                let nav_track = display.cloned();
                 let album_label = album.clone();
                 album_row
                     .child(
@@ -155,10 +160,13 @@ impl LyricsView {
                             .hover(|s| s.text_color(theme::text()))
                             .on_click(move |_, _, cx| {
                                 nav_shell.update(cx, ShellEntity::close_lyrics);
-                                crate::shell::enter_scope_from_here(
-                                    Scope::Album(album.clone()),
+                                crate::components::plugin_page::open_track_album(
+                                    nav_track.as_ref(),
+                                    &album,
+                                    nav_host.clone(),
                                     &nav_shell,
                                     &nav_lib,
+                                    Some(&nav_toast),
                                     cx,
                                 );
                             })

@@ -356,14 +356,7 @@ pub fn prepare_plugin_from_path(
         source,
     })?;
     let staged = if metadata.is_dir() {
-        stage_dir(
-            &path,
-            &staging_root,
-            PackageKind::Plugin,
-            None,
-            host_api,
-            host_capstan,
-        )?
+        stage_local_plugin_dir(&path, &staging_root, host_api, host_capstan)?
     } else {
         let extension = path
             .extension()
@@ -396,6 +389,79 @@ pub fn prepare_plugin_from_path(
         host_api,
         host_capstan,
     )
+}
+
+fn stage_local_plugin_dir(
+    dir: &Path,
+    staging_root: &Path,
+    host_api: &str,
+    host_capstan: &str,
+) -> Result<StagedPackage, PkgError> {
+    // 若用户选中的是插件仓库根目录（含 manifest.toml 但未在根目录放置编译后的 plugin.wasm），
+    // 自动探测 `dist/*.capstan-pkg` 或 `dist/unpacked/`，避免误把整棵源码树当成包体导入。
+    let manifest_path = dir.join("manifest.toml");
+    let has_direct_entrypoint = manifest_path.is_file()
+        && fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|text| capstan_plugin_api::PluginManifest::parse(&text).ok())
+            .is_some_and(|manifest| dir.join(&manifest.entrypoint).is_file());
+
+    if !has_direct_entrypoint {
+        let dist_dir = dir.join("dist");
+        if let Some(pkg_zip) = find_first_plugin_archive(&dist_dir) {
+            return stage_zip(
+                &pkg_zip,
+                staging_root,
+                PackageKind::Plugin,
+                None,
+                host_api,
+                host_capstan,
+            );
+        }
+        let unpacked = dist_dir.join("unpacked");
+        if unpacked.join("manifest.toml").is_file() {
+            return stage_dir(
+                &unpacked,
+                staging_root,
+                PackageKind::Plugin,
+                None,
+                host_api,
+                host_capstan,
+            );
+        }
+        if manifest_path.is_file() && dir.join("Cargo.toml").is_file() {
+            return Err(PkgError::MissingRoot(format!(
+                "已编译的 plugin.wasm 或 dist/*.capstan-pkg（{} 是插件源码目录）",
+                dir.display()
+            )));
+        }
+    }
+
+    stage_dir(
+        dir,
+        staging_root,
+        PackageKind::Plugin,
+        None,
+        host_api,
+        host_capstan,
+    )
+}
+
+fn find_first_plugin_archive(dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut matches: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("capstan-pkg"))
+        })
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1330,5 +1396,45 @@ secrets = true
             missing.to_string().contains(".capstan-pkg"),
             "报错应明确提示缺少预编译 .capstan-pkg：{missing}"
         );
+    }
+
+    #[test]
+    fn local_plugin_repo_directory_uses_dist_archive_and_ignores_target_dir() {
+        let manifest = r#"
+schema_version = 1
+id = "com.example.demo"
+name = "Demo"
+version = "1.0.0"
+api_version = "0.1.0"
+entrypoint = "plugin.wasm"
+"#;
+        let temp = tempfile::tempdir().expect("临时目录");
+        let repo = temp.path().join("capstan-plugin-demo");
+        let dist = repo.join("dist");
+        let target = repo.join("target");
+        fs::create_dir_all(&dist).expect("dist");
+        fs::create_dir_all(&target).expect("target");
+        fs::write(repo.join("Cargo.toml"), "[package]\nname=\"demo\"\n").expect("Cargo.toml");
+        fs::write(repo.join("manifest.toml"), manifest).expect("manifest");
+        // 放一个占空间的伪构建产物，验证不会误触发包体积上限
+        fs::write(target.join("huge.bin"), vec![0u8; 1024 * 1024]).expect("target");
+        let pkg_path = dist.join("demo-v1.0.0.capstan-pkg");
+        {
+            let file = fs::File::create(&pkg_path).expect("zip");
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("manifest.toml", opts).expect("start");
+            std::io::Write::write_all(&mut zip, manifest.as_bytes()).expect("write");
+            zip.start_file("plugin.wasm", opts).expect("start wasm");
+            std::io::Write::write_all(&mut zip, b"\0asm\x01\0\0\0").expect("write wasm");
+            zip.finish().expect("finish");
+        }
+
+        let plugins = temp.path().join("plugins");
+        let pending =
+            super::prepare_plugin_from_path(&repo.to_string_lossy(), &plugins, "0.1.0", "0.9.0")
+                .expect("选择带 dist/*.capstan-pkg 的插件仓库目录应直接解析成功");
+        assert_eq!(pending.id, "com.example.demo");
+        assert_eq!(pending.version, "1.0.0");
     }
 }

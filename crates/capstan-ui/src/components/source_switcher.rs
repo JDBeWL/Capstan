@@ -1,0 +1,374 @@
+//! 音乐来源切换浮层与插件品牌图标缓存。
+//!
+//! 浮层挂在根视图覆盖层中，点击外部透明遮罩或按 Esc 收起，避免被顶栏高度裁剪或干扰窗口拖拽命中测试。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::SystemTime;
+
+use crate::common::thousands;
+use crate::components::SettingsEntity;
+use crate::entities::LibraryEntity;
+use crate::icon::{Glyph, icon, icon_inherit};
+use crate::platform::*;
+use crate::shell::{MusicSource, MusicSourceInfo, ShellEntity};
+use crate::theme;
+
+const ICON_DECODE_MAX: u32 = 128;
+const POPOVER_W: f32 = 286.0;
+
+#[derive(Clone)]
+struct CachedIcon {
+    modified: Option<SystemTime>,
+    len: u64,
+    image: Option<Arc<RenderImage>>,
+}
+
+static PLUGIN_ICON_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedIcon>>> = OnceLock::new();
+
+/// 解码并缓存插件包内的品牌图标（PNG、WebP 或 JPEG），按文件长度与修改时间失效旧图。
+pub(crate) fn cached_plugin_icon(path: &Path) -> Option<Arc<RenderImage>> {
+    let meta = std::fs::metadata(path).ok()?;
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    let cache = PLUGIN_ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.get(path)
+            && entry.len == len
+            && entry.modified == modified
+        {
+            return entry.image.clone();
+        }
+    }
+    let decoded = decode_icon_file(path);
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.len() >= 64 && !guard.contains_key(path) {
+        guard.clear();
+    }
+    guard.insert(
+        path.to_path_buf(),
+        CachedIcon {
+            modified,
+            len,
+            image: decoded.clone(),
+        },
+    );
+    decoded
+}
+
+fn decode_icon_file(path: &Path) -> Option<Arc<RenderImage>> {
+    let bytes = std::fs::read(path).ok()?;
+    let dynamic = image::load_from_memory(&bytes).ok()?;
+    let (w, h) = (dynamic.width(), dynamic.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let resized = if w > ICON_DECODE_MAX || h > ICON_DECODE_MAX {
+        dynamic.thumbnail(ICON_DECODE_MAX, ICON_DECODE_MAX)
+    } else {
+        dynamic
+    };
+    let mut rgba = resized.to_rgba8();
+    // GPUI 的 Windows 纹理按 BGRA 上传，红蓝通道需对调。
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new([image::Frame::new(rgba)])))
+}
+
+/// 解析 `#RRGGBB` 十六进制品牌色。
+#[must_use]
+pub(crate) fn parse_hex_color(raw: Option<&str>) -> Option<Rgba> {
+    let hex = raw?.trim().strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let value = u32::from_str_radix(hex, 16).ok()?;
+    Some(rgb(value))
+}
+
+/// 渲染插件品牌图标；无包内图片时回退到品牌色底板加音符图标。
+pub(crate) fn plugin_brand_icon(
+    icon_path: Option<&Path>,
+    accent_color: Option<&str>,
+    size: f32,
+    radius: f32,
+) -> AnyElement {
+    let radius = if theme::is_industrial() { 0.0 } else { radius };
+    if let Some(image) = icon_path.and_then(cached_plugin_icon) {
+        return div()
+            .flex_none()
+            .size(px(size))
+            .rounded(px(radius))
+            .overflow_hidden()
+            .child(
+                img(ImageSource::Render(image))
+                    .size_full()
+                    .rounded(px(radius))
+                    .object_fit(ObjectFit::Cover),
+            )
+            .into_any_element();
+    }
+    let brand_bg = parse_hex_color(accent_color);
+    let bg = brand_bg.unwrap_or_else(theme::elevated);
+    let fg = if brand_bg.is_some() {
+        rgb(0x00ff_ffff)
+    } else {
+        theme::text_muted()
+    };
+    div()
+        .flex_none()
+        .size(px(size))
+        .rounded(px(radius))
+        .bg(bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon(Glyph::Music, (size * 0.52).clamp(11., 24.), fg))
+        .into_any_element()
+}
+
+/// 渲染本地音乐图标。Endfield 下保持直角，其余主题沿用圆角。
+pub(crate) fn local_source_icon(size: f32, radius: f32) -> AnyElement {
+    let radius = if theme::is_industrial() { 0.0 } else { radius };
+    div()
+        .flex_none()
+        .size(px(size))
+        .rounded(px(radius))
+        .bg(theme::elevated())
+        .border_1()
+        .border_color(theme::border())
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(theme::text())
+        .child(icon_inherit(Glyph::Music, (size * 0.52).clamp(11., 24.)))
+        .into_any_element()
+}
+
+/// 根视图覆盖层绘制的「音乐来源」切换浮层。
+pub(crate) fn render_overlay(
+    shell: &Entity<ShellEntity>,
+    library: &Entity<LibraryEntity>,
+    settings: &Entity<SettingsEntity>,
+    cx: &App,
+) -> AnyElement {
+    let (active, sources) = {
+        let read = shell.read(cx);
+        (read.active_source().clone(), read.music_sources().to_vec())
+    };
+    let album_count = library.read(cx).album_count();
+    let track_count = library.read(cx).len();
+    let local_subtitle = if album_count > 0 || track_count == 0 {
+        format!("{} 张专辑", thousands(album_count))
+    } else {
+        format!("{} 首曲目", thousands(track_count))
+    };
+
+    let close_shell = shell.clone();
+    let backdrop = div()
+        .id("source-switcher-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            close_shell.update(cx, ShellEntity::close_source_switcher);
+        });
+
+    let mut list = div().flex().flex_col().gap(px(4.));
+    list = list.child(source_row(
+        "source-opt-local",
+        local_source_icon(36.0, 9.0),
+        "本地音乐".to_owned(),
+        local_subtitle,
+        active.is_local(),
+        {
+            let shell = shell.clone();
+            let settings = settings.clone();
+            move |_, _, cx| {
+                settings.update(cx, |settings, cx| {
+                    settings.set_active_source(MusicSource::Local, cx);
+                });
+                shell.update(cx, |shell, cx| {
+                    shell.select_source(MusicSource::Local, cx);
+                });
+            }
+        },
+    ));
+
+    for (index, source) in sources.iter().enumerate() {
+        let selected = active.plugin_id() == Some(source.plugin_id.as_str());
+        list = list.child(plugin_source_row(index, source, selected, shell, settings));
+    }
+
+    let manage_shell = shell.clone();
+    let manage_row = div()
+        .id("source-opt-manage-plugins")
+        .w_full()
+        .px(px(10.))
+        .py(px(9.))
+        .rounded(px(theme::radius_md()))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .cursor_pointer()
+        .text_color(theme::text_muted())
+        .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+        .on_click(move |_, _, cx| {
+            manage_shell.update(cx, |shell, cx| shell.open_plugin_center(None, cx));
+        })
+        .child(icon_inherit(Glyph::Plugins, 16.))
+        .child(
+            div()
+                .text_size(px(theme::FONT_BODY))
+                .font_weight(theme::WEIGHT_BUTTON)
+                .child("管理插件"),
+        );
+
+    let card_radius = if theme::is_industrial() {
+        0.0
+    } else {
+        theme::radius_lg().max(12.0)
+    };
+    let card = div()
+        .id("source-switcher-card")
+        .absolute()
+        .top(px(theme::TOP_BAR_H + 4.0))
+        .left(px(theme::GAP_XL))
+        .w(px(POPOVER_W))
+        .p(px(12.))
+        .rounded(px(card_radius))
+        .bg(theme::panel())
+        .border_1()
+        .border_color(theme::border_strong())
+        .shadow(theme::card_shadow())
+        .occlude()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .px(px(8.))
+                .pb(px(8.))
+                .text_size(px(theme::FONT_CAPTION))
+                .font_weight(theme::WEIGHT_SUBTITLE)
+                .text_color(theme::text_muted())
+                .child("音乐来源"),
+        )
+        .child(list)
+        .child(div().my(px(8.)).h(px(1.)).w_full().bg(theme::border()))
+        .child(manage_row);
+
+    div()
+        .absolute()
+        .inset_0()
+        .child(backdrop)
+        .child(card)
+        .into_any_element()
+}
+
+fn plugin_source_row(
+    index: usize,
+    source: &MusicSourceInfo,
+    selected: bool,
+    shell: &Entity<ShellEntity>,
+    settings: &Entity<SettingsEntity>,
+) -> AnyElement {
+    let plugin_id = source.plugin_id.clone();
+    let shell = shell.clone();
+    let settings = settings.clone();
+    source_row(
+        ElementId::NamedInteger(SharedString::from("source-opt-plugin"), index as u64),
+        plugin_brand_icon(
+            source.icon_path.as_deref(),
+            source.accent_color.as_deref(),
+            36.0,
+            9.0,
+        ),
+        source.name.clone(),
+        source.status_summary.clone(),
+        selected,
+        move |_, _, cx| {
+            let next = MusicSource::Plugin {
+                plugin_id: plugin_id.clone(),
+            };
+            settings.update(cx, |settings, cx| {
+                settings.set_active_source(next.clone(), cx);
+            });
+            shell.update(cx, |shell, cx| shell.select_source(next, cx));
+        },
+    )
+}
+
+fn source_row(
+    id: impl Into<ElementId>,
+    leading: AnyElement,
+    title: String,
+    subtitle: String,
+    selected: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let check_color = if theme::is_plain() {
+        theme::active_row_fg()
+    } else {
+        theme::trace()
+    };
+    let row_radius = if theme::is_industrial() {
+        0.0
+    } else {
+        theme::radius_md().max(10.0)
+    };
+    div()
+        .id(id)
+        .w_full()
+        .px(px(10.))
+        .py(px(9.))
+        .rounded(px(row_radius))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .cursor_pointer()
+        .when(selected, |row| row.bg(theme::elevated()))
+        .hover(|style| style.bg(theme::hover()))
+        .on_click(on_click)
+        .child(leading)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(theme::FONT_BODY + 0.5))
+                        .font_weight(if selected {
+                            FontWeight::BOLD
+                        } else {
+                            theme::WEIGHT_SUBTITLE
+                        })
+                        .text_color(theme::text())
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(theme::FONT_CAPTION))
+                        .text_color(theme::text_muted())
+                        .child(subtitle),
+                ),
+        )
+        .when(selected, |row| {
+            row.child(
+                div()
+                    .flex_none()
+                    .pr(px(2.))
+                    .child(icon(Glyph::Check, 16., check_color)),
+            )
+        })
+        .into_any_element()
+}

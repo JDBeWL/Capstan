@@ -238,20 +238,36 @@ pub const WEIGHT_TRACK: FontWeight = FontWeight::NORMAL;
 /// 形状圆角按风格分派。`默认` 依次为 8、12、16、999，
 /// `Shittim` 依次为 6、10、14、999，`Endfield` 均为 0。
 pub fn radius_sm() -> f32 {
-    runtime::active().geometry.radius.sm
+    if is_industrial() {
+        0.0
+    } else {
+        runtime::active().geometry.radius.sm
+    }
 }
 
 /// 高频工具栏、分段器与色票使用的正交圆角：常规主题 8px，Endfield 保持直角。
 pub fn radius_controls() -> f32 {
-    runtime::active().geometry.radius.controls
+    if is_industrial() {
+        0.0
+    } else {
+        runtime::active().geometry.radius.controls
+    }
 }
 
 pub fn radius_md() -> f32 {
-    runtime::active().geometry.radius.md
+    if is_industrial() {
+        0.0
+    } else {
+        runtime::active().geometry.radius.md
+    }
 }
 
 pub fn radius_lg() -> f32 {
-    runtime::active().geometry.radius.lg
+    if is_industrial() {
+        0.0
+    } else {
+        runtime::active().geometry.radius.lg
+    }
 }
 
 pub fn radius_card() -> f32 {
@@ -259,7 +275,11 @@ pub fn radius_card() -> f32 {
 }
 
 pub fn radius_pill() -> f32 {
-    runtime::active().geometry.radius.pill
+    if is_industrial() {
+        0.0
+    } else {
+        runtime::active().geometry.radius.pill
+    }
 }
 
 /// 切角尺寸。可点的小块切右下角，抽屉切左上角。

@@ -11,7 +11,7 @@ use crate::entities::RepeatState;
 use crate::icon::{Glyph, icon};
 use crate::persist::data_dir;
 use crate::platform::*;
-use crate::settings::{LyricSize, Settings, TrackColumns, WindowRect};
+use crate::settings::{CacheBudget, LyricSize, Settings, TrackColumns, WindowRect};
 use crate::shell::{Density, NavSection, PanelTab, SidebarState};
 use crate::theme;
 use capstan_analysis::{AutoMixPrefs, StylePreference, TransitionLength, TrimLevel};
@@ -38,6 +38,8 @@ pub enum SettingsPanelEvent {
     ImportFolder,
     Rescan,
     RefreshTags,
+    /// 打开独立插件中心页。
+    OpenPluginCenter,
 }
 
 pub use state::*;

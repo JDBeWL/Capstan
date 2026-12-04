@@ -82,6 +82,9 @@ pub struct TrackCatalog {
     /// 外部注入的离线分析 BPM 缓存（未落盘），按 BPM 排序时优先于 `Track::bpm_tag`。
     #[serde(skip)]
     analyzed_bpm: HashMap<TrackId, f32>,
+    /// 插件临时播放队列的曲目表（不落盘、不计入本地曲库统计，只供队列与正在播放检索）。
+    #[serde(skip)]
+    ephemeral: HashMap<TrackId, Track>,
 }
 
 impl TrackCatalog {
@@ -107,11 +110,26 @@ impl TrackCatalog {
     }
 
     pub fn contains(&self, id: TrackId) -> bool {
-        self.index.contains_key(&id)
+        self.index.contains_key(&id) || self.ephemeral.contains_key(&id)
     }
 
     pub fn by_id(&self, id: TrackId) -> Option<&Track> {
-        self.index.get(&id).map(|i| &self.tracks[*i])
+        self.index
+            .get(&id)
+            .map(|i| &self.tracks[*i])
+            .or_else(|| self.ephemeral.get(&id))
+    }
+
+    /// 用新的插件临时曲目集合替换现有临时表（不污染本地曲库与磁盘存储）。
+    pub(crate) fn set_ephemeral(&mut self, tracks: impl IntoIterator<Item = Track>) {
+        self.ephemeral.clear();
+        for track in tracks {
+            self.ephemeral.insert(track.id, track);
+        }
+    }
+
+    pub(crate) fn clear_ephemeral(&mut self) {
+        self.ephemeral.clear();
     }
 
     /// 按导入顺序给出曲目，落盘用它而不是 `tracks()`。排序是视图状态，混着用会回不去导入顺序。

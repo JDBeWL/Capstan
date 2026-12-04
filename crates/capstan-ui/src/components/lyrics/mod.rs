@@ -3,19 +3,20 @@
 //! 后者只在确有一格字正在被填时推帧，其余时间这一屏静止。
 
 use std::cell::Cell;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use capstan_core::{LyricLine, Lyrics, Quality, Track, format_duration};
+use capstan_plugin_host::PluginHostManager;
 
 use crate::common::anim::{CoverSwap, MetaHandoff, MixPresence, smoothstep};
+use crate::common::toast::ToastEntity;
 use crate::components::{LyricPicker, SettingsEntity};
 use crate::cover::CoverCache;
 use crate::entities::{
     AnalysisEntity, LibraryEntity, LyricOrigin, LyricsEntity, LyricsState, MIX_TITLE_HANDOFF,
-    PlaybackEntity, PlaybackEvent, Scope, error_message,
+    PlaybackEntity, PlaybackEvent, error_message,
 };
 use crate::icon::{Glyph, icon_inherit};
 use crate::platform::*;

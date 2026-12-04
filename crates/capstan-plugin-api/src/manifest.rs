@@ -159,6 +159,9 @@ pub struct SettingSchema {
     pub label: LocalizedText,
     #[serde(default)]
     pub description: Option<LocalizedText>,
+    /// 插件客制化页面里的分组名称，缺省归入默认分组。
+    #[serde(default)]
+    pub group: Option<LocalizedText>,
     #[serde(flatten)]
     pub kind: SettingKind,
     #[serde(default)]
@@ -340,6 +343,19 @@ pub struct Contributions {
     pub status_badges: Vec<StatusBadge>,
 }
 
+/// 插件在宿主里的角色分类。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginKind {
+    /// 按权限自动归类，声明 `audio.source` 时作为音乐来源展示。
+    #[default]
+    Auto,
+    /// 音乐来源插件，出现在「音乐来源」切换器并驱动顶栏、侧栏与搜索。
+    MusicSource,
+    /// 功能扩展插件，仅在插件中心管理，不占用音乐来源列表。
+    Extension,
+}
+
 /// 插件清单根结构。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -348,6 +364,8 @@ pub struct PluginManifest {
     pub id: PluginId,
     pub name: String,
     pub version: Version,
+    #[serde(default)]
+    pub kind: PluginKind,
     #[serde(default)]
     pub min_capstan_version: Option<Version>,
     /// 插件编译时使用的 `capstan-plugin-api` 版本。
@@ -359,6 +377,12 @@ pub struct PluginManifest {
     pub description: Option<String>,
     #[serde(default)]
     pub homepage: Option<String>,
+    /// 包内品牌图标相对路径，支持 PNG、WebP 或 JPEG。
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// 可选十六进制品牌强调色（`#RRGGBB`），用于图标占位与标识。
+    #[serde(default)]
+    pub accent_color: Option<String>,
     #[serde(default = "default_entrypoint")]
     pub entrypoint: String,
     #[serde(default)]
@@ -370,6 +394,16 @@ pub struct PluginManifest {
 }
 
 impl PluginManifest {
+    /// 判断插件是否属于可切换的音乐来源。
+    #[must_use]
+    pub fn is_music_source(&self, permissions: &PermissionSet) -> bool {
+        match self.kind {
+            PluginKind::MusicSource => true,
+            PluginKind::Extension => false,
+            PluginKind::Auto => permissions.contains(crate::permission::Permission::AudioSource),
+        }
+    }
+
     /// 解析 `manifest.toml`。TOML 语法错误直接转成带行号的清单错误。
     pub fn parse(source: &str) -> Result<Self, PluginError> {
         toml::from_str(source).map_err(|error| PluginError::Manifest(error.to_string()))
@@ -397,6 +431,29 @@ impl PluginManifest {
             return Err(PluginError::Manifest(format!(
                 "入口文件 {:?} 必须是包内的 .wasm 相对路径",
                 self.entrypoint
+            )));
+        }
+        if let Some(icon) = &self.icon {
+            let allowed_ext = std::path::Path::new(icon)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "png" | "webp" | "jpg" | "jpeg"
+                    )
+                });
+            if !is_safe_relative_path(icon) || !allowed_ext {
+                return Err(PluginError::Manifest(format!(
+                    "图标路径 {icon:?} 必须是包内的 png、webp 或 jpg 相对路径"
+                )));
+            }
+        }
+        if let Some(color) = &self.accent_color
+            && !is_hex_rgb(color)
+        {
+            return Err(PluginError::Manifest(format!(
+                "品牌色 {color:?} 必须是 #RRGGBB 格式"
             )));
         }
         check_api_compat(host_api, self.api_version.as_ref())?;
@@ -446,6 +503,13 @@ impl PluginManifest {
 
         PermissionSet::from_spec(&self.permissions).map_err(Into::into)
     }
+}
+
+fn is_hex_rgb(raw: &str) -> bool {
+    let Some(hex) = raw.strip_prefix('#') else {
+        return false;
+    };
+    hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// 包内相对路径：非空、正斜杠分隔、无 `..`、无盘符、无前导斜杠、无控制字符。
@@ -598,6 +662,54 @@ icon = "music"
         assert!(
             manifest.validate("0.2.0", "0.9.0").is_ok(),
             "宿主次版本更新应兼容"
+        );
+    }
+
+    #[test]
+    fn validates_music_source_kind_icon_accent_and_setting_groups() {
+        let source = r##"
+schema_version = 1
+id = "community.netease"
+name = "网易云音乐"
+version = "0.2.0"
+kind = "music_source"
+api_version = "0.2.0"
+icon = "assets/icon.png"
+accent_color = "#EC4141"
+
+[permissions.audio]
+source = true
+
+[[settings]]
+key = "show_hero"
+label = "显示顶部精选"
+group = { zh = "首页客制化", en = "Home" }
+type = "toggle"
+default = true
+"##;
+        let manifest = PluginManifest::parse(source).expect("解析");
+        let perms = manifest.validate("0.2.0", "0.9.0").expect("校验");
+        assert!(manifest.is_music_source(&perms));
+        assert_eq!(manifest.icon.as_deref(), Some("assets/icon.png"));
+        assert_eq!(manifest.accent_color.as_deref(), Some("#EC4141"));
+        assert_eq!(
+            manifest.settings[0].group.as_ref().map(|g| g.pick("zh-CN")),
+            Some("首页客制化")
+        );
+
+        let bad_icon = source.replace("assets/icon.png", "../icon.png");
+        assert!(
+            PluginManifest::parse(&bad_icon)
+                .expect("解析")
+                .validate("0.2.0", "0.9.0")
+                .is_err()
+        );
+        let bad_color = source.replace("#EC4141", "red");
+        assert!(
+            PluginManifest::parse(&bad_color)
+                .expect("解析")
+                .validate("0.2.0", "0.9.0")
+                .is_err()
         );
     }
 }

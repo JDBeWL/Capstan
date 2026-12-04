@@ -576,7 +576,9 @@ impl SharedBackend {
             drop(old_stream);
         }
 
-        if let (Some((path, playing)), Some(start)) = (current_snapshot, resume_at) {
+        if let (Some((path, playing)), Some(start)) = (current_snapshot, resume_at)
+            && path.is_file()
+        {
             let decoder = TrackDecoder::open(&path)?;
             let sink = Arc::clone(&self.sink);
             self.pipeline.rebuild_with_next(

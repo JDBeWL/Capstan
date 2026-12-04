@@ -208,10 +208,16 @@ impl Render for ToastEntity {
                 .pb(px(theme::GAP_MD + 2. + 4.))
                 .text_size(px(theme::FONT_CAPTION))
                 .text_color(theme::text())
-                .child(crate::common::shittim_assets::slice3(
-                    crate::common::shittim_assets::AssetId::ToastBg,
-                    crate::common::shittim_assets::BakeMode::SurfaceAdaptive { dark },
-                ))
+                .child(
+                    crate::theme::SurfaceRenderer::slice3_adaptive("toast", dark).unwrap_or_else(
+                        || {
+                            crate::common::shittim_assets::slice3(
+                                crate::common::shittim_assets::AssetId::ToastBg,
+                                crate::common::shittim_assets::BakeMode::SurfaceAdaptive { dark },
+                            )
+                        },
+                    ),
+                )
                 .child(
                     div()
                         .relative()

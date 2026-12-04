@@ -86,49 +86,108 @@ impl Drop for DeviceMonitor {
     }
 }
 
-/// Windows：注册系统设备通知。注册成功就阻塞到退出信号，不再轮询；
-/// 任何一步失败都退回轮询，热插拔跟随不会因此消失。
+/// Windows：注册系统设备通知，并保留低频快照校验兜底。
+///
+/// 实测仅靠 `IMMNotificationClient` 时，部分 USB DAC 在插入瞬间会先触发 `OnDeviceAdded`，
+/// 隔 150~400ms 才真正变为 `DEVICE_STATE_ACTIVE`（此时 cpal 才能枚举到），且部分驱动会丢通知；
+/// 同时必须让 `DeviceEnumerator` 与注册句柄一同保活。因此在事件触发后立即合并 100ms 突发回调并
+/// 通知控制线程，并在 350ms 后补做一次稳定复检，空闲时每秒对比一次设备快照作为兜底。
 #[cfg(windows)]
 fn event_loop(
     signals: &Sender<DeviceSignal>,
     stop: &std::sync::mpsc::Receiver<()>,
     stop_flag: &AtomicBool,
 ) {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Instant;
     use wasapi::{DeviceEnumerator, DeviceEventCallbacks};
+
+    let (wake_tx, wake_rx) = mpsc::channel::<()>();
 
     let registration = (|| {
         wasapi::initialize_mta().ok().ok()?;
         let enumerator = DeviceEnumerator::new().ok()?;
         let mut callbacks = DeviceEventCallbacks::new();
 
-        let added = signals.clone();
+        let added = wake_tx.clone();
         callbacks.set_device_added_callback(move |_| {
-            let _ = added.send(DeviceSignal::TopologyChanged);
+            let _ = added.send(());
         });
-        let removed = signals.clone();
+        let removed = wake_tx.clone();
         callbacks.set_device_removed_callback(move |_| {
-            let _ = removed.send(DeviceSignal::TopologyChanged);
+            let _ = removed.send(());
         });
-        let state = signals.clone();
+        let state = wake_tx.clone();
         callbacks.set_device_state_callback(move |_, _| {
-            let _ = state.send(DeviceSignal::TopologyChanged);
+            let _ = state.send(());
         });
-        let default = signals.clone();
+        let default = wake_tx;
         callbacks.set_default_device_callback(move |_, _, _| {
-            let _ = default.send(DeviceSignal::TopologyChanged);
+            let _ = default.send(());
         });
 
-        enumerator.register_notification_callback(callbacks).ok()
+        let reg = enumerator.register_notification_callback(callbacks).ok()?;
+        Some((enumerator, reg))
     })();
 
-    if let Some(_registration) = registration {
-        // 注册对象在这里保活；收到退出信号后析构即自动反注册。
-        let _ = stop.recv();
+    if registration.is_none() {
+        log::warn!("设备通知注册失败，退回轮询");
+        poll_loop_with_stop(signals, stop, stop_flag);
         return;
     }
 
-    log::warn!("设备通知注册失败，退回轮询");
-    poll_loop_with_stop(signals, stop, stop_flag);
+    let mut last = device::enumerate_output_devices();
+    let mut pending_settle: Option<Instant> = None;
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let wait = pending_settle.map_or(Duration::from_millis(1000), |at| {
+            at.saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(200))
+        });
+        match wake_rx.recv_timeout(wait) {
+            Ok(()) => {
+                // 合并同一次拔插在几十毫秒内连发的多个 COM 回调。
+                let burst_deadline = Instant::now() + Duration::from_millis(100);
+                while let Some(rem) = burst_deadline.checked_duration_since(Instant::now()) {
+                    if rem.is_zero() || stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if wake_rx.recv_timeout(rem).is_err() {
+                        break;
+                    }
+                }
+                if stop_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                last = device::enumerate_output_devices();
+                if signals.send(DeviceSignal::TopologyChanged).is_err() {
+                    return;
+                }
+                pending_settle = Some(Instant::now() + Duration::from_millis(350));
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {
+                if stop_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(at) = pending_settle
+                    && Instant::now() >= at
+                {
+                    pending_settle = None;
+                }
+                let current = device::enumerate_output_devices();
+                if current == last {
+                    continue;
+                }
+                last = current;
+                if signals.send(DeviceSignal::TopologyChanged).is_err() {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// Windows 注册失败时的兜底轮询，仍按退出信号切片等待。

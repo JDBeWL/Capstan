@@ -281,7 +281,16 @@ impl Playlist {
 
     /// 把播放队列定为这批曲目；`None` 恢复为整个曲库。
     pub fn set_queue(&mut self, ids: Option<Vec<TrackId>>, seed: u64) {
+        self.catalog.clear_ephemeral();
         self.queue.set_queue(ids, &self.catalog, seed);
+    }
+
+    /// 用插件临时曲目列表整体替换当前播放队列（不入本地曲库、不落盘），并定位到 `start_id`。
+    pub fn set_ephemeral_queue(&mut self, tracks: Vec<Track>, start_id: TrackId, seed: u64) {
+        let ids: Vec<TrackId> = tracks.iter().map(|t| t.id).collect();
+        self.catalog.set_ephemeral(tracks);
+        self.queue.set_queue(Some(ids), &self.catalog, seed);
+        self.queue.jump_to(start_id);
     }
 
     /// 当前播放队列；`None` 表示「跟着曲库走」。

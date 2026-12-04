@@ -9,6 +9,7 @@ pub mod link;
 pub mod mark;
 pub mod menu;
 pub mod ornament;
+pub mod qrcode;
 pub mod scroll;
 pub mod section;
 pub mod shittim;

@@ -47,10 +47,9 @@ impl Render for NowPlaying {
 
         let reduce = cx.reduce_motion();
         let (cover_image, cover_pending) = match track.as_ref() {
-            Some(track) => match crate::common::cover::cover_state(
+            Some(track) => match crate::common::cover::cover_state_for_track(
                 &self.covers,
-                &self.library,
-                track.id,
+                track,
                 COVER_SIZE,
                 cx,
             ) {
@@ -159,7 +158,13 @@ impl Render for NowPlaying {
                             .tooltip(crate::common::tooltip::builder(title.clone()))
                             .child(title),
                     )
-                    .child(hero_subtitle(track.as_ref(), &self.library, &self.shell)),
+                    .child(hero_subtitle(
+                        track.as_ref(),
+                        &self.library,
+                        &self.shell,
+                        &self.toast,
+                        self.plugin_host.as_ref(),
+                    )),
             ));
 
         if track.as_ref().is_some_and(|t| t.duration.is_some()) {
@@ -224,7 +229,14 @@ impl Render for NowPlaying {
             .child(hero);
 
         if !artists.is_empty() {
-            body = body.child(about_artist(artists, &self.library, &self.shell));
+            body = body.child(about_artist(
+                artists,
+                track.as_ref(),
+                &self.library,
+                &self.shell,
+                &self.toast,
+                self.plugin_host.as_ref(),
+            ));
         }
 
         if let Some(track) = track.as_ref() {
@@ -284,6 +296,8 @@ fn hero_subtitle(
     track: Option<&Track>,
     library: &Entity<LibraryEntity>,
     shell: &Entity<ShellEntity>,
+    toast: &Entity<ToastEntity>,
+    plugin_host: Option<&Arc<PluginHostManager>>,
 ) -> AnyElement {
     let Some(track) = track else {
         return div().into_any_element();
@@ -301,31 +315,74 @@ fn hero_subtitle(
         .text_color(theme::text_muted())
         .tooltip(crate::common::tooltip::builder(full.clone()));
     let artist = track.artist.as_deref();
-    if crate::components::artist_links::clickable_artists(artist).is_empty() {
+    let has_artists = !crate::components::artist_links::clickable_artists(artist).is_empty();
+    let album = track
+        .album
+        .as_deref()
+        .map(str::trim)
+        .filter(|album| !album.is_empty());
+    if !has_artists && album.is_none() {
         return row.child(full).into_any_element();
     }
 
-    let nav_library = library.clone();
-    let nav_shell = shell.clone();
-    row = row.child(crate::components::artist_links::artist_links(
-        "np-subtitle-artist",
-        artist,
-        " / ",
-        move |name, _, _, cx| {
-            crate::shell::enter_scope_from_here(
-                crate::entities::Scope::Artist(name),
-                &nav_shell,
-                &nav_library,
-                cx,
-            );
-        },
-    ));
-    if let Some(album) = track
-        .album
-        .as_deref()
-        .filter(|album| !album.trim().is_empty())
-    {
-        row = row.child(" · ").child(album.to_owned());
+    if has_artists {
+        let nav_library = library.clone();
+        let nav_shell = shell.clone();
+        let nav_toast = toast.clone();
+        let nav_host = plugin_host.cloned();
+        let nav_track = track.clone();
+        row = row.child(crate::components::artist_links::artist_links(
+            "np-subtitle-artist",
+            artist,
+            " / ",
+            move |name, _, _, cx| {
+                crate::components::plugin_page::open_track_artist(
+                    Some(&nav_track),
+                    &name,
+                    nav_host.clone(),
+                    &nav_shell,
+                    &nav_library,
+                    Some(&nav_toast),
+                    cx,
+                );
+            },
+        ));
+    }
+    if let Some(album) = album {
+        if has_artists {
+            row = row.child(" · ");
+        }
+        let nav_library = library.clone();
+        let nav_shell = shell.clone();
+        let nav_toast = toast.clone();
+        let nav_host = plugin_host.cloned();
+        let nav_track = track.clone();
+        let album_target = album.to_owned();
+        let album_label = album_target.clone();
+        row = row.child(
+            div()
+                .id("np-subtitle-album")
+                .min_w_0()
+                .truncate()
+                .cursor_pointer()
+                .hover(|style| style.text_color(theme::text()).underline())
+                .tooltip(crate::common::tooltip::builder(format!(
+                    "打开专辑《{album_target}》"
+                )))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    crate::components::plugin_page::open_track_album(
+                        Some(&nav_track),
+                        &album_target,
+                        nav_host.clone(),
+                        &nav_shell,
+                        &nav_library,
+                        Some(&nav_toast),
+                        cx,
+                    );
+                })
+                .child(album_label),
+        );
     }
     row.into_any_element()
 }
@@ -359,8 +416,11 @@ pub(super) fn shown_artists(artist: Option<&str>) -> Vec<&str> {
 /// 关注与曲目数都必须各算各的，因此没有合并条目。
 fn about_artist(
     artists: Vec<ArtistLine>,
+    track: Option<&Track>,
     library: &Entity<LibraryEntity>,
     shell: &Entity<ShellEntity>,
+    toast: &Entity<ToastEntity>,
+    plugin_host: Option<&Arc<PluginHostManager>>,
 ) -> AnyElement {
     let shittim = theme::is_textured();
     let mut card = div()
@@ -385,7 +445,15 @@ fn about_artist(
         if index > 0 {
             card = card.child(div().w_full().h(px(1.)).bg(theme::border()));
         }
-        card = card.child(artist_row(index, line, library, shell));
+        card = card.child(artist_row(
+            index,
+            line,
+            track,
+            library,
+            shell,
+            toast,
+            plugin_host,
+        ));
     }
 
     card.into_any_element()
@@ -395,8 +463,11 @@ fn about_artist(
 fn artist_row(
     index: usize,
     line: ArtistLine,
+    track: Option<&Track>,
     library: &Entity<LibraryEntity>,
     shell: &Entity<ShellEntity>,
+    toast: &Entity<ToastEntity>,
+    plugin_host: Option<&Arc<PluginHostManager>>,
 ) -> AnyElement {
     let ArtistLine {
         name,
@@ -449,7 +520,15 @@ fn artist_row(
                         .text_size(px(theme::FONT_BODY))
                         .font_weight(theme::WEIGHT_SUBTITLE)
                         .text_color(theme::text())
-                        .child(artist_link(index, &name, library, shell)),
+                        .child(artist_link(
+                            index,
+                            &name,
+                            track,
+                            library,
+                            shell,
+                            toast,
+                            plugin_host,
+                        )),
                 )
                 .child(follow),
         );
@@ -474,21 +553,30 @@ fn artist_row(
 fn artist_link(
     index: usize,
     name: &str,
+    track: Option<&Track>,
     library: &Entity<LibraryEntity>,
     shell: &Entity<ShellEntity>,
+    toast: &Entity<ToastEntity>,
+    plugin_host: Option<&Arc<PluginHostManager>>,
 ) -> AnyElement {
     let target = name.to_owned();
     let library = library.clone();
     let shell = shell.clone();
+    let toast = toast.clone();
+    let host = plugin_host.cloned();
+    let track = track.cloned();
     crate::common::link::text_link(
         SharedString::from(format!("np-artist-{index}")),
         name.to_owned(),
         format!("打开 {name} 的艺术家页"),
         move |_, _, cx| {
-            crate::shell::enter_scope_from_here(
-                crate::entities::Scope::Artist(target.clone()),
+            crate::components::plugin_page::open_track_artist(
+                track.as_ref(),
+                &target,
+                host.clone(),
                 &shell,
                 &library,
+                Some(&toast),
                 cx,
             );
         },
@@ -563,7 +651,7 @@ fn up_next(
     cx: &mut App,
 ) -> AnyElement {
     let id = next.id;
-    let state = crate::common::cover::cover_state(covers, library, id, UP_NEXT_COVER, cx);
+    let state = crate::common::cover::cover_state_for_track(covers, next, UP_NEXT_COVER, cx);
 
     let thumb = div()
         .flex_none()

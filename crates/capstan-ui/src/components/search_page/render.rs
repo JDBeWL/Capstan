@@ -64,18 +64,60 @@ impl Render for SearchPage {
             .w_full()
             .max_w(px(theme::CONTENT_MAX_W))
             .mx_auto()
-            .child(header);
+            .child(header)
+            .child(self.scope_tabs_bar(cx));
 
+        let show_local = self.shows_local_results(cx);
+        let embedded = self.prefers_local_track_list(cx);
         page = if searching {
-            page.child(self.results_body(&query, usable, window, cx))
-        } else if loading {
+            if show_local {
+                page.child(self.results_body(&query, usable, window, cx))
+                    .when(!embedded, |el| el.child(self.local_tracks_preview(cx)))
+                    .child(self.remote_section(&query, usable, window, cx))
+            } else {
+                page.child(self.remote_section(&query, usable, window, cx))
+            }
+        } else if show_local && loading {
             page.child(loading_state(cx.reduce_motion()))
-        } else {
+        } else if show_local {
             page.child(self.recent_searches(window, cx))
                 .child(self.browse_list(usable, cx))
+        } else {
+            let source_name = self
+                .shell
+                .read(cx)
+                .active_source_info()
+                .map_or_else(|| "流媒体来源".to_owned(), |info| info.name.clone());
+            page.child(self.recent_searches(window, cx)).child(
+                div()
+                    .px(px(theme::PAGE_PAD))
+                    .py(px(theme::GAP_LG))
+                    .text_size(px(theme::FONT_BODY))
+                    .text_color(theme::text_muted())
+                    .child(format!("输入关键词并按回车，即可直接搜索 {source_name}。")),
+            )
         };
 
-        page.into_any_element()
+        if embedded {
+            return page.into_any_element();
+        }
+
+        div()
+            .relative()
+            .size_full()
+            .child(
+                div()
+                    .id("search-page-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(page),
+            )
+            .child(crate::common::scroll::scrollbar(
+                &self.scroll,
+                "search-page-scrollbar",
+            ))
+            .into_any_element()
     }
 }
 
@@ -381,6 +423,146 @@ impl SearchPage {
             .child(self.top_column(&track, true, cx))
             .when(groups_count > 0, |body| body.child(groups.w_full()))
             .into_any_element()
+    }
+
+    /// 全部来源模式下的本地歌曲命中预览（点击播放或切换到本地列表查看全部）。
+    fn local_tracks_preview(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (total, preview_tracks) = App::update_entity(cx, &self.library, |library, _| {
+            let total = library.visible_len();
+            let preview = if total > 0 {
+                library.visible_tracks(0..total.min(8))
+            } else {
+                Vec::new()
+            };
+            (total, preview)
+        });
+        if preview_tracks.is_empty() {
+            return div().into_any_element();
+        }
+
+        let mut section = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .w_full()
+            .px(px(theme::PAGE_PAD))
+            .pb(px(theme::GAP_XL))
+            .gap(px(theme::GAP_XS))
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .gap(px(theme::GAP_MD))
+                    .pb(px(theme::GAP_XS))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(theme::GAP_SM))
+                            .child(plain_header("歌曲"))
+                            .child(
+                                div()
+                                    .font(theme::field_font())
+                                    .text_size(px(theme::FONT_CAPTION))
+                                    .text_color(theme::text_faint())
+                                    .child(format!("本地 {} 首", thousands(total))),
+                            ),
+                    )
+                    .when(total > preview_tracks.len(), |head| {
+                        head.child(
+                            div()
+                                .id("search-local-tracks-more")
+                                .cursor_pointer()
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(theme::radius_sm()))
+                                .text_size(px(theme::FONT_CAPTION))
+                                .font_weight(theme::WEIGHT_BUTTON)
+                                .text_color(theme::text())
+                                .hover(|style| style.bg(theme::elevated()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.scope_tab = SearchScopeTab::Local;
+                                    this.remote_key = None;
+                                    cx.notify();
+                                }))
+                                .child("查看全部本地歌曲"),
+                        )
+                    }),
+            );
+
+        for (index, track) in preview_tracks.into_iter().enumerate() {
+            let id = track.id;
+            let title = track.title.clone();
+            let subtitle = track.subtitle();
+            let duration = track.duration.map(format_duration).unwrap_or_default();
+            let cover = thumb(
+                &self.covers,
+                &self.library,
+                id,
+                ROW_THUMB,
+                theme::radius_sm(),
+                false,
+                &title,
+                cx,
+            );
+            let library = self.library.clone();
+            section = section.child(
+                div()
+                    .id(("search-local-preview-track", index))
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::GAP_MD))
+                    .px(px(theme::GAP_SM))
+                    .py(px(theme::GAP_XS))
+                    .rounded(px(theme::radius_sm()))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_click(move |_, _, cx| {
+                        library.update(cx, |library, cx| {
+                            library.activate_in_view(id, cx);
+                        });
+                    })
+                    .child(cover)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(theme::FONT_BODY))
+                                    .text_color(theme::text())
+                                    .child(title),
+                            )
+                            .when(!subtitle.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(theme::FONT_CAPTION))
+                                        .text_color(theme::text_muted())
+                                        .child(subtitle),
+                                )
+                            }),
+                    )
+                    .when(!duration.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .font(theme::field_font())
+                                .text_size(px(theme::FONT_CAPTION))
+                                .text_color(theme::text_faint())
+                                .child(duration),
+                        )
+                    }),
+            );
+        }
+
+        section.into_any_element()
     }
 
     /// 歌单区块。只列命中的歌单，没有「查看全部」。调用方保证 `rows` 非空。
@@ -770,12 +952,13 @@ impl MiniRow {
     }
 }
 
-fn plain_header(text: &'static str) -> impl IntoElement {
+pub(super) fn plain_header(text: &'static str) -> impl IntoElement {
     let english = match text {
         "最佳结果" => "Best Match",
         "艺术家" => "Artists",
         "专辑" => "Albums",
         "歌单" => "Playlists",
+        "歌曲" => "Tracks",
         _ => "Section",
     };
     div()
@@ -891,7 +1074,7 @@ fn loading_state(reduce: bool) -> impl IntoElement {
         )
 }
 
-fn no_results(
+pub(super) fn no_results(
     library: Entity<LibraryEntity>,
     window: &mut Window,
     cx: &mut App,

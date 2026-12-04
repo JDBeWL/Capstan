@@ -176,6 +176,18 @@ impl SurfaceRenderer {
         }
     }
 
+    /// 3-slice 槽位，但强制以明暗自适应表面模式烘焙，保证其上的常规深/浅字色与强调徽章对比清晰。
+    pub fn slice3_adaptive(name: &str, dark: bool) -> Option<AnyElement> {
+        match Self::slot(name)? {
+            Slot::Slice3 { asset, borders, .. } => Some(shittim_assets::slice3_asset(
+                &asset,
+                borders,
+                shittim_assets::BakeMode::SurfaceAdaptive { dark },
+            )),
+            _ => None,
+        }
+    }
+
     /// 9-slice 槽位。
     pub fn slice9(name: &str, corner_scale: f32) -> Option<AnyElement> {
         match Self::slot(name)? {

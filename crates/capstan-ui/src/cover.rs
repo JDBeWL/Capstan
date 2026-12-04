@@ -35,9 +35,9 @@ pub fn bucket_for(size: f32, scale: f32) -> u32 {
         .unwrap_or(&MAX_BUCKET)
 }
 
-/// 常驻位图的字节预算，不是张数。最高一档 512×512 BGRA 是 1MB，最低一档 64×64 只有 16KB。
-/// 32MB 按本仓库曲库的量级定，约百张封面、每档各一张，全装得下还有余量。
-const MAX_BYTES: usize = 32 * 1024 * 1024;
+/// 常驻位图的默认字节预算（256 MB），足以同时容纳本地曲库与流媒体插件页的高清封面，
+/// 避免在线歌单与推荐流触发 LRU 反复淘汰重解码。具体上限由设置中的统一缓存预算同步调整。
+const MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// 同时在解码的封面数上限。解码要按原尺寸分配一次 RGBA（库里最大的一张是 1366×1366 ≈ 7.5MB）。
 /// 名额用异步信号量发放，等待者挂起而不占线程，也不靠定时重试。
@@ -174,6 +174,21 @@ impl CoverCache {
         }
     }
 
+    /// 调整封面内存与磁盘缩略图缓存上限（由统一缓存设置驱动）。
+    pub fn set_budget(&mut self, mem_bytes: usize, disk_bytes: u64, cx: &mut Context<Self>) {
+        self.limit = mem_bytes.max(32 * 1024 * 1024);
+        set_disk_budget(disk_bytes);
+        let evicted = self.evict();
+        let evicted_any = !evicted.is_empty();
+        for image in evicted {
+            cx.drop_image(image, None);
+        }
+        if evicted_any {
+            cx.emit(CoverCacheEvent::Evicted);
+            cx.notify();
+        }
+    }
+
     /// 逻辑尺寸到档位的换算。缓存内所有查询与请求都经它计算，键与档位因此始终一致。
     fn bucket(&self, size: f32) -> u32 {
         bucket_for(size, self.scale.get())
@@ -184,12 +199,34 @@ impl CoverCache {
         self.slot(CoverKey::remote(url, self.bucket(size)))
     }
 
+    /// 远程 URL 封面是否正在下载/解码中。
+    pub fn is_remote_loading(&self, url: &str, size: f32) -> bool {
+        matches!(
+            self.slots.get(&CoverKey::remote(url, self.bucket(size))),
+            Some(Slot::Loading)
+        )
+    }
+
     /// 远程 URL 封面是否已确认缺失或拉取失败。
     pub fn is_remote_missing(&self, url: &str, size: f32) -> bool {
         matches!(
             self.slots.get(&CoverKey::remote(url, self.bucket(size))),
             Some(Slot::Missing)
         )
+    }
+
+    /// 按曲目来源自动选择本地标签或远程封面 URL 拉取封面。
+    pub fn request_track(
+        &mut self,
+        track: &capstan_core::Track,
+        size: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(url) = track.cover_url() {
+            self.request_track_remote(track.id, url.to_owned(), size, cx);
+        } else if track.has_cover && !track.path.as_os_str().is_empty() {
+            self.request(track.id, track.path.clone(), size, cx);
+        }
     }
 
     /// 按需下载并缓存一张远程封面图（按 URL 归档）。

@@ -356,6 +356,11 @@ impl PlaybackEntity {
         &self.device_name
     }
 
+    /// 主动向音频线程重新请求一次最新输出设备列表。
+    pub fn refresh_devices(&self) {
+        self.send(PlayerCommand::EnumerateDevices);
+    }
+
     /// 切换输出设备。`None` 表示跟随系统默认。真正的落盘由调用方交给设置实体。
     pub fn set_device(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         self.send(PlayerCommand::SetDevice { id });
@@ -364,6 +369,33 @@ impl PlaybackEntity {
 
     /// 装载曲目。`current` 与状态乐观更新，时长稍后由 `PlayerEvent::Loaded` 校正。
     pub fn load(&mut self, track: Track, autoplay: bool, cx: &mut Context<Self>) {
+        let command = load_command_for(&track, autoplay);
+        self.load_with_command(track, command, autoplay, cx);
+    }
+
+    /// 装载带显式媒体输入的曲目（插件流媒体：附带自定义 HTTP 头、403 续签回调、格式提示或自定义字节流）。
+    pub fn load_with_input(
+        &mut self,
+        track: Track,
+        input: MediaInput,
+        autoplay: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_with_command(
+            track,
+            PlayerCommand::LoadInput { input, autoplay },
+            autoplay,
+            cx,
+        );
+    }
+
+    fn load_with_command(
+        &mut self,
+        track: Track,
+        command: PlayerCommand,
+        autoplay: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.error = None;
         self.buffering = track.is_remote();
         self.buffered_ratio = None;
@@ -373,12 +405,15 @@ impl PlaybackEntity {
             PlaybackState::Paused
         };
         self.duration = track.duration.unwrap_or(Duration::ZERO);
+        // 切到新曲时乐观清零快照位置，防止远程流缓冲期间进度条残留上一首的位置。
+        self.snapshot.set_position(Duration::ZERO);
 
-        self.send(load_command_for(&track, autoplay));
+        self.send(command);
         self.current = Some(track);
 
         self.track_seq = self.track_seq.wrapping_add(1);
         cx.emit(PlaybackEvent::TrackChanged);
+        cx.emit(PlaybackEvent::BufferingChanged);
         cx.notify();
     }
 
@@ -539,6 +574,11 @@ impl PlaybackEntity {
                 // 标签里的时长可能不准，以解码器报的为准。
                 if duration > Duration::ZERO {
                     self.duration = duration;
+                }
+                if self.buffering || self.buffered_ratio.is_some() {
+                    self.buffering = false;
+                    self.buffered_ratio = None;
+                    emitted.push(PlaybackEvent::BufferingChanged);
                 }
             }
 

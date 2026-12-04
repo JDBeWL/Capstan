@@ -14,7 +14,7 @@ use crate::theme;
 
 use super::RootView;
 use super::actions::control_has_focus;
-use super::nav::{back_tooltip, floating_back, toggle_settings};
+use super::nav::toggle_settings;
 
 // 步进量的权威在 `shortcuts.rs`，设置页的键位表显示的是同一批数字。
 const SEEK_STEP: Duration = Duration::from_secs(crate::shortcuts::SEEK_SECONDS);
@@ -25,15 +25,12 @@ const DROP_FADE: Duration = Duration::from_millis(120);
 // 元素 id 与键位上下文是命中测试与键位绑定的键，写错不会报错。
 /// 键位上下文名。权威在 `shortcuts.rs`，`capstan-app` 的 `keymap.rs` 读的是同一个常量。
 const KEY_CONTEXT: &str = crate::shortcuts::CONTEXT;
-/// 搜索页探索区的滚动容器。
-const SEARCH_BROWSE_SCROLL_ID: &str = "search-browse-scroll";
 /// 拖拽导入遮罩。
 const DROP_HINT_ID: &str = "drop-hint";
 /// 遮罩淡入动画的 id。与 [`DROP_HINT_ID`] 属两套 id 空间，字符串相同只是巧合。
 const DROP_HINT_ANIM: &str = "drop-hint";
 
 /// 一帧渲染要从各实体读出的快照。
-/// 三个 `Entity` 按值存。`floating_back` 与元素树都要按值收句柄。
 struct Frame {
     /// 右面板当前页签；`None` = 整块收起。
     right_panel: Option<PanelTab>,
@@ -43,19 +40,11 @@ struct Frame {
     lyrics_open: bool,
     sidebar: SidebarState,
     nav: NavSection,
-    /// 这一页画不画左上角的浮动返回按钮。只给进入下级的页面（作用域收窄、设置），一级区段走顶栏。
-    /// 搜索页用顶栏的后退和 Esc 退出，不画浮动按钮。
-    /// 判据是历史栈而不是作用域。从网格进专辑时作用域收窄了，但历史里记着网格。
-    show_back: bool,
-    /// 返回按钮的悬停提示。取历史栈顶（退到哪去），不是当前作用域。
-    back_hint: SharedString,
     /// 底部提示条距窗口底的距离，按当前底栏高度算（窄窗口下底栏是两行、更高）。
     toast_bottom: f32,
     /// 底栏高度。浮层右面板要停在底栏上沿。
     bottom_bar_h: f32,
     toast: Entity<ToastEntity>,
-    library: Entity<LibraryEntity>,
-    shell: Entity<ShellEntity>,
 }
 
 impl Frame {
@@ -66,17 +55,8 @@ impl Frame {
         let lyrics_open = shell.shows_lyrics();
         let sidebar = shell.sidebar();
         let nav = shell.nav_section();
-        let can_back = shell.can_go_back();
-        // 搜索页不画浮动返回按钮。即使从艺术家里搜进来、作用域还收窄着，这一页也用顶栏和 Esc 退出。
-        // 设置页同样不画：顶栏已有后退，右上角齿轮本身就是开关，左侧再挂一个方块只会重复。
-        let show_back =
-            can_back && nav != NavSection::Search && view.library.read(cx).scope().is_scoped();
         let bottom_bar_h = theme::BOTTOM_BAR_H;
         let toast_bottom = bottom_bar_h + theme::GAP_LG;
-        let back_hint =
-            SharedString::from(back_tooltip(shell.peek_history().map(
-                |(section, scope)| (section, view.library.read(cx).label_for(&scope)),
-            )));
 
         Self {
             right_panel,
@@ -84,13 +64,9 @@ impl Frame {
             lyrics_open,
             sidebar,
             nav,
-            show_back,
-            back_hint,
             toast_bottom,
             bottom_bar_h,
             toast: view.toast.clone(),
-            library: view.library.clone(),
-            shell: view.shell.clone(),
         }
     }
 }
@@ -236,7 +212,7 @@ impl Render for RootView {
             // 但不拷 `window_control_hitboxes`；拖拽区与最小化、最大化、关闭按钮依赖它，
             // 命中缓存后 `WM_NCHITTEST` 落回 HTCLIENT，窗口无法拖动。
             .child(self.top_bar.clone())
-            .child(self.main_content(&frame, window, cx))
+            .child(self.main_content(&frame, cx))
             // 底栏不含窗口控制区，缓存安全；尺寸固定，内容只在自身通知时变化。
             .child(
                 self.bottom_bar.clone().cached(
@@ -261,12 +237,7 @@ fn cached_fill<T: Render>(view: Entity<T>) -> AnyElement {
 impl RootView {
     /// 顶栏之下、底栏之上的主区，侧栏 + 中间白板 +（可选）右面板。
     /// 三块之间只用 1px 细线分区，没有缝、没有圆角卡片。
-    fn main_content(
-        &self,
-        frame: &Frame,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn main_content(&self, frame: &Frame, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_1()
@@ -280,20 +251,15 @@ impl RootView {
                     ),
                 )
             })
-            .child(self.center_card(frame, window, cx))
+            .child(self.center_card(frame, cx))
             .when_some(
                 frame.right_panel.filter(|_| !frame.panel_overlay),
                 |main, tab| main.child(self.right_panel(tab)),
             )
     }
 
-    /// 中间那张白板，页面背景 + 三色条 +（可选）浮动返回按钮 + 当前区段内容 +（可选）歌词遮罩。
-    fn center_card(
-        &self,
-        frame: &Frame,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    /// 中间那张白板，页面背景 + 三色条 + 当前区段内容 +（可选）歌词遮罩。
+    fn center_card(&self, frame: &Frame, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex_1()
             .min_w_0()
@@ -303,15 +269,6 @@ impl RootView {
             .relative()
             // 排在最前面所以画在最底层，内容叠上去。
             .child(crate::common::ornament::page_backdrop())
-            .when(frame.show_back, |main| {
-                main.child(floating_back(
-                    frame.back_hint.clone(),
-                    frame.shell.clone(),
-                    frame.library.clone(),
-                    window,
-                    cx,
-                ))
-            })
             .child(
                 div()
                     .flex_1()
@@ -384,12 +341,8 @@ impl RootView {
                 .child(cached_fill(self.home.clone()))
                 .into_any_element(),
             NavSection::Search => {
-                // 有歌曲命中时整页交给 TrackList。搜索摘要、工具条与列表共用一个滚动区；
-                // 否则整页由探索区自身滚动。
-                let has_query = App::update_entity(cx, &self.library, |library, _| {
-                    (library.has_query(), library.visible_len())
-                });
-                if has_query.0 && has_query.1 > 0 {
+                // 本地来源下有歌曲命中时整页交给 TrackList，其余模式（流媒体来源、全部来源或探索页）由 SearchPage 自带滚动容器呈现。
+                if self.search_page.read(cx).prefers_local_track_list(cx) {
                     div()
                         .flex_1()
                         .min_h_0()
@@ -397,10 +350,8 @@ impl RootView {
                         .into_any_element()
                 } else {
                     div()
-                        .id(SEARCH_BROWSE_SCROLL_ID)
                         .flex_1()
                         .min_h_0()
-                        .overflow_y_scroll()
                         .child(cached_fill(self.search_page.clone()))
                         .into_any_element()
                 }
@@ -425,15 +376,48 @@ impl RootView {
                 .min_h_0()
                 .child(cached_fill(self.settings_panel.clone()))
                 .into_any_element(),
+            NavSection::Plugins => div()
+                .flex_1()
+                .min_h_0()
+                .child(cached_fill(self.plugin_center.clone()))
+                .into_any_element(),
+            NavSection::PluginPage => div()
+                .flex_1()
+                .min_h_0()
+                .child(cached_fill(self.plugin_page.clone()))
+                .into_any_element(),
+            NavSection::PluginDetail => div()
+                .flex_1()
+                .min_h_0()
+                .child(cached_fill(self.plugin_detail.clone()))
+                .into_any_element(),
         };
 
         if frame.nav == NavSection::Home {
             return content;
         }
-        // 作用域也进 key。专辑与艺术家详情同「曲库」同为 Tracks，靠它区分换页。
+        // 作用域、插件页、合集详情与插件中心子目标都进 key，切换子页时获得独立入场动画。
         let scope = self.library.read(cx).scope().clone();
+        let extra_key = {
+            let shell = self.shell.read(cx);
+            match frame.nav {
+                NavSection::PluginPage => shell
+                    .plugin_page()
+                    .map(|p| format!("{}-{}", p.plugin_id, p.page_id))
+                    .unwrap_or_default(),
+                NavSection::PluginDetail => shell
+                    .plugin_detail()
+                    .map(|d| format!("{}-{}", d.plugin_id, d.node_id))
+                    .unwrap_or_default(),
+                NavSection::Plugins => shell
+                    .plugin_center_target()
+                    .unwrap_or("overview")
+                    .to_owned(),
+                _ => String::new(),
+            }
+        };
         crate::common::anim::page_enter(
-            SharedString::from(format!("page-{:?}-{scope:?}", frame.nav)),
+            SharedString::from(format!("page-{:?}-{scope:?}-{extra_key}", frame.nav)),
             div()
                 .flex_1()
                 .min_h_0()
@@ -605,6 +589,14 @@ impl RootView {
         }
         if self.lyric_picker.read(cx).is_open() {
             layers.push(self.lyric_picker.clone().into_any_element());
+        }
+        if self.shell.read(cx).source_switcher_open() {
+            layers.push(crate::components::source_switcher::render_overlay(
+                &self.shell,
+                &self.library,
+                &self.settings,
+                cx,
+            ));
         }
         // 拖拽导入提示要盖在浮层之上。
         if self.drop_active {

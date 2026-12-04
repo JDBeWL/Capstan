@@ -109,6 +109,7 @@ impl AppController {
     }
 
     /// 队列自然播完后的自动步进。
+    #[allow(dead_code)]
     pub(super) fn handle_finished(&mut self, cx: &mut App) {
         let step = self.library.update(cx, |library, _| library.step_on_end());
         self.apply_step(step, cx);
@@ -337,6 +338,18 @@ impl AppController {
             )
         };
         if order.len() <= 1 {
+            return;
+        }
+        let has_remote = {
+            let library = self.library.read(cx);
+            let playlist = library.playlist();
+            order.iter().any(|id| {
+                playlist
+                    .by_id(*id)
+                    .is_some_and(capstan_core::Track::is_remote)
+            })
+        };
+        if has_remote {
             return;
         }
 

@@ -17,7 +17,7 @@ pub use error::PluginError;
 pub use events::{HostEvent, PlaybackState};
 pub use id::{IdError, MAX_ID_LEN, PluginId};
 pub use manifest::{
-    CommandContribution, Contributions, LocalizedText, NavContribution, PluginManifest,
+    CommandContribution, Contributions, LocalizedText, NavContribution, PluginKind, PluginManifest,
     SettingKind, SettingSchema, SettingValue,
 };
 pub use media::{
@@ -29,8 +29,8 @@ pub use permission::{
     DomainPattern, Permission, PermissionDelta, PermissionSet, PermissionSpec, PermissionSpecError,
 };
 pub use ui::{
-    Block, Card, CardGrid, CompositeBlocks, DetailHero, DetailView, NavPage, PageModel, Tab,
-    TrackTable,
+    Block, Card, CardAction, CardGrid, CompositeBlocks, DetailHero, DetailView, NavPage, PageModel,
+    PageRequest, SourceStatus, Tab, TrackTable,
 };
 pub use version::{API_VERSION, check_api_compat, check_host_version};
 
@@ -42,13 +42,15 @@ pub const WIT_SOURCE: &str = include_str!("../wit/capstan-plugin.wit");
 /// 单独抽成函数，既能在测试里断言，也能在宿主启动诊断里复用。
 #[must_use]
 pub fn wit_contract_issues() -> Vec<&'static str> {
-    const REQUIRED: [&str; 12] = [
+    const REQUIRED: [&str; 14] = [
         "interface media-source",
         "interface audio-decoder",
         "interface dsp",
         "interface lyrics-provider",
         "interface metadata-provider",
         "interface ui-contribution",
+        "record source-status",
+        "status: func()",
         "interface events",
         "interface host-http",
         "interface host-settings",

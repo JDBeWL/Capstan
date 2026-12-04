@@ -212,7 +212,7 @@ impl Render for SeekBar {
                             .left(relative(ratio))
                             .ml(px(-5.))
                             .size(px(10.))
-                            .rounded_full()
+                            .rounded(px(theme::radius_pill()))
                             .bg(if shittim || mixing {
                                 theme::cyan()
                             } else {
@@ -268,7 +268,7 @@ fn glow(ratio: f32, opacity: f32) -> Div {
         .left(relative(ratio))
         .ml(px(-5.))
         .size(px(10.))
-        .rounded_full()
+        .rounded(px(theme::radius_pill()))
         .bg(theme::cyan())
         .opacity(opacity)
 }

@@ -18,7 +18,7 @@ pub fn edge(inset_x: f32, inset_y: f32) -> impl IntoElement {
         .top(px(inset_y))
         .bottom(px(inset_y))
         .w(px(BAR_W))
-        .rounded_full()
+        .rounded(px(theme::radius_pill()))
         .bg(theme::accent())
 }
 
@@ -32,6 +32,6 @@ pub fn menu() -> impl IntoElement {
         .top(px(1.))
         .bottom(px(1.))
         .w(px(BAR_W))
-        .rounded_full()
+        .rounded(px(theme::radius_pill()))
         .bg(theme::accent())
 }

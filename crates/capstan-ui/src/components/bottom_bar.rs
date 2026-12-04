@@ -46,9 +46,15 @@ impl BottomBar {
         // 模式按钮的图标随模式变化，因此须观察曲库；曲库通知频率较低。
         let library_sub = cx.observe(&library, |_, _, cx| cx.notify());
         let shell_sub = cx.observe(&shell, |_, _, cx| cx.notify());
-        // 设备列表仅在插拔或切换时变化；订阅语义事件可避免 10Hz 进度通知触发重绘。
+        // 设备变化、换曲与缓冲状态变化时刷新底栏（驱动 LIVE 与缓冲状态徽章），仍避开 10Hz 进度通知。
         let device_sub = cx.subscribe(&playback, |_, _, event: &PlaybackEvent, cx| {
-            if matches!(event, PlaybackEvent::DevicesChanged) {
+            if matches!(
+                event,
+                PlaybackEvent::DevicesChanged
+                    | PlaybackEvent::TrackChanged
+                    | PlaybackEvent::Restored
+                    | PlaybackEvent::BufferingChanged
+            ) {
                 cx.notify();
             }
         });
@@ -94,6 +100,7 @@ fn device_menu(
     settings: &Entity<SettingsEntity>,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
+    playback.read(cx).refresh_devices();
     let devices = playback.read(cx).device_list().to_vec();
     let current = playback.read(cx).current_device().map(str::to_owned);
 
@@ -155,6 +162,17 @@ impl Render for BottomBar {
                 library.len(),
             )
         };
+        let (live, buffering, buffered_ratio, has_current, is_remote) = {
+            let playback = self.playback.read(cx);
+            let current = playback.current();
+            (
+                playback.is_live(),
+                playback.is_buffering(),
+                playback.buffered_ratio(),
+                current.is_some(),
+                current.is_some_and(capstan_core::Track::is_remote),
+            )
+        };
 
         let shittim = theme::is_textured();
         let bar = div()
@@ -181,7 +199,7 @@ impl Render for BottomBar {
                 )
             });
 
-        let enabled = count > 0;
+        let enabled = count > 0 || has_current;
         let now_playing_open = panel == Some(PanelTab::NowPlaying);
         let queue_open = panel == Some(PanelTab::Queue);
         let show_smart_mix = width >= 960.0;
@@ -190,6 +208,7 @@ impl Render for BottomBar {
             smart_mix,
             repeat,
             enabled,
+            remote: is_remote,
         };
 
         // 视图类操作：歌词、队列、正在播放、设备。单行与两行布局都摆在右端。
@@ -258,6 +277,39 @@ impl Render for BottomBar {
                 .items_center()
                 .justify_end()
                 .gap(px(4.))
+                .when(buffering, |row| {
+                    let label = buffered_ratio.map_or_else(
+                        || "缓冲中".to_owned(),
+                        |ratio| format!("缓冲 {}%", (ratio.clamp(0.0, 1.0) * 100.0).round() as u32),
+                    );
+                    row.child(
+                        div()
+                            .flex_none()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(theme::radius_sm()))
+                            .bg(theme::elevated())
+                            .border_1()
+                            .border_color(theme::border())
+                            .text_color(theme::text_muted())
+                            .text_size(px(theme::FONT_CAPTION - 1.0))
+                            .child(label),
+                    )
+                })
+                .when(live, |row| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(theme::radius_sm()))
+                            .bg(theme::accent())
+                            .text_color(theme::text_on_accent())
+                            .text_size(px(theme::FONT_CAPTION - 1.0))
+                            .font_weight(theme::WEIGHT_BUTTON)
+                            .child("LIVE"),
+                    )
+                })
                 .child(lyrics)
                 .child(queue)
                 .child(now_playing)
@@ -424,7 +476,12 @@ fn transport_mode_button(
                 .right_0()
                 .flex()
                 .justify_center()
-                .child(div().size(px(3.)).rounded_full().bg(active_color)),
+                .child(
+                    div()
+                        .size(px(3.))
+                        .rounded(px(theme::radius_pill()))
+                        .bg(active_color),
+                ),
         );
     }
     if enabled {
@@ -458,6 +515,7 @@ struct ModeState {
     smart_mix: bool,
     repeat: crate::entities::RepeatState,
     enabled: bool,
+    remote: bool,
 }
 
 fn shuffle_button(library: &Entity<LibraryEntity>, enabled: bool, active: bool) -> AnyElement {
@@ -505,22 +563,23 @@ fn repeat_button(
     )
 }
 
-fn smart_mix_button(library: &Entity<LibraryEntity>, enabled: bool, active: bool) -> AnyElement {
-    transport_mode_button(
-        "bar-smart-mix",
-        Glyph::SmartMix,
-        if active {
-            "智能混排：开（按 BPM、调性与能量主动编排队列）"
-        } else {
-            "智能混排：关（按 BPM、调性与能量主动编排队列）"
-        },
-        enabled,
-        active,
-        {
-            let library = library.clone();
-            move |_, _, cx| library.update(cx, LibraryEntity::toggle_smart_mix)
-        },
-    )
+fn smart_mix_button(
+    library: &Entity<LibraryEntity>,
+    enabled: bool,
+    active: bool,
+    remote: bool,
+) -> AnyElement {
+    let tip = if remote {
+        "Auto-Mix 暂不支持流媒体或插件曲目"
+    } else if active {
+        "智能混排：开（按 BPM、调性与能量主动编排队列）"
+    } else {
+        "智能混排：关（按 BPM、调性与能量主动编排队列）"
+    };
+    transport_mode_button("bar-smart-mix", Glyph::SmartMix, tip, enabled, active, {
+        let library = library.clone();
+        move |_, _, cx| library.update(cx, LibraryEntity::toggle_smart_mix)
+    })
 }
 
 /// 单行布局的居中播控组：模式键分列播控两侧，整组左右对称，播放键落在正中。
@@ -535,9 +594,11 @@ fn center_transport_group(
         smart_mix,
         repeat,
         enabled,
+        remote,
     } = modes;
 
-    let smart_btn = show_smart_mix.then(|| smart_mix_button(library, enabled, smart_mix));
+    let smart_btn = show_smart_mix
+        .then(|| smart_mix_button(library, enabled && !remote, smart_mix && !remote, remote));
 
     div()
         .flex_none()
@@ -617,7 +678,14 @@ fn more_menu(
             library.repeat_state(),
         )
     };
-    let current = playback.read(cx).current().map(|track| track.id);
+    let (current, is_remote) = {
+        let playback = playback.read(cx);
+        let cur = playback.current();
+        (
+            cur.map(|t| t.id),
+            cur.is_some_and(capstan_core::Track::is_remote),
+        )
+    };
     let liked = current.is_some_and(|id| library.read(cx).is_liked(cx, id));
     let repeat_active = repeat != crate::entities::RepeatState::Off;
 
@@ -647,11 +715,14 @@ fn more_menu(
             }),
         )
         .item(
-            PopupMenuItem::new(if smart_mix {
+            PopupMenuItem::new(if is_remote {
+                "Auto-Mix：插件曲目不可用"
+            } else if smart_mix {
                 "智能混排：开"
             } else {
                 "智能混排：关"
             })
+            .disabled(is_remote)
             .on_click({
                 let library = library.clone();
                 move |_, _, cx| library.update(cx, LibraryEntity::toggle_smart_mix)

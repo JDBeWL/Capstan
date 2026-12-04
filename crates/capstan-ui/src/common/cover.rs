@@ -117,6 +117,36 @@ pub fn cover_state(
     }
 }
 
+/// 直接基于已知 [`capstan_core::Track`] 取封面（适用于远程插件曲目等可能不在本地曲库里的曲目）。
+pub fn cover_state_for_track(
+    covers: &Entity<CoverCache>,
+    track: &capstan_core::Track,
+    size: f32,
+    cx: &mut App,
+) -> Cover {
+    if let Some(image) = covers.read(cx).ready(track.id, size) {
+        return Cover::Ready(image);
+    }
+    if covers.read(cx).is_missing(track.id, size) {
+        return Cover::Missing;
+    }
+    if let Some(url) = track.cover_url() {
+        let url = url.to_owned();
+        let id = track.id;
+        covers.update(cx, |covers, cx| {
+            covers.request_track_remote(id, url, size, cx);
+        });
+        Cover::Pending
+    } else if track.has_cover && !track.path.as_os_str().is_empty() {
+        let id = track.id;
+        let path = track.path.clone();
+        covers.update(cx, |covers, cx| covers.request(id, path, size, cx));
+        Cover::Pending
+    } else {
+        Cover::Missing
+    }
+}
+
 pub fn cover_image(
     covers: &Entity<CoverCache>,
     library: &Entity<LibraryEntity>,

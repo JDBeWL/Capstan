@@ -38,6 +38,8 @@ impl RootView {
         let lyric_picker = self.lyric_picker.clone();
         let track_list = self.track_list.clone();
         let settings_panel = self.settings_panel.clone();
+        let plugin_center = self.plugin_center.clone();
+        let search_page = self.search_page.clone();
 
         // 首次渲染前先把播放/外壳/曲库的只读状态推给设置面板。
         self.refresh_settings_snapshot(cx);
@@ -56,7 +58,16 @@ impl RootView {
         let on_playback = cx.subscribe(&playback, |this, _, event: &PlaybackEvent, cx| {
             match event {
                 PlaybackEvent::Finished => {
-                    this.controller.handle_finished(cx);
+                    let payload = this
+                        .playback
+                        .read(cx)
+                        .current()
+                        .map(RootView::plugin_track_payload);
+                    let step = this.library.update(cx, |library, _| library.step_on_end());
+                    this.apply_step(step, cx);
+                    if let Some(payload) = payload {
+                        this.dispatch_plugin_event("track_finished", &payload, cx);
+                    }
                     this.sync_resume_watcher(cx);
                     this.sync_taskbar_state(cx);
                 }
@@ -72,17 +83,31 @@ impl RootView {
                     this.sync_preload(cx);
                     this.sync_taskbar_track(cx);
                     this.sync_taskbar_state(cx);
+                    let payload = this
+                        .playback
+                        .read(cx)
+                        .current()
+                        .map(RootView::plugin_track_payload);
+                    if let Some(payload) = payload {
+                        this.dispatch_plugin_event("track_changed", &payload, cx);
+                    }
                 }
                 PlaybackEvent::StateChanged => {
                     this.controller.save_resume(cx);
                     // 从暂停或停止切入播放时强制重下预载，防止启动续播或链路重建丢失首曲混音计划。
-                    if this.playback.read(cx).is_playing() {
+                    let state = this.playback.read(cx).state();
+                    if state.is_playing() {
                         this.refresh_preload(cx);
                     } else {
                         this.sync_preload(cx);
                     }
                     this.sync_resume_watcher(cx);
                     this.sync_taskbar_state(cx);
+                    let payload = serde_json::json!({
+                        "state": format!("{state:?}").to_ascii_lowercase(),
+                    })
+                    .to_string();
+                    this.dispatch_plugin_event("playback_state_changed", &payload, cx);
                 }
                 // 音频已无缝或混音接入下一首。先提交曲库光标与高亮，再由播放实体接管元信息；
                 // 这条路径不得走 `load`，否则会重新装载并破坏接缝。
@@ -99,8 +124,8 @@ impl RootView {
                     this.sync_preload(cx);
                 }
                 // 跳转或换设备会重建链路并清除预载，即使下一首未变也必须重新下发。
-                PlaybackEvent::Sought | PlaybackEvent::DevicesChanged => this.refresh_preload(cx),
-                PlaybackEvent::OutputModeChanged => {
+                PlaybackEvent::Sought => this.refresh_preload(cx),
+                PlaybackEvent::DevicesChanged | PlaybackEvent::OutputModeChanged => {
                     this.refresh_preload(cx);
                     this.refresh_settings_snapshot(cx);
                 }
@@ -128,8 +153,7 @@ impl RootView {
         let on_play = cx.subscribe(&library, |this, _, event: &LibraryEvent, cx| {
             match event {
                 LibraryEvent::Play(track) => {
-                    this.playback
-                        .update(cx, |playback, cx| playback.load(track.clone(), true, cx));
+                    this.play_track_or_plugin(track.clone(), cx);
                 }
                 // 头图是 RootView 内联渲染的（不 observe 曲库），改关注时没有别的重绘来源。
                 LibraryEvent::FollowChanged => cx.notify(),
@@ -159,6 +183,13 @@ impl RootView {
                     };
                     this.toast
                         .update(cx, |toast, cx| toast.show_plain(message, cx));
+                    let payload = serde_json::json!({
+                        "scanned": scanned,
+                        "added": added,
+                        "refreshed": refreshed,
+                    })
+                    .to_string();
+                    this.dispatch_plugin_event("library_updated", &payload, cx);
                 }
                 // 用户主动点的「重读全部标签」跑完了。
                 LibraryEvent::Refreshed { count, dropped } => {
@@ -172,6 +203,12 @@ impl RootView {
                     };
                     this.toast
                         .update(cx, |toast, cx| toast.show_plain(message, cx));
+                    let payload = serde_json::json!({
+                        "refreshed": count,
+                        "dropped": dropped,
+                    })
+                    .to_string();
+                    this.dispatch_plugin_event("library_updated", &payload, cx);
                 }
                 // 这些曲目的分析结果过期了：文件被换过，或者行已经被剔出曲库。
                 // 内存结果按 id 缓存，不丢掉的话同一首歌会一直显示上一份音频的 BPM 与调性。
@@ -182,6 +219,57 @@ impl RootView {
                     this.sync_analysis_demand(cx);
                     // 混音预载里存的是按旧 BPM 与调性算出来的方案，失效之后要重新算。
                     this.refresh_preload(cx);
+                }
+                LibraryEvent::PluginLikeRequested {
+                    id,
+                    plugin_id,
+                    item_id,
+                    liked,
+                } => {
+                    let id = *id;
+                    let plugin_id = plugin_id.clone();
+                    let item_id = item_id.clone();
+                    let liked = *liked;
+                    if let Some(host) = this.plugin_host.clone() {
+                        let source_name =
+                            crate::components::plugin_page::plugin_display_name(&host, &plugin_id);
+                        let library = this.library.clone();
+                        let shell = this.shell.clone();
+                        let toast = this.toast.clone();
+                        let executor = cx.background_executor().clone();
+                        cx.spawn(async move |_, cx| {
+                            let result = executor
+                                .spawn(async move { host.sync_like(&plugin_id, &item_id, liked) })
+                                .await;
+                            cx.update(|cx| match result {
+                                Ok(()) => {
+                                    let _ = shell.update(cx, ShellEntity::bump_plugin_catalog);
+                                    let msg = if liked {
+                                        format!("已同步到{source_name}「我喜欢的音乐」")
+                                    } else {
+                                        format!("已从{source_name}「我喜欢的音乐」移除")
+                                    };
+                                    toast.update(cx, |toast, cx| toast.show_plain(msg, cx));
+                                }
+                                Err(error) => {
+                                    library.update(cx, |lib, cx| {
+                                        lib.set_remote_like(id, !liked, cx);
+                                    });
+                                    let reason =
+                                        crate::components::plugin_page::format_plugin_host_error(
+                                            &error,
+                                        );
+                                    toast.update(cx, |toast, cx| {
+                                        toast.show_plain(
+                                            format!("同步到{source_name}喜欢失败：{reason}"),
+                                            cx,
+                                        );
+                                    });
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                 }
                 // 导入链路的失败，如对话框开不了、扫描线程起不来。
                 LibraryEvent::Failed(message) => {
@@ -408,14 +496,30 @@ impl RootView {
         // 收藏/关注使用独立实体通知，任务栏与根视图只在这里同步。
         let on_user_data = cx.subscribe(
             &user_data,
-            |this, _, _: &crate::entities::UserDataEvent, cx| {
+            |this, _, event: &crate::entities::UserDataEvent, cx| {
                 this.sync_taskbar_like(cx);
+                if matches!(event, crate::entities::UserDataEvent::LikesChanged) {
+                    let current = this.playback.read(cx).current().cloned();
+                    if let Some(track) = current {
+                        let liked = this.library.read(cx).is_liked(cx, track.id);
+                        let payload = serde_json::json!({
+                            "title": track.title,
+                            "artist": track.artist,
+                            "liked": liked,
+                        })
+                        .to_string();
+                        this.dispatch_plugin_event("like_toggled", &payload, cx);
+                    }
+                }
                 cx.notify();
             },
         );
         let on_queue_changed =
             cx.subscribe(&queue, |this, _, _: &crate::entities::QueueEvent, cx| {
                 this.sync_preload(cx);
+                let len = this.library.read(cx).queue_len();
+                let payload = serde_json::json!({ "queue_len": len }).to_string();
+                this.dispatch_plugin_event("queue_changed", &payload, cx);
             });
 
         // 任务栏缩略图借用封面缓存的最高档；解码完成后拷贝一份 BGRA 过去。
@@ -434,8 +538,9 @@ impl RootView {
             },
         );
 
-        // 自动混音设置变更后立即同步后台分析需求并重算预载。
+        // 自动混音与统一缓存上限设置变更后立即生效。
         let on_settings = cx.observe(&settings, |this, _, cx| {
+            this.apply_cache_budget(cx);
             this.controller.broadcast_settings(cx);
             this.refresh_settings_snapshot(cx);
         });
@@ -446,6 +551,19 @@ impl RootView {
                 this.on_settings_panel(event.clone(), cx);
             },
         );
+
+        let on_plugin_center = cx.subscribe(
+            &plugin_center,
+            |this, _, event: &PluginCenterEvent, cx| match event {
+                PluginCenterEvent::PluginsChanged => this.on_plugins_changed(cx),
+            },
+        );
+
+        let on_search_page = cx.observe(&search_page, |this, _, cx| {
+            if this.shell.read(cx).nav_section() == NavSection::Search {
+                cx.notify();
+            }
+        });
 
         let on_overrides = cx.observe(&overrides, |this, _, cx| {
             this.refresh_preload(cx);
@@ -507,6 +625,8 @@ impl RootView {
             on_analysis,
             on_settings,
             on_settings_panel,
+            on_plugin_center,
+            on_search_page,
             on_overrides,
             on_now_playing,
             on_queue,

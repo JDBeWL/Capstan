@@ -118,6 +118,8 @@ type OnRemove = Rc<dyn Fn(TrackId, &mut App) -> bool>;
 type OnOpen = Rc<dyn Fn(&mut App)>;
 /// 「从这一首开始播」的落点。
 type OnPlay = Rc<dyn Fn(TrackId, &mut App)>;
+/// 按曲目来源跳转到对应专辑或艺术家详情页的钩子。
+type OnOpenNamed = Rc<dyn Fn(String, &mut App)>;
 
 /// 菜单动作在宿主侧引起的副作用。曲库行要进专辑或艺术家页前记住滚动落点、移除后播一行动画；
 /// 队列行与搜索结果行用 [`TrackMenuHooks::none`]。
@@ -127,6 +129,8 @@ pub struct TrackMenuHooks {
     before_leave: Option<BeforeLeave>,
     after_remove: Option<AfterRemove>,
     remove: Option<OnRemove>,
+    open_album: Option<OnOpenNamed>,
+    open_artist: Option<OnOpenNamed>,
     /// 队列行的菜单。最后一项换成「从队列移除」，只动队列不动曲库。
     in_queue: bool,
 }
@@ -165,6 +169,18 @@ impl TrackMenuHooks {
     /// 队列行的菜单。最后一项从「从曲库移除」换成「从队列移除」，只动队列不动曲库。
     pub fn in_queue(mut self) -> Self {
         self.in_queue = true;
+        self
+    }
+
+    /// 接管「查看专辑」动作，供包含流媒体曲目的播放队列把跳转定向到对应插件详情页。
+    pub fn open_album(mut self, hook: impl Fn(String, &mut App) + 'static) -> Self {
+        self.open_album = Some(Rc::new(hook));
+        self
+    }
+
+    /// 接管「查看艺术家」动作，供包含流媒体曲目的播放队列把跳转定向到对应插件详情页。
+    pub fn open_artist(mut self, hook: impl Fn(String, &mut App) + 'static) -> Self {
+        self.open_artist = Some(Rc::new(hook));
         self
     }
 
@@ -254,6 +270,10 @@ pub fn track_context_menu(
             let hooks = hooks.clone();
             menu = menu.item(long_item(format!("查看专辑《{title}》")).on_click(
                 move |_, _, cx| {
+                    if let Some(open) = &hooks.open_album {
+                        open(title.clone(), cx);
+                        return;
+                    }
                     // 先报落点再收窄作用域，顺序反了会记成「进入之后」。
                     hooks.leaving(cx);
                     library.update(cx, |library, cx| library.enter_album(title.clone(), cx));
@@ -267,6 +287,10 @@ pub fn track_context_menu(
             let library = library.clone();
             let hooks = hooks.clone();
             menu = menu.item(long_item(label).on_click(move |_, _, cx| {
+                if let Some(open) = &hooks.open_artist {
+                    open(name.clone(), cx);
+                    return;
+                }
                 hooks.leaving(cx);
                 library.update(cx, |library, cx| library.enter_artist(name.clone(), cx));
             }));

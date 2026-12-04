@@ -1195,7 +1195,13 @@ pub(super) fn variant_picker(
                     let id = id.clone();
                     settings.update(cx, |this, cx| this.set_theme_variant(id, cx));
                 })
-                .child(div().flex_none().size(px(8.)).rounded_full().bg(accent))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(8.))
+                        .rounded(px(theme::radius_pill()))
+                        .bg(accent),
+                )
                 .child(
                     div()
                         .text_size(px(theme::FONT_CAPTION))

@@ -38,7 +38,13 @@ pub(crate) fn explicit_listing(nav: NavSection) -> Option<Listing> {
         NavSection::Albums => Some(Listing::Albums),
         NavSection::Artists => Some(Listing::Artists),
         NavSection::Library => Some(Listing::Collections),
-        NavSection::Home | NavSection::Tracks | NavSection::Search | NavSection::Settings => None,
+        NavSection::Home
+        | NavSection::Tracks
+        | NavSection::Search
+        | NavSection::Settings
+        | NavSection::Plugins
+        | NavSection::PluginPage
+        | NavSection::PluginDetail => None,
     }
 }
 

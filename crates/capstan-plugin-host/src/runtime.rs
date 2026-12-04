@@ -4,21 +4,92 @@
 //! 由 `capstan-app` 在二进制装配层注入，`capstan-ui` 只面对 [`PluginHostManager`]。
 
 use std::collections::BTreeMap;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use capstan_pkg::SourceRecord;
-use capstan_plugin_api::{PermissionSet, PluginId};
+use capstan_plugin_api::{
+    Block, HlsStream, HttpStream, MediaItem, NavPage, PageRequest, Permission, PermissionSet,
+    PluginId, PluginKind, SourceStatus, StreamSpec,
+};
 
 use crate::bus::EventBus;
 use crate::config::PluginConfig;
 use crate::error::HostError;
+use crate::gate::PermissionGate;
 use crate::http::HttpLimits;
 use crate::plugin::LoadedPlugin;
 use crate::registry::PluginRegistry;
 use crate::safe_mode::SafeMode;
 use crate::watchdog::{Watchdog, WatchdogConfig};
+
+/// 插件自定义字节流（`custom-byte-stream`）的宿主侧读取抽象。
+/// 实现者通常持有对应插件的存活实例，并在 `Drop` 时调用 `close-stream` 释放句柄。
+pub trait CustomByteStreamReader: Read + Seek + Send {
+    fn is_seekable(&self) -> bool;
+
+    fn byte_len(&self) -> Option<u64>;
+}
+
+/// 打开后的自定义字节流，附带容器提示与直播标记。
+pub struct OpenedCustomStream {
+    pub format_hint: Option<String>,
+    pub live: bool,
+    pub reader: Box<dyn CustomByteStreamReader>,
+}
+
+/// 解析并校验权限后的可播放媒体流。
+pub enum OpenedStream {
+    Http(HttpStream),
+    Hls(HlsStream),
+    Custom(OpenedCustomStream),
+}
+
+/// 插件返回的逐字歌词词元。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginLyricWord {
+    pub start_ms: u32,
+    pub end_ms: u32,
+    pub text: String,
+}
+
+/// 插件返回的歌词行。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginLyricLine {
+    pub start_ms: u32,
+    pub end_ms: u32,
+    pub words: Vec<PluginLyricWord>,
+    pub translation: Option<String>,
+    pub romaji: Option<String>,
+}
+
+/// 插件返回的歌词文档。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginLyricDocument {
+    pub lines: Vec<PluginLyricLine>,
+    pub offset_ms: i32,
+    pub synced: bool,
+}
+
+/// 顶栏/底栏状态徽章用的轻量插件运行总览。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PluginStatusOverview {
+    pub enabled: usize,
+    pub tripped: usize,
+    pub load_errors: usize,
+    pub safe_mode: bool,
+}
+
+/// 一次插件调用的宿主侧上下文。后端据此打开隔离 Store、挂载权限门控与配置。
+pub struct PluginCall<'a> {
+    pub plugin: &'a LoadedPlugin,
+    pub data_root: &'a Path,
+    pub logs_root: &'a Path,
+    pub config: &'a PluginConfig,
+    pub limits: &'a HttpLimits,
+}
 
 /// 运行时后端抽象。`capstan-plugin-wasm` 实现它并在二进制入口注入。
 pub trait PluginRuntimeBackend: Send + Sync {
@@ -31,6 +102,162 @@ pub trait PluginRuntimeBackend: Send + Sync {
         config: &PluginConfig,
         limits: &HttpLimits,
     ) -> Result<(), String>;
+
+    /// 声明式导航页。默认返回空列表，便于只实现校验的测试后端。
+    fn ui_pages(&self, _call: &PluginCall<'_>) -> Result<Vec<NavPage>, String> {
+        Ok(Vec::new())
+    }
+
+    /// 插件账号与连接状态摘要，展示在「音乐来源」切换器与插件中心。
+    fn ui_status(&self, _call: &PluginCall<'_>) -> Result<SourceStatus, String> {
+        Ok(SourceStatus::default())
+    }
+
+    /// 渲染一个插件页面。返回宿主可直接消费的块模型。
+    fn ui_render(
+        &self,
+        _call: &PluginCall<'_>,
+        _request: &PageRequest,
+    ) -> Result<Vec<Block>, String> {
+        Err("当前运行时后端不支持声明式 UI".to_owned())
+    }
+
+    /// 执行页面按钮、搜索栏或表单动作。
+    fn ui_action(
+        &self,
+        _call: &PluginCall<'_>,
+        _action_id: &str,
+        _payload: &str,
+    ) -> Result<(), String> {
+        Err("当前运行时后端不支持 UI 动作".to_owned())
+    }
+
+    /// 音乐来源的顶层目录（如个人歌单、每日推荐或收藏夹），供侧栏展示。
+    fn list_roots(&self, _call: &PluginCall<'_>) -> Result<Vec<MediaItem>, String> {
+        Ok(Vec::new())
+    }
+
+    /// 按条目 ID 读取单个合集、专辑、艺术家或曲目元信息。
+    fn get_item(
+        &self,
+        _call: &PluginCall<'_>,
+        _item_id: &str,
+    ) -> Result<Option<MediaItem>, String> {
+        Ok(None)
+    }
+
+    /// 多源搜索。
+    fn search(
+        &self,
+        _call: &PluginCall<'_>,
+        _query: &str,
+        _limit: u32,
+    ) -> Result<Vec<MediaItem>, String> {
+        Err("当前运行时后端不支持媒体搜索".to_owned())
+    }
+
+    /// 浏览指定合集/歌单/推荐节点下的曲目列表。
+    fn browse(
+        &self,
+        _call: &PluginCall<'_>,
+        _node_id: &str,
+        _limit: u32,
+    ) -> Result<Vec<MediaItem>, String> {
+        Err("当前运行时后端不支持合集浏览".to_owned())
+    }
+
+    /// 解析远端播放地址；数据面仍由宿主原生音频引擎完成。
+    fn resolve_stream(
+        &self,
+        _call: &PluginCall<'_>,
+        _item_id: &str,
+        _prefer_lossless: bool,
+    ) -> Result<StreamSpec, String> {
+        Err("当前运行时后端不支持流解析".to_owned())
+    }
+
+    /// 解析并打开播放流；若插件返回 `custom-byte-stream`，由后端保持对应实例存活以供分块读取。
+    fn open_stream(
+        &self,
+        call: &PluginCall<'_>,
+        item_id: &str,
+        prefer_lossless: bool,
+    ) -> Result<OpenedStream, String> {
+        match self.resolve_stream(call, item_id, prefer_lossless)? {
+            StreamSpec::Http(http) => Ok(OpenedStream::Http(http)),
+            StreamSpec::Hls(hls) => Ok(OpenedStream::Hls(hls)),
+            StreamSpec::CustomByteStream(_) => Err("当前运行时后端不支持自定义字节流".to_owned()),
+        }
+    }
+
+    /// 把收藏状态同步回来源站。
+    fn sync_like(
+        &self,
+        _call: &PluginCall<'_>,
+        _item_id: &str,
+        _liked: bool,
+    ) -> Result<(), String> {
+        Err("当前运行时后端不支持收藏同步".to_owned())
+    }
+
+    /// 搜索歌词候选 ID 列表。
+    fn lyrics_search(
+        &self,
+        _call: &PluginCall<'_>,
+        _title: &str,
+        _artist: &str,
+        _album: Option<&str>,
+        _duration_ms: Option<u64>,
+    ) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+
+    /// 拉取指定候选的逐字歌词文档。
+    fn lyrics_fetch(
+        &self,
+        _call: &PluginCall<'_>,
+        _candidate_id: &str,
+    ) -> Result<PluginLyricDocument, String> {
+        Err("当前运行时后端不支持插件歌词拉取".to_owned())
+    }
+
+    /// 投递播放/曲库生命周期事件。
+    fn deliver_event(
+        &self,
+        _call: &PluginCall<'_>,
+        _kind: &str,
+        _payload_json: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// 侧栏或顶栏插件页快照。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginPageEntry {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub page: NavPage,
+}
+
+/// 顶栏「音乐来源」切换器消费的已启用音源插件快照。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginSourceEntry {
+    pub plugin_id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub icon_path: Option<PathBuf>,
+    pub accent_color: Option<String>,
+    pub status: SourceStatus,
+    pub pages: Vec<NavPage>,
+}
+
+/// 一次多源搜索中某个插件返回的命中。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginSearchGroup {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub items: Vec<MediaItem>,
 }
 
 /// 面向 UI 的单插件运行状态。
@@ -43,12 +270,19 @@ pub enum PluginRuntimeState {
     LoadError(String),
 }
 
-/// 设置页列表项快照。
+/// 插件中心列表项快照。
 #[derive(Clone, Debug)]
 pub struct PluginSummary {
     pub id: String,
     pub name: String,
     pub version: String,
+    pub kind: PluginKind,
+    pub is_music_source: bool,
+    pub description: Option<String>,
+    pub author: Option<String>,
+    pub icon_path: Option<PathBuf>,
+    pub accent_color: Option<String>,
+    pub status: Option<SourceStatus>,
     pub enabled: bool,
     pub permissions: String,
     pub permission_set: Option<PermissionSet>,
@@ -76,6 +310,9 @@ impl Default for WatchdogSlot {
 struct ManagerState {
     registry: PluginRegistry,
     watchdogs: BTreeMap<PluginId, WatchdogSlot>,
+    pages: Vec<PluginPageEntry>,
+    sources: Vec<PluginSourceEntry>,
+    statuses: BTreeMap<PluginId, SourceStatus>,
 }
 
 /// 跨 UI 与后台任务共享的插件宿主管理器。
@@ -119,6 +356,9 @@ impl PluginHostManager {
             state: Mutex::new(ManagerState {
                 registry,
                 watchdogs: BTreeMap::new(),
+                pages: Vec::new(),
+                sources: Vec::new(),
+                statuses: BTreeMap::new(),
             }),
         })
     }
@@ -178,6 +418,623 @@ impl PluginHostManager {
         Ok(())
     }
 
+    /// 读取当前缓存的插件导航页。缓存由 [`Self::refresh_ui_pages`] 在后台刷新。
+    #[must_use]
+    pub fn ui_pages(&self) -> Vec<PluginPageEntry> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pages
+            .clone()
+    }
+
+    /// 读取当前缓存的已启用音乐来源插件列表。缓存由 [`Self::refresh_ui_pages`] 在后台刷新。
+    #[must_use]
+    pub fn music_sources(&self) -> Vec<PluginSourceEntry> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .sources
+            .clone()
+    }
+
+    /// 重新查询所有已启用插件的导航页、音乐来源列表与实时账号状态。
+    /// 调用方应放在后台线程，避免组件编译或网络探测阻塞 UI。
+    pub fn refresh_ui_pages(&self) -> Result<(), HostError> {
+        if self.safe_mode.enabled {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.pages.clear();
+            guard.sources.clear();
+            guard.statuses.clear();
+            return Ok(());
+        }
+        let plugins = self.enabled_plugins_matching(|plugin| {
+            plugin.permissions.contains(Permission::UiNav) || plugin.is_music_source()
+        });
+
+        let Some(backend) = &self.backend else {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.pages.clear();
+            guard.sources.clear();
+            guard.statuses.clear();
+            return Ok(());
+        };
+
+        let mut pages = Vec::new();
+        let mut sources = Vec::new();
+        let mut statuses = BTreeMap::new();
+        let mut failures = Vec::new();
+        for (plugin, config) in plugins {
+            let call = PluginCall {
+                plugin: &plugin,
+                data_root: &self.data_dir,
+                logs_root: &self.logs_dir,
+                config: &config,
+                limits: &self.limits,
+            };
+            let mut plugin_pages = Vec::new();
+            if plugin.permissions.contains(Permission::UiNav) {
+                match backend.ui_pages(&call) {
+                    Ok(found) => {
+                        for page in &found {
+                            pages.push(PluginPageEntry {
+                                plugin_id: plugin.id().to_string(),
+                                plugin_name: plugin.manifest.name.clone(),
+                                page: page.clone(),
+                            });
+                        }
+                        plugin_pages = found;
+                    }
+                    Err(reason) => {
+                        failures.push((plugin.id().clone(), reason));
+                        continue;
+                    }
+                }
+            }
+            let status = match backend.ui_status(&call) {
+                Ok(mut status) => {
+                    let gate =
+                        PermissionGate::new(plugin.id().as_str(), plugin.permissions.clone());
+                    sanitize_status_avatar(&gate, &mut status);
+                    normalize_source_status(&mut status);
+                    status
+                }
+                Err(_) => default_source_status(&plugin),
+            };
+            statuses.insert(plugin.id().clone(), status.clone());
+            if plugin.is_music_source() {
+                sources.push(PluginSourceEntry {
+                    plugin_id: plugin.id().to_string(),
+                    name: plugin.manifest.name.clone(),
+                    description: plugin.manifest.description.clone(),
+                    icon_path: plugin.icon_path.clone(),
+                    accent_color: plugin.manifest.accent_color.clone(),
+                    status,
+                    pages: plugin_pages,
+                });
+            }
+        }
+        for (id, reason) in failures {
+            let _ = self.record_failure(&id, &reason);
+        }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.pages = pages;
+        guard.sources = sources;
+        guard.statuses = statuses;
+        Ok(())
+    }
+
+    /// 刷新单个插件的账号与连接状态并同步更新缓存，适合扫码登录或退出后立即调用。
+    pub fn refresh_plugin_status(&self, plugin_id: &str) -> Result<SourceStatus, HostError> {
+        let status = self.with_plugin_call(
+            plugin_id,
+            "ui_status",
+            Permission::UiNav,
+            |plugin| {
+                plugin.permissions.contains(Permission::UiNav)
+                    || plugin.permissions.contains(Permission::UiSettings)
+                    || plugin.is_music_source()
+            },
+            |call| {
+                let mut status = self
+                    .backend
+                    .as_ref()
+                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .ui_status(call)?;
+                let gate =
+                    PermissionGate::new(call.plugin.id().as_str(), call.plugin.permissions.clone());
+                sanitize_status_avatar(&gate, &mut status);
+                normalize_source_status(&mut status);
+                Ok(status)
+            },
+        )?;
+        if let Ok(id) = PluginId::parse(plugin_id) {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.statuses.insert(id, status.clone());
+            if let Some(entry) = guard
+                .sources
+                .iter_mut()
+                .find(|entry| entry.plugin_id == plugin_id)
+            {
+                entry.status = status.clone();
+            }
+        }
+        Ok(status)
+    }
+
+    /// 读取音乐来源插件的顶层目录（歌单、收藏夹等），供侧栏展示。
+    pub fn list_roots(&self, plugin_id: &str) -> Result<Vec<MediaItem>, HostError> {
+        self.with_plugin_call(
+            plugin_id,
+            "list_roots",
+            Permission::AudioSource,
+            |plugin| plugin.permissions.contains(Permission::AudioSource),
+            |call| {
+                let mut items = self
+                    .backend
+                    .as_ref()
+                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .list_roots(call)?;
+                let gate =
+                    PermissionGate::new(call.plugin.id().as_str(), call.plugin.permissions.clone());
+                for item in &mut items {
+                    sanitize_item_cover(&gate, item);
+                }
+                Ok(items)
+            },
+        )
+    }
+
+    /// 按条目 ID 读取单个合集、专辑、艺术家或曲目元信息。
+    pub fn get_item(&self, plugin_id: &str, item_id: &str) -> Result<Option<MediaItem>, HostError> {
+        self.with_plugin_call(
+            plugin_id,
+            "get_item",
+            Permission::AudioSource,
+            |plugin| plugin.permissions.contains(Permission::AudioSource),
+            |call| {
+                let mut item = self
+                    .backend
+                    .as_ref()
+                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .get_item(call, item_id)?;
+                if let Some(entry) = &mut item {
+                    let gate = PermissionGate::new(
+                        call.plugin.id().as_str(),
+                        call.plugin.permissions.clone(),
+                    );
+                    sanitize_item_cover(&gate, entry);
+                }
+                Ok(item)
+            },
+        )
+    }
+
+    /// 在单个指定音乐来源插件中执行搜索，并过滤越权封面 URL。
+    pub fn search_plugin(
+        &self,
+        plugin_id: &str,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<MediaItem>, HostError> {
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_plugin_call(
+            plugin_id,
+            "search",
+            Permission::AudioSource,
+            |plugin| plugin.permissions.contains(Permission::AudioSource),
+            |call| {
+                let mut items = self
+                    .backend
+                    .as_ref()
+                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .search(call, query, limit)?;
+                let gate =
+                    PermissionGate::new(call.plugin.id().as_str(), call.plugin.permissions.clone());
+                for item in &mut items {
+                    sanitize_item_cover(&gate, item);
+                }
+                Ok(items)
+            },
+        )
+    }
+
+    /// 渲染一个插件页，并按插件媒体权限过滤所有返回的封面 URL（防 SSRF）。
+    pub fn render_page(
+        &self,
+        plugin_id: &str,
+        page_id: &str,
+        cursor: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<Vec<Block>, HostError> {
+        let request = PageRequest {
+            page_id: page_id.to_owned(),
+            cursor: cursor.map(str::to_owned),
+            query: query.map(str::to_owned),
+        };
+        self.with_plugin_call(
+            plugin_id,
+            "render_page",
+            Permission::UiNav,
+            |plugin| plugin.permissions.contains(Permission::UiNav),
+            |call| {
+                let mut blocks = self
+                    .backend
+                    .as_ref()
+                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .ui_render(call, &request)?;
+                let gate =
+                    PermissionGate::new(call.plugin.id().as_str(), call.plugin.permissions.clone());
+                for block in &mut blocks {
+                    sanitize_block_covers(&gate, block);
+                }
+                Ok(blocks)
+            },
+        )
+    }
+
+    /// 执行插件页面或设置面板里的声明式动作。
+    pub fn invoke_ui_action(
+        &self,
+        plugin_id: &str,
+        action_id: &str,
+        payload: &str,
+    ) -> Result<(), HostError> {
+        self.with_plugin_call(
+            plugin_id,
+            "ui_action",
+            Permission::UiNav,
+            |plugin| {
+                plugin.permissions.contains(Permission::UiNav)
+                    || plugin.permissions.contains(Permission::UiSettings)
+            },
+            |call| {
+                self.backend
+                    .as_ref()
+                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .ui_action(call, action_id, payload)
+            },
+        )
+    }
+
+    /// 浏览指定插件的合集/歌单/每日推荐节点，并过滤越权封面 URL。
+    pub fn browse_items(
+        &self,
+        plugin_id: &str,
+        node_id: &str,
+        limit: u32,
+    ) -> Result<Vec<MediaItem>, HostError> {
+        self.with_plugin_call(
+            plugin_id,
+            "browse",
+            Permission::AudioSource,
+            |plugin| plugin.permissions.contains(Permission::AudioSource),
+            |call| {
+                let mut items = self
+                    .backend
+                    .as_ref()
+                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .browse(call, node_id, limit)?;
+                let gate =
+                    PermissionGate::new(call.plugin.id().as_str(), call.plugin.permissions.clone());
+                for item in &mut items {
+                    sanitize_item_cover(&gate, item);
+                }
+                Ok(items)
+            },
+        )
+    }
+
+    /// 向所有具备 `audio.source` 权限的已启用插件聚合搜索结果，并过滤越权封面 URL。
+    #[must_use]
+    pub fn search_all(&self, query: &str, limit: u32) -> Vec<PluginSearchGroup> {
+        if self.safe_mode.enabled || query.trim().is_empty() {
+            return Vec::new();
+        }
+        let plugins = self.enabled_plugins_matching(|plugin| {
+            plugin.permissions.contains(Permission::AudioSource)
+        });
+        let Some(backend) = &self.backend else {
+            return Vec::new();
+        };
+        let mut groups = Vec::new();
+        let mut failures = Vec::new();
+        for (plugin, config) in plugins {
+            let call = PluginCall {
+                plugin: &plugin,
+                data_root: &self.data_dir,
+                logs_root: &self.logs_dir,
+                config: &config,
+                limits: &self.limits,
+            };
+            match backend.search(&call, query, limit) {
+                Ok(mut items) if !items.is_empty() => {
+                    let gate =
+                        PermissionGate::new(plugin.id().as_str(), plugin.permissions.clone());
+                    for item in &mut items {
+                        sanitize_item_cover(&gate, item);
+                    }
+                    groups.push(PluginSearchGroup {
+                        plugin_id: plugin.id().to_string(),
+                        plugin_name: plugin.manifest.name.clone(),
+                        items,
+                    });
+                }
+                Ok(_) => {}
+                Err(reason) => failures.push((plugin.id().clone(), reason)),
+            }
+        }
+        for (id, reason) in failures {
+            let _ = self.record_failure(&id, &reason);
+        }
+        groups
+    }
+
+    /// 解析远端流，并在放行给宿主音频引擎前强制执行 `authorize_media_url`（防 SSRF）。
+    pub fn resolve_stream(
+        &self,
+        plugin_id: &str,
+        item_id: &str,
+        prefer_lossless: bool,
+    ) -> Result<StreamSpec, HostError> {
+        self.with_plugin_call(
+            plugin_id,
+            "resolve_stream",
+            Permission::AudioSource,
+            |plugin| plugin.permissions.contains(Permission::AudioSource),
+            |call| {
+                let stream = self
+                    .backend
+                    .as_ref()
+                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .resolve_stream(call, item_id, prefer_lossless)?;
+                authorize_stream_spec(call.plugin, &stream)?;
+                Ok(stream)
+            },
+        )
+    }
+
+    /// 解析并打开播放流（同时支持 HTTP、HLS 与 `custom-byte-stream`），强制防 SSRF。
+    pub fn open_stream(
+        &self,
+        plugin_id: &str,
+        item_id: &str,
+        prefer_lossless: bool,
+    ) -> Result<OpenedStream, HostError> {
+        self.with_plugin_call(
+            plugin_id,
+            "open_stream",
+            Permission::AudioSource,
+            |plugin| plugin.permissions.contains(Permission::AudioSource),
+            |call| {
+                let stream = self
+                    .backend
+                    .as_ref()
+                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .open_stream(call, item_id, prefer_lossless)?;
+                authorize_opened_stream(call.plugin, &stream)?;
+                Ok(stream)
+            },
+        )
+    }
+
+    /// 同步收藏状态。
+    pub fn sync_like(&self, plugin_id: &str, item_id: &str, liked: bool) -> Result<(), HostError> {
+        self.with_plugin_call(
+            plugin_id,
+            "sync_like",
+            Permission::AudioSource,
+            |plugin| plugin.permissions.contains(Permission::AudioSource),
+            |call| {
+                self.backend
+                    .as_ref()
+                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .sync_like(call, item_id, liked)
+            },
+        )
+    }
+
+    /// 列出所有已启用且声明 `lyrics.provider` 权限的插件（`(plugin_id, plugin_name)`）。
+    #[must_use]
+    pub fn lyrics_providers(&self) -> Vec<(String, String)> {
+        if self.safe_mode.enabled || self.backend.is_none() {
+            return Vec::new();
+        }
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .registry
+            .list()
+            .into_iter()
+            .filter(|plugin| {
+                guard.registry.is_enabled(plugin.id())
+                    && plugin.permissions.contains(Permission::LyricsProvider)
+            })
+            .map(|plugin| (plugin.id().to_string(), plugin.manifest.name.clone()))
+            .collect()
+    }
+
+    /// 查询单个歌词插件的候选列表。
+    pub fn search_lyrics(
+        &self,
+        plugin_id: &str,
+        title: &str,
+        artist: &str,
+        album: Option<&str>,
+        duration_ms: Option<u64>,
+    ) -> Result<Vec<String>, HostError> {
+        self.with_plugin_call(
+            plugin_id,
+            "search_lyrics",
+            Permission::LyricsProvider,
+            |plugin| plugin.permissions.contains(Permission::LyricsProvider),
+            |call| {
+                self.backend
+                    .as_ref()
+                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .lyrics_search(call, title, artist, album, duration_ms)
+            },
+        )
+    }
+
+    /// 拉取单个歌词插件的逐字歌词文档。
+    pub fn fetch_lyrics(
+        &self,
+        plugin_id: &str,
+        candidate_id: &str,
+    ) -> Result<PluginLyricDocument, HostError> {
+        self.with_plugin_call(
+            plugin_id,
+            "fetch_lyrics",
+            Permission::LyricsProvider,
+            |plugin| plugin.permissions.contains(Permission::LyricsProvider),
+            |call| {
+                self.backend
+                    .as_ref()
+                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .lyrics_fetch(call, candidate_id)
+            },
+        )
+    }
+
+    /// 广播生命周期事件给声明了 `events` 权限的已启用插件；单个插件失败不影响其他插件。
+    pub fn dispatch_event(&self, kind: &str, payload_json: &str) {
+        if self.safe_mode.enabled {
+            return;
+        }
+        let plugins =
+            self.enabled_plugins_matching(|plugin| plugin.permissions.contains(Permission::Events));
+        let Some(backend) = &self.backend else {
+            return;
+        };
+        for (plugin, config) in plugins {
+            let call = PluginCall {
+                plugin: &plugin,
+                data_root: &self.data_dir,
+                logs_root: &self.logs_dir,
+                config: &config,
+                limits: &self.limits,
+            };
+            if let Err(reason) = backend.deliver_event(&call, kind, payload_json) {
+                let _ = self.record_failure(plugin.id(), &reason);
+            }
+        }
+    }
+
+    /// 返回给顶栏/底栏状态徽章消费的轻量运行摘要。
+    #[must_use]
+    pub fn status_overview(&self) -> PluginStatusOverview {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        let mut enabled = 0usize;
+        let mut tripped = 0usize;
+        for plugin in guard.registry.list() {
+            if let Some(slot) = guard.watchdogs.get(plugin.id())
+                && !slot.watchdog.allows(now)
+            {
+                tripped += 1;
+            } else if !self.safe_mode.enabled && guard.registry.is_enabled(plugin.id()) {
+                enabled += 1;
+            }
+        }
+        PluginStatusOverview {
+            enabled,
+            tripped,
+            load_errors: guard.registry.load_errors().len(),
+            safe_mode: self.safe_mode.enabled,
+        }
+    }
+
+    fn enabled_plugins_matching(
+        &self,
+        predicate: impl Fn(&LoadedPlugin) -> bool,
+    ) -> Vec<(LoadedPlugin, PluginConfig)> {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        guard
+            .registry
+            .list()
+            .into_iter()
+            .filter(|plugin| {
+                guard.registry.is_enabled(plugin.id())
+                    && predicate(plugin)
+                    && guard
+                        .watchdogs
+                        .get(plugin.id())
+                        .is_none_or(|slot| slot.watchdog.allows(now))
+            })
+            .filter_map(|plugin| {
+                let mut config =
+                    PluginConfig::load(&self.config_path_for(plugin.id().as_str())).ok()?;
+                config.apply_defaults(&plugin.manifest.settings);
+                Some((plugin.clone(), config))
+            })
+            .collect()
+    }
+
+    fn with_plugin_call<T>(
+        &self,
+        plugin_id: &str,
+        operation: &str,
+        required_permission: Permission,
+        check_permission: impl FnOnce(&LoadedPlugin) -> bool,
+        invoke: impl FnOnce(&PluginCall<'_>) -> Result<T, String>,
+    ) -> Result<T, HostError> {
+        if self.safe_mode.enabled {
+            return Err(HostError::SafeModeActive("安全模式".to_owned()));
+        }
+        let id =
+            PluginId::parse(plugin_id).map_err(|error| HostError::Runtime(error.to_string()))?;
+        let (plugin, config) = self.load_config(&id)?;
+        let (enabled, circuit_open) = {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            let open = guard
+                .watchdogs
+                .get(&id)
+                .is_some_and(|slot| !slot.watchdog.allows(now));
+            (guard.registry.is_enabled(&id), open)
+        };
+        if circuit_open {
+            return Err(HostError::CircuitOpen {
+                plugin: plugin_id.to_owned(),
+            });
+        }
+        if !enabled {
+            return Err(HostError::NotFound(plugin_id.to_owned()));
+        }
+        if !check_permission(&plugin) {
+            return Err(HostError::PermissionDenied {
+                plugin: plugin_id.to_owned(),
+                permission: required_permission,
+            });
+        }
+        let call = PluginCall {
+            plugin: &plugin,
+            data_root: &self.data_dir,
+            logs_root: &self.logs_dir,
+            config: &config,
+            limits: &self.limits,
+        };
+        match invoke(&call) {
+            Ok(value) => {
+                self.record_success(&id);
+                Ok(value)
+            }
+            Err(reason) => {
+                let tripped = self.record_failure(&id, &reason);
+                if tripped {
+                    Err(HostError::CircuitOpen {
+                        plugin: plugin_id.to_owned(),
+                    })
+                } else {
+                    Err(HostError::Runtime(format!("{operation}: {reason}")))
+                }
+            }
+        }
+    }
+
     /// 返回所有已安装插件（含清单加载失败的损坏目录）的 UI 展示快照。
     #[must_use]
     pub fn list_summaries(&self) -> Vec<PluginSummary> {
@@ -217,6 +1074,13 @@ impl PluginHostManager {
                     id: plugin.id().to_string(),
                     name: plugin.manifest.name.clone(),
                     version: plugin.manifest.version.to_string(),
+                    kind: plugin.manifest.kind,
+                    is_music_source: plugin.is_music_source(),
+                    description: plugin.manifest.description.clone(),
+                    author: plugin.manifest.author.clone(),
+                    icon_path: plugin.icon_path.clone(),
+                    accent_color: plugin.manifest.accent_color.clone(),
+                    status: guard.statuses.get(plugin.id()).cloned(),
                     enabled: enabled && !self.safe_mode.enabled,
                     permissions: plugin.permissions.to_string(),
                     permission_set: Some(plugin.permissions.clone()),
@@ -233,6 +1097,13 @@ impl PluginHostManager {
                 id: dir_name.clone(),
                 name: format!("{dir_name}（加载失败）"),
                 version: "-".to_owned(),
+                kind: PluginKind::Extension,
+                is_music_source: false,
+                description: None,
+                author: None,
+                icon_path: None,
+                accent_color: None,
+                status: None,
                 enabled: false,
                 permissions: String::new(),
                 permission_set: None,
@@ -316,8 +1187,14 @@ impl PluginHostManager {
             self.record_success(id);
         }
 
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.registry.set_enabled(id, enabled)
+        let result = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.registry.set_enabled(id, enabled)
+        };
+        if result.is_ok() {
+            let _ = self.refresh_ui_pages();
+        }
+        result
     }
 
     /// 仅把插件标为停用（例如刚安装完成等待用户授权时调用）。
@@ -329,11 +1206,15 @@ impl PluginHostManager {
 
     /// 卸载插件，同时清理 `plugins-data/<id>/` 与清单声明的系统凭据项。
     pub fn uninstall(&self, id: &PluginId, clear_secrets: bool) -> Result<PathBuf, HostError> {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.watchdogs.remove(id);
-        guard
-            .registry
-            .uninstall_with_cleanup(id, Some(&self.data_dir), clear_secrets)
+        let result = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.watchdogs.remove(id);
+            guard
+                .registry
+                .uninstall_with_cleanup(id, Some(&self.data_dir), clear_secrets)
+        };
+        let _ = self.refresh_ui_pages();
+        result
     }
 
     /// 记录一次运行期失败；若达到熔断阈值则自动停用插件并返回 `true`。
@@ -357,15 +1238,125 @@ impl PluginHostManager {
     }
 }
 
+fn authorize_stream_spec(plugin: &LoadedPlugin, stream: &StreamSpec) -> Result<(), String> {
+    let gate = PermissionGate::new(plugin.id().as_str(), plugin.permissions.clone());
+    match stream {
+        StreamSpec::Http(http) => gate
+            .authorize_media_url(&http.url)
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        StreamSpec::Hls(hls) => gate
+            .authorize_media_url(&hls.playlist_url)
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        StreamSpec::CustomByteStream(_) => Ok(()),
+    }
+}
+
+fn authorize_opened_stream(plugin: &LoadedPlugin, stream: &OpenedStream) -> Result<(), String> {
+    let gate = PermissionGate::new(plugin.id().as_str(), plugin.permissions.clone());
+    match stream {
+        OpenedStream::Http(http) => gate
+            .authorize_media_url(&http.url)
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        OpenedStream::Hls(hls) => gate
+            .authorize_media_url(&hls.playlist_url)
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        OpenedStream::Custom(_) => Ok(()),
+    }
+}
+
+fn sanitize_status_avatar(gate: &PermissionGate, status: &mut SourceStatus) {
+    if let Some(url) = status.avatar_url.as_deref()
+        && gate.authorize_media_url(url).is_err()
+    {
+        status.avatar_url = None;
+    }
+}
+
+fn normalize_source_status(status: &mut SourceStatus) {
+    if status.summary.trim().is_empty() {
+        status.summary = if status.connected {
+            if let Some(name) = &status.account_name {
+                format!("已登录 {name}")
+            } else {
+                "已连接".to_owned()
+            }
+        } else if status.supports_auth {
+            "未登录".to_owned()
+        } else {
+            "已就绪".to_owned()
+        };
+    }
+}
+
+fn default_source_status(plugin: &LoadedPlugin) -> SourceStatus {
+    let supports_auth = plugin.permissions.contains(Permission::Secrets);
+    SourceStatus {
+        connected: !supports_auth,
+        supports_auth,
+        summary: if supports_auth {
+            "未登录".to_owned()
+        } else {
+            "已就绪".to_owned()
+        },
+        account_name: None,
+        avatar_url: None,
+    }
+}
+
+fn sanitize_item_cover(gate: &PermissionGate, item: &mut MediaItem) {
+    if let Some(url) = item.cover_url.as_deref()
+        && gate.authorize_media_url(url).is_err()
+    {
+        item.cover_url = None;
+    }
+}
+
+fn sanitize_block_covers(gate: &PermissionGate, block: &mut Block) {
+    match block {
+        Block::TrackTable { items } => {
+            for item in items {
+                sanitize_item_cover(gate, item);
+            }
+        }
+        Block::Shelf { cards, .. }
+        | Block::HeroRow { cards }
+        | Block::QuickGrid { cards }
+        | Block::CardGrid { cards } => {
+            for card in cards {
+                if let Some(url) = card.cover_url.as_deref()
+                    && gate.authorize_media_url(url).is_err()
+                {
+                    card.cover_url = None;
+                }
+            }
+        }
+        Block::Heading { .. }
+        | Block::Paragraph { .. }
+        | Block::SearchBar { .. }
+        | Block::Tabs { .. }
+        | Block::Banner { .. }
+        | Block::Button { .. }
+        | Block::QrCode { .. }
+        | Block::Image { .. } => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::Path;
     use std::sync::Arc;
 
-    use capstan_plugin_api::PluginId;
+    use capstan_plugin_api::{
+        Block, HttpStream, MediaItem, MediaItemId, MediaKind, NavPage, PageRequest, PluginId,
+        StreamSpec,
+    };
 
-    use super::{PluginHostManager, PluginRuntimeBackend, PluginRuntimeState};
+    use super::{PluginCall, PluginHostManager, PluginRuntimeBackend, PluginRuntimeState};
     use crate::config::PluginConfig;
     use crate::error::HostError;
     use crate::http::HttpLimits;
@@ -378,9 +1369,132 @@ id = "com.example.demo"
 name = "Demo"
 version = "1.0.0"
 entrypoint = "plugin.wasm"
+
+[permissions]
+media_cdn = true
+events = true
+
+[permissions.audio]
+source = true
+
+[permissions.ui]
+nav = true
+settings = true
+
+[permissions.lyrics]
+provider = true
 "#;
 
     struct FailingBackend;
+
+    struct UiBackend;
+
+    impl PluginRuntimeBackend for UiBackend {
+        fn validate_and_probe(
+            &self,
+            _plugin: &LoadedPlugin,
+            _data_root: &Path,
+            _logs_root: &Path,
+            _config: &PluginConfig,
+            _limits: &HttpLimits,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn ui_pages(&self, _call: &PluginCall<'_>) -> Result<Vec<NavPage>, String> {
+            Ok(vec![NavPage {
+                id: "home".to_owned(),
+                title: "演示".to_owned(),
+                icon: Some("music".to_owned()),
+            }])
+        }
+
+        fn ui_status(
+            &self,
+            _call: &PluginCall<'_>,
+        ) -> Result<capstan_plugin_api::SourceStatus, String> {
+            Ok(capstan_plugin_api::SourceStatus {
+                connected: true,
+                supports_auth: true,
+                summary: "已登录 DemoUser".to_owned(),
+                account_name: Some("DemoUser".to_owned()),
+                avatar_url: None,
+            })
+        }
+
+        fn list_roots(&self, _call: &PluginCall<'_>) -> Result<Vec<MediaItem>, String> {
+            Ok(vec![MediaItem {
+                id: MediaItemId::parse("pl:1").expect("ID"),
+                kind: MediaKind::Playlist,
+                title: "我喜欢的音乐".to_owned(),
+                subtitle: Some("歌单 │ 12 首".to_owned()),
+                artist: None,
+                album: None,
+                duration_ms: None,
+                cover_url: None,
+                track_no: None,
+                disc_no: None,
+                year: None,
+                format_hint: None,
+                bitrate_kbps: None,
+                is_live: false,
+                extra: std::collections::BTreeMap::new(),
+            }])
+        }
+
+        fn ui_render(
+            &self,
+            _call: &PluginCall<'_>,
+            request: &PageRequest,
+        ) -> Result<Vec<Block>, String> {
+            Ok(vec![Block::Paragraph {
+                text: format!("page={}", request.page_id),
+            }])
+        }
+
+        fn search(
+            &self,
+            _call: &PluginCall<'_>,
+            query: &str,
+            _limit: u32,
+        ) -> Result<Vec<MediaItem>, String> {
+            Ok(vec![MediaItem {
+                id: MediaItemId::parse("track-1").expect("ID"),
+                kind: MediaKind::Track,
+                title: query.to_owned(),
+                subtitle: None,
+                artist: None,
+                album: None,
+                duration_ms: None,
+                cover_url: None,
+                track_no: None,
+                disc_no: None,
+                year: None,
+                format_hint: None,
+                bitrate_kbps: None,
+                is_live: false,
+                extra: std::collections::BTreeMap::new(),
+            }])
+        }
+
+        fn resolve_stream(
+            &self,
+            _call: &PluginCall<'_>,
+            item_id: &str,
+            _prefer_lossless: bool,
+        ) -> Result<StreamSpec, String> {
+            Ok(StreamSpec::Http(HttpStream {
+                url: format!("https://example.test/{item_id}.flac"),
+                headers: Vec::new(),
+                format_hint: Some("flac".to_owned()),
+                bitrate_kbps: Some(1411),
+                duration_ms: Some(180_000),
+                seekable: true,
+                is_live: false,
+                expires_at_unix: None,
+            }))
+        }
+    }
 
     impl PluginRuntimeBackend for FailingBackend {
         fn validate_and_probe(
@@ -441,6 +1555,54 @@ entrypoint = "plugin.wasm"
     }
 
     #[test]
+    fn caches_nav_pages_and_routes_render_search_and_stream_calls() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        seed_plugin(temp.path());
+        let manager = PluginHostManager::open(
+            temp.path(),
+            "0.1.0",
+            "0.9.0",
+            SafeMode::default(),
+            Some(Arc::new(UiBackend)),
+        )
+        .expect("管理器");
+        manager.refresh_ui_pages().expect("刷新页面");
+        let pages = manager.ui_pages();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].page.id, "home");
+        assert_eq!(pages[0].plugin_name, "Demo");
+
+        let sources = manager.music_sources();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].name, "Demo");
+        assert_eq!(sources[0].status.summary, "已登录 DemoUser");
+
+        let roots = manager.list_roots("com.example.demo").expect("根目录");
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].title, "我喜欢的音乐");
+
+        let single = manager
+            .search_plugin("com.example.demo", "夜航", 12)
+            .expect("单源搜索");
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].title, "夜航");
+
+        let blocks = manager
+            .render_page("com.example.demo", "home", None, None)
+            .expect("渲染");
+        assert!(matches!(&blocks[0], Block::Paragraph { text } if text == "page=home"));
+
+        let groups = manager.search_all("夜航", 12);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].items[0].title, "夜航");
+
+        let stream = manager
+            .resolve_stream("com.example.demo", "track-1", true)
+            .expect("解析");
+        assert!(matches!(stream, StreamSpec::Http(http) if http.seekable));
+    }
+
+    #[test]
     fn safe_mode_blocks_enabling_plugins() {
         let temp = tempfile::tempdir().expect("临时目录");
         seed_plugin(temp.path());
@@ -463,6 +1625,89 @@ entrypoint = "plugin.wasm"
         assert_eq!(
             manager.list_summaries()[0].runtime_state,
             PluginRuntimeState::SafeModeDisabled
+        );
+    }
+
+    #[test]
+    fn blocks_ssrf_stream_urls_and_strips_private_cover_urls() {
+        struct SsrfBackend;
+        impl PluginRuntimeBackend for SsrfBackend {
+            fn validate_and_probe(
+                &self,
+                _plugin: &LoadedPlugin,
+                _data_root: &Path,
+                _logs_root: &Path,
+                _config: &PluginConfig,
+                _limits: &HttpLimits,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn search(
+                &self,
+                _call: &PluginCall<'_>,
+                query: &str,
+                _limit: u32,
+            ) -> Result<Vec<MediaItem>, String> {
+                Ok(vec![MediaItem {
+                    id: MediaItemId::parse("ssrf-1").expect("ID"),
+                    kind: MediaKind::Track,
+                    title: query.to_owned(),
+                    subtitle: None,
+                    artist: None,
+                    album: None,
+                    duration_ms: None,
+                    cover_url: Some("http://127.0.0.1:8080/internal.png".to_owned()),
+                    track_no: None,
+                    disc_no: None,
+                    year: None,
+                    format_hint: None,
+                    bitrate_kbps: None,
+                    is_live: false,
+                    extra: std::collections::BTreeMap::new(),
+                }])
+            }
+
+            fn resolve_stream(
+                &self,
+                _call: &PluginCall<'_>,
+                _item_id: &str,
+                _prefer_lossless: bool,
+            ) -> Result<StreamSpec, String> {
+                Ok(StreamSpec::Http(HttpStream {
+                    url: "http://169.254.169.254/latest/meta-data/".to_owned(),
+                    headers: Vec::new(),
+                    format_hint: None,
+                    bitrate_kbps: None,
+                    duration_ms: None,
+                    seekable: true,
+                    is_live: false,
+                    expires_at_unix: None,
+                }))
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("临时目录");
+        seed_plugin(temp.path());
+        let manager = PluginHostManager::open(
+            temp.path(),
+            "0.1.0",
+            "0.9.0",
+            SafeMode::default(),
+            Some(Arc::new(SsrfBackend)),
+        )
+        .expect("管理器");
+        let groups = manager.search_all("probe", 5);
+        assert_eq!(groups.len(), 1);
+        assert!(
+            groups[0].items[0].cover_url.is_none(),
+            "回环封面地址必须被脱敏移除"
+        );
+        assert!(
+            manager
+                .resolve_stream("com.example.demo", "ssrf-1", true)
+                .is_err(),
+            "链路本地元数据地址必须被防 SSRF 拦截"
         );
     }
 }

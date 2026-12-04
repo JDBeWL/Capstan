@@ -523,7 +523,7 @@ pub fn mix_capsule(
         div()
             .w(px(1.5))
             .h(px(height))
-            .rounded_full()
+            .rounded(px(theme::radius_pill()))
             .bg(fg)
             .into_any_element()
     };
@@ -554,7 +554,7 @@ pub fn mix_capsule(
                         div()
                             .w(px(1.5))
                             .h(px(2.5 + 5.0 * amp(phase)))
-                            .rounded_full()
+                            .rounded(px(theme::radius_pill()))
                             .bg(fg)
                     }))
                 },
@@ -568,7 +568,7 @@ pub fn mix_capsule(
         .flex_none()
         .flex()
         .items_center()
-        .rounded_full()
+        .rounded(px(theme::radius_pill()))
         .bg(rgba(0x121a_289e))
         .border_1()
         .border_color(rgba(0xffff_ff29))
@@ -614,11 +614,16 @@ where
 /// 只靠低透明度阴影铺开，不画任何线条。`reduce` 时停在静态冰青。
 pub fn mix_halo(progress: f32, radius: f32, reduce: bool, mixing: bool) -> AnyElement {
     let p = progress.clamp(0.0, 1.0);
+    let halo_radius = if theme::is_industrial() {
+        0.0
+    } else {
+        radius + 12.0
+    };
     let layer = |color: Rgba, alpha: f32| {
         div()
             .absolute()
             .inset(px(-14.0))
-            .rounded(px(radius + 12.0))
+            .rounded(px(halo_radius))
             .opacity(alpha)
             .shadow(vec![BoxShadow {
                 color: color.opacity(0.16).into(),

@@ -129,6 +129,481 @@ impl Sidebar {
         card.child(rail).into_any_element()
     }
 
+    /// 流媒体音乐来源激活时的顶部导航卡片，显示品牌字标与该来源声明的主导航页。
+    pub(super) fn remote_nav_card(
+        &self,
+        state: SidebarState,
+        plugin_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let labels = state.shows_labels();
+        let (pages, current_page_id) = {
+            let shell = self.shell.read(cx);
+            let pages = shell
+                .active_source_info()
+                .map(|info| info.pages.clone())
+                .unwrap_or_default();
+            let current = (shell.nav_section() == NavSection::PluginPage)
+                .then(|| shell.plugin_page().map(|page| page.page_id.clone()))
+                .flatten();
+            (pages, current)
+        };
+        let mut card = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(theme::window_base())
+            .px(px(CARD_PAD))
+            .pb(px(CARD_PAD));
+
+        if labels {
+            card = card.child(brand_row());
+        }
+
+        let active_idx = current_page_id.as_deref().and_then(|active_id| {
+            pages
+                .iter()
+                .position(|page| page.page_id.as_str() == active_id)
+        });
+        let shittim = theme::is_textured();
+        let mut rail = div().flex_none().relative().flex().flex_col();
+        if let Some(index) = active_idx {
+            let slide = anim::nav_slide(
+                SharedString::from(format!("side-nav-{plugin_id}")),
+                index,
+                window,
+                cx,
+            );
+            let plate = if shittim {
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(slide * theme::SIDEBAR_ITEM_H))
+                    .w_full()
+                    .h(px(theme::SIDEBAR_ITEM_H))
+                    .shadow(theme::card_shadow())
+                    .child(crate::common::shittim_assets::slice3(
+                        crate::common::shittim_assets::AssetId::NavigatorBg,
+                        crate::common::shittim_assets::plate_bake(),
+                    ))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(4.))
+                            .top(px(9.))
+                            .bottom(px(9.))
+                            .w(px(3.))
+                            .rounded_full()
+                            .bg(theme::text_on_accent()),
+                    )
+            } else {
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(slide * theme::SIDEBAR_ITEM_H))
+                    .w_full()
+                    .h(px(theme::SIDEBAR_ITEM_H))
+                    .rounded(px(theme::radius_sm()))
+                    .bg(theme::accent())
+                    .child(crate::common::ornament::cut_br(
+                        theme::CUT_SM,
+                        theme::window_base(),
+                    ))
+            };
+            rail = rail.child(plate);
+        }
+
+        let selected_fg = theme::text_on_accent();
+        for (index, page) in pages.into_iter().enumerate() {
+            let selected = active_idx == Some(index);
+            let shell = self.shell.clone();
+            let target = page.clone();
+            let eyebrow_text = page.page_id.to_ascii_uppercase();
+            let eyebrow = if selected {
+                crate::common::section::eyebrow_colored(
+                    &eyebrow_text,
+                    if shittim {
+                        selected_fg.opacity(0.85)
+                    } else {
+                        selected_fg
+                    },
+                    selected_fg,
+                )
+            } else {
+                crate::common::section::eyebrow(&eyebrow_text)
+            };
+            let row = div()
+                .id(("side-source-page", index))
+                .relative()
+                .flex_none()
+                .h(px(theme::SIDEBAR_ITEM_H))
+                .rounded(px(theme::radius_sm()))
+                .flex()
+                .items_center()
+                .gap(px(theme::GAP_MD))
+                .px(px(theme::GAP_MD))
+                .pr(px(theme::GAP_MD + theme::cut_inset(theme::CUT_SM)))
+                .cursor_pointer()
+                .when(selected, |item| item.text_color(selected_fg))
+                .when(!selected, |item| item.text_color(theme::text_muted()))
+                .hover(|style| {
+                    if selected {
+                        style.text_color(selected_fg)
+                    } else {
+                        style.bg(theme::elevated()).text_color(theme::text())
+                    }
+                })
+                .on_click(move |_, _, cx| {
+                    shell.update(cx, |shell, cx| shell.open_plugin_page(target.clone(), cx));
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(20.))
+                        .child(icon_inherit(plugin_page_glyph(page.icon.as_deref()), 18.)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .child(eyebrow)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(theme::FONT_BODY))
+                                .font_weight(theme::WEIGHT_BUTTON)
+                                .child(page.title),
+                        ),
+                );
+            rail = rail.child(row);
+        }
+
+        card.child(rail).into_any_element()
+    }
+
+    /// 流媒体音乐来源激活时的下卡片，展示该来源的歌单、收藏与合集目录。
+    pub(super) fn remote_library_card(
+        &mut self,
+        plugin_id: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let source_info = self.shell.read(cx).active_source_info().cloned();
+        let source_name = source_info
+            .as_ref()
+            .map_or_else(|| plugin_id.to_owned(), |info| info.name.clone());
+        let connected = source_info.as_ref().is_some_and(|info| info.connected);
+        let supports_auth = source_info.as_ref().is_some_and(|info| info.supports_auth);
+        let active_detail_node = self
+            .shell
+            .read(cx)
+            .plugin_detail()
+            .filter(|detail| detail.plugin_id == plugin_id)
+            .map(|detail| detail.node_id.clone());
+
+        let refresh_plugin = plugin_id.to_owned();
+        let customize_plugin = plugin_id.to_owned();
+        let customize_shell = self.shell.clone();
+        let header = div()
+            .flex_none()
+            .h(px(48.))
+            .flex()
+            .items_center()
+            .gap(px(theme::GAP_SM))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(crate::common::section::eyebrow("Streaming Library"))
+                    .child(crate::common::section::section_heading("你的音乐库")),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::GAP_XS))
+                    .child(header_action(
+                        "side-remote-refresh",
+                        Glyph::Refresh,
+                        "刷新歌单",
+                        cx.listener(move |this, _, _, cx| {
+                            this.fetch_remote_roots(refresh_plugin.clone(), cx);
+                        }),
+                    ))
+                    .child(header_action(
+                        "side-remote-customize",
+                        Glyph::Plugins,
+                        "客制化与账号",
+                        move |_, _, cx| {
+                            customize_shell.update(cx, |shell, cx| {
+                                shell.open_plugin_center(Some(customize_plugin.clone()), cx);
+                            });
+                        },
+                    )),
+            );
+
+        if self.remote_loading && self.remote_roots.is_empty() {
+            return card_shell(true)
+                .child(header)
+                .child(
+                    div()
+                        .px(px(theme::GAP_SM))
+                        .py(px(theme::GAP_MD))
+                        .text_size(px(theme::FONT_CAPTION))
+                        .text_color(theme::text_faint())
+                        .child("正在读取歌单…"),
+                )
+                .into_any_element();
+        }
+
+        if let Some(error) = &self.remote_error
+            && self.remote_roots.is_empty()
+        {
+            let retry_plugin = plugin_id.to_owned();
+            return card_shell(true)
+                .child(header)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(theme::GAP_SM))
+                        .px(px(theme::GAP_SM))
+                        .py(px(theme::GAP_MD))
+                        .child(
+                            div()
+                                .text_size(px(theme::FONT_CAPTION))
+                                .text_color(theme::text_muted())
+                                .child(error.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("side-remote-retry")
+                                .cursor_pointer()
+                                .text_size(px(theme::FONT_CAPTION))
+                                .font_weight(theme::WEIGHT_BUTTON)
+                                .text_color(theme::text())
+                                .hover(|style| style.bg(theme::elevated()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.fetch_remote_roots(retry_plugin.clone(), cx);
+                                }))
+                                .child("重试加载"),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        if self.remote_roots.is_empty() {
+            let login_plugin = plugin_id.to_owned();
+            let login_shell = self.shell.clone();
+            let hint = if supports_auth && !connected {
+                format!("尚未登录{source_name}账号")
+            } else {
+                "当前来源还没有可展示的歌单".to_owned()
+            };
+            let cta = if supports_auth && !connected {
+                "前往登录与客制化"
+            } else {
+                "打开插件客制化"
+            };
+            return card_shell(true)
+                .child(header)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(theme::GAP_SM))
+                        .px(px(theme::GAP_SM))
+                        .py(px(theme::GAP_MD))
+                        .child(
+                            div()
+                                .text_size(px(theme::FONT_CAPTION))
+                                .text_color(theme::text_faint())
+                                .child(hint),
+                        )
+                        .child(
+                            div()
+                                .id("side-remote-login")
+                                .cursor_pointer()
+                                .mx(px(-4.))
+                                .px(px(4.))
+                                .py(px(2.))
+                                .rounded(px(theme::radius_sm()))
+                                .text_size(px(theme::FONT_CAPTION))
+                                .font_weight(theme::WEIGHT_BUTTON)
+                                .text_color(theme::text())
+                                .hover(|style| style.bg(theme::elevated()))
+                                .on_click(move |_, _, cx| {
+                                    login_shell.update(cx, |shell, cx| {
+                                        shell.open_plugin_center(Some(login_plugin.clone()), cx);
+                                    });
+                                })
+                                .child(cta),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        let roots: Rc<Vec<capstan_plugin_api::MediaItem>> = Rc::new(self.remote_roots.clone());
+        let row_count = roots.len().min(LIB_MAX_ROWS);
+        let plugin_owned = plugin_id.to_owned();
+        let sidebar_entity = cx.entity().downgrade();
+        let list = uniform_list("side-remote-library-list", row_count, {
+            let roots = Rc::clone(&roots);
+            let shell = self.shell.clone();
+            let covers = self.covers.clone();
+            let source_name = source_name.clone();
+            let active_detail_node = active_detail_node.clone();
+            move |range, _window, cx| {
+                range
+                    .map(|ix| {
+                        let item = &roots[ix];
+                        let node_id = item.id.as_str().to_owned();
+                        let selected = active_detail_node.as_deref() == Some(node_id.as_str());
+                        let kind_label = match item.kind {
+                            capstan_plugin_api::MediaKind::Album => "专辑",
+                            capstan_plugin_api::MediaKind::Artist => "艺术家",
+                            capstan_plugin_api::MediaKind::Radio => "电台",
+                            _ => "歌单",
+                        };
+                        let subtitle = item
+                            .subtitle
+                            .clone()
+                            .or_else(|| item.artist.clone())
+                            .unwrap_or_else(|| kind_label.to_owned());
+                        let cover = crate::components::plugin_page::remote_cover_thumb(
+                            &covers,
+                            item.cover_url.as_deref(),
+                            36.0,
+                            theme::radius_sm(),
+                            Glyph::Music,
+                            cx,
+                        );
+                        let detail = crate::shell::PluginDetailRef {
+                            plugin_id: plugin_owned.clone(),
+                            plugin_name: source_name.clone(),
+                            node_id: node_id.clone(),
+                            title: item.title.clone(),
+                            subtitle: item.subtitle.clone(),
+                            cover_url: item.cover_url.clone(),
+                            kind_label: kind_label.to_owned(),
+                        };
+                        let open_shell = shell.clone();
+                        let play_sidebar = sidebar_entity.clone();
+                        let play_plugin = plugin_owned.clone();
+                        let play_node = node_id;
+                        let group_name = SharedString::from(format!("side-remote-row-g-{ix}"));
+                        div()
+                            .id(("side-remote-row", ix))
+                            .group(group_name.clone())
+                            .w_full()
+                            .h(px(52.))
+                            .px(px(theme::GAP_SM))
+                            .rounded(px(theme::radius_sm()))
+                            .flex()
+                            .items_center()
+                            .gap(px(theme::GAP_SM))
+                            .cursor_pointer()
+                            .when(selected, |row| row.bg(theme::active_row_bg()))
+                            .hover(|style| {
+                                if selected {
+                                    style.bg(theme::active_row_bg())
+                                } else {
+                                    style.bg(theme::elevated())
+                                }
+                            })
+                            .on_click(move |_, _, cx| {
+                                open_shell.update(cx, |shell, cx| {
+                                    shell.open_plugin_detail(detail.clone(), cx);
+                                });
+                            })
+                            .child(cover)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(theme::FONT_BODY))
+                                            .font_weight(if selected {
+                                                theme::WEIGHT_TITLE
+                                            } else {
+                                                theme::WEIGHT_BUTTON
+                                            })
+                                            .text_color(if selected {
+                                                theme::active_row_fg()
+                                            } else {
+                                                theme::text()
+                                            })
+                                            .child(item.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(theme::FONT_CAPTION))
+                                            .text_color(theme::text_muted())
+                                            .child(subtitle),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("side-remote-play", ix))
+                                    .flex_none()
+                                    .size(px(26.))
+                                    .rounded(px(theme::radius_pill()))
+                                    .bg(theme::accent())
+                                    .text_color(theme::text_on_accent())
+                                    .opacity(0.0)
+                                    .group_hover(group_name, |style| style.opacity(1.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme::accent_hover()))
+                                    .tooltip(tooltip::builder("播放此歌单"))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = play_sidebar.update(cx, |sidebar, cx| {
+                                            sidebar.play_remote_collection(
+                                                play_plugin.clone(),
+                                                play_node.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child(icon_inherit(Glyph::Play, 11.)),
+                            )
+                            .into_any_element()
+                    })
+                    .collect()
+            }
+        })
+        .flex_1()
+        .min_h_0()
+        .into_any_element();
+
+        card_shell(true)
+            .child(header)
+            .child(list)
+            .into_any_element()
+    }
+
     /// 「你的音乐库」卡片，标题行 + Chip 筛选 + 专辑与艺术家列表。
     pub(super) fn library_card(
         &mut self,
@@ -315,7 +790,15 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let section = self.shell.read(cx).nav_section();
+        let (section, active_source, source_info, current_page) = {
+            let shell = self.shell.read(cx);
+            (
+                shell.nav_section(),
+                shell.active_source().clone(),
+                shell.active_source_info().cloned(),
+                shell.plugin_page().cloned(),
+            )
+        };
 
         let mut card = div()
             .flex_none()
@@ -328,6 +811,93 @@ impl Sidebar {
             .border_color(theme::border())
             // 图标态没有字标行兜底，上留白要和左右一致，首页按钮才不会贴住顶栏。
             .p(px(CARD_PAD));
+
+        if !active_source.is_local()
+            && let Some(source) = source_info
+        {
+            let mut rail = div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .w(px(theme::SIDEBAR_ITEM_H))
+                .gap(px(theme::GAP_XS));
+            for (index, page) in source.pages.into_iter().enumerate() {
+                let selected = section == NavSection::PluginPage
+                    && current_page.as_ref().is_some_and(|cur| {
+                        cur.plugin_id == page.plugin_id && cur.page_id == page.page_id
+                    });
+                let shell = self.shell.clone();
+                let target = page.clone();
+                let tip = format!("{} · {}", page.title, source.name);
+                rail = rail.child(
+                    div()
+                        .id(("side-source-icon", index))
+                        .flex_none()
+                        .size(px(theme::SIDEBAR_ITEM_H))
+                        .rounded(px(theme::radius_sm()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_color(if selected {
+                            theme::text_on_accent()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .when(selected, |el| el.bg(theme::accent()))
+                        .hover(|style| {
+                            if selected {
+                                style.text_color(theme::text_on_accent())
+                            } else {
+                                style.bg(theme::elevated()).text_color(theme::text())
+                            }
+                        })
+                        .on_click(move |_, _, cx| {
+                            shell
+                                .update(cx, |shell, cx| shell.open_plugin_page(target.clone(), cx));
+                        })
+                        .child(icon_inherit(plugin_page_glyph(page.icon.as_deref()), 18.))
+                        .tooltip(tooltip::builder(tip)),
+                );
+            }
+            let manage_shell = self.shell.clone();
+            let manage_plugin = source.plugin_id.clone();
+            let plugins_selected = section == NavSection::Plugins;
+            rail = rail
+                .child(
+                    div()
+                        .mx(px(theme::GAP_SM))
+                        .my(px(theme::GAP_XS))
+                        .h(px(1.))
+                        .bg(theme::border_soft()),
+                )
+                .child(
+                    div()
+                        .id("side-source-customize-icon")
+                        .flex_none()
+                        .size(px(theme::SIDEBAR_ITEM_H))
+                        .rounded(px(theme::radius_sm()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_color(if plugins_selected {
+                            theme::text_on_accent()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .when(plugins_selected, |el| el.bg(theme::accent()))
+                        .hover(|style| style.bg(theme::elevated()).text_color(theme::text()))
+                        .on_click(move |_, _, cx| {
+                            manage_shell.update(cx, |shell, cx| {
+                                shell.open_plugin_center(Some(manage_plugin.clone()), cx);
+                            });
+                        })
+                        .child(icon_inherit(Glyph::Plugins, 17.))
+                        .tooltip(tooltip::builder(format!("{} · 客制化与账号", source.name))),
+                );
+            return card.child(rail).into_any_element();
+        }
 
         let deps = || NavDeps {
             shell: self.shell.clone(),
@@ -403,6 +973,24 @@ impl Sidebar {
     }
 }
 
+/// 把插件导航页声明的内置图标名映射到宿主矢量字形，避免插件注入任意 SVG。
+fn plugin_page_glyph(icon: Option<&str>) -> Glyph {
+    match icon.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("home") => Glyph::Home,
+        Some("search") => Glyph::Search,
+        Some("album" | "disc") => Glyph::Album,
+        Some("artist" | "user") => Glyph::Artist,
+        Some("list" | "playlist") => Glyph::List,
+        Some("queue") => Glyph::Queue,
+        Some("heart" | "favorite" | "like") => Glyph::Heart,
+        Some("clock" | "recent" | "history") => Glyph::Clock,
+        Some("folder" | "files") => Glyph::Folder,
+        Some("lyrics") => Glyph::Lyrics,
+        Some("settings") => Glyph::Settings,
+        _ => Glyph::Music,
+    }
+}
+
 /// 下卡片外壳。`fills` = true 时占满剩余高度（展开态列表要滚动），false 时按内容定高（图标态）。
 /// 左右内边距与导航卡片相同。标题、Chip 与列表块共用一条边线。
 fn card_shell(fills: bool) -> Div {
@@ -446,7 +1034,7 @@ fn brand_mark() -> impl IntoElement {
                 .flex_none()
                 .ml(px(dot_offset))
                 .size(px(BRAND_DOT))
-                .rounded_full()
+                .rounded(px(theme::radius_pill()))
                 .bg(if theme::is_textured() {
                     theme::cyan()
                 } else {

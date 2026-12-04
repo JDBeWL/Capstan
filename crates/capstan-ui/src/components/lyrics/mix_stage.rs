@@ -1,6 +1,7 @@
 use super::*;
 
 /// 页面顶部，包含眉标、关闭按钮、歌名、元信息与分隔线。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn header(
     track: Option<&Track>,
     duration: Duration,
@@ -9,6 +10,8 @@ pub(super) fn header(
     origin: Option<&LyricOrigin>,
     library: &Entity<LibraryEntity>,
     shell: &Entity<ShellEntity>,
+    toast: &Entity<ToastEntity>,
+    plugin_host: Option<&Arc<PluginHostManager>>,
 ) -> Div {
     let title = track.map_or("未在播放", |track| track.title.as_str());
     let shown_duration = track.and_then(|track| track.duration).unwrap_or(duration);
@@ -49,6 +52,8 @@ pub(super) fn header(
             origin,
             library,
             shell,
+            toast,
+            plugin_host,
         )))
         .child(
             div()
@@ -57,14 +62,21 @@ pub(super) fn header(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn navigable_artist_field(
     id: &'static str,
+    track: Option<&Track>,
     artist: Option<&str>,
     library: &Entity<LibraryEntity>,
     shell: &Entity<ShellEntity>,
+    toast: &Entity<ToastEntity>,
+    plugin_host: Option<&Arc<PluginHostManager>>,
 ) -> Stateful<Div> {
     let nav_library = library.clone();
     let nav_shell = shell.clone();
+    let nav_toast = toast.clone();
+    let nav_host = plugin_host.cloned();
+    let nav_track = track.cloned();
     div()
         .id(id)
         .min_w_0()
@@ -76,10 +88,13 @@ pub(super) fn navigable_artist_field(
             " / ",
             move |name, _, _, cx| {
                 nav_shell.update(cx, ShellEntity::close_lyrics);
-                crate::shell::enter_scope_from_here(
-                    Scope::Artist(name),
+                crate::components::plugin_page::open_track_artist(
+                    nav_track.as_ref(),
+                    &name,
+                    nav_host.clone(),
                     &nav_shell,
                     &nav_library,
+                    Some(&nav_toast),
                     cx,
                 );
             },
@@ -87,6 +102,7 @@ pub(super) fn navigable_artist_field(
 }
 
 /// 歌名下方的元信息行，可截断文本字段，数值与规格保持单行。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn meta_row(
     track: Option<&Track>,
     duration: Duration,
@@ -94,6 +110,8 @@ pub(super) fn meta_row(
     origin: Option<&LyricOrigin>,
     library: &Entity<LibraryEntity>,
     shell: &Entity<ShellEntity>,
+    toast: &Entity<ToastEntity>,
+    plugin_host: Option<&Arc<PluginHostManager>>,
 ) -> Div {
     // 无曲目时不显示艺术家，避免将空状态呈现为某首曲目。
     let Some(track) = track else {
@@ -117,13 +135,54 @@ pub(super) fn meta_row(
     }
     first = false;
     row = row.child(
-        navigable_artist_field("lyrics-meta-artist", artist, library, shell)
-            .font(theme::field_font())
-            .text_size(px(theme::FONT_FIELD_SIZE))
-            .text_color(theme::text_faint()),
+        navigable_artist_field(
+            "lyrics-meta-artist",
+            Some(track),
+            artist,
+            library,
+            shell,
+            toast,
+            plugin_host,
+        )
+        .font(theme::field_font())
+        .text_size(px(theme::FONT_FIELD_SIZE))
+        .text_color(theme::text_faint()),
     );
-    if wide && let Some(album) = track.album.clone() {
-        row = push_field(row, &mut first, album, true);
+    if wide && let Some(album) = track.album.clone().filter(|s| !s.trim().is_empty()) {
+        if !first {
+            row = row.child(field_separator());
+        }
+        first = false;
+        let nav_library = library.clone();
+        let nav_shell = shell.clone();
+        let nav_toast = toast.clone();
+        let nav_host = plugin_host.cloned();
+        let nav_track = track.clone();
+        let album_label = album.clone();
+        row = row.child(
+            div()
+                .id("lyrics-meta-album")
+                .min_w_0()
+                .truncate()
+                .font(theme::field_font())
+                .text_size(px(theme::FONT_FIELD_SIZE))
+                .text_color(theme::text_faint())
+                .cursor_pointer()
+                .hover(|style| style.text_color(theme::text()).underline())
+                .on_click(move |_, _, cx| {
+                    nav_shell.update(cx, ShellEntity::close_lyrics);
+                    crate::components::plugin_page::open_track_album(
+                        Some(&nav_track),
+                        &album,
+                        nav_host.clone(),
+                        &nav_shell,
+                        &nav_library,
+                        Some(&nav_toast),
+                        cx,
+                    );
+                })
+                .child(album_label),
+        );
     }
     if duration > Duration::ZERO {
         row = push_field(row, &mut first, format_duration(duration), false);

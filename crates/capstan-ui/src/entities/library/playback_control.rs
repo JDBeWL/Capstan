@@ -225,6 +225,24 @@ impl LibraryEntity {
         true
     }
 
+    /// 用插件来源的曲目列表整体替换当前播放队列，并将播放光标定位到 `active_id`。
+    /// 临时插件曲目不落盘、不污染本地曲库统计，同时让队列面板、上一首/下一首与播完自动连播原生生效。
+    pub fn replace_with_plugin_queue(
+        &mut self,
+        tracks: Vec<Track>,
+        active_id: TrackId,
+        cx: &mut Context<Self>,
+    ) {
+        if tracks.is_empty() {
+            return;
+        }
+        self.queue_state.fm_active.set(false);
+        self.playlist
+            .set_ephemeral_queue(tracks, active_id, self.queue_state.seed.get());
+        self.queue_state.now_playing.set(Some(active_id));
+        self.emit_queue(cx);
+    }
+
     /// 把一批曲目定成队列并从第一首开始播。批量条的「播放」用它。
     pub fn activate_selection(&mut self, ids: &[TrackId], cx: &mut Context<Self>) -> Option<Track> {
         let first = *ids.first()?;
@@ -455,6 +473,20 @@ impl LibraryEntity {
         self.queue_state.smart_mix.get()
     }
 
+    pub fn is_remote_queue_active(&self) -> bool {
+        self.queue_state
+            .now_playing
+            .get()
+            .and_then(|id| self.playlist.by_id(id))
+            .is_some_and(Track::is_remote)
+            || self
+                .playlist
+                .order()
+                .first()
+                .and_then(|id| self.playlist.by_id(*id))
+                .is_some_and(Track::is_remote)
+    }
+
     pub fn repeat_state(&self) -> RepeatState {
         self.queue_state.repeat.get()
     }
@@ -541,6 +573,9 @@ impl LibraryEntity {
     }
 
     pub fn toggle_smart_mix(&mut self, cx: &mut Context<Self>) {
+        if self.is_remote_queue_active() {
+            return;
+        }
         let on = !self.queue_state.smart_mix.get();
         self.set_smart_mix(on, cx);
     }

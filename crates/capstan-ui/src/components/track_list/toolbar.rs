@@ -107,19 +107,8 @@ pub(super) fn toolbar(
         follow,
     } = state;
 
-    // 进详情时让出左内边距，以免大标题被浮动返回按钮压住；与按钮位置同源于 `crate::root::header_back_inset`。
-    let back_inset = if scoped {
-        crate::root::header_back_inset()
-    } else {
-        theme::GAP_XL
-    };
-
-    // 详情里的上留白再叠一档返回按钮的高度，让大标题落在按钮下方。
-    let top_pad = if scoped {
-        crate::root::header_back_inset() + theme::GAP_XL
-    } else {
-        theme::GAP_XL
-    };
+    let back_inset = theme::GAP_XL;
+    let top_pad = theme::GAP_XL;
 
     let title = header_title(filtering, scope.as_deref());
     let meta = header_meta(filtering, count, total);
@@ -271,7 +260,13 @@ fn toggle_pill(
         .child(icon_inherit(glyph, 14.))
         .child(label)
         .when(on, |el| {
-            el.child(div().flex_none().size(px(6.)).rounded_full().bg(state))
+            el.child(
+                div()
+                    .flex_none()
+                    .size(px(6.))
+                    .rounded(px(theme::radius_pill()))
+                    .bg(state),
+            )
         })
 }
 

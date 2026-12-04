@@ -97,6 +97,8 @@ fn thread(open: OpenFn) -> (AudioThread, crate::EventReceiver, Arc<Snapshot>) {
         device: None,
         last_target: None,
         default_id: None,
+        known_devices: Vec::new(),
+        has_device_baseline: false,
         backend: None,
         open_failed: false,
         seen_content: false,
@@ -396,5 +398,49 @@ fn a_selected_device_that_is_gone_falls_back_to_the_default() {
     assert_eq!(
         AudioThread::target_of(Some("usb-dac"), &reattached).as_deref(),
         Some("usb-dac")
+    );
+}
+
+#[test]
+fn hotplug_of_non_default_device_emits_notice_and_updates_list() {
+    let (mut thread, events, _) = thread(Box::new(|_| {
+        Ok(Box::new(NullBackend) as Box<dyn AudioBackend>)
+    }));
+    thread.known_devices = vec![device("speakers", true)];
+    thread.has_device_baseline = true;
+    thread.default_id = Some("speakers".to_owned());
+
+    thread.handle_topology_with(vec![
+        device("speakers", true),
+        AudioDeviceInfo {
+            id: "dac-1".to_owned(),
+            name: "NICEHCK HiFi Audio".to_owned(),
+            is_default: false,
+        },
+    ]);
+    let after_plug = drain_events(&events);
+    assert!(
+        after_plug.iter().any(|e| matches!(
+            e,
+            PlayerEvent::Notice(msg) if msg.contains("NICEHCK HiFi Audio")
+        )),
+        "插入非默认设备也应发出通知：{after_plug:?}"
+    );
+    assert!(
+        after_plug.iter().any(|e| matches!(
+            e,
+            PlayerEvent::Devices(list) if list.iter().any(|d| d.id == "dac-1")
+        )),
+        "设备列表应同步包含新插入的设备：{after_plug:?}"
+    );
+
+    thread.handle_topology_with(vec![device("speakers", true)]);
+    let after_unplug = drain_events(&events);
+    assert!(
+        after_unplug.iter().any(|e| matches!(
+            e,
+            PlayerEvent::Notice(msg) if msg.contains("NICEHCK HiFi Audio")
+        )),
+        "拔出非默认设备也应发出通知：{after_unplug:?}"
     );
 }

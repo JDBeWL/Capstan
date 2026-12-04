@@ -4,6 +4,8 @@
 mod layout;
 mod nav;
 
+use std::path::PathBuf;
+
 use crate::entities::Scope;
 use crate::platform::*;
 
@@ -13,6 +15,80 @@ pub use layout::{
 };
 pub(crate) use nav::drops_query_on;
 pub use nav::{NavSection, enter_scope, enter_scope_from_here, go_to};
+
+/// 当前激活的音乐来源。切换来源只改变界面与搜索范围，不打断正在播放的音频队列。
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MusicSource {
+    #[default]
+    Local,
+    Plugin {
+        plugin_id: String,
+    },
+}
+
+impl MusicSource {
+    #[must_use]
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local)
+    }
+
+    #[must_use]
+    pub fn plugin_id(&self) -> Option<&str> {
+        match self {
+            Self::Local => None,
+            Self::Plugin { plugin_id } => Some(plugin_id.as_str()),
+        }
+    }
+}
+
+/// 顶栏「音乐来源」切换器与侧栏消费的已启用音源插件描述。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MusicSourceInfo {
+    pub plugin_id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub icon_path: Option<PathBuf>,
+    pub accent_color: Option<String>,
+    pub connected: bool,
+    pub supports_auth: bool,
+    pub status_summary: String,
+    pub account_name: Option<String>,
+    pub pages: Vec<PluginPageRef>,
+}
+
+/// 插件导航页的稳定定位。`plugin_id` 来自清单，`page_id` 来自 WIT 的 `nav-page`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginPageRef {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub page_id: String,
+    pub title: String,
+    pub icon: Option<String>,
+}
+
+/// 流媒体合集、歌单或专辑详情页的原生定位。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginDetailRef {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub node_id: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub cover_url: Option<String>,
+    pub kind_label: String,
+}
+
+/// 导航历史栈里的一条完整落点，跨本地曲库、流媒体音源与插件中心保持对称回退。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NavSpot {
+    pub source: MusicSource,
+    pub section: NavSection,
+    pub scope: Scope,
+    pub plugin_page: Option<PluginPageRef>,
+    pub plugin_detail: Option<PluginDetailRef>,
+    pub plugin_center_target: Option<String>,
+}
 
 /// 右侧面板的页签。`None` 表示整个面板收起。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
@@ -31,12 +107,30 @@ pub struct ShellEntity {
     right_panel: Option<PanelTab>,
     /// 歌词全屏遮罩。主区换了内容必须收它，否则新内容被盖住。
     lyrics: bool,
-    /// 主区导航区段，由侧栏驱动。
+    /// 当前激活的音乐来源。
+    active_source: MusicSource,
+    /// 启动时从 `settings.json` 读入的待恢复音源插件 ID；首次后台刷新音源列表后生效并清空。
+    pending_source: Option<String>,
+    /// 顶栏「音乐来源」切换浮层是否展开。
+    source_switcher_open: bool,
+    /// 主区导航区段。
     nav: NavSection,
-    /// 导航历史栈，非空就画返回按钮。存整个 [`Scope`]，有效性判断在 `restore_scope`。
-    nav_history: Vec<(NavSection, Scope)>,
+    /// 当前选中的插件页；`nav == PluginPage` 时有效。
+    plugin_page: Option<PluginPageRef>,
+    /// 当前打开的流媒体合集详情；`nav == PluginDetail` 时有效。
+    plugin_detail: Option<PluginDetailRef>,
+    /// 插件中心当前打开的单插件客制化目标 ID；`None` 表示停留在插件总览。
+    plugin_center_target: Option<String>,
+    /// 已启用插件声明的导航页。由根视图在后台刷新后写入。
+    plugin_pages: Vec<PluginPageRef>,
+    /// 已启用的音乐来源插件列表。由根视图在后台刷新后写入。
+    music_sources: Vec<MusicSourceInfo>,
+    /// 插件歌单封面、曲目数或红心同步后的目录代次；首页、详情与侧栏据此做无闪烁静默刷新。
+    plugin_catalog_revision: u64,
+    /// 导航历史栈，非空就画返回按钮。
+    nav_history: Vec<NavSpot>,
     /// 「后退」弹出的落点，供「前进」取用；任何新导航都会清空它。
-    nav_forward: Vec<(NavSection, Scope)>,
+    nav_forward: Vec<NavSpot>,
     /// 专辑网格每行几列，按可用宽度反推。卡宽由 `flex_1` 平分、封面高度恒定，固定列数会压扁卡片。
     grid_columns: usize,
     /// 单卡宽度，与 `grid_columns` 同源算出（两者都出自 `grid_metrics`）。
@@ -78,7 +172,16 @@ impl ShellEntity {
             sidebar_override: None,
             right_panel,
             lyrics: false,
+            active_source: MusicSource::Local,
+            pending_source: None,
+            source_switcher_open: false,
             nav: NavSection::default(),
+            plugin_page: None,
+            plugin_detail: None,
+            plugin_center_target: None,
+            plugin_pages: Vec::new(),
+            music_sources: Vec::new(),
+            plugin_catalog_revision: 0,
             nav_history: Vec::new(),
             nav_forward: Vec::new(),
             grid_columns,
@@ -89,6 +192,287 @@ impl ShellEntity {
 
     pub fn right_panel(&self) -> Option<PanelTab> {
         self.right_panel
+    }
+
+    #[must_use]
+    pub fn active_source(&self) -> &MusicSource {
+        &self.active_source
+    }
+
+    #[must_use]
+    pub fn is_local_source(&self) -> bool {
+        self.active_source.is_local()
+    }
+
+    #[must_use]
+    pub fn music_sources(&self) -> &[MusicSourceInfo] {
+        &self.music_sources
+    }
+
+    #[must_use]
+    pub fn active_source_info(&self) -> Option<&MusicSourceInfo> {
+        let plugin_id = self.active_source.plugin_id()?;
+        self.music_sources
+            .iter()
+            .find(|source| source.plugin_id == plugin_id)
+    }
+
+    #[must_use]
+    pub fn source_switcher_open(&self) -> bool {
+        self.source_switcher_open
+    }
+
+    pub fn toggle_source_switcher(&mut self, cx: &mut Context<Self>) {
+        self.source_switcher_open = !self.source_switcher_open;
+        cx.notify();
+    }
+
+    pub fn close_source_switcher(&mut self, cx: &mut Context<Self>) {
+        if self.source_switcher_open {
+            self.source_switcher_open = false;
+            cx.notify();
+        }
+    }
+
+    /// 当前插件页定位；不在插件页时为 `None`。
+    #[must_use]
+    pub fn plugin_page(&self) -> Option<&PluginPageRef> {
+        (self.nav == NavSection::PluginPage)
+            .then_some(self.plugin_page.as_ref())
+            .flatten()
+    }
+
+    /// 当前打开的流媒体合集详情；不在详情页时为 `None`。
+    #[must_use]
+    pub fn plugin_detail(&self) -> Option<&PluginDetailRef> {
+        (self.nav == NavSection::PluginDetail)
+            .then_some(self.plugin_detail.as_ref())
+            .flatten()
+    }
+
+    /// 插件中心正在查看的单插件 ID；`None` 表示停留在插件总览。
+    #[must_use]
+    pub fn plugin_center_target(&self) -> Option<&str> {
+        self.plugin_center_target.as_deref()
+    }
+
+    /// 已启用插件声明的全部页面。
+    #[must_use]
+    pub fn plugin_pages(&self) -> &[PluginPageRef] {
+        &self.plugin_pages
+    }
+
+    /// 插件歌单封面、曲目数与红心同步后的全局目录代次。
+    #[must_use]
+    pub fn plugin_catalog_revision(&self) -> u64 {
+        self.plugin_catalog_revision
+    }
+
+    /// 推进插件目录代次，通知首页、详情页与侧栏静默刷新最新封面与计数。
+    pub fn bump_plugin_catalog(&mut self, cx: &mut Context<Self>) -> u64 {
+        self.plugin_catalog_revision = self.plugin_catalog_revision.wrapping_add(1);
+        cx.notify();
+        self.plugin_catalog_revision
+    }
+
+    /// 用后台刷新结果同步插件导航页与音乐来源列表。
+    /// 若当前激活的音乐来源已被停用或卸载，自动平滑回退到本地音乐。
+    pub fn set_plugin_catalog(
+        &mut self,
+        pages: Vec<PluginPageRef>,
+        sources: Vec<MusicSourceInfo>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = self.plugin_pages != pages || self.music_sources != sources;
+        self.plugin_pages = pages;
+        self.music_sources = sources;
+
+        if let Some(pending_id) = self.pending_source.take()
+            && self.active_source.is_local()
+            && let Some(source) = self
+                .music_sources
+                .iter()
+                .find(|entry| entry.plugin_id == pending_id)
+                .cloned()
+        {
+            self.active_source = MusicSource::Plugin {
+                plugin_id: source.plugin_id.clone(),
+            };
+            if let Some(first_page) = source.pages.first().cloned()
+                && !matches!(self.nav, NavSection::Settings | NavSection::Plugins)
+            {
+                self.plugin_page = Some(first_page);
+                self.nav = NavSection::PluginPage;
+            }
+            changed = true;
+        }
+
+        if let Some(active_id) = self.active_source.plugin_id().map(str::to_owned)
+            && !self
+                .music_sources
+                .iter()
+                .any(|entry| entry.plugin_id == active_id)
+        {
+            self.active_source = MusicSource::Local;
+            self.plugin_page = None;
+            self.plugin_detail = None;
+            if matches!(self.nav, NavSection::PluginPage | NavSection::PluginDetail) {
+                self.nav = NavSection::Home;
+                self.lyrics = false;
+            }
+            changed = true;
+        }
+
+        if let Some(current) = &self.plugin_page
+            && !self.plugin_pages.contains(current)
+        {
+            let replacement = self.active_source.plugin_id().and_then(|id| {
+                self.plugin_pages
+                    .iter()
+                    .find(|page| page.plugin_id == id)
+                    .cloned()
+            });
+            self.plugin_page = replacement;
+            if self.plugin_page.is_none() && self.nav == NavSection::PluginPage {
+                self.nav = NavSection::Home;
+                self.lyrics = false;
+            }
+            changed = true;
+        }
+
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// 切换全局音乐来源并落到对应首页；不打断当前音频播放。
+    pub fn select_source(&mut self, source: MusicSource, cx: &mut Context<Self>) {
+        self.pending_source = None;
+        self.source_switcher_open = false;
+        self.lyrics = false;
+        let spot = self.capture_spot(Scope::All);
+        match source {
+            MusicSource::Local => {
+                let already_local_main = self.active_source.is_local()
+                    && !matches!(
+                        self.nav,
+                        NavSection::Plugins
+                            | NavSection::Settings
+                            | NavSection::PluginPage
+                            | NavSection::PluginDetail
+                    );
+                self.active_source = MusicSource::Local;
+                self.plugin_detail = None;
+                if !already_local_main {
+                    self.push_spot(spot);
+                    self.nav = NavSection::Home;
+                }
+            }
+            MusicSource::Plugin { plugin_id } => {
+                let Some(info) = self
+                    .music_sources
+                    .iter()
+                    .find(|entry| entry.plugin_id == plugin_id)
+                    .cloned()
+                else {
+                    cx.notify();
+                    return;
+                };
+                self.push_spot(spot);
+                self.active_source = MusicSource::Plugin {
+                    plugin_id: info.plugin_id.clone(),
+                };
+                self.plugin_detail = None;
+                if let Some(first_page) = info.pages.first().cloned() {
+                    self.plugin_page = Some(first_page);
+                    self.nav = NavSection::PluginPage;
+                } else {
+                    self.plugin_center_target = Some(info.plugin_id);
+                    self.nav = NavSection::Plugins;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 打开插件页；若该插件是已启用的音乐来源，同步更新当前激活音源。
+    pub fn open_plugin_page(&mut self, page: PluginPageRef, cx: &mut Context<Self>) {
+        self.source_switcher_open = false;
+        let is_music_source = self
+            .music_sources
+            .iter()
+            .any(|entry| entry.plugin_id == page.plugin_id);
+        if self.nav == NavSection::PluginPage && self.plugin_page.as_ref() == Some(&page) {
+            self.lyrics = false;
+            cx.notify();
+            return;
+        }
+        let spot = self.capture_spot(Scope::All);
+        self.push_spot(spot);
+        if is_music_source {
+            self.active_source = MusicSource::Plugin {
+                plugin_id: page.plugin_id.clone(),
+            };
+        }
+        self.plugin_page = Some(page);
+        self.plugin_detail = None;
+        self.nav = NavSection::PluginPage;
+        self.lyrics = false;
+        cx.notify();
+    }
+
+    /// 打开流媒体来源的原生合集、歌单或专辑详情页，并压入导航历史。
+    pub fn open_plugin_detail(&mut self, detail: PluginDetailRef, cx: &mut Context<Self>) {
+        self.source_switcher_open = false;
+        if self.nav == NavSection::PluginDetail && self.plugin_detail.as_ref() == Some(&detail) {
+            self.lyrics = false;
+            cx.notify();
+            return;
+        }
+        let spot = self.capture_spot(Scope::All);
+        self.push_spot(spot);
+        if self
+            .music_sources
+            .iter()
+            .any(|entry| entry.plugin_id == detail.plugin_id)
+        {
+            self.active_source = MusicSource::Plugin {
+                plugin_id: detail.plugin_id.clone(),
+            };
+        }
+        self.plugin_detail = Some(detail);
+        self.nav = NavSection::PluginDetail;
+        self.lyrics = false;
+        cx.notify();
+    }
+
+    /// 打开独立的插件中心页面；传入 `Some(plugin_id)` 时直达该插件的客制化与账号详情页。
+    pub fn open_plugin_center(&mut self, plugin_id: Option<String>, cx: &mut Context<Self>) {
+        self.source_switcher_open = false;
+        if self.nav == NavSection::Plugins && self.plugin_center_target == plugin_id {
+            self.lyrics = false;
+            cx.notify();
+            return;
+        }
+        let spot = self.capture_spot(Scope::All);
+        self.push_spot(spot);
+        self.plugin_center_target = plugin_id;
+        self.nav = NavSection::Plugins;
+        self.lyrics = false;
+        cx.notify();
+    }
+
+    /// 在插件中心内切换详情目标（或返回插件总览）。
+    pub fn set_plugin_center_target(&mut self, plugin_id: Option<String>, cx: &mut Context<Self>) {
+        if self.nav == NavSection::Plugins && self.plugin_center_target == plugin_id {
+            return;
+        }
+        let spot = self.capture_spot(Scope::All);
+        self.push_spot(spot);
+        self.plugin_center_target = plugin_id;
+        self.nav = NavSection::Plugins;
+        self.lyrics = false;
+        cx.notify();
     }
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -134,6 +518,7 @@ impl ShellEntity {
     pub fn apply_settings(&mut self, settings: &crate::settings::Settings, cx: &mut Context<Self>) {
         self.set_density(settings.density, cx);
         self.set_nav(settings.default_view, cx);
+        self.pending_source = settings.active_source.plugin_id().map(str::to_owned);
 
         if self.breakpoint != Breakpoint::Narrow {
             self.right_panel = settings.default_panel;

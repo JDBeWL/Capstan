@@ -6,9 +6,11 @@ use std::time::Duration;
 
 use capstan_analysis::TrackAnalysis;
 use capstan_core::{Track, TrackId, UNKNOWN_ARTIST, artist_keys_str, format_duration};
+use capstan_plugin_host::PluginHostManager;
 
 use crate::common::anim::{CoverSwap, MixPresence};
 use crate::common::thousands;
+use crate::common::toast::ToastEntity;
 use crate::cover::CoverCache;
 use crate::entities::{
     AnalysisEntity, AnalysisEvent, LibraryEntity, PlaybackEntity, PlaybackEvent,
@@ -38,6 +40,8 @@ pub struct NowPlaying {
     library: Entity<LibraryEntity>,
     shell: Entity<ShellEntity>,
     analysis: Entity<AnalysisEntity>,
+    toast: Entity<ToastEntity>,
+    plugin_host: Option<Arc<PluginHostManager>>,
     /// 这一栏正在画的两张封面（当前曲 + 下一首），用来判断缓存的 notify 到底有没有改变画面。
     shown: [Option<Arc<RenderImage>>; 2],
     /// 切歌过渡的序号、方向与旧封面。
@@ -60,12 +64,15 @@ pub struct NowPlaying {
 impl EventEmitter<NowPlayingEvent> for NowPlaying {}
 
 impl NowPlaying {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         playback: Entity<PlaybackEntity>,
         covers: Entity<CoverCache>,
         library: Entity<LibraryEntity>,
         shell: Entity<ShellEntity>,
         analysis: Entity<AnalysisEntity>,
+        toast: Entity<ToastEntity>,
+        plugin_host: Option<Arc<PluginHostManager>>,
         cx: &mut Context<Self>,
     ) -> Self {
         // 播放实体每 100ms 因进度通知一次，而 GPUI 通知会使整树失效。
@@ -152,6 +159,8 @@ impl NowPlaying {
             library,
             shell,
             analysis,
+            toast,
+            plugin_host,
             shown: [None, None],
             swap: CoverSwap::new(),
             mix_capsule: MixPresence::new(),

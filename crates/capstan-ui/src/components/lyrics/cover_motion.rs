@@ -175,7 +175,7 @@ pub(super) fn mix_rail(stage: f32, p: f32, alpha: f32) -> AnyElement {
         .top(px(y))
         .w(px(width))
         .h(px(2.))
-        .rounded_full()
+        .rounded(px(theme::radius_pill()))
         .bg(theme::text().opacity(0.06))
         .child(
             div()
@@ -184,7 +184,7 @@ pub(super) fn mix_rail(stage: f32, p: f32, alpha: f32) -> AnyElement {
                 .bottom_0()
                 .left(relative((-0.3 + 1.3 * p).clamp(-0.3, 1.0)))
                 .w(relative(0.26))
-                .rounded_full()
+                .rounded(px(theme::radius_pill()))
                 .bg(theme::cyan().opacity(alpha)),
         )
         .into_any_element()

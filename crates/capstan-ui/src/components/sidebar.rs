@@ -1,10 +1,15 @@
-//! 侧边栏。上卡片是首页与曲库两个导航项，下卡片列曲库内容。
-//! 下卡片粒度默认跟随主区区段（`entries::listing_for`），可被标题下的胶囊 Chip 覆盖（`listing_override`），
-//! 覆盖值落盘，下次启动沿用。
+//! 侧边栏。本地来源时上卡片是首页与曲库导航，下卡片列本地曲库内容；
+//! 切换至流媒体音乐来源时，上卡片联动显示该来源页面，下卡片展示该来源的歌单与合集目录。
 
+use std::sync::Arc;
+
+use capstan_plugin_api::MediaItem;
+use capstan_plugin_host::PluginHostManager;
+
+use crate::common::toast::ToastEntity;
 use crate::components::SettingsEntity;
 use crate::cover::CoverCache;
-use crate::entities::LibraryEntity;
+use crate::entities::{LibraryEntity, PlaybackEntity};
 use crate::platform::*;
 use crate::shell::{NavSection, ShellEntity};
 use crate::theme;
@@ -23,9 +28,12 @@ pub(crate) use menu::collection_menu;
 pub struct Sidebar {
     shell: Entity<ShellEntity>,
     library: Entity<LibraryEntity>,
+    playback: Entity<PlaybackEntity>,
     covers: Entity<CoverCache>,
+    toast: Entity<ToastEntity>,
     /// 手动粒度要写进设置才能跨启动保留。
     settings: Entity<SettingsEntity>,
+    plugin_host: Option<Arc<PluginHostManager>>,
     /// Chip 手动筛选；`None` = 跟随主区区段（`entries::listing_for`）。
     /// 启动时取自 `Settings::library_listing`。
     listing_override: Option<Listing>,
@@ -37,15 +45,26 @@ pub struct Sidebar {
     count_epoch: u64,
     /// 下卡片的全量条目缓存；键只含粒度、分组代次与歌单内容代次。
     entries_cache: Option<entries::EntriesCache>,
+    /// 当前已加载顶层目录的流媒体插件 ID。
+    remote_loaded_plugin: Option<String>,
+    remote_catalog_revision: u64,
+    remote_roots: Vec<MediaItem>,
+    remote_loading: bool,
+    remote_error: Option<String>,
+    remote_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
 impl Sidebar {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         shell: Entity<ShellEntity>,
         library: Entity<LibraryEntity>,
+        playback: Entity<PlaybackEntity>,
         covers: Entity<CoverCache>,
+        toast: Entity<ToastEntity>,
         settings: Entity<SettingsEntity>,
+        plugin_host: Option<Arc<PluginHostManager>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let observe_shell = cx.observe(&shell, |_, _, cx| cx.notify());
@@ -56,23 +75,137 @@ impl Sidebar {
 
         // 起点取外壳当前的区段。留成别的值，首帧会把它当成一次切换，把刚恢复的粒度冲掉。
         let last_nav = shell.read(cx).nav_section();
+        let remote_catalog_revision = shell.read(cx).plugin_catalog_revision();
         let listing_override = settings.read(cx).settings().library_listing;
 
         Self {
             shell,
             library,
+            playback,
             covers,
+            toast,
             settings,
+            plugin_host,
             listing_override,
             last_nav,
             count_epoch: 0,
             entries_cache: None,
+            remote_loaded_plugin: None,
+            remote_catalog_revision,
+            remote_roots: Vec::new(),
+            remote_loading: false,
+            remote_error: None,
+            remote_task: None,
             _subs: {
                 let mut subs = vec![observe_shell, observe_library, observe_covers];
                 subs.extend(change_subs);
                 subs
             },
         }
+    }
+
+    /// 插件登录、退出、启停或改完客制化设置后失效流媒体侧栏目录缓存。
+    pub fn invalidate_remote(&mut self, cx: &mut Context<Self>) {
+        self.remote_loaded_plugin = None;
+        self.remote_error = None;
+        self.remote_task = None;
+        cx.notify();
+    }
+
+    /// 切换流媒体来源或目录代次推进时刷新顶层歌单目录；同代次重复渲染不重发请求。
+    pub(super) fn sync_remote_roots(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+        let revision = self.shell.read(cx).plugin_catalog_revision();
+        let same_plugin = self.remote_loaded_plugin.as_deref() == Some(plugin_id);
+        if same_plugin && self.remote_catalog_revision == revision {
+            return;
+        }
+        if same_plugin && self.remote_loading {
+            return;
+        }
+        self.remote_catalog_revision = revision;
+        self.fetch_remote_roots(plugin_id.to_owned(), cx);
+    }
+
+    pub(super) fn fetch_remote_roots(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        let Some(host) = self.plugin_host.clone() else {
+            self.remote_loaded_plugin = Some(plugin_id);
+            self.remote_roots.clear();
+            self.remote_loading = false;
+            self.remote_error = Some("插件运行时未启用".to_owned());
+            return;
+        };
+        let switching = self.remote_loaded_plugin.as_deref() != Some(plugin_id.as_str());
+        self.remote_loaded_plugin = Some(plugin_id.clone());
+        if switching {
+            self.remote_roots.clear();
+        }
+        self.remote_loading = true;
+        self.remote_error = None;
+        let expected = plugin_id.clone();
+        let executor = cx.background_executor().clone();
+        self.remote_task = Some(cx.spawn(async move |this, cx| {
+            let result = executor
+                .spawn(async move { host.list_roots(&plugin_id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.remote_loaded_plugin.as_deref() != Some(expected.as_str()) {
+                    return;
+                }
+                this.remote_loading = false;
+                match result {
+                    Ok(items) => {
+                        this.remote_roots = items;
+                        this.remote_error = None;
+                    }
+                    Err(error) => {
+                        this.remote_error = Some(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 从侧栏悬停播放键直接播整个流媒体歌单或合集。
+    pub(super) fn play_remote_collection(
+        &mut self,
+        plugin_id: String,
+        node_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.plugin_host.clone() else {
+            return;
+        };
+        let executor = cx.background_executor().clone();
+        let library = self.library.clone();
+        let playback = self.playback.clone();
+        let toast = self.toast.clone();
+        let plugin_for_browse = plugin_id.clone();
+        let host_for_browse = Arc::clone(&host);
+        cx.spawn(async move |_, cx| {
+            let result = executor
+                .spawn(async move { host_for_browse.browse_items(&plugin_for_browse, &node_id, 0) })
+                .await;
+            cx.update(|cx| match result {
+                Ok(items) if !items.is_empty() => {
+                    let first = items[0].clone();
+                    crate::components::plugin_page::play_plugin_item_in_queue_app(
+                        host, plugin_id, &first, &items, &library, playback, toast, cx,
+                    );
+                }
+                Ok(_) => {
+                    toast.update(cx, |toast, cx| {
+                        toast.show_plain("该合集暂时没有可播放的曲目", cx);
+                    });
+                }
+                Err(error) => {
+                    toast.update(cx, |toast, cx| {
+                        toast.show_plain(format!("加载播放队列失败：{error}"), cx);
+                    });
+                }
+            });
+        })
+        .detach();
     }
 
     fn effective_listing(&self, nav: NavSection) -> Listing {
@@ -106,8 +239,14 @@ impl Sidebar {
 
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = self.shell.read(cx).sidebar();
-        let nav = self.shell.read(cx).nav_section();
+        let (state, nav, active_source) = {
+            let shell = self.shell.read(cx);
+            (
+                shell.sidebar(),
+                shell.nav_section(),
+                shell.active_source().clone(),
+            )
+        };
         // 只有自带粒度的区段改写筛选取值。在 render 里改而不 notify，本帧即用上新值。
         if self.last_nav != nav {
             self.last_nav = nav;
@@ -121,6 +260,20 @@ impl Render for Sidebar {
             return self.render_icons(state, counts, window, cx);
         }
 
+        let (top_card, bottom_card) = match active_source.plugin_id() {
+            Some(plugin_id) => {
+                self.sync_remote_roots(plugin_id, cx);
+                (
+                    self.remote_nav_card(state, plugin_id, window, cx),
+                    self.remote_library_card(plugin_id, cx),
+                )
+            }
+            None => (
+                self.home_card(state, counts, window, cx),
+                self.library_card(state, window, cx),
+            ),
+        };
+
         div()
             .flex_none()
             .w(px(state.width()))
@@ -130,7 +283,7 @@ impl Render for Sidebar {
             .bg(theme::window_base())
             .border_r_1()
             .border_color(theme::border())
-            .child(self.home_card(state, counts, window, cx))
+            .child(top_card)
             .child(if theme::is_textured() {
                 div()
                     .flex_none()
@@ -147,7 +300,7 @@ impl Render for Sidebar {
                     .bg(theme::border())
                     .into_any_element()
             })
-            .child(self.library_card(state, window, cx))
+            .child(bottom_card)
             .into_any_element()
     }
 }

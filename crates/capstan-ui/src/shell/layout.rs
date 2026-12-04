@@ -321,7 +321,7 @@ mod tests {
         MEDIUM_MIN, PanelTab, ShellEntity, SidebarState, WIDE_MIN,
     };
     use crate::platform::Subscription;
-    use crate::shell::NavSection;
+    use crate::shell::{MusicSource, NavSection};
     use crate::theme;
 
     /// 只设宽度与手动侧栏形态的实体，其余字段取默认值。
@@ -333,7 +333,16 @@ mod tests {
             sidebar_override,
             right_panel: None,
             lyrics: false,
+            active_source: MusicSource::Local,
+            pending_source: None,
+            source_switcher_open: false,
             nav: NavSection::default(),
+            plugin_page: None,
+            plugin_detail: None,
+            plugin_center_target: None,
+            plugin_pages: Vec::new(),
+            music_sources: Vec::new(),
+            plugin_catalog_revision: 0,
             nav_history: Vec::new(),
             nav_forward: Vec::new(),
             grid_columns: ShellEntity::grid_columns_for(width),

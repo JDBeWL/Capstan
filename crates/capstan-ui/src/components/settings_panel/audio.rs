@@ -141,7 +141,13 @@ pub(super) fn shortcuts_section(
     block
 }
 
-pub(super) fn data_section(library: &LibrarySnapshot) -> Div {
+pub(super) fn data_section(
+    library: &LibrarySnapshot,
+    cache_budget: CacheBudget,
+    on_cache_budget: &Picker,
+    window: &mut Window,
+    cx: &mut Context<SettingsPanel>,
+) -> Div {
     let counts = [
         ("曲目", library.tracks),
         ("专辑", library.albums),
@@ -179,7 +185,21 @@ pub(super) fn data_section(library: &LibrarySnapshot) -> Div {
         content = content.child(path_row("数据目录", dir.display().to_string()));
     }
 
-    section("Data", "数据").child(block_row(content))
+    let cache_choices: Vec<(&'static str, bool)> = CacheBudget::ALL
+        .iter()
+        .map(|budget| (budget.label(), *budget == cache_budget))
+        .collect();
+
+    section("Data", "数据")
+        .child(choice_row(
+            window,
+            cx,
+            Glyph::Folder,
+            "缓存上限（封面与流媒体）",
+            &cache_choices,
+            on_cache_budget,
+        ))
+        .child(block_row(content))
 }
 
 /// 音乐文件夹。把「记住哪些目录」摆出来，并且能加、能重扫、能移除。
@@ -596,8 +616,18 @@ impl SettingsEntity {
         self.update_and_save(cx, |settings| settings.default_view = view);
     }
 
+    pub fn set_active_source(&mut self, source: crate::shell::MusicSource, cx: &mut Context<Self>) {
+        if self.settings.active_source != source {
+            self.update_and_save(cx, |settings| settings.active_source = source);
+        }
+    }
+
     pub fn set_recursive_import(&mut self, recursive: bool, cx: &mut Context<Self>) {
         self.update_and_save(cx, |settings| settings.recursive_import = recursive);
+    }
+
+    pub fn set_cache_budget(&mut self, budget: CacheBudget, cx: &mut Context<Self>) {
+        self.update_and_save(cx, |settings| settings.cache_budget = budget);
     }
 
     /// 侧栏「你的音乐库」卡片的列表粒度。`None` 表示跟随主区区段。

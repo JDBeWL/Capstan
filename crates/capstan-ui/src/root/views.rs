@@ -23,6 +23,9 @@ pub(super) struct ViewEntities {
     pub(super) queue_panel: Entity<QueuePanel>,
     pub(super) mix_editor: Entity<MixEditor>,
     pub(super) settings_panel: Entity<SettingsPanel>,
+    pub(super) plugin_center: Entity<PluginCenterView>,
+    pub(super) plugin_page: Entity<PluginPageView>,
+    pub(super) plugin_detail: Entity<PluginDetailView>,
     pub(super) bottom_bar: Entity<BottomBar>,
     pub(super) top_bar: Entity<TopBar>,
     pub(super) toast: Entity<ToastEntity>,
@@ -41,7 +44,7 @@ pub(super) fn build_views(
     lyrics_entity: &Entity<LyricsEntity>,
     lyric_picker: &Entity<LyricPicker>,
     overrides: &Entity<MixOverridesEntity>,
-    plugin_host: Option<Arc<capstan_plugin_host::PluginHostManager>>,
+    plugin_host: Option<&Arc<capstan_plugin_host::PluginHostManager>>,
     cx: &mut App,
 ) -> ViewEntities {
     let playback = playback.clone();
@@ -57,6 +60,7 @@ pub(super) fn build_views(
     let seek_bar = cx.new(|cx| SeekBar::new(playback.clone(), cx));
     let volume = cx.new(|cx| VolumeControl::new(playback.clone(), settings.clone(), cx));
 
+    let toast = cx.new(ToastEntity::new);
     let transport = cx.new(|cx| Transport::new(playback.clone(), cx));
     let now_playing = cx.new(|cx| {
         NowPlaying::new(
@@ -65,6 +69,8 @@ pub(super) fn build_views(
             library.clone(),
             shell.clone(),
             analysis.clone(),
+            toast.clone(),
+            plugin_host.cloned(),
             cx,
         )
     });
@@ -97,13 +103,16 @@ pub(super) fn build_views(
             cx,
         )
     });
-    let search = cx.new(|cx| SearchBox::new(window, library.clone(), cx));
+    let search = cx.new(|cx| SearchBox::new(window, library.clone(), shell.clone(), cx));
     let search_page = cx.new(|cx| {
         SearchPage::new(
             library.clone(),
             shell.clone(),
             covers.clone(),
             search.clone(),
+            playback.clone(),
+            toast.clone(),
+            plugin_host.cloned(),
             cx,
         )
     });
@@ -124,8 +133,11 @@ pub(super) fn build_views(
         Sidebar::new(
             shell.clone(),
             library.clone(),
+            playback.clone(),
             covers.clone(),
+            toast.clone(),
             settings.clone(),
+            plugin_host.cloned(),
             cx,
         )
     });
@@ -150,6 +162,8 @@ pub(super) fn build_views(
             lyrics_entity.clone(),
             lyric_picker.clone(),
             &settings,
+            toast.clone(),
+            plugin_host.cloned(),
             cx,
         )
     });
@@ -159,6 +173,8 @@ pub(super) fn build_views(
             shell.clone(),
             covers.clone(),
             analysis.clone(),
+            toast.clone(),
+            plugin_host.cloned(),
             cx,
         )
     });
@@ -174,7 +190,7 @@ pub(super) fn build_views(
     let settings_panel = cx.new(|cx| {
         let snapshot =
             settings_data::collect(&library, &playback, shell.read(cx).center_width(), cx);
-        SettingsPanel::new(settings.clone(), snapshot, plugin_host, window, cx)
+        SettingsPanel::new(settings.clone(), snapshot, plugin_host.cloned(), window, cx)
     });
     let bottom_bar = cx.new(|cx| {
         BottomBar::new(
@@ -191,8 +207,49 @@ pub(super) fn build_views(
             cx,
         )
     });
-    let top_bar = cx.new(|cx| TopBar::new(shell.clone(), library.clone(), search.clone(), cx));
-    let toast = cx.new(ToastEntity::new);
+    let top_bar = cx.new(|cx| {
+        TopBar::new(
+            shell.clone(),
+            library.clone(),
+            search.clone(),
+            plugin_host.cloned(),
+            cx,
+        )
+    });
+    let plugin_center = cx.new(|cx| {
+        PluginCenterView::new(
+            plugin_host.cloned(),
+            shell.clone(),
+            library.clone(),
+            settings.clone(),
+            toast.clone(),
+            window,
+            cx,
+        )
+    });
+    let plugin_page = cx.new(|cx| {
+        PluginPageView::new(
+            plugin_host.cloned(),
+            playback.clone(),
+            library.clone(),
+            shell.clone(),
+            covers.clone(),
+            toast.clone(),
+            window,
+            cx,
+        )
+    });
+    let plugin_detail = cx.new(|cx| {
+        PluginDetailView::new(
+            plugin_host.cloned(),
+            playback.clone(),
+            library.clone(),
+            shell.clone(),
+            covers.clone(),
+            toast.clone(),
+            cx,
+        )
+    });
     let controller = AppController::new(
         playback.clone(),
         library.clone(),
@@ -221,6 +278,9 @@ pub(super) fn build_views(
         queue_panel,
         mix_editor,
         settings_panel,
+        plugin_center,
+        plugin_page,
+        plugin_detail,
         bottom_bar,
         top_bar,
         toast,

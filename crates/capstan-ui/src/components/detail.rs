@@ -14,7 +14,7 @@ use crate::platform::*;
 use crate::shell::{PanelTab, ShellEntity};
 use crate::theme;
 
-fn cover_size() -> f32 {
+pub(crate) fn cover_size() -> f32 {
     if theme::is_plain() { 210.0 } else { 180.0 }
 }
 
@@ -250,6 +250,39 @@ pub struct MultiSelectAction {
     pub on_toggle: Rc<dyn Fn(&mut App) + 'static>,
 }
 
+/// 详情页眉标行：返回按钮紧贴内容左缘并与分类眉标同行对齐，供本地与流媒体详情页共用。
+pub(crate) fn eyebrow_row(
+    kind_en: &str,
+    tag: &str,
+    shell: Entity<ShellEntity>,
+    library: Entity<LibraryEntity>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let plain = theme::is_plain();
+    let can_back = shell.read(cx).can_go_back();
+    let hint = can_back.then(|| crate::root::back_hint_for(shell.read(cx), library.read(cx)));
+    div()
+        .h(px(crate::root::back_btn()))
+        .flex()
+        .items_center()
+        .gap(px(theme::GAP_MD))
+        .when_some(hint, |row, hint| {
+            row.child(crate::root::inline_back_button(
+                hint, shell, library, window, cx,
+            ))
+        })
+        .child(if plain {
+            div()
+                .text_size(px(theme::FONT_CAPTION))
+                .font_weight(theme::WEIGHT_BUTTON)
+                .text_color(theme::text_muted())
+                .child(tag.to_owned())
+        } else {
+            crate::common::section::eyebrow(format!("{kind_en} / {tag}"))
+        })
+}
+
 /// 渲染详情页头图，`kind` 只影响封面形状（专辑方形与艺术家圆形）。
 pub fn hero(
     info: &HeroInfo,
@@ -257,19 +290,27 @@ pub fn hero(
     covers: &Entity<CoverCache>,
     shell: Entity<ShellEntity>,
     multi_select: Option<MultiSelectAction>,
+    window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let cover = cover_slot(covers, &library, info, cx);
+    let top_row = eyebrow_row(
+        match info.kind {
+            HeroKind::Album => "Album",
+            HeroKind::Artist => "Artist",
+            HeroKind::Collection => "Playlist",
+            HeroKind::DailyMix => "Daily Mix",
+        },
+        info.tag,
+        shell.clone(),
+        library.clone(),
+        window,
+        cx,
+    );
     // 副标题里的名字要能点进艺术家页，而 `action_row` 会把这两个句柄收走。
     let subtitle = subtitle_row(info, &library, &shell);
     let actions = action_row(info, library, shell, multi_select, cx);
 
-    let kind_en = match info.kind {
-        HeroKind::Album => "Album",
-        HeroKind::Artist => "Artist",
-        HeroKind::Collection => "Playlist",
-        HeroKind::DailyMix => "Daily Mix",
-    };
     let meta = info.meta.replace(" · ", " │ ");
     let plain = theme::is_plain();
 
@@ -278,28 +319,10 @@ pub fn hero(
         .flex()
         .flex_col()
         .px(px(theme::GAP_XL))
-        // 顶行顶到与按钮同一高度；让位的量与按钮位置同源于 `root::header_back_inset`。
         .pt(px(crate::root::BACK_INSET_TOP))
         .pb(px(theme::GAP_LG))
         .when(!plain, |el| el.border_b_1().border_color(theme::border()))
-        .child(
-            div()
-                .h(px(crate::root::back_btn()))
-                .flex()
-                .items_center()
-                .pl(px(
-                    crate::root::header_back_inset() - theme::GAP_XL + theme::GAP_SM
-                ))
-                .child(if plain {
-                    div()
-                        .text_size(px(theme::FONT_CAPTION))
-                        .font_weight(theme::WEIGHT_BUTTON)
-                        .text_color(theme::text_muted())
-                        .child(info.tag)
-                } else {
-                    crate::common::section::eyebrow(format!("{kind_en} / {}", info.tag))
-                }),
-        )
+        .child(top_row)
         .child(
             div()
                 .flex()
@@ -369,7 +392,7 @@ fn subtitle_row(
 }
 
 /// 头图外框。`默认` 为大圆角（艺人正圆）配柔阴影，`Endfield` 为切角配斜线阴影，`Shittim` 为双层相框。
-fn framed_cover(cover: AnyElement, kind: HeroKind) -> AnyElement {
+pub(crate) fn framed_cover(cover: AnyElement, kind: HeroKind) -> AnyElement {
     let cover_px = cover_size();
     let plain = theme::is_plain();
     let shittim = theme::is_textured();
@@ -519,17 +542,11 @@ fn shuffle_button(info: &HeroInfo, library: Entity<LibraryEntity>) -> AnyElement
         .into_any_element()
 }
 
-/// 更多。只放头图这一排装不下的动作，不重复「播放、随机、关注」。
-/// 「分享」本仓库没有对应能力，做成禁用态占位。
-fn more_button(
-    shell: Entity<ShellEntity>,
-    library: Entity<LibraryEntity>,
-    collection: Option<CollectionId>,
-    multi_select: Option<MultiSelectAction>,
-) -> AnyElement {
+/// 详情页「更多操作」触发钮，保持与头图播放键同高，供本地与流媒体详情页共用。
+pub(crate) fn hero_more_trigger(el_id: &'static str) -> Stateful<Div> {
     let plain = theme::is_plain();
-    let trigger = div()
-        .id("hero-more")
+    div()
+        .id(el_id)
         .relative()
         .flex_none()
         // 与同一行里的「播放」和胶囊同高。两套风格各用 36/34 会让整行一高一矮。
@@ -553,7 +570,18 @@ fn more_button(
         })
         .tooltip(crate::common::tooltip::builder("更多操作"))
         .child(crate::common::ornament::cut_br(theme::CUT_SM, theme::bg()))
-        .child(icon_inherit(Glyph::More, 16.));
+        .child(icon_inherit(Glyph::More, 16.))
+}
+
+/// 更多。只放头图这一排装不下的动作，不重复「播放、随机、关注」。
+/// 「分享」本仓库没有对应能力，做成禁用态占位。
+fn more_button(
+    shell: Entity<ShellEntity>,
+    library: Entity<LibraryEntity>,
+    collection: Option<CollectionId>,
+    multi_select: Option<MultiSelectAction>,
+) -> AnyElement {
+    let trigger = hero_more_trigger("hero-more");
 
     crate::common::menu::dropdown(trigger, Anchor::TopLeft, move |menu, _window, _cx| {
         let open_queue = shell.clone();
@@ -611,19 +639,16 @@ fn more_button(
     })
 }
 
-/// 把光标落到可见区第一行再播它，之后按队列顺序往下走。
-/// 播放队列恒等于曲库顺序，见 `LibraryEntity::set_query`，搜索只改可见性，不改队列。
-fn play_button(info: &HeroInfo, library: Entity<LibraryEntity>) -> AnyElement {
-    let label = match info.kind {
-        HeroKind::Album => format!("从《{}》的第一首开始播放", info.title),
-        HeroKind::Artist => format!("从 {} 的第一首开始播放", info.title),
-        HeroKind::Collection => format!("播放歌单「{}」", info.title),
-        HeroKind::DailyMix => "播放今日推荐".to_owned(),
-    };
-
+/// 详情页主播放按钮（三套视觉主题统一外形），供本地与流媒体详情页共用。
+pub(crate) fn hero_play_button(
+    el_id: &'static str,
+    label: String,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
     if theme::is_plain() {
         return div()
-            .id("hero-play")
+            .id(el_id)
             .flex_none()
             .h(px(36.))
             .px(px(16.))
@@ -634,11 +659,15 @@ fn play_button(info: &HeroInfo, library: Entity<LibraryEntity>) -> AnyElement {
             .items_center()
             .justify_center()
             .gap(px(6.))
-            .cursor_pointer()
-            .hover(|style| {
-                style
-                    .bg(theme::accent())
-                    .text_color(theme::text_on_accent())
+            .when(!enabled, |el| el.opacity(0.45))
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .hover(|style| {
+                        style
+                            .bg(theme::accent())
+                            .text_color(theme::text_on_accent())
+                    })
+                    .on_click(on_click)
             })
             .tooltip(crate::common::tooltip::builder(label))
             .child(icon_inherit(Glyph::Play, 15.))
@@ -648,17 +677,12 @@ fn play_button(info: &HeroInfo, library: Entity<LibraryEntity>) -> AnyElement {
                     .font_weight(FontWeight::BOLD)
                     .child("播放"),
             )
-            .on_click(move |_, _, cx| {
-                library.update(cx, |library, cx| {
-                    library.play_first_playable(cx);
-                });
-            })
             .into_any_element();
     }
 
     if theme::is_textured() {
         return div()
-            .id("hero-play")
+            .id(el_id)
             .flex_none()
             .w(px(64.))
             .h(px(44.))
@@ -666,9 +690,13 @@ fn play_button(info: &HeroInfo, library: Entity<LibraryEntity>) -> AnyElement {
             .items_center()
             .justify_center()
             .relative()
-            .cursor_pointer()
-            .hover(|style| style.opacity(0.92))
-            .active(|style| style.top(px(1.)).opacity(0.94))
+            .when(!enabled, |el| el.opacity(0.45))
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .hover(|style| style.opacity(0.92))
+                    .active(|style| style.top(px(1.)).opacity(0.94))
+                    .on_click(on_click)
+            })
             .child(crate::common::shittim_assets::slice3(
                 crate::common::shittim_assets::AssetId::BtnPrimaryYellow,
                 crate::common::shittim_assets::BakeMode::AsIs,
@@ -679,16 +707,11 @@ fn play_button(info: &HeroInfo, library: Entity<LibraryEntity>) -> AnyElement {
                     .relative()
                     .child(icon(Glyph::Play, 20., theme::on_cyan_btn())),
             )
-            .on_click(move |_, _, cx| {
-                library.update(cx, |library, cx| {
-                    library.play_first_playable(cx);
-                });
-            })
             .into_any_element();
     }
 
     div()
-        .id("hero-play")
+        .id(el_id)
         .flex_none()
         .size(px(PLAY_BTN))
         .flex()
@@ -696,19 +719,33 @@ fn play_button(info: &HeroInfo, library: Entity<LibraryEntity>) -> AnyElement {
         .justify_center()
         .relative()
         .bg(theme::accent())
-        .cursor_pointer()
-        .hover(|style| style.bg(theme::accent_hover()))
+        .when(!enabled, |el| el.opacity(0.45))
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(|style| style.bg(theme::accent_hover()))
+                .on_click(on_click)
+        })
         .child(crate::common::ornament::cut_br(theme::CUT, theme::bg()))
         .tooltip(crate::common::tooltip::builder(label))
         .child(icon(Glyph::Play, 20., theme::text_on_accent()))
-        .on_click(move |_, _, cx| {
-            library.update(cx, |library, cx| {
-                // 作用域与搜索自动限定可见区，专辑首行即该专辑的首曲。
-                // 若该曲格式无法解码，则顺延至下一首可播放曲目。
-                library.play_first_playable(cx);
-            });
-        })
         .into_any_element()
+}
+
+/// 把光标落到可见区第一行再播它，之后按队列顺序往下走。
+/// 播放队列恒等于曲库顺序，见 `LibraryEntity::set_query`，搜索只改可见性，不改队列。
+fn play_button(info: &HeroInfo, library: Entity<LibraryEntity>) -> AnyElement {
+    let label = match info.kind {
+        HeroKind::Album => format!("从《{}》的第一首开始播放", info.title),
+        HeroKind::Artist => format!("从 {} 的第一首开始播放", info.title),
+        HeroKind::Collection => format!("播放歌单「{}」", info.title),
+        HeroKind::DailyMix => "播放今日推荐".to_owned(),
+    };
+
+    hero_play_button("hero-play", label, true, move |_, _, cx| {
+        library.update(cx, |library, cx| {
+            library.play_first_playable(cx);
+        });
+    })
 }
 
 /// 封面槽。命中就显示图片，否则请求 + 占位。取图走 [`crate::common::cover::cover_state`]。
@@ -724,7 +761,13 @@ fn cover_slot(
     let cover_px = cover_size();
     let radius = match kind {
         HeroKind::Album | HeroKind::Collection | HeroKind::DailyMix => theme::radius_lg(),
-        HeroKind::Artist => cover_px / 2.0,
+        HeroKind::Artist => {
+            if theme::is_industrial() {
+                0.0
+            } else {
+                cover_px / 2.0
+            }
+        }
     };
 
     if kind == HeroKind::Collection {

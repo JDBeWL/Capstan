@@ -63,6 +63,10 @@ pub enum Glyph {
     PanelRight,
     /// 明暗主题，半实心圆。
     Appearance,
+    /// 插件与音乐来源管理（三方格加号）。
+    Plugins,
+    /// 刷新。
+    Refresh,
 
     // 窗口控件。手写的填充类，不在生成的那批里。
     WindowMinimize,
@@ -114,6 +118,8 @@ impl Glyph {
             Glyph::Devices => "播放设备",
             Glyph::PanelRight => "正在播放视图",
             Glyph::Appearance => "外观",
+            Glyph::Plugins => "插件",
+            Glyph::Refresh => "刷新",
             Glyph::WindowMinimize => "最小化",
             Glyph::WindowMaximize => "最大化",
             Glyph::WindowRestore => "向下还原",
@@ -199,6 +205,18 @@ fn svg_source(glyph: Glyph) -> &'static str {
         Glyph::Appearance => filled!(
             r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/>"#,
             r#"<path d="M12 3a9 9 0 0 1 0 18Z"/>"#
+        ),
+        // 插件中心与管理入口，三格圆角方框配右上角加号。
+        Glyph::Plugins => filled!(
+            r#"<rect x="3" y="3" width="7" height="7" rx="1.8" fill="none" stroke="currentColor" stroke-width="2"/>"#,
+            r#"<rect x="3" y="14" width="7" height="7" rx="1.8" fill="none" stroke="currentColor" stroke-width="2"/>"#,
+            r#"<rect x="14" y="14" width="7" height="7" rx="1.8" fill="none" stroke="currentColor" stroke-width="2"/>"#,
+            r#"<path d="M17.5 3.5v6M14.5 6.5h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#
+        ),
+        // 环形刷新箭头。
+        Glyph::Refresh => filled!(
+            r#"<path d="M21 12a9 9 0 1 1-2.64-6.36" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
+            r#"<path d="M21 3v6h-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#
         ),
         // 窗口控件手写。几何按 24 视框的标准边界画，16px 下描边约 1.3px，接近设置齿轮。
         Glyph::WindowMinimize => filled!(r#"<rect x="3.5" y="11" width="17" height="2"/>"#),

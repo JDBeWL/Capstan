@@ -375,6 +375,8 @@ impl Render for LyricsView {
                 self.origin.as_ref(),
                 &self.library,
                 &self.shell,
+                &self.toast,
+                self.plugin_host.as_ref(),
             );
             let head = if reduce {
                 head.into_any_element()

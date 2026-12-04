@@ -1,26 +1,27 @@
-//! 给 Windows 产物嵌入版本资源（`VERSIONINFO`）。
+//! 导出产品版本环境变量（`CAPSTAN_PRODUCT_VERSION`）并给 Windows 产物嵌入版本资源（`VERSIONINFO`）。
 
-#[cfg(windows)]
 use std::path::Path;
 
 fn main() {
-    // 产品版本或描述改了要重跑，否则 exe 上的数字会停在旧值。
+    // 产品版本或描述改了要重跑，否则 exe 与插件宿主读到的数字会停在旧值。
     println!("cargo:rerun-if-changed=../../Cargo.toml");
     println!("cargo:rerun-if-changed=assets/capstan.ico");
 
+    let version = product_version();
+    println!("cargo:rustc-env=CAPSTAN_PRODUCT_VERSION={version}");
+
     #[cfg(windows)]
-    embed_version_info();
+    embed_version_info(&version);
 }
 
 #[cfg(windows)]
-fn embed_version_info() {
+fn embed_version_info(version: &str) {
     // 交叉编译到非 Windows 目标时不应写入 Windows 资源。
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
 
-    let version = product_version();
-    let (major, minor, patch) = version_parts(&version);
+    let (major, minor, patch) = version_parts(version);
     // 固定版本号是四个 16 位字段拼成的一个 u64。Explorer 读的是字符串字段，
     // 但升级安装、版本比较类工具读的是这个定长字段，两边都写才一致。
     let fixed = u64::from(major) << 48 | u64::from(minor) << 32 | u64::from(patch) << 16;
@@ -37,8 +38,8 @@ fn embed_version_info() {
     // 实际产物叫 `capstan.exe`，不覆盖会对不上。
     res.set("InternalName", "capstan");
     res.set("OriginalFilename", "capstan.exe");
-    res.set("FileVersion", &version);
-    res.set("ProductVersion", &version);
+    res.set("FileVersion", version);
+    res.set("ProductVersion", version);
     res.set("LegalCopyright", "Copyright © 2026 JDBeWL");
 
     res.set_version_info(winresource::VersionInfo::FILEVERSION, fixed);
@@ -50,7 +51,6 @@ fn embed_version_info() {
 }
 
 /// 读 workspace 根 `Cargo.toml` 里的产品版本。
-#[cfg(windows)]
 fn product_version() -> String {
     let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR") else {
         panic!("CARGO_MANIFEST_DIR 未设置，无法定位 workspace 根 Cargo.toml");

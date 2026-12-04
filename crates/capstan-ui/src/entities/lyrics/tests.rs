@@ -1,9 +1,10 @@
 use super::LyricsEntity;
 use super::{
-    AutoConfig, AutoConfigTransition, LocalOutcome, LyricsState, ManualWriteOutcome,
+    AutoConfig, AutoConfigTransition, LocalOutcome, LyricOrigin, LyricsState, ManualWriteOutcome,
     TemporaryCache, accepts_current, auto_config_transition, auto_search_error, budget_result,
-    classify_local, load_local, load_local_with, manual_write_under_lock, replacement_path,
-    should_invalidate_auto_for_apply, starts_auto_work, track_query, validated_search_query,
+    classify_local, load_local, load_local_with, manual_write_under_lock, plugin_lyric_to_document,
+    replacement_path, should_invalidate_auto_for_apply, starts_auto_work, track_query,
+    validated_search_query,
 };
 use crate::entities::PlaybackEvent;
 use crate::platform::{AppContext as _, TestAppContext, test as ui_test};
@@ -151,10 +152,22 @@ fn state_changes_notify_entity_observers(cx: &mut TestAppContext) {
 fn temporary_cache_is_lru_and_capped_at_64() {
     let mut cache = TemporaryCache::default();
     for index in 0..64u64 {
-        cache.insert(TrackId(index), LyricProvider::QqMusic, document("line"));
+        cache.insert(
+            TrackId(index),
+            LyricOrigin::Temporary {
+                provider: LyricProvider::QqMusic,
+            },
+            document("line"),
+        );
     }
     cache.get(TrackId(0));
-    cache.insert(TrackId(64), LyricProvider::Netease, document("new"));
+    cache.insert(
+        TrackId(64),
+        LyricOrigin::Temporary {
+            provider: LyricProvider::Netease,
+        },
+        document("new"),
+    );
     assert_eq!(cache.len(), 64);
     assert!(!cache.contains(TrackId(1)));
     assert!(cache.contains(TrackId(0)));
@@ -164,11 +177,28 @@ fn temporary_cache_is_lru_and_capped_at_64() {
 #[test]
 fn temporary_cache_replaces_without_growing_and_tracks_provider() {
     let mut cache = TemporaryCache::default();
-    cache.insert(TrackId(7), LyricProvider::QqMusic, document("old"));
-    cache.insert(TrackId(7), LyricProvider::Kugou, document("new"));
+    cache.insert(
+        TrackId(7),
+        LyricOrigin::Temporary {
+            provider: LyricProvider::QqMusic,
+        },
+        document("old"),
+    );
+    cache.insert(
+        TrackId(7),
+        LyricOrigin::Temporary {
+            provider: LyricProvider::Kugou,
+        },
+        document("new"),
+    );
     assert_eq!(cache.len(), 1);
     let entry = cache.get(TrackId(7)).unwrap();
-    assert_eq!(entry.provider, LyricProvider::Kugou);
+    assert_eq!(
+        entry.origin,
+        LyricOrigin::Temporary {
+            provider: LyricProvider::Kugou
+        }
+    );
     assert_eq!(entry.document.lyrics.lines[0].text, "new");
 }
 
@@ -506,4 +536,43 @@ fn sidecar_created_while_manual_write_waits_requires_confirmation() {
     let saved = std::fs::read_to_string(dir.0.join("song.lrc")).unwrap();
     assert!(saved.contains("automatic"));
     assert!(!saved.contains("manual"));
+}
+
+#[test]
+fn plugin_lyrics_preserve_translation_and_romaji() {
+    let raw = capstan_plugin_host::PluginLyricDocument {
+        lines: vec![capstan_plugin_host::PluginLyricLine {
+            start_ms: 1000,
+            end_ms: 4000,
+            words: vec![capstan_plugin_host::PluginLyricWord {
+                start_ms: 1000,
+                end_ms: 4000,
+                text: "もう隣にはいなかった".to_owned(),
+            }],
+            translation: Some("你已经不在我身旁".to_owned()),
+            romaji: Some("mou tonari ni wa inakatta".to_owned()),
+        }],
+        offset_ms: 0,
+        synced: true,
+    };
+    let candidate = capstan_lyrics::DynamicLyricCandidate {
+        provider: capstan_lyrics::LyricProviderId::new("plugin:community.netease"),
+        provider_song_id: "song:1".to_owned(),
+        title: "私じゃなかったんだね。".to_owned(),
+        artists: vec!["りりあ。".to_owned()],
+        album: None,
+        duration: None,
+        score: 90,
+    };
+    let doc = plugin_lyric_to_document(&raw, "插件·网易云音乐", &candidate).unwrap();
+    assert!(doc.has_translation);
+    assert!(doc.has_romaji);
+    assert_eq!(
+        doc.lyrics.lines[0].translation.as_deref(),
+        Some("你已经不在我身旁")
+    );
+    assert_eq!(
+        doc.lyrics.lines[0].romaji.as_deref(),
+        Some("mou tonari ni wa inakatta")
+    );
 }

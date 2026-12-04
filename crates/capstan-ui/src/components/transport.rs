@@ -74,7 +74,7 @@ impl Render for Transport {
                 .id(id)
                 .flex_none()
                 .size(px(34.))
-                .rounded_full()
+                .rounded(px(theme::radius_pill()))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -94,12 +94,13 @@ impl Render for Transport {
         let mut prev = secondary("transport-prev", Glyph::SkipBack);
         let mut next = secondary("transport-next", Glyph::SkipForward);
 
-        // 主操作采用唯一的实心强调色圆钮，作为播放与暂停的视觉重心。
+        // 主操作采用唯一的实心强调色按键，Endfield 下切右下角以呼应整套工业直角语言。
         let mut play = div()
             .id("transport-play")
+            .relative()
             .flex_none()
             .size(px(38.))
-            .rounded_full()
+            .rounded(px(theme::radius_pill()))
             .flex()
             .items_center()
             .justify_center()
@@ -112,7 +113,13 @@ impl Render for Transport {
                     Glyph::Play
                 },
                 20.,
-            ));
+            ))
+            .when(theme::is_industrial(), |el| {
+                el.child(crate::common::ornament::cut_br(
+                    theme::CUT_SM,
+                    theme::chrome(),
+                ))
+            });
         if enabled {
             play = play
                 .cursor_pointer()

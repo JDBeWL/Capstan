@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::media::MediaItem;
 
-/// 侧栏插件导航页。
+/// 侧栏或顶栏插件导航页。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NavPage {
     pub id: String,
@@ -13,6 +13,31 @@ pub struct NavPage {
     /// 内置图标名，不允许插件传任意 SVG，避免主题包之外的绘制入口。
     #[serde(default)]
     pub icon: Option<String>,
+}
+
+/// 插件连接与账号状态摘要，用于「音乐来源」切换器与插件中心。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceStatus {
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default)]
+    pub supports_auth: bool,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub account_name: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+}
+
+/// 插件页面的一次渲染请求。宿主只传页面标识、游标与查询词。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageRequest {
+    pub page_id: String,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
 }
 
 /// 一个插件页面的顶层模型。四种形态复用宿主既有组件。
@@ -116,6 +141,14 @@ pub enum Block {
     },
     Shelf {
         title: String,
+        cards: Vec<Card>,
+    },
+    /// 顶部双列精选大卡，带直接播放药丸按钮。
+    HeroRow {
+        cards: Vec<Card>,
+    },
+    /// 快捷横卡行，用于常用歌单与收藏入口。
+    QuickGrid {
         cards: Vec<Card>,
     },
     Banner {

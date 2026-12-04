@@ -5,7 +5,7 @@
 //   * 数据面（Range 拉流、缓存、解码、混音、WASAPI 输出）全部由宿主原生 Rust 完成。
 // 插件只描述「去哪里取」，不搬运 PCM，因此音质与延迟不受沙箱影响。
 
-package capstan:plugin@0.1.0;
+package capstan:plugin@0.2.0;
 
 /// 宿主与插件共享的数据模型。
 interface types {
@@ -34,6 +34,7 @@ interface types {
     format-hint: option<string>,
     bitrate-kbps: option<u32>,
     is-live: bool,
+    extra: list<tuple<string, string>>,
   }
 
   record page {
@@ -181,6 +182,8 @@ interface lyrics-provider {
     start-ms: u32,
     end-ms: u32,
     words: list<lyric-word>,
+    translation: option<string>,
+    romaji: option<string>,
   }
 
   record lyric-document {
@@ -219,6 +222,15 @@ interface ui-contribution {
     icon: option<string>,
   }
 
+  /// 插件连接与账号状态摘要，展示在「音乐来源」切换器与插件中心。
+  record source-status {
+    connected: bool,
+    supports-auth: bool,
+    summary: string,
+    account-name: option<string>,
+    avatar-url: option<string>,
+  }
+
   record page-request {
     page-id: string,
     cursor: option<string>,
@@ -236,6 +248,9 @@ interface ui-contribution {
     paragraph,
     search-bar,
     shelf,
+    hero-row,
+    quick-grid,
+    tabs,
     banner,
     button,
     track-table,
@@ -249,12 +264,13 @@ interface ui-contribution {
     text: string,
     item-ids: list<string>,
     actions: list<action>,
-    /// 当 `kind == image` 时由宿主直接渲染的 PNG/WebP 字节流；`qr-code` 时直接用 `text` 绘制二维码。
+    /// 当 `kind == image` 时由宿主直接渲染的 PNG 或 WebP 字节流；`qr-code` 时直接用 `text` 绘制二维码。
     image-bytes: option<list<u8>>,
     /// 可选轮询刷新间隔（毫秒），用于扫码登录等异步状态更新场景。
     poll-interval-ms: option<u32>,
   }
 
+  status: func() -> source-status;
   pages: func() -> list<nav-page>;
   render: func(request: page-request) -> result<list<block>, string>;
   on-action: func(action-id: string, payload: string) -> result<_, string>;

@@ -97,8 +97,11 @@ impl Render for QueuePanel {
         let row_count = self.rows.entries().len();
         let rows = Rc::clone(&self.rows.entries);
         let library_entity = self.library.clone();
+        let shell_entity = self.shell.clone();
         let covers_entity = self.covers.clone();
         let analysis_entity = self.analysis.clone();
+        let toast_entity = self.toast.clone();
+        let plugin_host = self.plugin_host.clone();
         let panel_entity = cx.entity().downgrade();
 
         let body: AnyElement = if row_count == 0 {
@@ -158,7 +161,10 @@ impl Render for QueuePanel {
                                 next_id,
                                 &panel_entity,
                                 &library_entity,
+                                &shell_entity,
                                 &covers_entity,
+                                &toast_entity,
+                                plugin_host.as_ref(),
                                 window,
                                 cx,
                             )
@@ -384,7 +390,10 @@ fn queue_row(
     next_id: Option<TrackId>,
     panel: &WeakEntity<QueuePanel>,
     library: &Entity<LibraryEntity>,
+    shell: &Entity<ShellEntity>,
     covers: &Entity<CoverCache>,
+    toast: &Entity<ToastEntity>,
+    plugin_host: Option<&Arc<PluginHostManager>>,
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
@@ -568,7 +577,7 @@ fn queue_row(
                     .flex_none()
                     .mr(px(theme::GAP_XS))
                     .size(px(6.))
-                    .rounded(px(3.))
+                    .rounded(px(theme::radius_pill()))
                     .bg(dot_color)
                     .tooltip(crate::common::tooltip::builder(format!(
                         "与下一首过渡契合度 {pct}%（{level}）"
@@ -614,6 +623,16 @@ fn queue_row(
     }
 
     // 这里的「播放」只能跳播、不能重设队列。重设会丢弃当前随机顺序，回到曲库顺序。
+    let album_track = track.clone();
+    let album_shell = shell.clone();
+    let album_lib = library.clone();
+    let album_toast = toast.clone();
+    let album_host = plugin_host.cloned();
+    let artist_track = track.clone();
+    let artist_shell = shell.clone();
+    let artist_lib = library.clone();
+    let artist_toast = toast.clone();
+    let artist_host = plugin_host.cloned();
     let hooks = crate::common::menu::TrackMenuHooks::none()
         .in_queue()
         .play({
@@ -623,6 +642,28 @@ fn queue_row(
                     library.activate(id, cx);
                 });
             }
+        })
+        .open_album(move |title, cx| {
+            crate::components::plugin_page::open_track_album(
+                Some(&album_track),
+                &title,
+                album_host.clone(),
+                &album_shell,
+                &album_lib,
+                Some(&album_toast),
+                cx,
+            );
+        })
+        .open_artist(move |name, cx| {
+            crate::components::plugin_page::open_track_artist(
+                Some(&artist_track),
+                &name,
+                artist_host.clone(),
+                &artist_shell,
+                &artist_lib,
+                Some(&artist_toast),
+                cx,
+            );
         });
     row.context_menu(crate::common::menu::track_context_menu(
         library.clone(),

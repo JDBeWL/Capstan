@@ -3,7 +3,7 @@
 use crate::entities::Scope;
 use crate::platform::*;
 
-use super::ShellEntity;
+use super::{MusicSource, NavSpot, ShellEntity};
 
 /// 主区正在显示哪个区段。没有「专辑详情」区段。进入专辑只是把 `LibraryEntity` 的作用域收窄成那张专辑，主区仍是 `Tracks`。
 /// `Home` / `Search` 由侧栏驱动、参与导航历史，但不带作用域渲染。
@@ -24,6 +24,12 @@ pub enum NavSection {
     Search,
     /// 设置页，顶栏齿轮与 `Ctrl + ,` 只通向这里。
     Settings,
+    /// 独立的插件中心与单插件客制化页。
+    Plugins,
+    /// 音乐来源或扩展插件声明的页面。具体插件与页面标识保存在 `ShellEntity::plugin_page`。
+    PluginPage,
+    /// 流媒体来源的原生合集、歌单或专辑详情页。具体定位保存在 `ShellEntity::plugin_detail`。
+    PluginDetail,
 }
 
 impl NavSection {
@@ -46,6 +52,9 @@ impl NavSection {
             Self::Library => "音乐库",
             Self::Search => "搜索",
             Self::Settings => "设置",
+            Self::Plugins => "插件中心",
+            Self::PluginPage => "插件",
+            Self::PluginDetail => "合集详情",
         }
     }
 
@@ -56,9 +65,10 @@ impl NavSection {
             Self::Tracks => crate::icon::Glyph::List,
             Self::Albums => crate::icon::Glyph::Album,
             Self::Artists => crate::icon::Glyph::Artist,
-            Self::Library => crate::icon::Glyph::Music,
             Self::Search => crate::icon::Glyph::Search,
             Self::Settings => crate::icon::Glyph::Settings,
+            Self::Plugins => crate::icon::Glyph::Plugins,
+            Self::Library | Self::PluginPage | Self::PluginDetail => crate::icon::Glyph::Music,
         }
     }
 
@@ -96,7 +106,23 @@ impl ShellEntity {
 
     /// `set_nav` 的状态变更本体，不 notify。
     /// 换区段顺带收起歌词遮罩。它盖住整块主区，保留会遮挡新区段。
-    fn apply_nav(&mut self, nav: NavSection) -> bool {
+    /// 保留最近打开的插件页标识：从插件页进设置或搜索后再后退回来时，仍能恢复原插件页。
+    fn apply_nav(&mut self, mut nav: NavSection) -> bool {
+        self.source_switcher_open = false;
+        if nav == NavSection::PluginPage && self.plugin_page.is_none() {
+            if let Some(first) = self
+                .active_source_info()
+                .and_then(|source| source.pages.first().cloned())
+                .or_else(|| self.plugin_pages.first().cloned())
+            {
+                self.plugin_page = Some(first);
+            } else {
+                nav = NavSection::Home;
+            }
+        }
+        if nav == NavSection::PluginDetail && self.plugin_detail.is_none() {
+            nav = NavSection::PluginPage;
+        }
         if self.nav == nav {
             return false;
         }
@@ -120,14 +146,56 @@ impl ShellEntity {
 
     // 这组只维护栈本身；落点还原与作用域恢复由 `root::nav::navigate` 负责。
 
+    /// 捕获当前完整导航落点，供后退与前进对称还原。
+    #[must_use]
+    pub fn capture_spot(&self, scope: Scope) -> NavSpot {
+        NavSpot {
+            source: self.active_source.clone(),
+            section: self.nav,
+            scope,
+            plugin_page: self.plugin_page.clone(),
+            plugin_detail: self.plugin_detail.clone(),
+            plugin_center_target: self.plugin_center_target.clone(),
+        }
+    }
+
+    /// 还原一条导航落点（同步激活音乐来源、插件页、详情与插件中心目标），不直接 notify。
+    pub fn restore_spot(&mut self, spot: NavSpot) {
+        self.source_switcher_open = false;
+        self.lyrics = false;
+        self.active_source = match spot.source {
+            MusicSource::Plugin { plugin_id }
+                if self
+                    .music_sources
+                    .iter()
+                    .any(|entry| entry.plugin_id == plugin_id) =>
+            {
+                MusicSource::Plugin { plugin_id }
+            }
+            MusicSource::Local | MusicSource::Plugin { .. } => MusicSource::Local,
+        };
+        self.plugin_page = spot.plugin_page;
+        self.plugin_detail = spot.plugin_detail;
+        self.plugin_center_target = spot.plugin_center_target;
+        self.apply_nav(spot.section);
+    }
+
+    pub(crate) fn push_spot(&mut self, spot: NavSpot) {
+        self.nav_forward.clear();
+        if self.nav_history.last() == Some(&spot) {
+            return;
+        }
+        self.nav_history.push(spot);
+    }
+
     /// 主区现在能不能往回退。
     pub fn can_go_back(&self) -> bool {
         !self.nav_history.is_empty()
     }
 
     /// 查看后退落点，不弹出。悬停提示要问这里而不是当前作用域，否则文案是反的。
-    pub fn peek_history(&self) -> Option<(NavSection, Scope)> {
-        self.nav_history.last().cloned()
+    pub fn peek_history(&self) -> Option<&NavSpot> {
+        self.nav_history.last()
     }
 
     /// 主区现在能不能往前走（曾经退过、且没被新导航作废）。
@@ -138,24 +206,22 @@ impl ShellEntity {
     /// 压入一个可返回的落点，相邻重复折叠，同时清空前进栈。
     /// 进入详情时调，返回时不要调。
     pub fn push_history(&mut self, section: NavSection, scope: Scope, cx: &mut Context<Self>) {
-        self.nav_forward.clear();
-        if self.nav_history.last() == Some(&(section, scope.clone())) {
-            return;
-        }
-        self.nav_history.push((section, scope));
+        let mut spot = self.capture_spot(scope);
+        spot.section = section;
+        self.push_spot(spot);
         cx.notify();
     }
 
     /// 弹出一个落点供「后退」使用；参数是当前位置，要记进前进栈。空栈返回 `None`。
     /// 刻意不 `cx.notify()`。重绘由 `RootView::go_back` 在曲库实体的上下文里触发，分两处会渲染两遍。
-    pub fn pop_history(&mut self, current: (NavSection, Scope)) -> Option<(NavSection, Scope)> {
+    pub fn pop_history(&mut self, current: NavSpot) -> Option<NavSpot> {
         let popped = self.nav_history.pop()?;
         self.nav_forward.push(current);
         Some(popped)
     }
 
     /// 弹出一个「前进」落点，并把当前落点压回后退栈；与 [`pop_history`](Self::pop_history) 严格对称。
-    pub fn pop_forward(&mut self, current: (NavSection, Scope)) -> Option<(NavSection, Scope)> {
+    pub fn pop_forward(&mut self, current: NavSpot) -> Option<NavSpot> {
         let popped = self.nav_forward.pop()?;
         self.nav_history.push(current);
         Some(popped)
@@ -189,7 +255,10 @@ pub fn enter_scope(
             Scope::All => {}
         }
     });
-    shell.update(cx, |shell, cx| shell.set_nav(NavSection::Tracks, cx));
+    shell.update(cx, |shell, cx| {
+        shell.active_source = MusicSource::Local;
+        shell.set_nav(NavSection::Tracks, cx);
+    });
 }
 
 /// 换页时要不要顺手清掉搜索词。搜索框是搜索页的输入，离开那一屏它就作废；
@@ -298,6 +367,13 @@ mod tests {
     }
 
     #[test]
+    fn plugin_pages_are_first_class_but_not_library_facets() {
+        assert_eq!(NavSection::PluginPage.label(), "插件");
+        assert!(!NavSection::PluginPage.in_library());
+        assert_eq!(NavSection::PluginPage.as_default_view(), NavSection::Tracks);
+    }
+
+    #[test]
     fn a_default_view_outside_the_offered_list_falls_back_to_tracks() {
         assert_eq!(NavSection::Home.as_default_view(), NavSection::Home);
         assert_eq!(NavSection::Search.as_default_view(), NavSection::Tracks);
@@ -314,7 +390,16 @@ mod tests {
             sidebar_override: None,
             right_panel: None,
             lyrics: false,
+            active_source: crate::shell::MusicSource::Local,
+            pending_source: None,
+            source_switcher_open: false,
             nav: NavSection::default(),
+            plugin_page: None,
+            plugin_detail: None,
+            plugin_center_target: None,
+            plugin_pages: Vec::new(),
+            music_sources: Vec::new(),
+            plugin_catalog_revision: 0,
             nav_history: Vec::new(),
             nav_forward: Vec::new(),
             grid_columns: 4,
@@ -326,16 +411,19 @@ mod tests {
     /// 复现 `push_history` 的两条规则，即新导航清空前进栈、栈顶相同就不压。
     /// 造 `Context` 需要 gpui 的 `test-support` feature，该 feature 对依赖项不生效，因此测试另写一份。
     fn push(shell: &mut ShellEntity, section: NavSection, scope: Scope) {
-        let snapshot = (section, scope);
-        shell.nav_forward.clear();
-        if shell.nav_history.last() != Some(&snapshot) {
-            shell.nav_history.push(snapshot);
-        }
+        shell.push_spot(here(section, scope));
     }
 
-    /// 「当前位置」元组，供 `pop_history` / `pop_forward` 记进对面那条栈。
-    fn here(section: NavSection, scope: Scope) -> (NavSection, Scope) {
-        (section, scope)
+    /// 「当前位置」落点，供 `pop_history` / `pop_forward` 记进对面那条栈。
+    fn here(section: NavSection, scope: Scope) -> crate::shell::NavSpot {
+        crate::shell::NavSpot {
+            source: crate::shell::MusicSource::Local,
+            section,
+            scope,
+            plugin_page: None,
+            plugin_detail: None,
+            plugin_center_target: None,
+        }
     }
 
     #[test]
@@ -359,6 +447,36 @@ mod tests {
     }
 
     #[test]
+    fn plugin_page_survives_visiting_settings_and_returning() {
+        let mut shell = shell_for_history();
+        let page = crate::shell::PluginPageRef {
+            plugin_id: "community.netease".to_owned(),
+            plugin_name: "网易云音乐".to_owned(),
+            page_id: "discover".to_owned(),
+            title: "网易云音乐".to_owned(),
+            icon: None,
+        };
+        shell.plugin_pages = vec![page.clone()];
+        shell.plugin_page = Some(page.clone());
+        shell.apply_nav(NavSection::PluginPage);
+        assert_eq!(shell.plugin_page(), Some(&page));
+
+        shell.apply_nav(NavSection::Settings);
+        assert_eq!(
+            shell.plugin_page(),
+            None,
+            "在设置页时 plugin_page 视图应为空"
+        );
+
+        shell.apply_nav(NavSection::PluginPage);
+        assert_eq!(
+            shell.plugin_page(),
+            Some(&page),
+            "从设置页返回插件页后必须恢复原插件页，不能丢失 plugin_id"
+        );
+    }
+
+    #[test]
     fn empty_history_means_no_back_button() {
         let shell = shell_for_history();
         assert!(!shell.can_go_back());
@@ -378,11 +496,14 @@ mod tests {
 
         assert_eq!(
             shell.pop_history(here(NavSection::Artists, Scope::Album("某某".to_owned()))),
-            Some((NavSection::Tracks, Scope::Album("城市漫游".to_owned())))
+            Some(here(
+                NavSection::Tracks,
+                Scope::Album("城市漫游".to_owned())
+            ))
         );
         assert_eq!(
             shell.pop_history(here(NavSection::Albums, Scope::All)),
-            Some((NavSection::Albums, Scope::All))
+            Some(here(NavSection::Albums, Scope::All))
         );
         assert_eq!(
             shell.pop_history(here(NavSection::Albums, Scope::All)),
@@ -415,7 +536,7 @@ mod tests {
         push(&mut shell, NavSection::Albums, Scope::All);
         assert_eq!(
             shell.pop_history(here(NavSection::Tracks, Scope::All)),
-            Some((NavSection::Albums, Scope::All))
+            Some(here(NavSection::Albums, Scope::All))
         );
         assert_eq!(
             shell.pop_history(here(NavSection::Tracks, Scope::All)),
@@ -433,15 +554,15 @@ mod tests {
         push(&mut shell, NavSection::Albums, Scope::All);
         assert_eq!(
             shell.pop_history(here(NavSection::Tracks, Scope::All)),
-            Some((NavSection::Albums, Scope::All))
+            Some(here(NavSection::Albums, Scope::All))
         );
         assert_eq!(
             shell.pop_history(here(NavSection::Tracks, Scope::All)),
-            Some((NavSection::Tracks, Scope::Album("A".to_owned())))
+            Some(here(NavSection::Tracks, Scope::Album("A".to_owned())))
         );
         assert_eq!(
             shell.pop_history(here(NavSection::Tracks, Scope::All)),
-            Some((NavSection::Albums, Scope::All))
+            Some(here(NavSection::Albums, Scope::All))
         );
     }
 
@@ -454,14 +575,17 @@ mod tests {
             NavSection::Tracks,
             Scope::Album("城市漫游".to_owned()),
         ));
-        assert_eq!(back, Some((NavSection::Albums, Scope::All)));
+        assert_eq!(back, Some(here(NavSection::Albums, Scope::All)));
         assert!(shell.can_go_forward());
         assert!(!shell.can_go_back());
 
         let forward = shell.pop_forward(here(NavSection::Albums, Scope::All));
         assert_eq!(
             forward,
-            Some((NavSection::Tracks, Scope::Album("城市漫游".to_owned()))),
+            Some(here(
+                NavSection::Tracks,
+                Scope::Album("城市漫游".to_owned())
+            )),
             "前进必须回到后退前所在的那个详情页"
         );
         assert!(shell.can_go_back());
@@ -476,21 +600,21 @@ mod tests {
 
         assert_eq!(
             shell.pop_history(here(NavSection::Tracks, Scope::Album("B".to_owned()))),
-            Some((NavSection::Tracks, Scope::Album("A".to_owned())))
+            Some(here(NavSection::Tracks, Scope::Album("A".to_owned())))
         );
         assert_eq!(
             shell.pop_history(here(NavSection::Tracks, Scope::Album("A".to_owned()))),
-            Some((NavSection::Albums, Scope::All))
+            Some(here(NavSection::Albums, Scope::All))
         );
         assert!(!shell.can_go_back());
 
         assert_eq!(
             shell.pop_forward(here(NavSection::Albums, Scope::All)),
-            Some((NavSection::Tracks, Scope::Album("A".to_owned())))
+            Some(here(NavSection::Tracks, Scope::Album("A".to_owned())))
         );
         assert_eq!(
             shell.pop_forward(here(NavSection::Tracks, Scope::Album("A".to_owned()))),
-            Some((NavSection::Tracks, Scope::Album("B".to_owned())))
+            Some(here(NavSection::Tracks, Scope::Album("B".to_owned())))
         );
         assert!(!shell.can_go_forward());
     }

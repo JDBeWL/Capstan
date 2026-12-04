@@ -26,7 +26,11 @@ pub use gate::{PermissionGate, is_private_or_local_host, is_private_or_local_ip}
 pub use http::{HostRequest, HostResponse, HttpLimits, HttpProxy};
 pub use plugin::LoadedPlugin;
 pub use registry::PluginRegistry;
-pub use runtime::{PluginHostManager, PluginRuntimeBackend, PluginRuntimeState, PluginSummary};
+pub use runtime::{
+    CustomByteStreamReader, OpenedCustomStream, OpenedStream, PluginCall, PluginHostManager,
+    PluginLyricDocument, PluginLyricLine, PluginLyricWord, PluginPageEntry, PluginRuntimeBackend,
+    PluginRuntimeState, PluginSearchGroup, PluginSourceEntry, PluginStatusOverview, PluginSummary,
+};
 pub use safe_mode::{SafeMode, StartupCrashGuard};
 pub use secrets::{KeyringVault, MemoryVault, SecretVault};
 pub use storage::PluginStorage;

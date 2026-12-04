@@ -8,6 +8,7 @@ use capstan_core::{AlbumGroup, ArtistGroup};
 use crate::entities::{LibraryEntity, Scope, filter};
 use crate::icon::Glyph;
 use crate::platform::*;
+use crate::shell::{MusicSource, ShellEntity};
 use crate::theme;
 
 /// 候选面板的宽度。比搜索框（`theme::SEARCH_W`）宽，用于容纳长名字与右侧类型标签。
@@ -83,6 +84,8 @@ impl Candidate {
 pub struct SearchBox {
     input: Entity<InputState>,
     library: Entity<LibraryEntity>,
+    shell: Entity<ShellEntity>,
+    last_source: MusicSource,
     /// 最后一次提交给曲库的文字。镜像外部改动时以它为基准。
     submitted: String,
     /// 候选面板是否展开。仅在框持有焦点时可能为真。
@@ -93,6 +96,7 @@ pub struct SearchBox {
     selected: Option<usize>,
     _sub: Subscription,
     _mirror: Subscription,
+    _shell_sub: Subscription,
 }
 
 impl EventEmitter<SearchBoxEvent> for SearchBox {}
@@ -101,11 +105,14 @@ impl SearchBox {
     pub fn new(
         window: &mut Window,
         library: Entity<LibraryEntity>,
+        shell: Entity<ShellEntity>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial_source = shell.read(cx).active_source().clone();
+        let placeholder = Self::placeholder_for(&shell, cx);
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("搜索")
+                .placeholder(placeholder)
                 .clean_on_escape()
         });
         let sub = cx.subscribe_in(&input, window, on_input_event);
@@ -117,16 +124,41 @@ impl SearchBox {
                 cx.notify();
             }
         });
+        let shell_sub = cx.observe_in(&shell, window, |this, shell, window, cx| {
+            let next = shell.read(cx).active_source().clone();
+            if next != this.last_source {
+                this.last_source = next;
+                let next_placeholder = Self::placeholder_for(&this.shell, cx);
+                this.input.update(cx, |input, cx| {
+                    input.set_placeholder(next_placeholder, window, cx);
+                });
+                if this.open {
+                    this.refresh_candidates(cx);
+                }
+                cx.notify();
+            }
+        });
 
         Self {
             input,
             library,
+            shell,
+            last_source: initial_source,
             submitted: String::new(),
             open: false,
             candidates: Vec::new(),
             selected: None,
             _sub: sub,
             _mirror: mirror,
+            _shell_sub: shell_sub,
+        }
+    }
+
+    fn placeholder_for(shell: &Entity<ShellEntity>, cx: &App) -> String {
+        let read = shell.read(cx);
+        match read.active_source_info() {
+            Some(source) => format!("搜索 {}", source.name),
+            None => "搜索".to_owned(),
         }
     }
 
@@ -181,34 +213,36 @@ impl SearchBox {
             rows.extend(recent.into_iter().map(Candidate::Recent));
         } else {
             rows.push(Candidate::Query(text.trim().to_owned()));
-            // 分组按名字匹配，与搜索页的分区块同口径，见 `filter::matches_name`。
-            let (artists, albums) = App::update_entity(cx, &self.library, |library, _| {
-                let artists: Vec<ArtistGroup> = library
-                    .artists()
-                    .iter()
-                    .filter(|group| filter::matches_name(&group.name, &terms))
-                    .take(SUGGEST_GROUPS)
-                    .cloned()
-                    .collect();
-                let albums: Vec<AlbumGroup> = library
-                    .albums()
-                    .iter()
-                    .filter(|group| filter::matches_name(&group.title, &terms))
-                    .take(SUGGEST_GROUPS)
-                    .cloned()
-                    .collect();
-                (artists, albums)
-            });
-            rows.extend(artists.iter().map(|group| Candidate::Group {
-                scope: Scope::Artist(group.name.clone()),
-                name: group.name.clone(),
-                artist: true,
-            }));
-            rows.extend(albums.iter().map(|group| Candidate::Group {
-                scope: Scope::Album(group.title.clone()),
-                name: group.title.clone(),
-                artist: false,
-            }));
+            if self.shell.read(cx).is_local_source() {
+                // 分组按名字匹配，与搜索页的分区块同口径，见 `filter::matches_name`。
+                let (artists, albums) = App::update_entity(cx, &self.library, |library, _| {
+                    let artists: Vec<ArtistGroup> = library
+                        .artists()
+                        .iter()
+                        .filter(|group| filter::matches_name(&group.name, &terms))
+                        .take(SUGGEST_GROUPS)
+                        .cloned()
+                        .collect();
+                    let albums: Vec<AlbumGroup> = library
+                        .albums()
+                        .iter()
+                        .filter(|group| filter::matches_name(&group.title, &terms))
+                        .take(SUGGEST_GROUPS)
+                        .cloned()
+                        .collect();
+                    (artists, albums)
+                });
+                rows.extend(artists.iter().map(|group| Candidate::Group {
+                    scope: Scope::Artist(group.name.clone()),
+                    name: group.name.clone(),
+                    artist: true,
+                }));
+                rows.extend(albums.iter().map(|group| Candidate::Group {
+                    scope: Scope::Album(group.title.clone()),
+                    name: group.title.clone(),
+                    artist: false,
+                }));
+            }
         }
 
         self.candidates = rows;

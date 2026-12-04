@@ -13,12 +13,16 @@ pub mod lyrics;
 pub mod mini_now_playing;
 pub mod mix_editor;
 pub mod now_playing;
+pub mod plugin_center;
+pub mod plugin_detail;
+pub mod plugin_page;
 pub mod queue_panel;
 pub mod search_box;
 pub mod search_page;
 pub mod seek_bar;
 pub mod settings_panel;
 pub mod sidebar;
+pub mod source_switcher;
 pub mod top_bar;
 pub mod track_drag;
 pub mod track_list;
@@ -35,6 +39,9 @@ pub use lyrics::LyricsView;
 pub use mini_now_playing::{MiniNowPlaying, MiniPlayerEvent};
 pub use mix_editor::{MixEditor, MixEditorEvent};
 pub use now_playing::{NowPlaying, NowPlayingEvent};
+pub use plugin_center::{PluginCenterEvent, PluginCenterView};
+pub use plugin_detail::PluginDetailView;
+pub use plugin_page::PluginPageView;
 pub use queue_panel::{QueuePanel, QueuePanelEvent};
 pub use search_box::{SearchBox, SearchBoxEvent};
 pub use search_page::SearchPage;
@@ -59,14 +66,18 @@ use crate::theme;
 /// 位置与交互由调用方补充。
 pub(crate) fn play_badge_visual(size: f32) -> Div {
     div()
+        .relative()
         .size(px(size))
-        .rounded_full()
+        .rounded(px(theme::radius_pill()))
         .flex()
         .items_center()
         .justify_center()
         .bg(theme::accent())
         .text_color(theme::text_on_accent())
         .child(icon_inherit(Glyph::Play, (size * 0.52).round()))
+        .when(theme::is_industrial(), |el| {
+            el.child(crate::common::ornament::cut_br(theme::CUT_SM, theme::bg()))
+        })
 }
 
 /// 卡片封面上的悬浮播放键，只在 hover 时出现；`el_id` 由调用方保证唯一。

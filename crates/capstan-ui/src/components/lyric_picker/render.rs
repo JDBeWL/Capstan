@@ -222,7 +222,7 @@ impl Render for LyricPicker {
                             words = words.child(
                                 div()
                                     .px(px(2.))
-                                    .rounded(px(2.))
+                                    .rounded(px(theme::radius_sm()))
                                     .bg(theme::active_row_bg())
                                     .flex()
                                     .flex_col()

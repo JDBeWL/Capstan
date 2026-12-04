@@ -1,6 +1,30 @@
 // 不写 `use super::*`，`platform::*` 里的 gpui `test` 过程宏会遮蔽内置 `#[test]`。
-use super::{browse_columns, group_columns, results_side_by_side};
+use std::collections::BTreeMap;
+
+use capstan_plugin_api::{MediaItem, MediaItemId, MediaKind};
+
+use super::{browse_columns, group_columns, partition_plugin_items, results_side_by_side};
 use crate::entities::searching;
+
+fn fake_media(id: &str, kind: MediaKind, title: &str) -> MediaItem {
+    MediaItem {
+        id: MediaItemId::parse(id).expect("valid id"),
+        kind,
+        title: title.to_owned(),
+        subtitle: None,
+        artist: None,
+        album: None,
+        duration_ms: None,
+        cover_url: None,
+        track_no: None,
+        disc_no: None,
+        year: None,
+        format_hint: None,
+        bitrate_kbps: None,
+        is_live: false,
+        extra: BTreeMap::new(),
+    }
+}
 
 #[test]
 fn a_typed_query_puts_the_page_in_result_mode() {
@@ -41,5 +65,30 @@ fn side_by_side_only_when_every_remaining_group_fits() {
     assert!(
         !results_side_by_side(850.0, 0),
         "没有分组可并排时不能让最佳结果被挤成半宽"
+    );
+}
+
+#[test]
+fn plugin_search_partitions_artists_albums_playlists_and_picks_exact_artist_best_match() {
+    let items = vec![
+        fake_media("art:1", MediaKind::Artist, "八木海莉"),
+        fake_media("alb:1", MediaKind::Album, "all = one"),
+        fake_media("pl:1", MediaKind::Playlist, "八木海莉精选"),
+        fake_media("song:1", MediaKind::Track, "PERFECT END"),
+    ];
+    let partitioned = partition_plugin_items(&items, "八木海莉");
+    assert_eq!(partitioned.artists.len(), 1);
+    assert_eq!(partitioned.albums.len(), 1);
+    assert_eq!(partitioned.playlists.len(), 1);
+    assert_eq!(partitioned.tracks.len(), 1);
+    assert_eq!(
+        partitioned.best_match.as_ref().map(|m| m.kind),
+        Some(MediaKind::Artist)
+    );
+
+    let song_query = partition_plugin_items(&items, "perfect end");
+    assert_eq!(
+        song_query.best_match.as_ref().map(|m| m.id.as_str()),
+        Some("song:1")
     );
 }

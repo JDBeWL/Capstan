@@ -61,7 +61,7 @@ pub(super) fn check_cell(
                     frame.child(
                         div()
                             .size(px(CHECK_DOT))
-                            .rounded_full()
+                            .rounded(px(theme::radius_pill()))
                             .bg(theme::text_on_control()),
                     )
                 }),

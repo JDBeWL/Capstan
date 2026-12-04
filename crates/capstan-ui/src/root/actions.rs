@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use capstan_core::{CollectionId, SortKey, TrackId};
+use capstan_core::{CollectionId, SortKey, Track, TrackId};
 
 use crate::entities::{LibraryEntity, PlaybackEntity, PlaybackState, Step};
 use crate::platform::*;
@@ -41,9 +41,41 @@ impl RootView {
         self.library.update(cx, LibraryEntity::play_first_playable);
     }
 
-    /// 队列推进时同步 `now_playing`，否则高亮停在上一首。
+    /// 队列推进时同步 `now_playing`，否则高亮停在上一首；插件队列曲目在此按需解析流地址。
     pub(super) fn apply_step(&mut self, step: Step, cx: &mut Context<Self>) {
-        self.controller.apply_step(step, cx);
+        match step {
+            Step::Play(track) => {
+                let id = track.id;
+                self.library
+                    .update(cx, |library, cx| library.set_now_playing(Some(id), cx));
+                self.play_track_or_plugin(track, cx);
+            }
+            Step::Restart | Step::Stop => {
+                self.controller.apply_step(step, cx);
+            }
+        }
+    }
+
+    /// 统一播放入口：本地曲目直交播放实体，插件队列曲目在后台解析最新流地址后交由原生音频引擎。
+    pub(super) fn play_track_or_plugin(&mut self, track: Track, cx: &mut Context<Self>) {
+        if let Some((plugin_id, item_id)) = track.plugin_origin() {
+            let plugin_id = plugin_id.to_owned();
+            let item_id = item_id.to_owned();
+            if let Some(host) = self.plugin_host.clone() {
+                crate::components::plugin_page::resolve_and_play_plugin_track(
+                    host,
+                    plugin_id,
+                    item_id,
+                    &track,
+                    self.playback.clone(),
+                    self.toast.clone(),
+                    cx,
+                );
+                return;
+            }
+        }
+        self.playback
+            .update(cx, |playback, cx| playback.load(track, true, cx));
     }
 
     /// 让音频线程预载下一首。下一首的口径必须与自然播完一致，故取 `peek_on_end`。

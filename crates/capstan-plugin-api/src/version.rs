@@ -6,7 +6,7 @@ use semver::Version;
 use crate::error::PluginError;
 
 /// 宿主实现的扩展 API 版本，必须与 `wit/capstan-plugin.wit` 的包版本一致。
-pub const API_VERSION: &str = "0.1.0";
+pub const API_VERSION: &str = "0.2.0";
 
 /// 插件 API 必须与宿主同主版本，且次版本不高于宿主：
 /// 插件可能用到宿主没有的新接口，反向则永远安全。

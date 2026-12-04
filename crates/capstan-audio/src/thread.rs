@@ -55,6 +55,11 @@ pub(crate) fn run(
     open: OpenFn,
     open_exclusive: Option<ExclusiveOpenFn>,
 ) {
+    let initial_devices = device::enumerate_output_devices();
+    let default_id = initial_devices
+        .iter()
+        .find(|device| device.is_default)
+        .map(|device| device.id.clone());
     let mut thread = AudioThread {
         events,
         snapshot,
@@ -65,7 +70,9 @@ pub(crate) fn run(
         // 启动时还没开过流，把当前选择当作已生效的目标，以免第一条命令触发无效切换。
         device: initial_device.clone(),
         last_target: initial_device,
-        default_id: device::default_device_id(),
+        default_id,
+        known_devices: initial_devices,
+        has_device_baseline: true,
         backend: None,
         open_failed: false,
         seen_content: false,
@@ -148,6 +155,9 @@ struct AudioThread {
     last_target: Option<String>,
     /// 上一次看到的系统默认设备，用来判断「跟随默认」时是否需要重建输出流。
     default_id: Option<String>,
+    /// 上一次枚举到的全部输出设备，用于在未自动切流时识别独立设备的插入/拔出并通知用户。
+    known_devices: Vec<AudioDeviceInfo>,
+    has_device_baseline: bool,
     /// 还没打开过时是 `None`。
     backend: Option<Box<dyn AudioBackend>>,
     /// 打开失败后置真，避免后台定时器反复重试开启设备而导致日志洪泛；
@@ -246,6 +256,11 @@ impl AudioThread {
                 deferred_next: DeferredNext::Unset,
             });
             if remote {
+                // 切到远程流时立即停住旧曲输出，避免下载缓冲期间旧曲继续出声并把进度条留在旧位置。
+                if let Some(backend) = self.backend.as_deref_mut() {
+                    backend.stop();
+                }
+                self.snapshot.set_position(Duration::ZERO);
                 self.set_buffering(true, None);
             } else {
                 self.set_buffering(false, None);
@@ -734,6 +749,29 @@ impl AudioThread {
     /// 里 `Play` 那样清掉两个结束判定标记，否则 `tick` 会误报 Ended，界面立即跳到下一曲。
     /// 失败只返回原因，由调用方决定如何提示与是否重试。
     fn switch_output(&mut self, id: Option<&str>) -> std::result::Result<(), String> {
+        // 远程流没有本地路径供后端直接 TrackDecoder::open：停旧流后通过 restore_after_switch
+        // 按最新目标设备重建输出流并恢复到原位置，避免「打开输出设备失败 / 找不到文件」。
+        if self.current.as_ref().is_some_and(MediaInput::is_remote) && self.backend.is_some() {
+            let prev_target = self.last_target.clone();
+            if let Some(backend) = self.backend.as_deref_mut() {
+                backend.stop();
+            }
+            self.backend = None;
+            self.open_failed = false;
+            self.last_target = id.map(str::to_owned);
+            self.restore_after_switch();
+            if self.backend.is_none()
+                && !matches!(
+                    self.snapshot.state(),
+                    PlaybackState::Idle | PlaybackState::Stopped
+                )
+            {
+                self.last_target = prev_target;
+                return Err("无法在新音频设备上重建远程流".to_owned());
+            }
+            return Ok(());
+        }
+
         let outcome = self
             .backend
             .as_deref_mut()
@@ -797,6 +835,10 @@ impl AudioThread {
     /// 提示只在切换成功后播报，并带上实际设备名；瞬时失败先退避重试，避免拔插抖动弹错。
     fn handle_topology_changed(&mut self) {
         let devices = device::enumerate_output_devices();
+        self.handle_topology_with(devices);
+    }
+
+    fn handle_topology_with(&mut self, devices: Vec<AudioDeviceInfo>) {
         let default_id = devices
             .iter()
             .find(|device| device.is_default)
@@ -815,6 +857,7 @@ impl AudioThread {
         let target_moved = self.last_target != target;
         self.default_id = default_id;
 
+        let mut switch_notified = false;
         if target_moved || follows_default || unplugged || replugged {
             self.open_failed = false;
             if unplugged {
@@ -839,6 +882,7 @@ impl AudioThread {
                         self.detached = None;
                     }
                     let _ = self.events.send(PlayerEvent::Notice(notice));
+                    switch_notified = true;
                 }
                 Err(err) => {
                     log::warn!("切换到「{name}」失败，稍后重试：{err}");
@@ -849,9 +893,27 @@ impl AudioThread {
                         attempts: 0,
                         next_at: Instant::now() + SWITCH_RETRY_BASE,
                     });
+                    switch_notified = true;
                 }
             }
         }
+
+        if self.has_device_baseline && !switch_notified {
+            let added: Vec<&AudioDeviceInfo> = devices
+                .iter()
+                .filter(|dev| !self.known_devices.iter().any(|old| old.id == dev.id))
+                .collect();
+            let removed: Vec<&AudioDeviceInfo> = self
+                .known_devices
+                .iter()
+                .filter(|old| !devices.iter().any(|dev| dev.id == old.id))
+                .collect();
+            if let Some(msg) = topology_delta_notice(&added, &removed) {
+                let _ = self.events.send(PlayerEvent::Notice(msg));
+            }
+        }
+        self.known_devices.clone_from(&devices);
+        self.has_device_baseline = true;
 
         self.refresh_devices_with(devices);
     }
@@ -870,6 +932,9 @@ impl AudioThread {
 
         match self.switch_output(id.as_deref()) {
             Ok(()) => {
+                if id.is_some() && self.detached.as_deref() == id.as_deref() {
+                    self.detached = None;
+                }
                 self.pending_switch = None;
                 let _ = self.events.send(PlayerEvent::Notice(notice));
             }
@@ -1253,6 +1318,25 @@ impl AudioThread {
 /// 重试退避：300ms、600ms、1.2s、2.4s。拔插瞬间设备重新枚举通常一秒内完成。
 fn switch_retry_delay(attempts: u32) -> Duration {
     SWITCH_RETRY_BASE * (1 << attempts.min(3))
+}
+
+fn topology_delta_notice(
+    added: &[&AudioDeviceInfo],
+    removed: &[&AudioDeviceInfo],
+) -> Option<String> {
+    if added.len() == 1 {
+        return Some(format!("检测到音频设备已连接「{}」", added[0].name));
+    }
+    if added.len() > 1 {
+        return Some(format!("检测到 {} 台音频设备已连接", added.len()));
+    }
+    if removed.len() == 1 {
+        return Some(format!("音频设备已断开「{}」", removed[0].name));
+    }
+    if removed.len() > 1 {
+        return Some(format!("{} 台音频设备已断开", removed.len()));
+    }
+    None
 }
 
 #[cfg(test)]

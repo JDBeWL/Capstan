@@ -45,8 +45,12 @@ impl RootView {
 
     // 前进没有对称的方法。鼠标回调只拿得到 &mut App，只能走自由函数 `nav_click`。
 
-    /// Esc 一次只退一步，优先级，歌词选择器 → 过渡编辑器 → 歌词遮罩 → 返回 → 收起右面板 → 清空搜索词。
+    /// Esc 一次只退一步，优先级依次为音源浮层、歌词选择器、过渡编辑器、歌词遮罩、返回、收起右面板、清空搜索词。
     pub(super) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shell.read(cx).source_switcher_open() {
+            self.shell.update(cx, ShellEntity::close_source_switcher);
+            return;
+        }
         if self.lyric_picker.read(cx).is_open() {
             if !self.lyrics_entity.read(cx).is_applying() {
                 self.lyric_picker
@@ -107,14 +111,29 @@ pub(super) fn back_tooltip(spot: Option<(NavSection, Option<String>)>) -> String
         Some((NavSection::Home, None)) => "返回首页".to_owned(),
         Some((NavSection::Search, None)) => "返回搜索".to_owned(),
         Some((NavSection::Settings, None)) => "返回设置".to_owned(),
+        Some((NavSection::Plugins, None)) => "返回插件中心".to_owned(),
+        Some((NavSection::PluginPage, None)) => "返回来源页面".to_owned(),
+        Some((NavSection::PluginDetail, None)) => "返回合集详情".to_owned(),
         // 曲目列表，或栈空（此时按钮不画，走不到这一支）
         _ => "返回曲目列表".to_owned(),
     }
 }
 
-/// 主区左上角的浮动返回按钮，直径 [`back_btn`]、顶端偏移 [`BACK_INSET_TOP`]。
+/// 根据导航历史栈顶计算返回按钮的悬停提示文案。
+pub fn back_hint_for(shell: &ShellEntity, library: &LibraryEntity) -> SharedString {
+    SharedString::from(back_tooltip(shell.peek_history().map(|spot| {
+        let label = match spot.section {
+            NavSection::PluginDetail => spot.plugin_detail.as_ref().map(|d| d.title.clone()),
+            NavSection::PluginPage => spot.plugin_page.as_ref().map(|p| p.title.clone()),
+            _ => library.label_for(&spot.scope),
+        };
+        (spot.section, label)
+    })))
+}
+
+/// 详情页头左上角内联返回按钮，与封面左缘、分类眉标对齐在同一行内。
 /// `hint` 只进悬停提示与无障碍名称，不画在按钮上。
-pub(super) fn floating_back(
+pub fn inline_back_button(
     hint: SharedString,
     shell: Entity<ShellEntity>,
     library: Entity<LibraryEntity>,
@@ -131,9 +150,8 @@ pub(super) fn floating_back(
         let glyph_color = theme::text_on_control().blend(theme::text_on_accent().opacity(hover));
         return div()
             .id(id.clone())
-            .absolute()
-            .left(px(theme::GAP_LG))
-            .top(px(BACK_INSET_TOP))
+            .relative()
+            .flex_none()
             .size(px(back_btn()))
             .flex()
             .items_center()
@@ -154,6 +172,7 @@ pub(super) fn floating_back(
             .child(crate::common::ornament::cut_br(theme::CUT_SM, theme::bg()))
             .child(
                 div()
+                    .relative()
                     .text_color(glyph_color)
                     .child(icon_inherit(Glyph::ArrowLeft, 20.)),
             )
@@ -164,9 +183,8 @@ pub(super) fn floating_back(
     // 默认与蔚蓝档案：轻量圆角返回钮，悬停柔和提亮，不做擦入。
     div()
         .id(id)
-        .absolute()
-        .left(px(theme::GAP_LG))
-        .top(px(BACK_INSET_TOP))
+        .relative()
+        .flex_none()
         .size(px(back_btn()))
         .flex()
         .items_center()
@@ -183,8 +201,7 @@ pub(super) fn floating_back(
                 .text_color(theme::text())
                 .border_color(theme::border_strong())
         })
-        // `top` 是绝对定位的落点，不是相对偏移：落点必须从原位再往下压一像素。
-        .active(|style| style.top(px(BACK_PRESS_TOP)).opacity(0.92))
+        .active(|style| style.top(px(1.0)).opacity(0.92))
         .on_click(on_click)
         .child(icon_inherit(Glyph::ArrowLeft, 16.))
         .tooltip(crate::common::tooltip::builder(hint))
@@ -198,7 +215,7 @@ pub enum NavDirection {
     Forward,
 }
 
-/// 后退与前进的实际执行。弹出落点后先 `restore_scope` 再 `set_nav`，反过来会渲染一帧错配的组合。
+/// 后退与前进的实际执行。弹出落点后先 `restore_scope` 再 `restore_spot`，反过来会渲染一帧错配的组合。
 pub fn navigate(
     shell: &Entity<ShellEntity>,
     library: &Entity<LibraryEntity>,
@@ -206,9 +223,8 @@ pub fn navigate(
     cx: &mut App,
 ) {
     let here = {
-        let section = shell.read(cx).nav_section();
         let scope = library.read(cx).scope().clone();
-        (section, scope)
+        shell.read(cx).capture_spot(scope)
     };
 
     let popped = shell.update(cx, |shell, _| match direction {
@@ -216,9 +232,11 @@ pub fn navigate(
         NavDirection::Forward => shell.pop_forward(here),
     });
 
-    let Some((section, scope)) = popped else {
+    let Some(spot) = popped else {
         return;
     };
+    let section = spot.section;
+    let scope = spot.scope.clone();
     library.update(cx, |library, cx| {
         // 与 `go_to` 同一条规则：搜索词只属于搜索页，退到别处就别再拿它过滤落点。
         // 少了这一步，从搜索页按下 ← 会回到一个仍被上次搜索过滤的列表，像没退出去。
@@ -227,7 +245,10 @@ pub fn navigate(
         }
         library.restore_scope(scope, cx);
     });
-    shell.update(cx, |shell, cx| shell.set_nav(section, cx));
+    shell.update(cx, |shell, cx| {
+        shell.restore_spot(spot);
+        cx.notify();
+    });
 }
 
 /// 设置页开关。进设置必先压当前作用域落点，「已在设置页时按 = 后退一步」走不到空栈。
@@ -264,10 +285,6 @@ pub fn back_btn() -> f32 {
 
 /// 按钮离主区卡片顶端的距离，与页头标题行同高。
 pub const BACK_INSET_TOP: f32 = theme::GAP_MD;
-/// 按下时下沉一像素的落点。按钮是绝对定位，`top` 就是落点本身而不是偏移量，
-/// 写成裸的 `1.0` 会把整颗钮吸到卡片顶边，按下时向上跳，松手再弹回来。
-pub const BACK_PRESS_TOP: f32 = BACK_INSET_TOP + 1.0;
-const _: () = assert!(BACK_PRESS_TOP > BACK_INSET_TOP);
 /// 页头为了让开返回按钮额外增加的左内边距。
 pub fn header_back_inset() -> f32 {
     back_btn() + theme::GAP_LG

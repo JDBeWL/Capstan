@@ -20,15 +20,48 @@ impl LibraryEntity {
             .map_or(0, |user| user.read(cx).liked_count())
     }
 
-    /// 切换收藏状态并返回切换后的值。落盘与事件由用户数据实体负责。
+    /// 切换收藏状态并返回切换后的值。本地曲目落盘，插件曲目仅更新远端内存收藏态并触发同步事件。
     pub fn toggle_like(&mut self, id: TrackId, cx: &mut Context<Self>) -> bool {
         let Some(user) = self.user_data.clone() else {
             return false;
         };
+        if let Some((plugin_id, item_id)) = self.playlist.by_id(id).and_then(|track| {
+            track
+                .plugin_origin()
+                .map(|(plugin, item)| (plugin.to_owned(), item.to_owned()))
+        }) {
+            let now_liked = !user.read(cx).is_liked(id);
+            user.update(cx, |user, cx| user.set_remote_like(id, now_liked, cx));
+            cx.emit(LibraryEvent::PluginLikeRequested {
+                id,
+                plugin_id,
+                item_id,
+                liked: now_liked,
+            });
+            return now_liked;
+        }
         let now_liked = user.update(cx, |user, cx| user.toggle_like(id, cx));
         self.user.liked_fingerprint = user.read(cx).liked_fingerprint();
         self.touch_data();
         now_liked
+    }
+
+    pub fn set_remote_like(&mut self, id: TrackId, liked: bool, cx: &mut Context<Self>) {
+        let Some(user) = self.user_data.clone() else {
+            return;
+        };
+        user.update(cx, |user, cx| user.set_remote_like(id, liked, cx));
+    }
+
+    pub fn sync_remote_likes(
+        &mut self,
+        updates: impl IntoIterator<Item = (TrackId, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(user) = self.user_data.clone() else {
+            return;
+        };
+        user.update(cx, |user, cx| user.sync_remote_likes(updates, cx));
     }
 
     pub fn is_following(&self, cx: &App, name: &str) -> bool {

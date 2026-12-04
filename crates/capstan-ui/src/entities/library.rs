@@ -77,6 +77,13 @@ pub enum LibraryEvent {
     /// 这些曲目的离线分析结果作废了：文件内容被换过，或者这几行已经被剔出曲库。
     /// 分析结果按 id 缓存，上层不丢掉它们，同一首歌的旧 BPM 与调性会一直跟着新文件走。
     AnalysisDropped(Vec<TrackId>),
+    /// 远端插件曲目的红心状态切换请求，交由根视图在后台调用插件 `sync_like` 同步。
+    PluginLikeRequested {
+        id: TrackId,
+        plugin_id: String,
+        item_id: String,
+        liked: bool,
+    },
 }
 
 /// 收藏、关注、自建歌单、最近播放/搜索与每日推荐缓存。写入频繁但与其他状态解耦。

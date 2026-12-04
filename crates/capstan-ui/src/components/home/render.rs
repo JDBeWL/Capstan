@@ -419,7 +419,7 @@ impl HomeView {
                                         .flex_none()
                                         .px(px(6.))
                                         .py(px(1.))
-                                        .rounded(px(4.))
+                                        .rounded(px(theme::radius_sm()))
                                         .bg(rgba(0x0000_0040))
                                         .text_size(px(theme::FONT_MICRO))
                                         .font_weight(theme::WEIGHT_TITLE)
@@ -614,9 +614,10 @@ impl HomeView {
 
             let play_button = div()
                 .id("home-fm-play")
+                .relative()
                 .flex_none()
                 .size(px(38.))
-                .rounded_full()
+                .rounded(px(theme::radius_pill()))
                 .bg(theme::active_row_bg())
                 .text_color(theme::active_row_fg())
                 .flex()
@@ -645,7 +646,13 @@ impl HomeView {
                         Glyph::Play
                     },
                     20.,
-                ));
+                ))
+                .when(theme::is_industrial(), |el| {
+                    el.child(crate::common::ornament::cut_br(
+                        theme::CUT_SM,
+                        theme::elevated(),
+                    ))
+                });
 
             let next_button = fm_control(
                 "home-fm-next",
@@ -740,7 +747,7 @@ impl HomeView {
                                                 div()
                                                     .flex_none()
                                                     .size(px(5.))
-                                                    .rounded_full()
+                                                    .rounded(px(theme::radius_pill()))
                                                     .bg(theme::accent()),
                                             )
                                             .child(
@@ -832,7 +839,7 @@ fn fm_control(
         .id(id)
         .flex_none()
         .size(px(38.))
-        .rounded_full()
+        .rounded(px(theme::radius_pill()))
         .bg(theme::panel())
         .text_color(ink)
         .flex()

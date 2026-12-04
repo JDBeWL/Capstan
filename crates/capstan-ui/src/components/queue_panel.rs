@@ -2,10 +2,13 @@
 //! 这里不参与搜索也不增删曲目，顺序只由播放模式决定。
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use capstan_core::{OrderMode, RepeatMode, Track, TrackId, format_duration};
+use capstan_plugin_host::PluginHostManager;
 
 use crate::common::thousands;
+use crate::common::toast::ToastEntity;
 use crate::cover::CoverCache;
 use crate::entities::{AnalysisEntity, LibraryEntity};
 use crate::icon::{Glyph, icon, icon_inherit};
@@ -41,6 +44,8 @@ pub struct QueuePanel {
     /// 行首封面。解码完成时会 notify，这一栏跟着重绘。
     covers: Entity<CoverCache>,
     analysis: Entity<AnalysisEntity>,
+    toast: Entity<ToastEntity>,
+    plugin_host: Option<Arc<PluginHostManager>>,
     _sub: Subscription,
     _shell_sub: Subscription,
     _covers_sub: Subscription,
@@ -60,11 +65,14 @@ pub struct QueuePanel {
 impl EventEmitter<QueuePanelEvent> for QueuePanel {}
 
 impl QueuePanel {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         library: Entity<LibraryEntity>,
         shell: Entity<ShellEntity>,
         covers: Entity<CoverCache>,
         analysis: Entity<AnalysisEntity>,
+        toast: Entity<ToastEntity>,
+        plugin_host: Option<Arc<PluginHostManager>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let sub = cx.observe(&library, |this, library, cx| {
@@ -90,6 +98,8 @@ impl QueuePanel {
             shell,
             covers,
             analysis,
+            toast,
+            plugin_host,
             _sub: sub,
             _shell_sub: shell_sub,
             _covers_sub: covers_sub,

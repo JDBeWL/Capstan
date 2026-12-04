@@ -92,7 +92,12 @@ pub(super) fn legend_dot(hex: u32, label: &'static str) -> impl IntoElement {
         .gap(px(4.))
         .text_size(px(theme::FONT_MICRO))
         .text_color(theme::text_muted())
-        .child(div().size(px(7.)).rounded(px(2.)).bg(rgb(hex)))
+        .child(
+            div()
+                .size(px(7.))
+                .rounded(px(theme::radius_sm()))
+                .bg(rgb(hex)),
+        )
         .child(label)
 }
 

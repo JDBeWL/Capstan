@@ -255,3 +255,103 @@ fn daily_mix_survives_new_listening_history_within_the_day(cx: &mut TestAppConte
     let after = cx.update(|app| library.read(app).daily_mix_ids(app));
     assert_eq!(before, after, "同一天内听了一首，不该把整份推荐打乱");
 }
+
+#[ui_test]
+fn remote_likes_stay_isolated_from_local_likes_and_emit_plugin_sync(cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::{LibraryEntity, LibraryEvent, UserDataEntity};
+    use crate::follows::Follows;
+    use crate::likes::Likes;
+
+    let local = track("local-1", "本地曲目");
+    let local_id = local.id;
+    let remote = Track::remote_plugin(
+        "netease",
+        "song:42",
+        "https://example.com/42.mp3",
+        "在线曲目",
+        false,
+    );
+    let remote_id = remote.id;
+    let library = cx.update(|cx| cx.new(|_| LibraryEntity::for_test(vec![local])));
+    cx.update(|app| {
+        let persistence = library.read(app).persistence.clone();
+        let user_data =
+            app.new(|_| UserDataEntity::new(persistence, Likes::default(), Follows::default()));
+        library.update(app, |lib, cx| {
+            lib.user_data = Some(user_data);
+            lib.replace_with_plugin_queue(vec![remote], remote_id, cx);
+            lib.sync_remote_likes(vec![(remote_id, false)], cx);
+        });
+    });
+
+    let events: Rc<RefCell<Vec<LibraryEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&events);
+    let subscription = cx.update(|app| {
+        app.subscribe(&library, move |_, event: &LibraryEvent, _| {
+            sink.borrow_mut().push(event.clone());
+        })
+    });
+
+    cx.update(|app| {
+        assert!(!library.read(app).is_liked(app, remote_id));
+        assert_eq!(library.read(app).liked_count(app), 0);
+
+        let now_liked = library.update(app, |lib, cx| lib.toggle_like(remote_id, cx));
+        assert!(now_liked);
+        assert!(library.read(app).is_liked(app, remote_id));
+        assert_eq!(
+            library.read(app).liked_count(app),
+            0,
+            "远程红心不得写入本地喜欢数"
+        );
+        assert!(!library.read(app).is_liked(app, local_id));
+
+        library.update(app, |lib, cx| lib.set_remote_like(remote_id, false, cx));
+        assert!(!library.read(app).is_liked(app, remote_id));
+    });
+
+    let seen = events.borrow();
+    assert!(
+        seen.iter().any(|event| matches!(
+            event,
+            LibraryEvent::PluginLikeRequested {
+                plugin_id,
+                item_id,
+                liked: true,
+                ..
+            } if plugin_id == "netease" && item_id == "song:42"
+        )),
+        "点击远程曲目红心必须触发 PluginLikeRequested"
+    );
+    drop(subscription);
+}
+
+#[ui_test]
+fn smart_mix_toggle_is_ignored_while_remote_queue_is_active(cx: &mut TestAppContext) {
+    use super::LibraryEntity;
+
+    let local = track("local-2", "本地曲目");
+    let remote = Track::remote_plugin(
+        "netease",
+        "song:99",
+        "https://example.com/99.mp3",
+        "在线曲目",
+        false,
+    );
+    let remote_id = remote.id;
+    let library = cx.update(|cx| cx.new(|_| LibraryEntity::for_test(vec![local])));
+
+    cx.update(|app| {
+        library.update(app, |lib, cx| {
+            assert!(!lib.is_remote_queue_active());
+            lib.replace_with_plugin_queue(vec![remote], remote_id, cx);
+            assert!(lib.is_remote_queue_active());
+            assert!(!lib.is_smart_mix());
+            lib.toggle_smart_mix(cx);
+            assert!(!lib.is_smart_mix(), "插件播放队列中 Auto-Mix 开关必须无效");
+        });
+    });
+}

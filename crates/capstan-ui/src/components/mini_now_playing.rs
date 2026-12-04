@@ -24,6 +24,7 @@ const COMPACT_COVER: f32 = 32.0;
 pub enum MiniPlayerEvent {
     OpenNowPlaying,
     OpenArtist(String),
+    OpenAlbum(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -224,13 +225,14 @@ impl MiniNowPlaying {
             return;
         }
         if fresh.is_none()
-            && track.has_cover
+            && (track.has_cover || track.cover_url().is_some())
             && !self.covers.read(cx).is_missing(track.id, self.cover_px)
         {
-            // 已被淘汰。重新发一次请求，等解码完成后的 notify 更新图像。
+            // 已被淘汰或首次拉取远程封面。重新发一次请求，等解码完成后的 notify 更新图像。
             let covers = self.covers.clone();
-            let (id, path) = (track.id, track.path.clone());
-            covers.update(cx, |cache, cx| cache.request(id, path, self.cover_px, cx));
+            covers.update(cx, |cache, cx| {
+                cache.request_track(&track, self.cover_px, cx);
+            });
         }
         self.cover = fresh;
         cx.notify();
@@ -240,11 +242,12 @@ impl MiniNowPlaying {
     fn sync(&mut self, cx: &mut Context<Self>) {
         let track = self.playback.read(cx).current().cloned();
         if let Some(track) = &track
-            && track.has_cover
+            && (track.has_cover || track.cover_url().is_some())
         {
             let covers = self.covers.clone();
-            let (id, path) = (track.id, track.path.clone());
-            covers.update(cx, |cache, cx| cache.request(id, path, self.cover_px, cx));
+            covers.update(cx, |cache, cx| {
+                cache.request_track(track, self.cover_px, cx);
+            });
         }
         cx.notify();
     }
@@ -408,24 +411,69 @@ impl Render for MiniNowPlaying {
             .text_size(px(theme::FONT_CAPTION))
             .text_color(theme::text_muted());
         if artists.is_empty() {
-            subtitle_line = subtitle_line.child(match album {
-                Some(album) => album,
-                None => subtitle,
-            });
+            subtitle_line = match album {
+                Some(album) => {
+                    let album_view = mini_view.clone();
+                    let album_target = album.clone();
+                    subtitle_line.child(
+                        div()
+                            .id("mini-album")
+                            .min_w_0()
+                            .truncate()
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(theme::text()).underline())
+                            .tooltip(crate::common::tooltip::builder(format!(
+                                "打开专辑《{album}》"
+                            )))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                album_view
+                                    .update(cx, |_, cx| {
+                                        cx.emit(MiniPlayerEvent::OpenAlbum(album_target.clone()));
+                                    })
+                                    .ok();
+                            })
+                            .child(album),
+                    )
+                }
+                None => subtitle_line.child(subtitle),
+            };
         } else {
             let artist = artists.join("/");
+            let artist_view = mini_view.clone();
             subtitle_line = subtitle_line.child(crate::components::artist_links::artist_links(
                 "mini-artist",
                 Some(&artist),
                 " / ",
                 move |name, _, _, cx| {
-                    mini_view
+                    artist_view
                         .update(cx, |_, cx| cx.emit(MiniPlayerEvent::OpenArtist(name)))
                         .ok();
                 },
             ));
             if let Some(album) = album {
-                subtitle_line = subtitle_line.child(" · ").child(album);
+                let album_view = mini_view.clone();
+                let album_target = album.clone();
+                subtitle_line = subtitle_line.child(" · ").child(
+                    div()
+                        .id("mini-album")
+                        .min_w_0()
+                        .truncate()
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(theme::text()).underline())
+                        .tooltip(crate::common::tooltip::builder(format!(
+                            "打开专辑《{album}》"
+                        )))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            album_view
+                                .update(cx, |_, cx| {
+                                    cx.emit(MiniPlayerEvent::OpenAlbum(album_target.clone()));
+                                })
+                                .ok();
+                        })
+                        .child(album),
+                );
             }
         }
 

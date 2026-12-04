@@ -10,6 +10,7 @@ use capstan_plugin_api::{PermissionSet, PluginId, PluginManifest};
 use crate::error::HostError;
 
 pub const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+pub const MAX_ICON_BYTES: u64 = 512 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct LoadedPlugin {
@@ -17,6 +18,7 @@ pub struct LoadedPlugin {
     pub manifest: PluginManifest,
     pub permissions: PermissionSet,
     pub entrypoint: PathBuf,
+    pub icon_path: Option<PathBuf>,
 }
 
 impl LoadedPlugin {
@@ -58,17 +60,34 @@ impl LoadedPlugin {
                 ),
             ));
         }
+        let icon_path = match &manifest.icon {
+            Some(rel) => {
+                let candidate = canonical_root.join(rel);
+                candidate.canonicalize().ok().filter(|path| {
+                    path.starts_with(&canonical_root)
+                        && path.is_file()
+                        && fs::metadata(path).is_ok_and(|meta| meta.len() <= MAX_ICON_BYTES)
+                })
+            }
+            None => None,
+        };
         Ok(Self {
             root: canonical_root,
             manifest,
             permissions,
             entrypoint: canonical_entry,
+            icon_path,
         })
     }
 
     #[must_use]
     pub fn id(&self) -> &PluginId {
         &self.manifest.id
+    }
+
+    #[must_use]
+    pub fn is_music_source(&self) -> bool {
+        self.manifest.is_music_source(&self.permissions)
     }
 }
 

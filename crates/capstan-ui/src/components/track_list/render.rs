@@ -257,6 +257,7 @@ impl Render for TrackList {
                                     &covers,
                                     shell.clone(),
                                     multi_select,
+                                    window,
                                     cx,
                                 ));
                             }

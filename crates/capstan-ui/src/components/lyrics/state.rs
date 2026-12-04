@@ -111,11 +111,13 @@ pub struct LyricsView {
     pub(super) lyrics_entity: Entity<LyricsEntity>,
     pub(super) lyric_picker: Entity<LyricPicker>,
     pub(super) settings: Entity<SettingsEntity>,
+    pub(super) toast: Entity<ToastEntity>,
+    pub(super) plugin_host: Option<Arc<PluginHostManager>>,
     pub(super) state: Loaded,
     /// 上一份实体文档；仅用于相同 `Arc` 的重复通知复用 `Rc<Lyrics>`。
     pub(super) document: Option<Arc<capstan_lyrics::LyricDocument>>,
-    /// 只用于既有封面交叉淡化识别换曲，不参与歌词加载。
-    pub(super) playback_path: Option<PathBuf>,
+    /// 只用于既有封面交叉淡化识别换曲，不参与歌词加载（按 `TrackId` 识别以兼容远程流空路径）。
+    pub(super) playback_id: Option<capstan_core::TrackId>,
     pub(super) origin: Option<LyricOrigin>,
     pub(super) show_romaji: bool,
     /// 当前行与当前字。只在它们变化时 `notify`，把跟随进度的重绘压到每句每字一次。
@@ -327,6 +329,7 @@ impl MixRamp {
 }
 
 impl LyricsView {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         playback: Entity<PlaybackEntity>,
         shell: Entity<ShellEntity>,
@@ -336,6 +339,8 @@ impl LyricsView {
         lyrics_entity: Entity<LyricsEntity>,
         lyric_picker: Entity<LyricPicker>,
         settings: &Entity<SettingsEntity>,
+        toast: Entity<ToastEntity>,
+        plugin_host: Option<Arc<PluginHostManager>>,
         cx: &mut Context<Self>,
     ) -> Self {
         // 进度只触发播放实体的 `notify`，不发送事件，因此使用 `observe`。
@@ -425,9 +430,11 @@ impl LyricsView {
             lyrics_entity,
             lyric_picker,
             settings: settings.clone(),
+            toast,
+            plugin_host,
             state,
             document,
-            playback_path: None,
+            playback_id: None,
             origin,
             show_romaji,
             active: None,
@@ -656,14 +663,10 @@ impl LyricsView {
 
     /// 播放实体每次 `notify` 都会走到这里，约 10Hz；歌词内容只由实体通知更新。
     pub(super) fn on_playback(&mut self, cx: &mut Context<Self>) {
-        let current = self
-            .playback
-            .read(cx)
-            .current()
-            .map(|track| track.path.clone());
+        let current = self.playback.read(cx).current().map(|track| track.id);
         match current {
-            Some(path) if self.playback_path.as_deref() != Some(path.as_path()) => {
-                self.playback_path = Some(path);
+            Some(id) if self.playback_id != Some(id) => {
+                self.playback_id = Some(id);
                 // 混音期的双封面由进度直接驱动，普通交叉淡化的旧图状态作废。
                 if self.playback.read(cx).is_mixing() {
                     self.swap.clear();
@@ -673,7 +676,7 @@ impl LyricsView {
                 }
             }
             None => {
-                self.playback_path = None;
+                self.playback_id = None;
                 self.shown_cover = None;
                 self.swap.clear();
             }

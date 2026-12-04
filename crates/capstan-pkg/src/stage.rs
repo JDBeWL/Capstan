@@ -353,14 +353,15 @@ fn copy_tree_inner(
             return Err(PkgError::UnsafeEntry(relative));
         }
         if file_type.is_dir() {
-            copy_tree_inner(
-                root,
-                &path,
-                &to.join(entry.file_name()),
-                limits,
-                files,
-                total,
-            )?;
+            // 本地开发目录导入时自动跳过构建产物与版本控制目录，避免把 `target/` / `.git/` 算进包体积。
+            let dir_name = entry.file_name();
+            if matches!(
+                dir_name.to_str(),
+                Some("target" | ".git" | "node_modules" | ".staging")
+            ) {
+                continue;
+            }
+            copy_tree_inner(root, &path, &to.join(dir_name), limits, files, total)?;
         } else if file_type.is_file() {
             *files += 1;
             if *files > limits.max_files {

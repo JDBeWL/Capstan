@@ -2,7 +2,16 @@
 
 use super::*;
 
-pub(super) const DISK_BUDGET: u64 = 192 * 1024 * 1024;
+pub(super) const DISK_BUDGET: u64 = 256 * 1024 * 1024;
+static ACTIVE_DISK_BUDGET: AtomicU64 = AtomicU64::new(DISK_BUDGET);
+
+pub(super) fn set_disk_budget(bytes: u64) {
+    ACTIVE_DISK_BUDGET.store(bytes.max(64 * 1024 * 1024), Ordering::Relaxed);
+}
+
+fn disk_budget() -> u64 {
+    ACTIVE_DISK_BUDGET.load(Ordering::Relaxed)
+}
 /// 缩略图文件头，`CTH1` + 宽高。
 pub(super) const THUMB_MAGIC: &[u8; 4] = b"CTH1";
 pub(super) static THUMB_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -390,11 +399,12 @@ pub(super) fn prune_cache(dir: &Path) {
         total += metadata.len();
         files.push((modified, metadata.len(), path));
     }
-    if total <= DISK_BUDGET {
+    let budget = disk_budget();
+    if total <= budget {
         return;
     }
     files.sort_by_key(|(modified, _, _)| *modified);
-    let target = DISK_BUDGET / 4 * 3;
+    let target = budget / 4 * 3;
     for (_, size, path) in files {
         if total <= target {
             break;

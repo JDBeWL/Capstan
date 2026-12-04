@@ -3,6 +3,8 @@
 //! 它独立于曲库目录与播放队列持有 `Likes`/`Follows`，变更时只发自己的事件，
 //! 不调用 `LibraryEntity::notify`。曲库通过 `Entity<UserDataEntity>` 读写。
 
+use std::collections::HashSet;
+
 use capstan_core::TrackId;
 
 use crate::follows::Follows;
@@ -20,6 +22,8 @@ pub enum UserDataEvent {
 
 pub struct UserDataEntity {
     liked: Likes,
+    /// 插件远端曲目的内存收藏态（与本地 likes.json 隔离，由插件返回与红心同步操作驱动）。
+    remote_likes: HashSet<TrackId>,
     followed: Follows,
     liked_fingerprint: u64,
     persistence: PersistenceHandle,
@@ -32,6 +36,7 @@ impl UserDataEntity {
         let liked_fingerprint = liked.fingerprint();
         Self {
             liked,
+            remote_likes: HashSet::new(),
             followed,
             liked_fingerprint,
             persistence,
@@ -47,7 +52,37 @@ impl UserDataEntity {
     }
 
     pub fn is_liked(&self, id: TrackId) -> bool {
-        self.liked.contains(id)
+        self.liked.contains(id) || self.remote_likes.contains(&id)
+    }
+
+    pub fn set_remote_like(&mut self, id: TrackId, liked: bool, cx: &mut Context<Self>) {
+        let changed = if liked {
+            self.remote_likes.insert(id)
+        } else {
+            self.remote_likes.remove(&id)
+        };
+        if changed {
+            cx.emit(UserDataEvent::LikesChanged);
+        }
+    }
+
+    pub fn sync_remote_likes(
+        &mut self,
+        updates: impl IntoIterator<Item = (TrackId, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for (id, liked) in updates {
+            let entry_changed = if liked {
+                self.remote_likes.insert(id)
+            } else {
+                self.remote_likes.remove(&id)
+            };
+            changed |= entry_changed;
+        }
+        if changed {
+            cx.emit(UserDataEvent::LikesChanged);
+        }
     }
 
     pub fn liked_count(&self) -> usize {
