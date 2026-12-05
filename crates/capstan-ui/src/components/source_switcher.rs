@@ -9,6 +9,7 @@ use std::time::SystemTime;
 
 use crate::common::thousands;
 use crate::components::SettingsEntity;
+use crate::cover::CoverCache;
 use crate::entities::LibraryEntity;
 use crate::icon::{Glyph, icon, icon_inherit};
 use crate::platform::*;
@@ -148,16 +149,80 @@ pub(crate) fn local_source_icon(size: f32, radius: f32) -> AnyElement {
         .into_any_element()
 }
 
+/// 渲染插件来源主视觉：已登录且头像就绪时展示用户头像并叠加右下角来源角标，否则回退品牌图标。
+pub(crate) fn plugin_source_visual(
+    source: &MusicSourceInfo,
+    avatar: Option<Arc<RenderImage>>,
+    size: f32,
+    radius: f32,
+    ring_bg: Rgba,
+) -> AnyElement {
+    let Some(avatar) = avatar.filter(|_| source.connected) else {
+        return plugin_brand_icon(
+            source.icon_path.as_deref(),
+            source.accent_color.as_deref(),
+            size,
+            radius,
+        );
+    };
+    let industrial = theme::is_industrial();
+    let avatar_radius = if industrial { 0.0 } else { size / 2.0 };
+    let badge_size = (size * 0.44).clamp(11.0, 16.0);
+    let badge_radius = if industrial { 0.0 } else { badge_size / 2.0 };
+    div()
+        .relative()
+        .flex_none()
+        .size(px(size))
+        .child(
+            div()
+                .size_full()
+                .rounded(px(avatar_radius))
+                .overflow_hidden()
+                .bg(theme::elevated())
+                .child(
+                    img(ImageSource::Render(avatar))
+                        .size_full()
+                        .rounded(px(avatar_radius))
+                        .object_fit(ObjectFit::Cover),
+                ),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom(px(-2.0))
+                .right(px(-2.0))
+                .size(px(badge_size + 2.0))
+                .p(px(1.0))
+                .rounded(px(badge_radius))
+                .bg(ring_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(plugin_brand_icon(
+                    source.icon_path.as_deref(),
+                    source.accent_color.as_deref(),
+                    badge_size,
+                    badge_radius,
+                )),
+        )
+        .into_any_element()
+}
+
 /// 根视图覆盖层绘制的「音乐来源」切换浮层。
 pub(crate) fn render_overlay(
     shell: &Entity<ShellEntity>,
     library: &Entity<LibraryEntity>,
     settings: &Entity<SettingsEntity>,
+    covers: &Entity<CoverCache>,
     cx: &App,
 ) -> AnyElement {
-    let (active, sources) = {
+    let (active, sources, sidebar) = {
         let read = shell.read(cx);
-        (read.active_source().clone(), read.music_sources().to_vec())
+        (
+            read.active_source().clone(),
+            read.music_sources().to_vec(),
+            read.sidebar(),
+        )
     };
     let album_count = library.read(cx).album_count();
     let track_count = library.read(cx).len();
@@ -198,9 +263,17 @@ pub(crate) fn render_overlay(
         },
     ));
 
+    let covers_read = covers.read(cx);
     for (index, source) in sources.iter().enumerate() {
         let selected = active.plugin_id() == Some(source.plugin_id.as_str());
-        list = list.child(plugin_source_row(index, source, selected, shell, settings));
+        let avatar = source.avatar_url.as_deref().and_then(|url| {
+            covers_read
+                .ready_remote(url, 36.0)
+                .or_else(|| covers_read.fallback_ready_remote(url, 36.0))
+        });
+        list = list.child(plugin_source_row(
+            index, source, avatar, selected, shell, settings,
+        ));
     }
 
     let manage_shell = shell.clone();
@@ -232,11 +305,12 @@ pub(crate) fn render_overlay(
     } else {
         theme::radius_lg().max(12.0)
     };
+    let (popover_left, popover_bottom) = crate::components::sidebar::source_popover_origin(sidebar);
     let card = div()
         .id("source-switcher-card")
         .absolute()
-        .top(px(theme::TOP_BAR_H + 4.0))
-        .left(px(theme::GAP_XL))
+        .bottom(px(popover_bottom))
+        .left(px(popover_left))
         .w(px(POPOVER_W))
         .p(px(12.))
         .rounded(px(card_radius))
@@ -271,6 +345,7 @@ pub(crate) fn render_overlay(
 fn plugin_source_row(
     index: usize,
     source: &MusicSourceInfo,
+    avatar: Option<Arc<RenderImage>>,
     selected: bool,
     shell: &Entity<ShellEntity>,
     settings: &Entity<SettingsEntity>,
@@ -278,14 +353,14 @@ fn plugin_source_row(
     let plugin_id = source.plugin_id.clone();
     let shell = shell.clone();
     let settings = settings.clone();
+    let ring_bg = if selected {
+        theme::elevated()
+    } else {
+        theme::panel()
+    };
     source_row(
         ElementId::NamedInteger(SharedString::from("source-opt-plugin"), index as u64),
-        plugin_brand_icon(
-            source.icon_path.as_deref(),
-            source.accent_color.as_deref(),
-            36.0,
-            9.0,
-        ),
+        plugin_source_visual(source, avatar, 36.0, 9.0, ring_bg),
         source.name.clone(),
         source.status_summary.clone(),
         selected,

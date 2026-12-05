@@ -22,6 +22,9 @@ pub(super) fn save_resume(
     let Some(track) = playback.current() else {
         return;
     };
+    if track.is_remote() || track.path.as_os_str().is_empty() {
+        return;
+    }
     let position_ms = u64::try_from(playback.position().as_millis()).unwrap_or(u64::MAX);
     crate::resume::Resume::new(track.path.clone(), position_ms).save();
 }

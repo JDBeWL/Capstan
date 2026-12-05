@@ -13,9 +13,8 @@ impl Render for SearchPage {
             .max(0.0);
 
         let header_top = theme::GAP_XL;
-        // 顶栏窄到只剩图标时，这一页必须自带输入框，否则搜索页只有标题、没法输入。
-        let inline_search =
-            self.shell.read(cx).width() < crate::components::top_bar::SEARCH_BOX_MIN_W;
+        // 侧栏处于图标态时不挂载输入框，搜索页必须自带内联输入框。
+        let inline_search = !self.shell.read(cx).sidebar().shows_labels();
 
         let header = div()
             .flex_none()
@@ -48,7 +47,7 @@ impl Render for SearchPage {
                     div().w_full().pt(px(theme::GAP_XS)).child(
                         self.search.clone().cached(
                             StyleRefinement::default()
-                                .w(px(usable))
+                                .w(px(usable.min(480.0)))
                                 .h(px(theme::SEARCH_H)),
                         ),
                     ),

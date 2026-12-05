@@ -258,11 +258,28 @@ pub(crate) fn fetch(
     }
     match download(http, candidate, accesskey, "krc", control)
         .and_then(|content| decode_krc(&content))
-    {
+        .and_then(|lyrics| {
+            if crate::normalize::has_substantive_lyrics(
+                &lyrics,
+                Some(&candidate.title),
+                &candidate.artists,
+            ) {
+                Ok(lyrics)
+            } else {
+                Err(LyricsError::NoLyrics)
+            }
+        }) {
         Ok(lyrics) => from_candidate(lyrics, SourceFormat::Krc, candidate),
         Err(LyricsError::InvalidPayload(_) | LyricsError::NoLyrics | LyricsError::NotFound) => {
             let content = download(http, candidate, accesskey, "lrc", control)?;
             let lyrics = decode_lrc(&content)?;
+            if !crate::normalize::has_substantive_lyrics(
+                &lyrics,
+                Some(&candidate.title),
+                &candidate.artists,
+            ) {
+                return Err(LyricsError::NoLyrics);
+            }
             from_candidate(lyrics, SourceFormat::Lrc, candidate)
         }
         Err(error) => Err(error),

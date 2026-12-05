@@ -40,6 +40,8 @@ pub enum Glyph {
     Heart,
     ChevronDown,
     ChevronRight,
+    /// 上下双箭头，用于底部来源切换器等向上展开的选择控件。
+    ChevronsUpDown,
     ArrowLeft,
     ArrowRight,
     Home,
@@ -60,6 +62,7 @@ pub enum Glyph {
 
     Lyrics,
     Devices,
+    PanelLeft,
     PanelRight,
     /// 明暗主题，半实心圆。
     Appearance,
@@ -98,6 +101,7 @@ impl Glyph {
             Glyph::Heart => "收藏",
             Glyph::ChevronDown => "展开",
             Glyph::ChevronRight => "折叠",
+            Glyph::ChevronsUpDown => "切换",
             Glyph::ArrowLeft => "返回",
             Glyph::ArrowRight => "前进",
             Glyph::Home => "首页",
@@ -116,6 +120,7 @@ impl Glyph {
             Glyph::Grip => "拖动排序",
             Glyph::Lyrics => "歌词",
             Glyph::Devices => "播放设备",
+            Glyph::PanelLeft => "切换侧边栏",
             Glyph::PanelRight => "正在播放视图",
             Glyph::Appearance => "外观",
             Glyph::Plugins => "插件",
@@ -213,10 +218,20 @@ fn svg_source(glyph: Glyph) -> &'static str {
             r#"<rect x="14" y="14" width="7" height="7" rx="1.8" fill="none" stroke="currentColor" stroke-width="2"/>"#,
             r#"<path d="M17.5 3.5v6M14.5 6.5h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#
         ),
+        // 左侧边栏折叠与展开图标，与 PanelRight 保持对称描边几何。
+        Glyph::PanelLeft => filled!(
+            r#"<rect width="18" height="18" x="3" y="3" rx="2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+            r#"<path d="M9 3v18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#
+        ),
         // 环形刷新箭头。
         Glyph::Refresh => filled!(
             r#"<path d="M21 12a9 9 0 1 1-2.64-6.36" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
             r#"<path d="M21 3v6h-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#
+        ),
+        // 上下双尖括号，用于来源或账号切换器。
+        Glyph::ChevronsUpDown => filled!(
+            r#"<path d="m7 15 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+            r#"<path d="m7 9 5-5 5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#
         ),
         // 窗口控件手写。几何按 24 视框的标准边界画，16px 下描边约 1.3px，接近设置齿轮。
         Glyph::WindowMinimize => filled!(r#"<rect x="3.5" y="11" width="17" height="2"/>"#),

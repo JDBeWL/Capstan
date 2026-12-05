@@ -851,11 +851,21 @@ fn remote_cover_fill(
         covers.update(cx, |covers, cx| {
             covers.request_remote(url_owned, bucket, cx);
         });
-        if covers.read(cx).is_remote_loading(url, bucket) {
-            return cell
-                .child(div().size_full().rounded(px(radius)).bg(theme::elevated()))
-                .into_any_element();
-        }
+    }
+    if let Some(image) = covers.read(cx).fallback_ready_remote(url, bucket) {
+        return cell
+            .child(
+                img(ImageSource::Render(image))
+                    .size_full()
+                    .rounded(px(radius))
+                    .object_fit(ObjectFit::Cover),
+            )
+            .into_any_element();
+    }
+    if covers.read(cx).is_remote_loading(url, bucket) {
+        return cell
+            .child(div().size_full().rounded(px(radius)).bg(theme::elevated()))
+            .into_any_element();
     }
     cell.child(icon_inherit(fallback, (height * 0.36).clamp(18., 36.)))
         .into_any_element()
@@ -901,11 +911,21 @@ pub(crate) fn remote_cover_thumb(
         covers.update(cx, |covers, cx| {
             covers.request_remote(url_owned, size, cx);
         });
-        if covers.read(cx).is_remote_loading(url, size) {
-            return cell
-                .child(crate::common::cover::skeleton(size, radius))
-                .into_any_element();
-        }
+    }
+    if let Some(image) = covers.read(cx).fallback_ready_remote(url, size) {
+        return cell
+            .child(
+                img(ImageSource::Render(image))
+                    .size_full()
+                    .rounded(px(radius))
+                    .object_fit(ObjectFit::Cover),
+            )
+            .into_any_element();
+    }
+    if covers.read(cx).is_remote_loading(url, size) {
+        return cell
+            .child(crate::common::cover::skeleton(size, radius))
+            .into_any_element();
     }
     cell.child(icon_inherit(fallback, (size * 0.42).clamp(13., 28.)))
         .into_any_element()
@@ -2357,7 +2377,7 @@ impl PluginPageView {
             - theme::PAGE_PAD * 2.0)
             .max(180.0);
         let gap = theme::GAP_MD;
-        let cols = ((content_w + gap) / (164.0 + gap)).floor().max(2.0) as usize;
+        let cols = ((content_w + gap) / (180.0 + gap)).floor().max(2.0) as usize;
         let card_w =
             ((content_w - gap * (cols.saturating_sub(1) as f32)) / (cols as f32)).max(120.0);
         let cover_h = (card_w - 8.0).max(112.0);

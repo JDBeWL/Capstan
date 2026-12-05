@@ -355,3 +355,44 @@ fn smart_mix_toggle_is_ignored_while_remote_queue_is_active(cx: &mut TestAppCont
         });
     });
 }
+
+#[ui_test]
+fn remote_tracks_never_pollute_local_recents(cx: &mut TestAppContext) {
+    use super::LibraryEntity;
+
+    let local = track("local-recent", "本地曲目");
+    let local_id = local.id;
+    let remote = Track::remote_plugin(
+        "netease",
+        "song:777",
+        "https://example.com/777.flac",
+        "插件曲目",
+        false,
+    );
+    let remote_id = remote.id;
+    let library = cx.update(|cx| cx.new(|_| LibraryEntity::for_test(vec![local])));
+
+    cx.update(|app| {
+        library.update(app, |lib, cx| {
+            lib.record_played(local_id, cx);
+            lib.replace_with_plugin_queue(vec![remote], remote_id, cx);
+            lib.record_played(remote_id, cx);
+
+            assert_eq!(
+                lib.recent_count(),
+                1,
+                "播放插件曲目不得写入本地最近播放记录"
+            );
+            let recents = lib.recent_tracks(8);
+            assert_eq!(recents.len(), 1);
+            assert_eq!(recents[0].id, local_id);
+
+            // 即使历史存储里已残留远端 ID，首页读取也必须过滤掉临时插件曲目。
+            lib.user.recents.record(remote_id);
+            let filtered = lib.recent_tracks(8);
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].id, local_id);
+            assert_eq!(lib.local_recent_ids(8), vec![local_id]);
+        });
+    });
+}

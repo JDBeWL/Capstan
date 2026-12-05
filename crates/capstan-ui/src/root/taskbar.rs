@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use capstan_core::Track;
 use capstan_taskbar::{Art, Labels, Taskbar, TaskbarAction};
 
-use crate::cover::{CoverKey, MAX_BUCKET};
+use crate::cover::{CoverKey, TASKBAR_BUCKET};
 use crate::icon::Glyph;
 use crate::platform::*;
 
@@ -124,9 +124,9 @@ impl RootView {
         taskbar.set_liked(liked);
     }
 
-    /// 缓存里已有最高档就直接用，没有就请求；请求期间先挂着品牌标。
+    /// 缓存里已有任务栏档位就直接用，没有就按曲目来源请求；请求期间先挂着品牌标。
     fn sync_taskbar_cover(&mut self, track: &Track, cx: &mut Context<Self>) {
-        let key = CoverKey::Track(track.id, MAX_BUCKET);
+        let key = CoverKey::Track(track.id, TASKBAR_BUCKET);
         let cached = self.covers.read(cx).ready_key(key);
         if let Some(image) = cached {
             if let Some(taskbar) = &self.taskbar {
@@ -135,19 +135,17 @@ impl RootView {
             return;
         }
 
-        let missing = self.covers.read(cx).is_missing(track.id, MAX_BUCKET as f32);
-        if missing {
+        if self.covers.read(cx).is_missing_key(key) {
             return;
         }
-        let path = track.path.clone();
         self.covers.update(cx, |covers, cx| {
-            covers.request(track.id, path, MAX_BUCKET as f32, cx);
+            covers.request_track_bucket(track, TASKBAR_BUCKET, cx);
         });
     }
 
-    /// 封面解码完成。只认最高档与当前曲，迟到的旧曲事件直接丢弃。
+    /// 封面解码完成。只认任务栏档位与当前曲，迟到的旧曲事件直接丢弃。
     pub(super) fn on_cover_ready(&mut self, key: CoverKey, cx: &App) {
-        if key.bucket() != MAX_BUCKET {
+        if key.bucket() != TASKBAR_BUCKET {
             return;
         }
         let current = self.playback.read(cx).current().map(|track| track.id);

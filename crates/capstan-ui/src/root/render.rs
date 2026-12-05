@@ -160,7 +160,13 @@ impl Render for RootView {
                 this.remove_focused(cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                // 聚焦的是顶栏那唯一的框，会触发 `SearchBoxEvent::Focused`，由订阅切到搜索页。
+                // 侧栏处于图标态时输入框挂在搜索页内，先切到搜索页再聚焦输入框。
+                if !this.shell.read(cx).sidebar().shows_labels()
+                    && this.shell.read(cx).nav_section() != NavSection::Search
+                {
+                    this.library.update(cx, LibraryEntity::clear_query);
+                    this.enter_search_page(cx);
+                }
                 this.search
                     .update(cx, |search, cx| search.focus(window, cx));
             }))
@@ -222,7 +228,7 @@ impl Render for RootView {
                 ),
             )
             // 浮层排在最后，后画的在上面。
-            .children(self.overlays(&frame, cx))
+            .children(self.overlays(&frame, window, cx))
     }
 }
 
@@ -258,7 +264,7 @@ impl RootView {
             )
     }
 
-    /// 中间那张白板，页面背景 + 三色条 + 当前区段内容 +（可选）歌词遮罩。
+    /// 中间那张白板，页面背景 + 三色条 + 当前区段内容。
     fn center_card(&self, frame: &Frame, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex_1()
@@ -290,13 +296,10 @@ impl RootView {
                     .right_0()
                     .child(crate::common::ornament::tri_strip_sweep()),
             )
-            // 遮罩排在卡片内容最后，后画的在上面。
-            .when(frame.lyrics_open || self.lyrics_closing, |card| {
-                card.child(self.lyrics_overlay(frame, cx))
-            })
     }
 
-    fn lyrics_overlay(&self, frame: &Frame, cx: &App) -> AnyElement {
+    /// 歌词全屏遮罩，覆盖顶栏与侧栏区域，底边停在底栏上沿，右缘避让停靠中的右面板。
+    fn lyrics_overlay(&self, frame: &Frame, right_inset: f32, cx: &App) -> AnyElement {
         // 歌词屏与当前句是两棵互不包含的子树。逐字节拍只通知当前句，它不在歌词屏的
         // 祖先链上，故歌词屏的缓存不受影响；若把当前句并入歌词屏，gpui 重绘一个视图
         // 会连带整棵子树重排，拆分的收益即消失。行悬停由 `group_hover` 驱动，不会漏高亮。
@@ -314,7 +317,13 @@ impl RootView {
         } else {
             self.lyrics.clone().cached(layer.clone()).into_any_element()
         };
-        let mut overlay = div().absolute().top_0().left_0().size_full().child(lyrics);
+        let mut overlay = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right(px(right_inset))
+            .bottom(px(frame.bottom_bar_h))
+            .child(lyrics);
         if !closing {
             overlay = overlay.child(self.lyrics.read(cx).active_row().clone().cached(layer));
         }
@@ -565,10 +574,20 @@ impl RootView {
             .into_any_element()
     }
 
-    /// 浮在整棵树之上的浮层，即窄屏右面板、过渡编辑器、歌词选择器、拖拽导入遮罩与底部提示条。
+    /// 浮在整棵树之上的浮层，含全屏歌词遮罩、窄屏右面板、过渡编辑器、歌词选择器与提示条。
     /// 返回 `Vec` 而不是包一层 `div()`，多一个 flex 子项会把根布局挤歪。
-    fn overlays(&self, frame: &Frame, cx: &App) -> Vec<AnyElement> {
+    fn overlays(&self, frame: &Frame, window: &Window, cx: &App) -> Vec<AnyElement> {
         let mut layers = Vec::new();
+        if frame.lyrics_open || self.lyrics_closing {
+            let right_inset = if frame.right_panel.is_some() && !frame.panel_overlay {
+                theme::RIGHT_PANEL_W
+            } else {
+                0.0
+            };
+            layers.push(self.lyrics_overlay(frame, right_inset, cx));
+            // 歌词层盖住顶栏时单独挂载无缓存的拖拽条与右上角窗口控件，保持可拖动与三键可达。
+            layers.push(lyrics_window_chrome(window, right_inset));
+        }
         let overlay_panel = frame
             .right_panel
             .filter(|_| frame.panel_overlay)
@@ -595,6 +614,7 @@ impl RootView {
                 &self.shell,
                 &self.library,
                 &self.settings,
+                &self.covers,
                 cx,
             ));
         }
@@ -615,6 +635,39 @@ impl RootView {
         );
         layers
     }
+}
+
+/// 歌词遮罩覆盖顶栏时的透明窗口拖拽区与右上角三键。
+/// 不可包裹 `.cached()`，否则 `window_control_hitboxes` 不会写回，导致无法拖动窗口。
+fn lyrics_window_chrome(window: &Window, right_inset: f32) -> AnyElement {
+    let mut bar = div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right(px(right_inset))
+        .h(px(theme::TOP_BAR_H))
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .window_control_area(WindowControlArea::Drag),
+        );
+    // 停靠右面板展开时，顶栏右段未被歌词遮罩覆盖，窗口控件仍由顶栏绘制，避免重复叠画。
+    if right_inset <= 0.0 {
+        bar = bar.child(
+            div()
+                .flex_none()
+                .h_full()
+                .flex()
+                .items_center()
+                .pr(px(theme::GAP_MD))
+                .child(crate::components::window_controls::window_controls(window)),
+        );
+    }
+    bar.into_any_element()
 }
 
 /// 面板的元素 id 后缀。动画 id 靠它区分「换了页签」和「同一页签内容变了」。

@@ -93,6 +93,10 @@ pub struct RootView {
     last_panel_overlay: bool,
     lyrics_closing: bool,
     last_lyrics: bool,
+    /// 上一次观察到的主导航区段，切入设置页时触发刷新缓存占用统计。
+    last_nav: NavSection,
+    /// 主动清理缓存的后台任务，持有它才不会被提前回收。
+    cache_clear_task: Option<Task<()>>,
     /// 歌词退场动画的代次。每次重新关闭都换一个新 id，反复开关不会沿用上一次的动画进度。
     lyrics_close_seq: u64,
     _panel_close: Option<Task<()>>,
@@ -270,6 +274,7 @@ impl RootView {
         let last_panel = shell.read(cx).right_panel();
         let last_panel_overlay = shell.read(cx).right_panel_overlays();
         let last_lyrics = shell.read(cx).shows_lyrics();
+        let last_nav = shell.read(cx).nav_section();
         let mut view = Self {
             playback,
             library,
@@ -307,6 +312,8 @@ impl RootView {
             last_panel_overlay,
             lyrics_closing: false,
             last_lyrics,
+            last_nav,
+            cache_clear_task: None,
             lyrics_close_seq: 0,
             _panel_close: None,
             _lyrics_close: None,
@@ -352,6 +359,10 @@ impl RootView {
         view.attach_taskbar(window, cx);
         view.apply_cache_budget(cx);
         view.refresh_plugin_pages(cx);
+        if view.last_nav == NavSection::Settings {
+            view.settings_panel
+                .update(cx, SettingsPanel::refresh_cache_usage);
+        }
         view
     }
 
@@ -370,8 +381,8 @@ impl RootView {
             return;
         };
         let shell = self.shell.clone();
+        let covers = self.covers.clone();
         let plugin_center = self.plugin_center.clone();
-        let sidebar = self.sidebar.clone();
         let executor = cx.background_executor().clone();
         self.plugin_pages_task = Some(cx.spawn(async move |_, cx| {
             let (entries, source_entries) = executor
@@ -414,15 +425,27 @@ impl RootView {
                         supports_auth: source.status.supports_auth,
                         status_summary: source.status.summary,
                         account_name: source.status.account_name,
+                        avatar_url: source.status.avatar_url,
                         pages: source_pages,
                     }
                 })
                 .collect();
+            let avatar_urls: Vec<String> = sources
+                .iter()
+                .filter(|source| source.connected)
+                .filter_map(|source| source.avatar_url.clone())
+                .collect();
             shell.update(cx, |shell, cx| {
                 shell.set_plugin_catalog(pages, sources, cx);
             });
+            if !avatar_urls.is_empty() {
+                covers.update(cx, |covers, cx| {
+                    for url in avatar_urls {
+                        covers.request_remote(url, 36.0, cx);
+                    }
+                });
+            }
             plugin_center.update(cx, PluginCenterView::refresh_rows);
-            sidebar.update(cx, Sidebar::invalidate_remote);
         }));
     }
 
@@ -433,7 +456,6 @@ impl RootView {
             .update(cx, PluginPageView::invalidate_cache);
         self.plugin_detail
             .update(cx, PluginDetailView::invalidate_cache);
-        self.sidebar.update(cx, Sidebar::invalidate_remote);
         self.lyrics_entity
             .update(cx, |lyrics, _| lyrics.sync_plugin_providers());
     }
@@ -515,10 +537,60 @@ impl RootView {
                 // 迁移已由面板做完，这里只把封面缓存改指新位置。流媒体缓存按需取路径，无需处理。
                 let dir = crate::persist::cover_dir();
                 let persistence = self.persistence.clone();
-                self.covers
-                    .update(cx, |covers, cx| covers.set_cache_dir(dir, Some(persistence), cx));
+                self.covers.update(cx, |covers, cx| {
+                    covers.set_cache_dir(dir, Some(persistence), cx);
+                });
+            }
+            SettingsPanelEvent::ClearCache(scope) => {
+                self.clear_cache(scope, cx);
             }
         }
+    }
+
+    /// 后台清理指定范围的磁盘缓存与索引，完成后在主线程释放封面显存并同步可见视图。
+    fn clear_cache(&mut self, scope: crate::persist::CacheScope, cx: &mut Context<Self>) {
+        let Some(root) = crate::persist::cache_root() else {
+            self.settings_panel.update(cx, |panel, cx| {
+                panel.finish_cache_clear(None, "找不到当前的缓存目录，未做改动".to_owned(), cx);
+            });
+            return;
+        };
+        let persistence = self.persistence.clone();
+        let executor = cx.background_executor().clone();
+        self.cache_clear_task = Some(cx.spawn(async move |this, cx| {
+            let (report, usage) = executor
+                .spawn(async move {
+                    let report = crate::persist::clear_cache(&root, scope);
+                    if scope.includes_covers() {
+                        persistence.clear_cover_index();
+                    }
+                    let usage = crate::persist::cache_usage(&root);
+                    (report, usage)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if scope.includes_covers() {
+                    let dir = crate::persist::cover_dir();
+                    let persistence = this.persistence.clone();
+                    this.covers.update(cx, |covers, cx| {
+                        covers.clear(dir, Some(persistence), cx);
+                    });
+                    this.plugin_page
+                        .update(cx, PluginPageView::invalidate_cache);
+                    this.plugin_detail
+                        .update(cx, PluginDetailView::invalidate_cache);
+                    this.sync_taskbar_track(cx);
+                }
+                let summary =
+                    crate::components::settings_panel::format_clear_summary(scope, report);
+                this.settings_panel.update(cx, |panel, cx| {
+                    panel.finish_cache_clear(Some(usage), summary.clone(), cx);
+                });
+                this.toast
+                    .update(cx, |toast, cx| toast.show_plain(summary, cx));
+                cx.notify();
+            });
+        }));
     }
 
     /// 换作用域只收起已经可见的歌词，不能像切换开关那样把隐藏的歌词打开。

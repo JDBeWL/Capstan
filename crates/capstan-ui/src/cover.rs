@@ -17,11 +17,13 @@ use crate::platform::*;
 mod disk;
 use disk::*;
 
-/// 缩放档位，即位图长边的像素数。相邻两档差 1.33 倍，任一档落到槽位后 GPU 最多再缩 2.3 倍。
-const BUCKETS: [u32; 7] = [64, 96, 128, 192, 256, 384, 512];
+/// 缩放档位，即位图长边的像素数。相邻两档差 1.33～1.5 倍，任一档落到槽位后 GPU 最多再缩 1.5 倍。
+const BUCKETS: [u32; 9] = [64, 96, 128, 192, 256, 384, 512, 768, 1024];
 
-/// 最高档位，也是「没匹配到任何档」时的兜底。任务栏缩略图也取这一档。
-pub const MAX_BUCKET: u32 = 512;
+/// 最高档位，也是「没匹配到任何档」时的兜底，用于高 DPI 大尺寸歌词页封面。
+pub const MAX_BUCKET: u32 = 1024;
+/// 任务栏缩略图使用的固定档位，兼顾清晰度与单张位图显存占用。
+pub const TASKBAR_BUCKET: u32 = 512;
 const _: () = assert!(MAX_BUCKET == BUCKETS[BUCKETS.len() - 1]);
 
 /// 界面槽位尺寸（逻辑像素）→ 该取哪一档。`scale` 是窗口缩放因子，由根视图每帧写入缓存。
@@ -128,6 +130,8 @@ pub struct CoverCache {
     cache_dir: Option<Arc<PathBuf>>,
     /// 曲目指纹到内容哈希的轻量索引，冷启动时免打开音频容器。
     index: Arc<CoverIndex>,
+    /// 缓存清空代次；清空前发出的异步解码完成后若代次不匹配则丢弃，避免旧图回写。
+    generation: u64,
 }
 
 impl Default for CoverCache {
@@ -165,6 +169,7 @@ impl CoverCache {
             scale: Cell::new(1.0),
             cache_dir: cache_dir.map(Arc::new),
             index,
+            generation: 0,
         }
     }
     /// 窗口缩放因子。根视图每帧调用；只写一个 `Cell`，不触发重绘。
@@ -197,6 +202,49 @@ impl CoverCache {
         cx.notify();
     }
 
+    /// 清空内存与显存中的封面位图、槽位及内容索引，并通知可见视图按需重新加载。
+    /// 调用方须先完成磁盘缓存与数据库索引清理，避免重建出的索引仍命中已删除文件。
+    pub fn clear(
+        &mut self,
+        dir: Option<PathBuf>,
+        persistence: Option<crate::persist::PersistenceHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        let dropped = self.clear_memory(dir, persistence);
+        for image in dropped {
+            cx.drop_image(image, None);
+        }
+        cx.emit(CoverCacheEvent::Evicted);
+        cx.notify();
+    }
+
+    fn clear_memory(
+        &mut self,
+        dir: Option<PathBuf>,
+        persistence: Option<crate::persist::PersistenceHandle>,
+    ) -> Vec<Arc<RenderImage>> {
+        self.generation = self.generation.wrapping_add(1);
+        let dropped: Vec<Arc<RenderImage>> = self
+            .images
+            .drain()
+            .map(|(_, cached)| cached.image)
+            .collect();
+        self.slots.clear();
+        self.holders.clear();
+        self.bytes = 0;
+        self.registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        let index = Arc::new(match &dir {
+            Some(dir) => CoverIndex::load(dir, persistence),
+            None => CoverIndex::default(),
+        });
+        self.cache_dir = dir.map(Arc::new);
+        self.index = index;
+        dropped
+    }
+
     /// 调整封面内存与磁盘缩略图缓存上限（由统一缓存设置驱动）。
     pub fn set_budget(&mut self, mem_bytes: usize, disk_bytes: u64, cx: &mut Context<Self>) {
         self.limit = mem_bytes.max(32 * 1024 * 1024);
@@ -222,6 +270,12 @@ impl CoverCache {
         self.slot(CoverKey::remote(url, self.bucket(size)))
     }
 
+    /// 远程 URL 封面的跨档位兜底图，在目标档位加载中或失败时复用已解码档位。
+    pub fn fallback_ready_remote(&self, url: &str, size: f32) -> Option<Arc<RenderImage>> {
+        let id = TrackId::from_remote(url);
+        self.best_ready_for(self.bucket(size), |bucket| CoverKey::Remote(id, bucket))
+    }
+
     /// 远程 URL 封面是否正在下载/解码中。
     pub fn is_remote_loading(&self, url: &str, size: f32) -> bool {
         matches!(
@@ -245,15 +299,28 @@ impl CoverCache {
         size: f32,
         cx: &mut Context<Self>,
     ) {
+        self.request_track_bucket(track, self.bucket(size), cx);
+    }
+
+    /// 按指定像素档位拉取曲目封面，绕过窗口缩放换算（供任务栏缩略图等固定档位调用方使用）。
+    pub fn request_track_bucket(
+        &mut self,
+        track: &capstan_core::Track,
+        bucket: u32,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(url) = track.cover_url() {
-            self.request_track_remote(track.id, url.to_owned(), size, cx);
+            self.request_track_remote_bucket(track.id, url.to_owned(), bucket, cx);
         } else if track.has_cover && !track.path.as_os_str().is_empty() {
-            self.request(track.id, track.path.clone(), size, cx);
+            self.request_local_bucket(track.id, track.path.clone(), bucket, cx);
         }
     }
 
     /// 按需下载并缓存一张远程封面图（按 URL 归档）。
     pub fn request_remote(&mut self, url: String, size: f32, cx: &mut Context<Self>) {
+        if url.trim().is_empty() {
+            return;
+        }
         let key = CoverKey::remote(&url, self.bucket(size));
         if self.slots.contains_key(&key) {
             return;
@@ -262,11 +329,13 @@ impl CoverCache {
         cx.notify();
 
         let bucket = bucket_of(&key);
+        let generation = self.generation;
         let registry = Arc::clone(&self.registry);
         let index = Arc::clone(&self.index);
         let cache_dir = self.cache_dir.clone();
         Self::decode_later(
             key,
+            generation,
             registry,
             index,
             cache_dir,
@@ -283,19 +352,33 @@ impl CoverCache {
         size: f32,
         cx: &mut Context<Self>,
     ) {
-        let key = CoverKey::Track(id, self.bucket(size));
+        self.request_track_remote_bucket(id, url, self.bucket(size), cx);
+    }
+
+    fn request_track_remote_bucket(
+        &mut self,
+        id: TrackId,
+        url: String,
+        bucket: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if url.trim().is_empty() {
+            return;
+        }
+        let key = CoverKey::Track(id, bucket);
         if self.slots.contains_key(&key) {
             return;
         }
         self.slots.insert(key, Slot::Loading);
         cx.notify();
 
-        let bucket = bucket_of(&key);
+        let generation = self.generation;
         let registry = Arc::clone(&self.registry);
         let index = Arc::clone(&self.index);
         let cache_dir = self.cache_dir.clone();
         Self::decode_later(
             key,
+            generation,
             registry,
             index,
             cache_dir,
@@ -309,6 +392,12 @@ impl CoverCache {
         self.slot(CoverKey::File(TrackId::from_path(path), self.bucket(size)))
     }
 
+    /// 独立图片文件的跨档位兜底图。
+    pub fn fallback_ready_file(&self, path: &Path, size: f32) -> Option<Arc<RenderImage>> {
+        let id = TrackId::from_path(path);
+        self.best_ready_for(self.bucket(size), |bucket| CoverKey::File(id, bucket))
+    }
+
     fn slot(&self, key: CoverKey) -> Option<Arc<RenderImage>> {
         match self.slots.get(&key)? {
             Slot::Ready(image) => {
@@ -318,6 +407,26 @@ impl CoverCache {
             }
             _ => None,
         }
+    }
+
+    /// 目标档位尚未就绪时，从同一封面的其他已解码档位挑选最接近的一张兜底。
+    /// 优先取高于目标的最小档，其次取低于目标的最大档。
+    fn best_ready_for(
+        &self,
+        target: u32,
+        key_of: impl Fn(u32) -> CoverKey,
+    ) -> Option<Arc<RenderImage>> {
+        for &bucket in BUCKETS.iter().filter(|&&b| b > target) {
+            if let Some(image) = self.slot(key_of(bucket)) {
+                return Some(image);
+            }
+        }
+        for &bucket in BUCKETS.iter().rev().filter(|&&b| b < target) {
+            if let Some(image) = self.slot(key_of(bucket)) {
+                return Some(image);
+            }
+        }
+        None
     }
 
     /// 按需加载一个图片文件。
@@ -330,11 +439,13 @@ impl CoverCache {
         cx.notify();
 
         let bucket = bucket_of(&key);
+        let generation = self.generation;
         let registry = Arc::clone(&self.registry);
         let index = Arc::clone(&self.index);
         let cache_dir = self.cache_dir.clone();
         Self::decode_later(
             key,
+            generation,
             registry,
             index,
             cache_dir,
@@ -348,35 +459,56 @@ impl CoverCache {
         self.slot(key)
     }
 
+    /// 指定槽位键是否已被确认缺失或解码失败。
+    pub fn is_missing_key(&self, key: CoverKey) -> bool {
+        matches!(self.slots.get(&key), Some(Slot::Missing))
+    }
+
     /// 已解码好的封面；取不到时返回 `None` 由调用方退化成占位图。
     /// 命中会刷新使用时刻，但不触发重绘。
     pub fn ready(&self, id: TrackId, size: f32) -> Option<Arc<RenderImage>> {
         self.slot(CoverKey::Track(id, self.bucket(size)))
     }
 
+    /// 目标档位未命中时，从同一曲目的其余已解码档位取最接近的一张，避免窗口缩放时闪回占位块。
+    pub fn fallback_ready(&self, id: TrackId, size: f32) -> Option<Arc<RenderImage>> {
+        self.best_ready_for(self.bucket(size), |bucket| CoverKey::Track(id, bucket))
+    }
+
     /// 这张封面是否已经被确认「没有」，用来区分「还在加载」和「确实没有封面」。
     pub fn is_missing(&self, id: TrackId, size: f32) -> bool {
-        matches!(
-            self.slots.get(&CoverKey::Track(id, self.bucket(size))),
-            Some(Slot::Missing)
-        )
+        self.is_missing_key(CoverKey::Track(id, self.bucket(size)))
     }
 
     /// 按需加载。已缓存或已在加载中时直接返回，可反复调用。
     pub fn request(&mut self, id: TrackId, path: PathBuf, size: f32, cx: &mut Context<Self>) {
-        let key = CoverKey::Track(id, self.bucket(size));
+        self.request_local_bucket(id, path, self.bucket(size), cx);
+    }
+
+    fn request_local_bucket(
+        &mut self,
+        id: TrackId,
+        path: PathBuf,
+        bucket: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        let key = CoverKey::Track(id, bucket);
         if self.slots.contains_key(&key) {
             return;
         }
         self.slots.insert(key, Slot::Loading);
         cx.notify();
 
-        let bucket = bucket_of(&key);
+        let generation = self.generation;
         let registry = Arc::clone(&self.registry);
         let index = Arc::clone(&self.index);
         let cache_dir = self.cache_dir.clone();
         Self::decode_later(
             key,
+            generation,
             registry,
             index,
             cache_dir,
@@ -388,6 +520,7 @@ impl CoverCache {
     /// 后台解码。先排一个解码名额，再丢进线程池。
     fn decode_later(
         key: CoverKey,
+        generation: u64,
         registry: SharedImages,
         index: Arc<CoverIndex>,
         cache_dir: Option<Arc<PathBuf>>,
@@ -411,6 +544,9 @@ impl CoverCache {
                 .await;
             drop(slot);
             this.update(cx, |cache, cx| {
+                if cache.generation != generation {
+                    return;
+                }
                 // 淘汰要一路做到显存。gpui 按 `ImageId` 把上传过的图固定在图集里，
                 // 不调 `drop_image` 就不释放。
                 let evicted = cache.store_key(key, decoded);

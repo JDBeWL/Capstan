@@ -546,7 +546,7 @@ mod tests {
             "递归导入是默认，因为音乐目录几乎总是分层的"
         );
         assert_eq!(settings.default_panel, None);
-        assert_eq!(settings.default_sidebar, None, "无常驻侧栏");
+        assert_eq!(settings.default_sidebar, None, "默认跟随窗口断点");
         assert_eq!(
             settings.lyric_size,
             LyricSize::Normal,

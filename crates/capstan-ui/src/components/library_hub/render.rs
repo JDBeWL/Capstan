@@ -4,8 +4,23 @@ use super::*;
 
 impl Render for LibraryHub {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let breakpoint = self.shell.read(cx).breakpoint();
-        let grid_cols = self.shell.read(cx).grid_columns().clamp(2, 5);
+        let (breakpoint, center_w, grid_cols, cover_size) = {
+            let shell = self.shell.read(cx);
+            let card_w = shell.grid_card_width();
+            let cover = if card_w > 0.0 {
+                card_w.clamp(132.0, 188.0)
+            } else {
+                168.0
+            };
+            (
+                shell.breakpoint(),
+                shell.center_width(),
+                shell
+                    .grid_columns()
+                    .clamp(2, crate::shell::MAX_GRID_COLUMNS),
+                cover,
+            )
+        };
         let h_pad = if breakpoint == Breakpoint::Narrow {
             20.0
         } else {
@@ -23,7 +38,7 @@ impl Render for LibraryHub {
         let artists = data.artists.as_slice();
 
         let liked_card = self.liked_feature_card(liked_count, quick_tracks);
-        let quick_grid = self.quick_tracks_grid(breakpoint, quick_tracks, cx);
+        let quick_grid = self.quick_tracks_grid(breakpoint, center_w, quick_tracks, cx);
 
         let top_hero = if breakpoint == Breakpoint::Narrow {
             div()
@@ -40,15 +55,21 @@ impl Render for LibraryHub {
                 .flex()
                 .items_stretch()
                 .gap(px(theme::GAP_XL))
-                .child(div().w(relative(0.38)).min_w(px(260.)).child(liked_card))
+                .child(
+                    div()
+                        .w(relative(0.32))
+                        .min_w(px(280.))
+                        .max_w(px(440.))
+                        .child(liked_card),
+                )
                 .child(div().flex_1().min_w_0().child(quick_grid))
                 .into_any_element()
         };
 
         let body = match self.tab {
-            HubTab::Playlists => self.playlists_grid(grid_cols, lists, cx),
-            HubTab::Albums => self.albums_grid(grid_cols, albums, cx),
-            HubTab::Artists => self.artists_grid(grid_cols, artists, cx),
+            HubTab::Playlists => self.playlists_grid(grid_cols, cover_size, lists, cx),
+            HubTab::Albums => self.albums_grid(grid_cols, cover_size, albums, cx),
+            HubTab::Artists => self.artists_grid(grid_cols, cover_size, artists, cx),
             HubTab::Tracks => self.tracks_summary(total_tracks),
         };
 
@@ -300,6 +321,7 @@ impl LibraryHub {
     fn quick_tracks_grid(
         &self,
         breakpoint: Breakpoint,
+        center_w: f32,
         tracks: &[Track],
         cx: &mut App,
     ) -> AnyElement {
@@ -341,10 +363,14 @@ impl LibraryHub {
                 .into_any_element();
         }
 
-        let cols = match breakpoint {
-            Breakpoint::Wide => 3,
-            Breakpoint::Medium => 2,
-            Breakpoint::Narrow => 1,
+        let cols = if center_w >= 1320.0 {
+            4
+        } else {
+            match breakpoint {
+                Breakpoint::Wide => 3,
+                Breakpoint::Medium => 2,
+                Breakpoint::Narrow => 1,
+            }
         };
         let rows_count = 4usize;
         let max_items = cols * rows_count;
@@ -479,11 +505,19 @@ impl LibraryHub {
         bar.into_any_element()
     }
 
-    fn playlists_grid(&self, cols: usize, lists: &[(Scope, HeroInfo)], cx: &mut App) -> AnyElement {
+    fn playlists_grid(
+        &self,
+        cols: usize,
+        cover_size: f32,
+        lists: &[(Scope, HeroInfo)],
+        cx: &mut App,
+    ) -> AnyElement {
         let mut cards: Vec<AnyElement> = lists
             .iter()
             .enumerate()
-            .map(|(idx, (scope, info))| self.playlist_card(idx, scope.clone(), info, cx))
+            .map(|(idx, (scope, info))| {
+                self.playlist_card(idx, cover_size, scope.clone(), info, cx)
+            })
             .collect();
 
         let create_lib = self.library.clone();
@@ -509,7 +543,7 @@ impl LibraryHub {
                 .child(
                     div()
                         .w_full()
-                        .h(px(176.))
+                        .h(px(cover_size))
                         .rounded(px(theme::radius_lg()))
                         .bg(theme::elevated())
                         .border_1()
@@ -535,8 +569,14 @@ impl LibraryHub {
         chunk_grid("hub-playlist-row", cols, cards)
     }
 
-    fn playlist_card(&self, idx: usize, scope: Scope, info: &HeroInfo, cx: &mut App) -> AnyElement {
-        let cover_size = 176.0;
+    fn playlist_card(
+        &self,
+        idx: usize,
+        cover_size: f32,
+        scope: Scope,
+        info: &HeroInfo,
+        cx: &mut App,
+    ) -> AnyElement {
         let cover = crate::common::cover::list_cover(
             &self.covers,
             &self.library,
@@ -602,7 +642,13 @@ impl LibraryHub {
         }
     }
 
-    fn albums_grid(&self, cols: usize, albums: &[AlbumGroup], cx: &mut App) -> AnyElement {
+    fn albums_grid(
+        &self,
+        cols: usize,
+        cover_size: f32,
+        albums: &[AlbumGroup],
+        cx: &mut App,
+    ) -> AnyElement {
         if albums.is_empty() {
             return empty_tab("还没有专辑");
         }
@@ -614,7 +660,7 @@ impl LibraryHub {
                 let title = group.title.clone();
                 let id = group.representative;
                 let artist = group.display_artist();
-                let cover = square_cover(&self.covers, &self.library, id, 176.0, &title, cx);
+                let cover = square_cover(&self.covers, &self.library, id, cover_size, &title, cx);
                 let shell = self.shell.clone();
                 let library = self.library.clone();
                 let group_name = SharedString::from(format!("hub-album-g-{idx}"));
@@ -639,7 +685,7 @@ impl LibraryHub {
                     .child(
                         div()
                             .relative()
-                            .size(px(176.))
+                            .size(px(cover_size))
                             .rounded(px(theme::radius_lg()))
                             .overflow_hidden()
                             .shadow(theme::card_shadow())
@@ -679,7 +725,13 @@ impl LibraryHub {
         chunk_grid("hub-album-row", cols, cards)
     }
 
-    fn artists_grid(&self, cols: usize, artists: &[ArtistGroup], cx: &mut App) -> AnyElement {
+    fn artists_grid(
+        &self,
+        cols: usize,
+        cover_size: f32,
+        artists: &[ArtistGroup],
+        cx: &mut App,
+    ) -> AnyElement {
         if artists.is_empty() {
             return empty_tab("还没有艺术家");
         }
@@ -691,7 +743,7 @@ impl LibraryHub {
             .map(|(idx, group)| {
                 let name = group.name.clone();
                 let id = group.representative;
-                let cover = square_cover(&self.covers, &self.library, id, 176.0, &name, cx);
+                let cover = square_cover(&self.covers, &self.library, id, cover_size, &name, cx);
                 let shell = self.shell.clone();
                 let library = self.library.clone();
                 let group_name = SharedString::from(format!("hub-artist-g-{idx}"));
@@ -717,7 +769,7 @@ impl LibraryHub {
                     .child(
                         div()
                             .relative()
-                            .size(px(176.))
+                            .size(px(cover_size))
                             .when(round, Styled::rounded_full)
                             .when(!round, |el| el.rounded(px(theme::radius_lg())))
                             .overflow_hidden()

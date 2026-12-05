@@ -23,8 +23,9 @@ use serde::de::DeserializeOwned;
 use crate::store::{self, StoreError};
 
 pub use cache::{
-    COVER_SUBDIR, Migration, STREAM_SUBDIR, cover_dir, migrate, root as cache_root,
-    set_root as set_cache_root, stream_dir,
+    COVER_SUBDIR, CacheScope, CacheUsage, ClearReport, Migration, STREAM_SUBDIR,
+    clear as clear_cache, cover_dir, migrate, root as cache_root, set_root as set_cache_root,
+    stream_dir, usage as cache_usage,
 };
 pub use error::PersistError;
 
@@ -468,6 +469,22 @@ impl PersistenceHandle {
                 }
             }
             Err(err) => log::warn!("打开数据库写入封面索引失败：{err}"),
+        }
+    }
+
+    /// 清空 SQLite 封面内容哈希索引，供主动清理封面缓存时同步失效旧映射。
+    pub fn clear_cover_index(&self) {
+        let path = self.db_path();
+        if !path.is_file() {
+            return;
+        }
+        match store::Store::open(&path) {
+            Ok(store) => {
+                if let Err(err) = store::clear_cover_index_in(store.connection()) {
+                    log::warn!("清空封面索引失败：{err}");
+                }
+            }
+            Err(err) => log::warn!("打开数据库清空封面索引失败：{err}"),
         }
     }
 }

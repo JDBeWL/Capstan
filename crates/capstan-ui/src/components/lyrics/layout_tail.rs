@@ -162,19 +162,18 @@ impl Render for LyricsView {
             } else {
                 0.0
             };
-            let avail = (shell.width() - shell.sidebar().width() - panel).max(0.0);
-            let single = text_budget(
-                shell.width(),
-                shell.sidebar().width(),
-                shell.right_panel().is_some(),
-            );
+            // 歌词遮罩覆盖顶栏与侧栏，横向可用宽度仅扣除停靠中的右面板。
+            let avail = (shell.width() - panel).max(0.0);
+            let single = text_budget(shell.width(), 0.0, panel_docked);
             (avail, single)
         };
         let split = avail_w >= SPLIT_MIN_W;
-        let left_w = if avail_w >= 1060.0 { 360.0 } else { 290.0 };
-        let cover_px = if avail_w >= 1060.0 { 340.0 } else { 270.0 };
+        let avail_h =
+            (f32::from(window.viewport_size().height) - theme::TOP_BAR_H - theme::BOTTOM_BAR_H)
+                .max(320.0);
+        let stage = split_stage_metrics(avail_w, avail_h);
         let budget = if split {
-            split_budget(avail_w, left_w)
+            split_budget(avail_w, stage)
         } else {
             single_budget
         };
@@ -317,8 +316,8 @@ impl Render for LyricsView {
                 track.as_ref(),
                 display.as_ref(),
                 duration,
-                left_w,
-                cover_px,
+                stage.left_w,
+                stage.cover_px,
                 reduce,
                 mix_p,
                 mixing,
@@ -351,20 +350,27 @@ impl Render for LyricsView {
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .pt(px(theme::TOP_BAR_H))
                 .child(
                     div()
                         .size_full()
                         .max_w(px(theme::CONTENT_MAX_W))
                         .mx_auto()
-                        .px(px(48.))
-                        .py(px(32.))
+                        .px(px(stage.pad_x))
+                        .py(px(24.))
                         .flex()
                         .items_center()
-                        .gap(px(56.))
+                        .gap(px(stage.gap))
                         .child(left_pane)
                         .child(lyrics_col),
                 )
-                .child(div().absolute().top(px(20.)).right(px(24.)).child(tools))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(theme::TOP_BAR_H + 10.0))
+                        .right(px(24.))
+                        .child(tools),
+                )
                 .into_any_element()
         } else {
             let head = header(
@@ -406,7 +412,7 @@ impl Render for LyricsView {
                 .flex()
                 .flex_col()
                 .px(px(theme::GAP_XL))
-                .pt(px(theme::GAP_XL))
+                .pt(px(theme::TOP_BAR_H + theme::GAP_MD))
                 .pb(px(theme::GAP_LG))
                 .child(head)
                 .child(body)
@@ -438,7 +444,6 @@ impl Render for LyricsView {
                     .size_full(),
             )
             .child(crate::common::ornament::page_backdrop())
-            .child(crate::common::ornament::tri_strip())
             .child(inner)
             .with_animation(
                 "lyrics-overlay-in",

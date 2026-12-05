@@ -19,12 +19,18 @@ pub struct SettingsPanel {
     pub(super) drop_active: bool,
     /// 根视图推入的只读快照：输出格式、窗口宽度与曲库统计。
     pub(super) snapshot: SettingsSnapshot,
-    /// 正在把旧缓存搬到新位置；期间禁用两个按钮，避免并发迁移。
+    /// 正在把旧缓存搬到新位置；期间禁用迁移与清理按钮，避免并发操作。
     pub(super) cache_moving: bool,
-    /// 最近一次缓存迁移的结果说明。
+    /// 正在主动清理缓存；期间禁用迁移与清理按钮，避免并发操作。
+    pub(super) cache_clearing: bool,
+    /// 最近一次统计到的磁盘缓存占用；`None` 表示尚未统计完成。
+    pub(super) cache_usage: Option<CacheUsage>,
+    /// 最近一次缓存迁移或清理的结果说明。
     pub(super) cache_status: Option<String>,
     /// 缓存迁移的后台任务，持有它才不会被提前回收。
     pub(super) cache_task: Option<Task<()>>,
+    /// 缓存占用统计的后台任务，持有它才不会被提前回收。
+    pub(super) cache_usage_task: Option<Task<()>>,
     /// 缓存上限滑块拖动中的预览值；松手时才落盘并下发。
     pub(super) cache_budget_drag: Option<CacheBudget>,
     pub(super) cache_slider_hovered: bool,
@@ -62,8 +68,11 @@ impl SettingsPanel {
             drop_active: false,
             snapshot,
             cache_moving: false,
+            cache_clearing: false,
+            cache_usage: None,
             cache_status: None,
             cache_task: None,
+            cache_usage_task: None,
             cache_budget_drag: None,
             cache_slider_hovered: false,
             cache_slider_bounds: None,
@@ -294,9 +303,58 @@ impl SettingsPanel {
         }
     }
 
+    pub(super) fn cache_busy(&self) -> bool {
+        self.cache_moving || self.cache_clearing
+    }
+
+    /// 后台刷新当前缓存根目录下的磁盘占用统计。
+    pub fn refresh_cache_usage(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = crate::persist::cache_root() else {
+            self.cache_usage = Some(CacheUsage::default());
+            cx.notify();
+            return;
+        };
+        let executor = cx.background_executor().clone();
+        self.cache_usage_task = Some(cx.spawn(async move |this, cx| {
+            let usage = executor
+                .spawn(async move { crate::persist::cache_usage(&root) })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.cache_usage = Some(usage);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 发出清理缓存意图；实际磁盘清理、索引清空与内存释放由根视图统筹执行。
+    pub(super) fn request_clear_cache(&mut self, scope: CacheScope, cx: &mut Context<Self>) {
+        if self.cache_busy() {
+            return;
+        }
+        self.cache_clearing = true;
+        self.cache_status = Some(format!("正在清理{}…", cache_scope_label(scope)));
+        cx.emit(SettingsPanelEvent::ClearCache(scope));
+        cx.notify();
+    }
+
+    /// 根视图完成缓存清理后回写占用快照与结果文案。
+    pub fn finish_cache_clear(
+        &mut self,
+        usage: Option<CacheUsage>,
+        status: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.cache_clearing = false;
+        if let Some(usage) = usage {
+            self.cache_usage = Some(usage);
+        }
+        self.cache_status = Some(status);
+        cx.notify();
+    }
+
     /// 调起目录选择器换缓存位置。
     pub(super) fn pick_cache_dir(&mut self, cx: &mut Context<Self>) {
-        if self.cache_moving {
+        if self.cache_busy() {
             return;
         }
         let receiver = cx.prompt_for_paths(PathPromptOptions {
@@ -319,7 +377,7 @@ impl SettingsPanel {
     /// 换缓存位置。先在后台把旧缓存整体搬过去，成功后才切换根目录并落盘设置；
     /// 失败时根目录不动，缓存仍在原位置可用。
     pub(super) fn start_cache_move(&mut self, target: Option<PathBuf>, cx: &mut Context<Self>) {
-        if self.cache_moving {
+        if self.cache_busy() {
             return;
         }
         let Some(from) = crate::persist::cache_root() else {
@@ -365,11 +423,11 @@ impl SettingsPanel {
                             report.files,
                             human_bytes(report.bytes)
                         ));
+                        panel.refresh_cache_usage(cx);
                         cx.emit(SettingsPanelEvent::CacheDirChanged);
                     }
                     Err(error) => {
-                        panel.cache_status =
-                            Some(format!("迁移失败，缓存仍在原位置：{error}"));
+                        panel.cache_status = Some(format!("迁移失败，缓存仍在原位置：{error}"));
                     }
                 }
                 cx.notify();
@@ -869,11 +927,15 @@ impl Render for SettingsPanel {
             .child(import_section)
             .child(data_section(
                 &self.snapshot.library,
-                shown_cache_budget,
-                cache_slider_active,
-                settings.cache_dir.as_deref(),
-                self.cache_moving,
-                self.cache_status.as_deref(),
+                CacheSectionState {
+                    budget: shown_cache_budget,
+                    slider_active: cache_slider_active,
+                    custom_dir: settings.cache_dir.as_deref(),
+                    usage: self.cache_usage,
+                    moving: self.cache_moving,
+                    clearing: self.cache_clearing,
+                    status: self.cache_status.as_deref(),
+                },
                 window,
                 cx,
             ))

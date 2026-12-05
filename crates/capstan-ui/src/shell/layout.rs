@@ -19,8 +19,8 @@ pub enum Breakpoint {
 /// 网格卡片的宽度区间，列数由它反推。
 pub const CARD_MIN_W: f32 = 132.0;
 pub const CARD_MAX_W: f32 = 200.0;
-/// 列数硬上限，桌面阅读容器最多排 5 列封面，视觉呼吸更松弛。
-pub const MAX_GRID_COLUMNS: usize = 5;
+/// 列数硬上限；1760px 容器下排满 8 列时单卡略高于 `CARD_MAX_W`，超宽屏由卡片上限截断。
+pub const MAX_GRID_COLUMNS: usize = 8;
 /// 网格四周外边距，必须与 `album_grid` 的 `PAD` 一致。
 const GRID_PAD: f32 = crate::theme::PAGE_PAD;
 /// 卡片间距，必须与 `album_grid` 的 `GAP` 一致。
@@ -44,9 +44,12 @@ impl Breakpoint {
         }
     }
 
+    /// 宽档与中档默认展开侧栏，窄档自动收为图标条。
     pub fn sidebar(self) -> SidebarState {
-        let _ = self;
-        SidebarState::Hidden
+        match self {
+            Self::Wide | Self::Medium => SidebarState::Expanded,
+            Self::Narrow => SidebarState::Icons,
+        }
     }
 
     /// 右侧面板默认收起，用户从底栏按需打开。中档仍占一列，窄档改为浮层。
@@ -365,8 +368,8 @@ mod tests {
             0.0
         };
         let columns = ShellEntity::grid_columns_for(width);
-        let usable =
-            width.min(theme::CONTENT_MAX_W) - breakpoint.sidebar().width() - panel - GRID_PAD * 2.0;
+        let usable = (width - breakpoint.sidebar().width() - panel).min(theme::CONTENT_MAX_W)
+            - GRID_PAD * 2.0;
         (usable - GRID_GAP * (columns.saturating_sub(1)) as f32) / columns as f32
     }
 
@@ -380,11 +383,16 @@ mod tests {
     }
 
     #[test]
-    fn wide_hides_chrome_and_keeps_album_column() {
+    fn wide_and_medium_expand_sidebar_and_keep_album_column() {
         let wide = Breakpoint::for_width(1600.0);
-        assert_eq!(wide.sidebar(), SidebarState::Hidden);
+        assert_eq!(wide.sidebar(), SidebarState::Expanded);
         assert!(!wide.right_panel_expanded());
         assert!(wide.shows_album_column());
+
+        let medium = Breakpoint::for_width(1000.0);
+        assert_eq!(medium.sidebar(), SidebarState::Expanded);
+        assert!(!medium.right_panel_expanded());
+        assert!(medium.shows_album_column());
     }
 
     #[test]
@@ -445,11 +453,11 @@ mod tests {
     }
 
     #[test]
-    fn toggling_in_a_narrow_window_still_cycles() {
+    fn narrow_keeps_icons_even_when_override_requests_expanded() {
         let narrow = shell_at(800.0, None);
-        assert_eq!(narrow.sidebar(), SidebarState::Hidden, "默认隐藏侧栏");
+        assert_eq!(narrow.sidebar(), SidebarState::Icons, "窄档默认图标条");
 
-        // 窄档点了「展开」。手动值更展开，仍被窄档压回 `Icons`。
+        // 窄档下手动值请求展开，仍被窄档压回 `Icons`。
         let after = shell_at(800.0, Some(SidebarState::Expanded));
         assert_eq!(after.sidebar(), SidebarState::Icons);
     }
@@ -457,7 +465,7 @@ mod tests {
     #[test]
     fn narrow_collapses_sidebar_and_drops_album_column() {
         let narrow = Breakpoint::for_width(800.0);
-        assert_eq!(narrow.sidebar(), SidebarState::Hidden);
+        assert_eq!(narrow.sidebar(), SidebarState::Icons);
         assert!(!narrow.right_panel_expanded());
         assert!(
             !narrow.shows_album_column(),
@@ -544,7 +552,11 @@ mod tests {
 
     #[test]
     fn grid_columns_respect_content_max_width() {
-        assert_eq!(ShellEntity::grid_columns_for(WIDE_MIN), MAX_GRID_COLUMNS);
+        assert!(
+            ShellEntity::grid_columns_for(WIDE_MIN) >= 5,
+            "宽屏下限 {WIDE_MIN}px 至少应排 5 列"
+        );
+        assert_eq!(ShellEntity::grid_columns_for(2560.0), MAX_GRID_COLUMNS);
         assert_eq!(ShellEntity::grid_columns_for(3840.0), MAX_GRID_COLUMNS);
         assert!(
             card_width_for(WIDE_MIN) >= CARD_MIN_W - 0.5,

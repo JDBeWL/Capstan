@@ -231,7 +231,16 @@ pub(crate) fn fetch(
         original = Some(lyrics);
     }
 
-    let mut lyrics = original.ok_or(LyricsError::NoLyrics)?;
+    let mut lyrics = original
+        .filter(|lyrics| {
+            !lyrics.is_empty()
+                && crate::normalize::has_substantive_lyrics(
+                    lyrics,
+                    Some(&candidate.title),
+                    &candidate.artists,
+                )
+        })
+        .ok_or(LyricsError::NoLyrics)?;
     if let Some(translation) = envelope
         .translation
         .as_deref()

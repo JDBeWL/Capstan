@@ -162,16 +162,27 @@ pub(super) fn budget_ratio(budget: CacheBudget) -> f32 {
     (budget.gb().saturating_sub(CacheBudget::MIN_GB) as f32 / span).clamp(0.0, 1.0)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CacheSectionState<'a> {
+    pub budget: CacheBudget,
+    pub slider_active: bool,
+    pub custom_dir: Option<&'a std::path::Path>,
+    pub usage: Option<CacheUsage>,
+    pub moving: bool,
+    pub clearing: bool,
+    pub status: Option<&'a str>,
+}
+
 pub(super) fn data_section(
     library: &LibrarySnapshot,
-    cache_budget: CacheBudget,
-    cache_slider_active: bool,
-    cache_dir: Option<&std::path::Path>,
-    cache_moving: bool,
-    cache_status: Option<&str>,
+    cache: CacheSectionState<'_>,
     window: &mut Window,
     cx: &mut Context<SettingsPanel>,
 ) -> Div {
+    let cache_budget = cache.budget;
+    let cache_slider_active = cache.slider_active;
+    let cache_dir = cache.custom_dir;
+    let cache_busy = cache.moving || cache.clearing;
     let counts = [
         ("曲目", library.tracks),
         ("专辑", library.albums),
@@ -383,13 +394,109 @@ pub(super) fn data_section(
     if let Some(dir) = data_dir() {
         paths_group = paths_group.child(path_row("数据目录", dir.display().to_string()));
     }
-    paths_group = paths_group.child(path_row(
-        "缓存目录",
-        crate::persist::cache_root().map_or_else(
-            || "未确定".to_owned(),
-            |dir| dir.display().to_string(),
-        ),
-    ));
+    paths_group = paths_group
+        .child(path_row(
+            "缓存目录",
+            crate::persist::cache_root()
+                .map_or_else(|| "未确定".to_owned(), |dir| dir.display().to_string()),
+        ))
+        .child(info_row("当前缓存", format_cache_usage(cache.usage)));
+
+    let dir_actions = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(theme::GAP_SM))
+        .when(cache_busy, |row| row.opacity(0.55))
+        .child(text_button_animated(
+            "cache-dir-pick",
+            if cache.moving {
+                "正在迁移"
+            } else {
+                "更改缓存位置"
+            },
+            ButtonKind::Secondary,
+            window,
+            cx,
+            {
+                let panel = panel.clone();
+                move |_, _, cx| panel.update(cx, SettingsPanel::pick_cache_dir)
+            },
+        ))
+        // 只有自定义过位置才需要「恢复默认」，否则点了什么都不会发生。
+        .when(cache_dir.is_some(), |row| {
+            row.child(text_button_animated(
+                "cache-dir-reset",
+                "恢复默认",
+                ButtonKind::Ghost,
+                window,
+                cx,
+                {
+                    let panel = panel.clone();
+                    move |_, _, cx| {
+                        panel.update(cx, |panel, cx| {
+                            panel.start_cache_move(None, cx);
+                        });
+                    }
+                },
+            ))
+        });
+
+    let clear_actions = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(theme::GAP_SM))
+        .when(cache_busy, |row| row.opacity(0.55))
+        .child(text_button_animated(
+            "cache-clear-all",
+            if cache.clearing {
+                "正在清理"
+            } else {
+                "清理全部缓存"
+            },
+            ButtonKind::Secondary,
+            window,
+            cx,
+            {
+                let panel = panel.clone();
+                move |_, _, cx| {
+                    panel.update(cx, |panel, cx| {
+                        panel.request_clear_cache(CacheScope::All, cx);
+                    });
+                }
+            },
+        ))
+        .child(text_button_animated(
+            "cache-clear-covers",
+            "仅清封面",
+            ButtonKind::Ghost,
+            window,
+            cx,
+            {
+                let panel = panel.clone();
+                move |_, _, cx| {
+                    panel.update(cx, |panel, cx| {
+                        panel.request_clear_cache(CacheScope::Covers, cx);
+                    });
+                }
+            },
+        ))
+        .child(text_button_animated(
+            "cache-clear-streams",
+            "仅清流媒体",
+            ButtonKind::Ghost,
+            window,
+            cx,
+            {
+                let panel = panel.clone();
+                move |_, _, cx| {
+                    panel.update(cx, |panel, cx| {
+                        panel.request_clear_cache(CacheScope::Streams, cx);
+                    });
+                }
+            },
+        ));
 
     // 数据目录、缓存目录与缓存上限统一放在同一块，避免路径与缓存设置被统计卡片拆散。
     let mut storage_block = div()
@@ -401,44 +508,16 @@ pub(super) fn data_section(
         .child(paths_group)
         .child(
             div()
+                .w_full()
                 .flex()
+                .flex_wrap()
                 .items_center()
+                .justify_between()
                 .gap(px(theme::GAP_SM))
-                .child(text_button_animated(
-                    "cache-dir-pick",
-                    if cache_moving {
-                        "正在迁移"
-                    } else {
-                        "更改缓存位置"
-                    },
-                    ButtonKind::Secondary,
-                    window,
-                    cx,
-                    {
-                        let panel = panel.clone();
-                        move |_, _, cx| panel.update(cx, SettingsPanel::pick_cache_dir)
-                    },
-                ))
-                // 只有自定义过位置才需要「恢复默认」，否则点了什么都不会发生。
-                .when(cache_dir.is_some(), |row| {
-                    row.child(text_button_animated(
-                        "cache-dir-reset",
-                        "恢复默认",
-                        ButtonKind::Ghost,
-                        window,
-                        cx,
-                        {
-                            let panel = panel.clone();
-                            move |_, _, cx| {
-                                panel.update(cx, |panel, cx| {
-                                    panel.start_cache_move(None, cx);
-                                });
-                            }
-                        },
-                    ))
-                }),
+                .child(dir_actions)
+                .child(clear_actions),
         );
-    if let Some(status) = cache_status {
+    if let Some(status) = cache.status {
         storage_block = storage_block.child(
             div()
                 .text_size(px(theme::FONT_CAPTION))
@@ -543,70 +622,76 @@ pub(super) fn roots_block(
         .child(list)
         .child(
             div()
+                .w_full()
                 .flex()
-                .gap(px(theme::GAP_SM))
-                .child(text_button_animated(
-                    "root-add",
-                    "添加文件夹",
-                    ButtonKind::Secondary,
-                    window,
-                    cx,
-                    {
-                        let panel = panel.clone();
-                        move |_, _, cx| {
-                            panel.update(cx, |_, cx| cx.emit(SettingsPanelEvent::ImportFolder));
-                        }
-                    },
-                ))
-                .child(text_button_animated(
-                    "root-rescan",
-                    if scanning {
-                        "正在扫描"
-                    } else {
-                        "重新扫描"
-                    },
-                    ButtonKind::Primary,
-                    window,
-                    cx,
-                    {
-                        let panel = panel.clone();
-                        move |_, _, cx| {
-                            panel.update(cx, |_, cx| cx.emit(SettingsPanelEvent::Rescan));
-                        }
-                    },
-                )),
-        )
-        // 两个按钮分别处理「文件夹里多了什么」与「文件里写了什么」。
-        // 混在一行里容易被当成同一动作的强弱版。曲库空着时重读标签没有意义，因此不画。
-        .when(has_tracks, |block| {
-            block.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(theme::GAP_MD))
-                    .child(text_button_animated(
-                        "root-refresh-tags",
-                        "重读全部标签",
-                        ButtonKind::Secondary,
-                        window,
-                        cx,
-                        {
-                            let panel = panel.clone();
-                            move |_, _, cx| {
-                                panel.update(cx, |_, cx| cx.emit(SettingsPanelEvent::RefreshTags));
-                            }
-                        },
-                    ))
-                    .child(
+                .flex_col()
+                .gap(px(theme::GAP_XS))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(theme::GAP_SM))
+                        .child(text_button_animated(
+                            "root-add",
+                            "添加文件夹",
+                            ButtonKind::Secondary,
+                            window,
+                            cx,
+                            {
+                                let panel = panel.clone();
+                                move |_, _, cx| {
+                                    panel.update(cx, |_, cx| {
+                                        cx.emit(SettingsPanelEvent::ImportFolder);
+                                    });
+                                }
+                            },
+                        ))
+                        .child(text_button_animated(
+                            "root-rescan",
+                            if scanning {
+                                "正在扫描"
+                            } else {
+                                "重新扫描"
+                            },
+                            ButtonKind::Primary,
+                            window,
+                            cx,
+                            {
+                                let panel = panel.clone();
+                                move |_, _, cx| {
+                                    panel.update(cx, |_, cx| cx.emit(SettingsPanelEvent::Rescan));
+                                }
+                            },
+                        ))
+                        // 曲库空着时重读标签没有意义；有曲目时与扫描按钮排成一行。
+                        .when(has_tracks, |row| {
+                            row.child(text_button_animated(
+                                "root-refresh-tags",
+                                "重读全部标签",
+                                ButtonKind::Secondary,
+                                window,
+                                cx,
+                                {
+                                    let panel = panel.clone();
+                                    move |_, _, cx| {
+                                        panel.update(cx, |_, cx| {
+                                            cx.emit(SettingsPanelEvent::RefreshTags);
+                                        });
+                                    }
+                                },
+                            ))
+                        }),
+                )
+                .when(has_tracks, |block| {
+                    block.child(
                         div()
-                            .flex_1()
-                            .min_w_0()
                             .text_size(px(theme::FONT_MICRO))
                             .text_color(theme::text_muted())
-                            .child("标签如果修改了没有显示使用这个按钮"),
-                    ),
-            )
-        })
+                            .child("标签如果修改了没有显示，可使用「重读全部标签」"),
+                    )
+                }),
+        )
 }
 
 /// 把内部写法 `ctrl-up` 翻成界面上的 `Ctrl + ↑`，只翻展示层。
@@ -971,7 +1056,10 @@ mod tests {
     fn cache_slider_maps_track_edges_and_every_gb_stop() {
         let width = 312.0;
         assert_eq!(budget_from_track(0.0, 0.0, width), CacheBudget::from_gb(1));
-        assert_eq!(budget_from_track(-50.0, 0.0, width), CacheBudget::from_gb(1));
+        assert_eq!(
+            budget_from_track(-50.0, 0.0, width),
+            CacheBudget::from_gb(1)
+        );
         assert_eq!(
             budget_from_track(width, 0.0, width),
             CacheBudget::from_gb(16)

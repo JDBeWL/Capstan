@@ -2,6 +2,7 @@ use crate::LyricsError;
 use capstan_core::lyrics::{LyricLine, LyricWord, Lyrics};
 use lyrics_helper::LineInfo;
 use std::time::Duration;
+use unicode_normalization::UnicodeNormalization;
 
 pub(crate) fn parse_helper(
     text: &str,
@@ -144,6 +145,276 @@ fn fit_words(mut words: Vec<LyricWord>, start: Duration, end: Duration) -> Vec<L
     if words.len() > 1 { words } else { Vec::new() }
 }
 
+/// 判断歌词文档是否包含至少一行实质正文，拦截纯音乐提示、仅含制作人员或艺术家信息的伪歌词。
+#[must_use]
+pub fn has_substantive_lyrics(lyrics: &Lyrics, title: Option<&str>, artists: &[String]) -> bool {
+    let norm_title = title.map(normalize_plain).filter(|s| !s.is_empty());
+    let norm_artists: Vec<String> = artists
+        .iter()
+        .flat_map(|artist| capstan_core::artist_keys_str(Some(artist)))
+        .map(normalize_plain)
+        .filter(|artist| !artist.is_empty() && artist != capstan_core::UNKNOWN_ARTIST)
+        .collect();
+    lyrics
+        .lines
+        .iter()
+        .any(|line| !is_non_lyric_line(&line.text, norm_title.as_deref(), &norm_artists))
+}
+
+fn is_non_lyric_line(text: &str, norm_title: Option<&str>, norm_artists: &[String]) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().all(|ch| {
+        ch.is_whitespace()
+            || ch.is_ascii_punctuation()
+            || matches!(ch, '／' | '＼' | '—' | '·' | '•' | '～')
+    }) {
+        return true;
+    }
+    // 网易云部分曲目会内嵌未展开的 JSON 元信息行。
+    if trimmed.starts_with('{') && trimmed.ends_with('}') && trimmed.contains("\"tx\"") {
+        return true;
+    }
+
+    let plain = normalize_plain(trimmed);
+    if is_instrumental_notice(&plain) {
+        return true;
+    }
+    if is_credit_line(trimmed) {
+        return true;
+    }
+    if is_track_header_line(&plain, norm_title, norm_artists) {
+        return true;
+    }
+    false
+}
+
+fn is_instrumental_notice(plain: &str) -> bool {
+    let compact: String = plain
+        .chars()
+        .filter(|ch| {
+            !ch.is_whitespace()
+                && !matches!(
+                    ch,
+                    ',' | '，' | '。' | '.' | '!' | '！' | '~' | '～' | '-' | '—'
+                )
+        })
+        .collect();
+    matches!(
+        compact.as_str(),
+        "纯音乐请欣赏"
+            | "纯音乐"
+            | "此歌曲为没有填词的纯音乐请您欣赏"
+            | "此歌曲为没有填词的纯音乐"
+            | "没有填词的纯音乐"
+            | "暂无歌词"
+            | "无歌词"
+            | "instrumental"
+            | "puremusic"
+            | "nolyrics"
+    ) || compact.contains("没有填词的纯音乐")
+        || compact.contains("纯音乐请欣赏")
+        || compact.contains("纯音乐请您欣赏")
+}
+
+fn is_credit_line(trimmed: &str) -> bool {
+    let Some((raw_key, _value)) = split_credit_pair(trimmed) else {
+        return false;
+    };
+    let key = normalize_credit_key(raw_key);
+    if key.is_empty() {
+        return false;
+    }
+    if is_known_credit_label(&key) {
+        return true;
+    }
+    let parts: Vec<&str> = key
+        .split(['/', '、', '&', '+', '·'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    !parts.is_empty() && parts.iter().all(|part| is_known_credit_label(part))
+}
+
+fn split_credit_pair(text: &str) -> Option<(&str, &str)> {
+    let colon_idx = text.find([':', '：'])?;
+    let key = text[..colon_idx].trim();
+    let sep_len = text[colon_idx..].chars().next()?.len_utf8();
+    let value = text[colon_idx + sep_len..].trim();
+    // 过长的前缀通常是普通歌词句中的冒号，不是演职员标签。
+    if key.is_empty() || key.chars().count() > 24 {
+        return None;
+    }
+    Some((key, value))
+}
+
+fn normalize_credit_key(raw: &str) -> String {
+    raw.nfkc()
+        .flat_map(char::to_lowercase)
+        .filter(|ch| {
+            !ch.is_whitespace() && !matches!(ch, '【' | '】' | '[' | ']' | '(' | ')' | '（' | '）')
+        })
+        .collect()
+}
+
+fn is_known_credit_label(key: &str) -> bool {
+    matches!(
+        key,
+        "作词"
+            | "词"
+            | "填词"
+            | "作曲"
+            | "曲"
+            | "谱曲"
+            | "编曲"
+            | "编"
+            | "词曲"
+            | "作词作曲"
+            | "作词作曲编曲"
+            | "演唱"
+            | "唱"
+            | "歌手"
+            | "原唱"
+            | "翻唱"
+            | "人声"
+            | "艺人"
+            | "艺术家"
+            | "制作人"
+            | "制作"
+            | "联合制作人"
+            | "执行制作人"
+            | "监制"
+            | "出品"
+            | "出品人"
+            | "发行"
+            | "企划"
+            | "策划"
+            | "统筹"
+            | "混音"
+            | "混音师"
+            | "母带"
+            | "母带工程"
+            | "母带后期"
+            | "录音"
+            | "录音师"
+            | "录音室"
+            | "和声"
+            | "和声编写"
+            | "配唱"
+            | "吉他"
+            | "贝斯"
+            | "鼓"
+            | "键盘"
+            | "钢琴"
+            | "弦乐"
+            | "弦乐编写"
+            | "合声"
+            | "乐器"
+            | "曲名"
+            | "歌名"
+            | "专辑"
+            | "op"
+            | "sp"
+            | "by"
+            | "ti"
+            | "ar"
+            | "al"
+            | "lyric"
+            | "lyrics"
+            | "lyricist"
+            | "words"
+            | "writtenby"
+            | "composer"
+            | "composedby"
+            | "compose"
+            | "music"
+            | "arranger"
+            | "arrangedby"
+            | "arrangement"
+            | "vocal"
+            | "vocals"
+            | "singer"
+            | "artist"
+            | "artists"
+            | "performer"
+            | "producer"
+            | "producedby"
+            | "mixing"
+            | "mixedby"
+            | "mastering"
+            | "masteredby"
+            | "recording"
+            | "recordedby"
+            | "guitar"
+            | "bass"
+            | "drums"
+            | "piano"
+            | "keyboard"
+            | "strings"
+            | "chorus"
+    )
+}
+
+fn is_track_header_line(plain: &str, norm_title: Option<&str>, norm_artists: &[String]) -> bool {
+    if let Some(title) = norm_title
+        && plain == title
+    {
+        return true;
+    }
+    if norm_artists.iter().any(|artist| plain == artist) {
+        return true;
+    }
+    if let Some((left, right)) = split_dash_pair(plain) {
+        let left_is_title = norm_title.is_some_and(|t| left == t);
+        let right_is_title = norm_title.is_some_and(|t| right == t);
+        let left_is_artist = matches_artist_text(left, norm_artists);
+        let right_is_artist = matches_artist_text(right, norm_artists);
+        if (left_is_title && right_is_artist) || (left_is_artist && right_is_title) {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_dash_pair(plain: &str) -> Option<(&str, &str)> {
+    for sep in [" - ", " — ", " – ", "-", "—", "–"] {
+        if let Some((left, right)) = plain.split_once(sep) {
+            let left = left.trim();
+            let right = right.trim();
+            if !left.is_empty() && !right.is_empty() {
+                return Some((left, right));
+            }
+        }
+    }
+    None
+}
+
+fn matches_artist_text(text: &str, norm_artists: &[String]) -> bool {
+    if norm_artists.is_empty() {
+        return false;
+    }
+    if norm_artists.iter().any(|artist| text == artist) {
+        return true;
+    }
+    let parts: Vec<String> = capstan_core::artist_keys_str(Some(text))
+        .into_iter()
+        .map(normalize_plain)
+        .filter(|part| !part.is_empty() && part != capstan_core::UNKNOWN_ARTIST)
+        .collect();
+    !parts.is_empty() && parts.iter().all(|part| norm_artists.contains(part))
+}
+
+fn normalize_plain(text: &str) -> String {
+    text.nfkc()
+        .flat_map(char::to_lowercase)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -213,5 +484,66 @@ mod tests {
         );
         assert_eq!(lyrics.lines[0].text, "goodok");
         assert_eq!(lyrics.lines[0].words.len(), 2);
+    }
+
+    #[test]
+    fn credit_only_and_instrumental_lyrics_are_rejected_as_empty() {
+        let only_credits = capstan_core::lyrics::Lyrics {
+            lines: vec![
+                capstan_core::lyrics::LyricLine {
+                    start: Duration::from_secs(0),
+                    end: Duration::from_secs(1),
+                    text: "荼蘼 - 平行四界Quadimension".into(),
+                    translation: None,
+                    romaji: None,
+                    words: Vec::new(),
+                },
+                capstan_core::lyrics::LyricLine {
+                    start: Duration::from_secs(1),
+                    end: Duration::from_secs(2),
+                    text: "作词 : 某人".into(),
+                    translation: None,
+                    romaji: None,
+                    words: Vec::new(),
+                },
+                capstan_core::lyrics::LyricLine {
+                    start: Duration::from_secs(2),
+                    end: Duration::from_secs(3),
+                    text: "作曲/编曲：平行四界Quadimension".into(),
+                    translation: None,
+                    romaji: None,
+                    words: Vec::new(),
+                },
+                capstan_core::lyrics::LyricLine {
+                    start: Duration::from_secs(3),
+                    end: Duration::from_secs(4),
+                    text: "纯音乐，请欣赏".into(),
+                    translation: None,
+                    romaji: None,
+                    words: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(!super::has_substantive_lyrics(
+            &only_credits,
+            Some("荼蘼"),
+            &["平行四界Quadimension".into()],
+        ));
+
+        let mut with_body = only_credits;
+        with_body.lines.push(capstan_core::lyrics::LyricLine {
+            start: Duration::from_secs(10),
+            end: Duration::from_secs(14),
+            text: "花开到荼蘼之后".into(),
+            translation: None,
+            romaji: None,
+            words: Vec::new(),
+        });
+        assert!(super::has_substantive_lyrics(
+            &with_body,
+            Some("荼蘼"),
+            &["平行四界Quadimension".into()],
+        ));
     }
 }

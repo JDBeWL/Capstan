@@ -1,5 +1,7 @@
 //! 封面缩略图的磁盘二级缓存、索引与解码限流。
 
+use std::borrow::Cow;
+
 use super::*;
 
 pub(super) const DISK_BUDGET: u64 = 256 * 1024 * 1024;
@@ -275,7 +277,63 @@ pub(super) fn load_file(
     Some(decoded)
 }
 
-/// 拉取远程封面并复用 L2 磁盘缩略图缓存、内容哈希去重与软件降采样。
+/// 去掉网易云旧缓存遗留的固定尺寸参数（`param=...`），统一按歌曲原封面拉取一次再本地按档位缩放。
+pub(super) fn canonical_remote_cover_url(url: &str) -> Cow<'_, str> {
+    let (without_frag, frag) = url
+        .split_once('#')
+        .map_or((url, None), |(base, f)| (base, Some(f)));
+    let Some(rest) = without_frag
+        .strip_prefix("https://")
+        .or_else(|| without_frag.strip_prefix("http://"))
+    else {
+        return Cow::Borrowed(url);
+    };
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or(authority)
+        .split(':')
+        .next()
+        .unwrap_or("");
+    let lower_host = host.to_ascii_lowercase();
+    if lower_host != "music.126.net" && !lower_host.ends_with(".music.126.net") {
+        return Cow::Borrowed(url);
+    }
+
+    let Some((base, query)) = without_frag.split_once('?') else {
+        return Cow::Borrowed(url);
+    };
+    let mut removed = false;
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter(|pair| {
+            let key = pair.split_once('=').map_or(*pair, |(k, _)| k);
+            if key.eq_ignore_ascii_case("param") {
+                removed = true;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    if !removed {
+        return Cow::Borrowed(url);
+    }
+    let mut out = if kept.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    };
+    if let Some(frag) = frag {
+        out.push('#');
+        out.push_str(frag);
+    }
+    Cow::Owned(out)
+}
+
+/// 拉取远程封面原图一次并缓存原图与各档位缩略图；后续切换其他显示档位直接由本地原图缩放，不重复请求网络。
 pub(super) fn load_remote(
     url: &str,
     bucket: u32,
@@ -284,24 +342,69 @@ pub(super) fn load_remote(
     cache_dir: Option<&Path>,
 ) -> Option<Decoded> {
     const MAX_REMOTE_COVER_BYTES: usize = 16 * 1024 * 1024;
-    let id = TrackId::from_remote(url);
+    let fetch_url = canonical_remote_cover_url(url);
+    let id = TrackId::from_remote(&fetch_url);
     if let Some(dir) = cache_dir
         && let Some(hash) = index.lookup(id, None, None)
-        && let Some(decoded) = load_thumb(dir, hash, bucket, registry)
     {
-        return Some(decoded);
+        if let Some(decoded) = load_thumb(dir, hash, bucket, registry) {
+            return Some(decoded);
+        }
+        if let Ok(source_bytes) = std::fs::read(source_path(dir, hash))
+            && let Some(decoded) = load_bytes(&source_bytes, bucket, registry)
+        {
+            if let Decoded::Fresh { frame, .. } = &decoded {
+                write_thumb(dir, hash, bucket, frame);
+            }
+            return Some(decoded);
+        }
     }
 
-    let bytes = capstan_audio::fetch_remote_bytes(url, &[], MAX_REMOTE_COVER_BYTES).ok()?;
+    let bytes = capstan_audio::fetch_remote_bytes(&fetch_url, &[], MAX_REMOTE_COVER_BYTES)
+        .ok()
+        .or_else(|| {
+            (fetch_url.as_ref() != url)
+                .then(|| capstan_audio::fetch_remote_bytes(url, &[], MAX_REMOTE_COVER_BYTES).ok())
+                .flatten()
+        })?;
     let decoded = load_bytes(&bytes, bucket, registry)?;
     if let Some(dir) = cache_dir {
         let hash = fnv1a(&bytes);
         index.record(id, None, None, hash);
+        write_source(dir, hash, &bytes);
         if let Decoded::Fresh { frame, .. } = &decoded {
             write_thumb(dir, hash, bucket, frame);
         }
     }
     Some(decoded)
+}
+
+/// 远程封面原图缓存文件名，供不同显示档位在本地复用与缩放。
+pub(super) fn source_path(dir: &Path, hash: u64) -> PathBuf {
+    dir.join(format!("{hash:016x}.src"))
+}
+
+/// 写入远程封面原图字节；同内容哈希已存在时直接复用。
+pub(super) fn write_source(dir: &Path, hash: u64, bytes: &[u8]) {
+    let path = source_path(dir, hash);
+    if path.exists() {
+        return;
+    }
+    let seq = THUMB_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{hash:016x}.{}.{seq}.src.tmp", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        } else if THUMB_WRITES
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(64)
+        {
+            let dir = dir.to_path_buf();
+            let _ = std::thread::Builder::new()
+                .name("cover-cache-prune".to_owned())
+                .spawn(move || prune_cache(&dir));
+        }
+    }
 }
 
 /// 磁盘缩略图文件名。同一张专辑的多首曲目共享同一个内容哈希，只落一份。
@@ -389,7 +492,10 @@ pub(super) fn prune_cache(dir: &Path) {
     let mut total = 0u64;
     for entry in read_dir.flatten() {
         let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "thumb") {
+        if path
+            .extension()
+            .is_none_or(|ext| ext != "thumb" && ext != "src")
+        {
             continue;
         }
         let Ok(metadata) = entry.metadata() else {

@@ -45,6 +45,14 @@ pub(super) fn header(
                 .tooltip(crate::common::tooltip::builder(title.to_owned()))
                 .child(title.to_owned()),
         )
+        .when(theme::is_industrial(), |col| {
+            col.child(
+                div()
+                    .w(px(120.))
+                    .mt(px(theme::GAP_SM))
+                    .child(crate::common::ornament::tri_strip()),
+            )
+        })
         .child(div().mt(px(theme::GAP_XS)).child(meta_row(
             track,
             shown_duration,

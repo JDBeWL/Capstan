@@ -87,7 +87,10 @@ pub fn cover_state(
     }
     // 漏掉这一档，无封面的曲目会每帧重发一次解码请求。
     if covers.read(cx).is_missing(id, size) {
-        return Cover::Missing;
+        return match covers.read(cx).fallback_ready(id, size) {
+            Some(image) => Cover::Ready(image),
+            None => Cover::Missing,
+        };
     }
 
     // 每个可见行都要走一次，所以必须是哈希查表而不是线性扫。
@@ -104,13 +107,19 @@ pub fn cover_state(
     match source {
         Some(CoverSource::Local(path)) => {
             covers.update(cx, |covers, cx| covers.request(id, path, size, cx));
-            Cover::Pending
+            match covers.read(cx).fallback_ready(id, size) {
+                Some(image) => Cover::Ready(image),
+                None => Cover::Pending,
+            }
         }
         Some(CoverSource::Remote(url)) => {
             covers.update(cx, |covers, cx| {
                 covers.request_track_remote(id, url, size, cx);
             });
-            Cover::Pending
+            match covers.read(cx).fallback_ready(id, size) {
+                Some(image) => Cover::Ready(image),
+                None => Cover::Pending,
+            }
         }
         // 曲库里查不到这首或远程曲目未提供封面 URL，直接判缺失。
         None => Cover::Missing,
@@ -128,7 +137,10 @@ pub fn cover_state_for_track(
         return Cover::Ready(image);
     }
     if covers.read(cx).is_missing(track.id, size) {
-        return Cover::Missing;
+        return match covers.read(cx).fallback_ready(track.id, size) {
+            Some(image) => Cover::Ready(image),
+            None => Cover::Missing,
+        };
     }
     if let Some(url) = track.cover_url() {
         let url = url.to_owned();
@@ -136,12 +148,18 @@ pub fn cover_state_for_track(
         covers.update(cx, |covers, cx| {
             covers.request_track_remote(id, url, size, cx);
         });
-        Cover::Pending
+        match covers.read(cx).fallback_ready(id, size) {
+            Some(image) => Cover::Ready(image),
+            None => Cover::Pending,
+        }
     } else if track.has_cover && !track.path.as_os_str().is_empty() {
         let id = track.id;
         let path = track.path.clone();
         covers.update(cx, |covers, cx| covers.request(id, path, size, cx));
-        Cover::Pending
+        match covers.read(cx).fallback_ready(id, size) {
+            Some(image) => Cover::Ready(image),
+            None => Cover::Pending,
+        }
     } else {
         Cover::Missing
     }
@@ -184,7 +202,13 @@ pub fn list_cover(
     if let Some(path) = cover_file {
         let owned = path.to_path_buf();
         covers.update(cx, |cache, cx| cache.request_file(owned, size, cx));
-        return match covers.read(cx).ready_file(path, size) {
+        let image = {
+            let cache = covers.read(cx);
+            cache
+                .ready_file(path, size)
+                .or_else(|| cache.fallback_ready_file(path, size))
+        };
+        return match image {
             Some(image) => image_cell(image, size, radius),
             // 还在解码、或那张图根本读不出来，退到派生块。
             None => derived_cover(size, radius, seed),

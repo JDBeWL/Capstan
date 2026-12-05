@@ -55,8 +55,31 @@ impl LibraryEntity {
             .collect()
     }
 
-    /// 记一笔「这首开始播了」，跨重启保留。由 root 转发 `TrackChanged`，自动续播也走它。
+    /// 仅在本地曲库内按 `TrackId` 查找曲目，排除插件临时队列与远程流。
+    pub(super) fn local_track(&self, id: TrackId) -> Option<&Track> {
+        self.playlist
+            .index_of(id)
+            .and_then(|index| self.playlist.tracks().get(index))
+            .filter(|track| !track.is_remote())
+    }
+
+    /// 本地曲库范围内最近播放的前 `limit` 首曲目 ID，跳过失效或历史残留的远端 ID。
+    pub(super) fn local_recent_ids(&self, limit: usize) -> Vec<TrackId> {
+        self.user
+            .recents
+            .all()
+            .iter()
+            .copied()
+            .filter(|id| self.local_track(*id).is_some())
+            .take(limit)
+            .collect()
+    }
+
+    /// 记一笔「这首开始播了」，跨重启保留。仅记录本地曲库曲目，插件临时队列不写入。
     pub fn record_played(&mut self, id: TrackId, cx: &mut Context<Self>) {
+        if self.local_track(id).is_none() {
+            return;
+        }
         let before = self.user.recents.clone();
         self.user.recents.record(id);
         // 重播当前这首时列表没变，不该为此重写一遍盘。
@@ -67,13 +90,13 @@ impl LibraryEntity {
         }
     }
 
-    /// 首页要的「最近播放」。最近在前的曲目，跳过已不在曲库里的。多取 4 倍再截断，否则开头压着失效 id 时会少几张卡。
+    /// 首页要的「最近播放」。仅从本地曲库解析，最近在前，跳过已移出曲库或历史残留的远端 ID。
     pub fn recent_tracks(&self, limit: usize) -> Vec<Track> {
         self.user
             .recents
-            .newest(limit * 4)
+            .all()
             .iter()
-            .filter_map(|id| self.playlist.by_id(*id))
+            .filter_map(|id| self.local_track(*id))
             .take(limit)
             .cloned()
             .collect()

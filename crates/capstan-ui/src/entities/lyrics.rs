@@ -189,6 +189,10 @@ fn plugin_lyric_to_document(
         artist: (!candidate.artists.is_empty()).then(|| candidate.artists.join(", ")),
         album: candidate.album.clone(),
     };
+    if !capstan_lyrics::has_substantive_lyrics(&lyrics, Some(&candidate.title), &candidate.artists)
+    {
+        return Err(LyricsError::NoLyrics);
+    }
     let metadata = DocumentMetadata {
         title: lyrics.title.clone(),
         artist: lyrics.artist.clone(),
@@ -497,17 +501,12 @@ fn run_auto_network(
     let control = RequestControl::from_flag(Arc::clone(cancel), Some(started + AUTO_BUDGET));
     let query = track_query(track);
 
-    // 插件/流媒体曲目直接使用来源插件歌词，不受本地音乐歌词源设置开关约束。
+    // 插件曲目只按精确曲目 ID 向来源插件取词；原曲无歌词时直接显示暂无歌词，不跨曲模糊搜索。
     if track.is_remote() {
         if let (Some(host), Some((plugin_id, item_id))) = (plugin_host, track.plugin_origin())
             && let Some(direct) = try_direct_plugin_lyrics(track, &query, host, plugin_id, item_id)
         {
             return Ok(Some(direct));
-        }
-        if let Some(service) = service
-            && let Some(plugin_hit) = try_plugin_auto_lyrics(track, &query, service, &control)
-        {
-            return Ok(Some(plugin_hit));
         }
         return Ok(None);
     }
@@ -520,9 +519,6 @@ fn run_auto_network(
     check_auto_stage(cancel, started)?;
     let candidates = auto_candidates(&query, &results.candidates);
     if candidates.is_empty() {
-        if let Some(plugin_hit) = try_plugin_auto_lyrics(track, &query, service, &control) {
-            return Ok(Some(plugin_hit));
-        }
         return Err(auto_search_error(&results, &config.providers));
     }
     for candidate in candidates.into_iter().take(3) {
@@ -578,9 +574,6 @@ fn run_auto_network(
         }));
     }
     check_auto_stage(cancel, started)?;
-    if let Some(plugin_hit) = try_plugin_auto_lyrics(track, &query, service, &control) {
-        return Ok(Some(plugin_hit));
-    }
     Err(LyricsError::NotFound)
 }
 
@@ -612,46 +605,6 @@ fn try_direct_plugin_lyrics(
         document: Arc::new(document),
         origin: LyricOrigin::PluginTemporary { provider_name },
     })
-}
-
-fn try_plugin_auto_lyrics(
-    track: &Track,
-    query: &SearchQuery,
-    service: &LyricsService,
-    control: &RequestControl,
-) -> Option<ResolvedLyrics> {
-    let preferred_provider = track
-        .plugin_origin()
-        .map(|(plugin_id, _)| LyricProviderId::new(format!("plugin:{plugin_id}")));
-    let mut external_ids: Vec<(LyricProviderId, String)> = service
-        .registered_providers()
-        .into_iter()
-        .filter(|(id, _)| id.as_builtin().is_none())
-        .collect();
-    if external_ids.is_empty() {
-        return None;
-    }
-    if let Some(pref) = &preferred_provider
-        && let Some(pos) = external_ids.iter().position(|(id, _)| id == pref)
-    {
-        let item = external_ids.remove(pos);
-        external_ids.insert(0, item);
-    }
-    let ids: Vec<LyricProviderId> = external_ids.iter().map(|(id, _)| id.clone()).collect();
-    let results = service.search_dynamic(query, &ids, control);
-    for candidate in results.candidates.into_iter().take(3) {
-        if let Ok(document) = service.fetch_dynamic(&candidate, control)
-            && !document.lyrics.is_empty()
-        {
-            let provider_name = service.registry().label_of(&candidate.provider);
-            return Some(ResolvedLyrics {
-                track_id: track.id,
-                document: Arc::new(document),
-                origin: LyricOrigin::PluginTemporary { provider_name },
-            });
-        }
-    }
-    None
 }
 
 /// 歌词任务唯一所有者。网络、本地解析和磁盘写入都不在 UI/音频线程执行。
@@ -1018,7 +971,9 @@ impl LyricsEntity {
                 }
                 self.state = LyricsState::Ready(Arc::new(resolved));
             }
-            Ok(None) => self.state = LyricsState::Missing,
+            Ok(None) | Err(LyricsError::NotFound | LyricsError::NoLyrics) => {
+                self.state = LyricsState::Missing;
+            }
             Err(error) => {
                 log::debug!("自动歌词获取失败：{error}");
                 self.state = LyricsState::Failed(error);

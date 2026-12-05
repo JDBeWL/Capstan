@@ -52,6 +52,118 @@ pub struct Migration {
     pub bytes: u64,
 }
 
+/// 主动清理缓存的作用范围。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheScope {
+    /// 同时清理封面与流媒体磁盘缓存。
+    All,
+    /// 仅清理封面缩略图与原图缓存。
+    Covers,
+    /// 仅清理远程流媒体音频缓存。
+    Streams,
+}
+
+impl CacheScope {
+    #[must_use]
+    pub const fn includes_covers(self) -> bool {
+        matches!(self, Self::All | Self::Covers)
+    }
+
+    #[must_use]
+    pub const fn includes_streams(self) -> bool {
+        matches!(self, Self::All | Self::Streams)
+    }
+}
+
+/// 缓存根目录下的磁盘占用快照。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheUsage {
+    pub cover_files: u64,
+    pub cover_bytes: u64,
+    pub stream_files: u64,
+    pub stream_bytes: u64,
+}
+
+impl CacheUsage {
+    #[must_use]
+    pub const fn total_files(self) -> u64 {
+        self.cover_files.saturating_add(self.stream_files)
+    }
+
+    #[must_use]
+    pub const fn total_bytes(self) -> u64 {
+        self.cover_bytes.saturating_add(self.stream_bytes)
+    }
+}
+
+/// 一次主动清理的结果摘要。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClearReport {
+    pub removed_files: u64,
+    pub freed_bytes: u64,
+    /// 因被播放或解码句柄占用而跳过的文件数。
+    pub skipped_files: u64,
+}
+
+/// 统计缓存根目录下封面与流媒体子目录的文件数与字节数。
+#[must_use]
+pub fn usage(root: &Path) -> CacheUsage {
+    let (cover_files, cover_bytes) = measure(&root.join(COVER_SUBDIR));
+    let (stream_files, stream_bytes) = measure(&root.join(STREAM_SUBDIR));
+    CacheUsage {
+        cover_files,
+        cover_bytes,
+        stream_files,
+        stream_bytes,
+    }
+}
+
+/// 清空指定范围的磁盘缓存文件，保留顶层缓存子目录；被占用无法删除的文件跳过计数而不中断。
+#[must_use]
+pub fn clear(root: &Path, scope: CacheScope) -> ClearReport {
+    let mut report = ClearReport::default();
+    let subdirs: &[&str] = match scope {
+        CacheScope::All => &CACHE_SUBDIRS,
+        CacheScope::Covers => &[COVER_SUBDIR],
+        CacheScope::Streams => &[STREAM_SUBDIR],
+    };
+    for name in subdirs {
+        let dir = root.join(name);
+        if dir.is_dir() {
+            clear_dir_contents(&dir, &mut report);
+        }
+    }
+    report
+}
+
+fn clear_dir_contents(dir: &Path, report: &mut ClearReport) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            clear_dir_contents(&path, report);
+            let _ = fs::remove_dir(&path);
+            continue;
+        }
+        let size = entry.metadata().map_or(0, |meta| meta.len());
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                report.removed_files = report.removed_files.saturating_add(1);
+                report.freed_bytes = report.freed_bytes.saturating_add(size);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {
+                report.skipped_files = report.skipped_files.saturating_add(1);
+            }
+        }
+    }
+}
+
 /// 把 `from` 下的缓存整体搬到 `to`。同卷走 `rename`；跨卷或目标已存在时逐个文件
 /// 「先复制、核对大小、再删源」，中途失败时源文件都还在，重跑一次即可接着搬。
 pub fn migrate(from: &Path, to: &Path) -> io::Result<Migration> {
@@ -262,5 +374,55 @@ mod tests {
         set_root(None);
         assert_eq!(root(), super::data_dir());
         std::fs::remove_dir_all(&chosen).unwrap();
+    }
+
+    #[test]
+    fn usage_and_scoped_clear_handle_cover_and_stream_dirs_independently() {
+        let dir = temp_dir("clear-scope");
+        write(&dir.join(COVER_SUBDIR).join("a.thumb"), "12345");
+        write(&dir.join(COVER_SUBDIR).join("a.src"), "123");
+        write(&dir.join(STREAM_SUBDIR).join("b.media"), "1234567890");
+        write(&dir.join("settings.json"), "keep");
+
+        let before = super::usage(&dir);
+        assert_eq!(before.cover_files, 2);
+        assert_eq!(before.cover_bytes, 8);
+        assert_eq!(before.stream_files, 1);
+        assert_eq!(before.stream_bytes, 10);
+        assert_eq!(before.total_files(), 3);
+        assert_eq!(before.total_bytes(), 18);
+
+        let cover_report = super::clear(&dir, super::CacheScope::Covers);
+        assert_eq!(cover_report.removed_files, 2);
+        assert_eq!(cover_report.freed_bytes, 8);
+        assert_eq!(cover_report.skipped_files, 0);
+        assert!(
+            dir.join(COVER_SUBDIR).is_dir(),
+            "清理后应保留顶层缓存子目录"
+        );
+        assert!(
+            dir.join(STREAM_SUBDIR).join("b.media").is_file(),
+            "仅清封面不应影响流媒体缓存"
+        );
+        assert!(
+            dir.join("settings.json").is_file(),
+            "清理缓存不得触碰根目录下的用户数据文件"
+        );
+
+        write(&dir.join(COVER_SUBDIR).join("c.thumb"), "xy");
+        let stream_report = super::clear(&dir, super::CacheScope::Streams);
+        assert_eq!(stream_report.removed_files, 1);
+        assert_eq!(stream_report.freed_bytes, 10);
+        assert!(
+            dir.join(COVER_SUBDIR).join("c.thumb").is_file(),
+            "仅清流媒体不应影响封面缓存"
+        );
+
+        let all_report = super::clear(&dir, super::CacheScope::All);
+        assert_eq!(all_report.removed_files, 1);
+        assert_eq!(all_report.freed_bytes, 2);
+        assert_eq!(super::usage(&dir), super::CacheUsage::default());
+        assert!(dir.join("settings.json").is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

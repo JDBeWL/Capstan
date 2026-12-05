@@ -92,9 +92,12 @@ fn tiers_keep_the_worst_case_minification_under_2_3x() {
         worst <= 2.3,
         "最坏情况要把 {worst:.2} 倍缩小交给没有 mip 链的双线性，会重新出现色块"
     );
-    assert_eq!(super::bucket_for(9999.0, 1.0), 512);
+    assert_eq!(super::bucket_for(9999.0, 1.0), super::MAX_BUCKET);
     assert_eq!(super::bucket_for(1.0, 1.0), 64);
-    assert_eq!(super::bucket_for(9999.0, 1.5), 512);
+    assert_eq!(super::bucket_for(9999.0, 1.5), super::MAX_BUCKET);
+    assert_eq!(super::bucket_for(460.0, 1.0), 512);
+    assert_eq!(super::bucket_for(460.0, 1.5), 768);
+    assert_eq!(super::bucket_for(460.0, 2.0), 1024);
 }
 
 #[test]
@@ -329,4 +332,124 @@ fn the_index_invalidates_when_the_file_stamp_changes() {
     // 新建实例从追加日志恢复，冷启动才有意义。
     let reloaded = super::CoverIndex::load(dir.path(), None);
     assert_eq!(reloaded.lookup(id, Some(1), Some(2)), Some(0xabc));
+}
+
+#[test]
+fn fallback_ready_prefers_nearest_higher_then_largest_lower_bucket() {
+    let mut cache = super::CoverCache::default();
+    let id = capstan_core::TrackId(42);
+
+    // 仅缓存 128 与 384 两档时，请求 512 应兜底回 384，不闪白也不丢封面。
+    cache.store_key(super::CoverKey::Track(id, 128), Some(decoded(10, 128)));
+    cache.store_key(super::CoverKey::Track(id, 384), Some(decoded(20, 384)));
+    let lower = cache
+        .fallback_ready(id, 460.0)
+        .expect("目标档位 512 缺失时应回退到最大低档位 384");
+    assert_eq!(lower.size(0).width.0, 384);
+
+    // 即使目标档位 512 被标记为 Missing，仍应回退到已就绪的 384。
+    cache.store_key(super::CoverKey::Track(id, 512), None);
+    let still_lower = cache
+        .fallback_ready(id, 460.0)
+        .expect("目标档位失败时也应复用已就绪档位");
+    assert_eq!(still_lower.size(0).width.0, 384);
+
+    // 若更高档位 768 与 1024 同时就绪，请求 512 应优先选最接近的高档位 768。
+    cache.store_key(super::CoverKey::Track(id, 1024), Some(decoded(40, 1024)));
+    cache.store_key(super::CoverKey::Track(id, 768), Some(decoded(30, 768)));
+    let higher = cache
+        .fallback_ready(id, 460.0)
+        .expect("存在更高档位时应优先返回最接近的高档位");
+    assert_eq!(higher.size(0).width.0, 768);
+}
+
+#[test]
+fn canonical_remote_cover_url_strips_legacy_netease_param_only() {
+    assert_eq!(
+        super::canonical_remote_cover_url("https://p1.music.126.net/abc/cover.jpg").as_ref(),
+        "https://p1.music.126.net/abc/cover.jpg"
+    );
+    assert_eq!(
+        super::canonical_remote_cover_url("https://p2.music.126.net/abc/cover.jpg?param=300y300")
+            .as_ref(),
+        "https://p2.music.126.net/abc/cover.jpg"
+    );
+    assert_eq!(
+        super::canonical_remote_cover_url(
+            "http://p3.music.126.net/abc/cover.jpg?foo=1&param=200y200&bar=2#top"
+        )
+        .as_ref(),
+        "http://p3.music.126.net/abc/cover.jpg?foo=1&bar=2#top"
+    );
+    assert_eq!(
+        super::canonical_remote_cover_url("https://cdn.example.com/cover.jpg?param=300y300")
+            .as_ref(),
+        "https://cdn.example.com/cover.jpg?param=300y300",
+        "非网易云图床不得改写查询参数"
+    );
+}
+
+#[test]
+fn cached_remote_source_scales_to_new_bucket_without_refetching() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let index = super::CoverIndex::load(dir.path(), None);
+    let registry: super::SharedImages =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    let source = image::DynamicImage::new_rgb8(800, 800);
+    let mut png = Vec::new();
+    source
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("编码测试 PNG");
+    let hash = super::fnv1a(&png);
+    let url = "https://p1.music.126.net/demo/cover.jpg";
+    index.record(capstan_core::TrackId::from_remote(url), None, None, hash);
+    super::write_source(dir.path(), hash, &png);
+
+    // 传入带旧缩略参数的同封面地址并请求 512 档：应直接命中本地原图缓存并缩放，不访问网络。
+    let decoded = super::load_remote(
+        "https://p1.music.126.net/demo/cover.jpg?param=300y300",
+        512,
+        &registry,
+        &index,
+        Some(dir.path()),
+    )
+    .expect("应从本地原图缓存直接缩放");
+    let super::Decoded::Fresh { frame, .. } = decoded else {
+        panic!("首次解 512 档应当产出新帧");
+    };
+    assert_eq!(
+        (frame.buffer().width(), frame.buffer().height()),
+        (512, 512)
+    );
+    assert!(
+        super::thumb_path(dir.path(), hash, 512).exists(),
+        "缩放结果应写入 512 档缩略图缓存"
+    );
+}
+
+#[test]
+fn clear_memory_drops_images_resets_slots_and_bumps_generation() {
+    let mut cache = super::CoverCache::default();
+    let id = capstan_core::TrackId(99);
+    cache.store_key(super::CoverKey::Track(id, 128), Some(decoded(7, 128)));
+    cache.store_key(super::CoverKey::Track(id, 256), None);
+    assert!(cache.ready(id, 128.0).is_some());
+    assert!(cache.is_missing(id, 256.0));
+    let before_gen = cache.generation;
+
+    let dropped = cache.clear_memory(None, None);
+
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(cache.bytes, 0);
+    assert_eq!(cache.generation, before_gen.wrapping_add(1));
+    assert!(cache.ready(id, 128.0).is_none());
+    assert!(
+        !cache.is_missing(id, 256.0),
+        "清理后旧的 Missing 槽位应重置"
+    );
+    assert!(
+        cache.registry.lock().expect("registry 锁").is_empty(),
+        "后台共享位图表应同步清空"
+    );
 }

@@ -115,6 +115,12 @@ pub(crate) fn fetch(
         ));
     }
 
+    if response.get("nolyric").and_then(Value::as_bool) == Some(true)
+        || response.get("pureMusic").and_then(Value::as_bool) == Some(true)
+    {
+        return Err(LyricsError::NoLyrics);
+    }
+
     let mut source_format = SourceFormat::Yrc;
     let mut original = field_lyrics(&response, "yrc", true);
     if original.as_ref().is_none_or(Lyrics::is_empty) {
@@ -122,7 +128,14 @@ pub(crate) fn fetch(
         original = field_lyrics(&response, "lrc", false);
     }
     let mut lyrics = original
-        .filter(|lyrics| !lyrics.is_empty())
+        .filter(|lyrics| {
+            !lyrics.is_empty()
+                && crate::normalize::has_substantive_lyrics(
+                    lyrics,
+                    Some(&candidate.title),
+                    &candidate.artists,
+                )
+        })
         .ok_or(LyricsError::NoLyrics)?;
 
     let translation = field_lyrics(&response, "ytlrc", true)

@@ -42,7 +42,7 @@ impl MusicSource {
     }
 }
 
-/// 顶栏「音乐来源」切换器与侧栏消费的已启用音源插件描述。
+/// 侧栏「音乐来源」切换器与导航消费的已启用音源插件描述。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MusicSourceInfo {
     pub plugin_id: String,
@@ -54,6 +54,7 @@ pub struct MusicSourceInfo {
     pub supports_auth: bool,
     pub status_summary: String,
     pub account_name: Option<String>,
+    pub avatar_url: Option<String>,
     pub pages: Vec<PluginPageRef>,
 }
 
@@ -111,7 +112,7 @@ pub struct ShellEntity {
     active_source: MusicSource,
     /// 启动时从 `settings.json` 读入的待恢复音源插件 ID；首次后台刷新音源列表后生效并清空。
     pending_source: Option<String>,
-    /// 顶栏「音乐来源」切换浮层是否展开。
+    /// 侧栏「音乐来源」切换浮层是否展开。
     source_switcher_open: bool,
     /// 主区导航区段。
     nav: NavSection,
@@ -475,17 +476,18 @@ impl ShellEntity {
         cx.notify();
     }
 
-    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        let current = self.sidebar();
-        let next = match current {
+    /// 在展开态与图标态之间切换侧栏；窄档下无法展开，保持图标态不变。
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) -> SidebarState {
+        let next = match self.sidebar() {
             SidebarState::Expanded => SidebarState::Icons,
-            SidebarState::Icons => SidebarState::Hidden,
-            SidebarState::Hidden => SidebarState::Expanded,
+            SidebarState::Icons | SidebarState::Hidden => SidebarState::Expanded,
         };
         self.sidebar_override = Some(next);
-        // 侧栏宽度变了，网格可用宽度跟着变，列数必须同步。
+        self.source_switcher_open = false;
+        // 侧栏宽度变化会改变网格可用宽度，列数必须同步重算。
         self.recompute_grid_columns();
         cx.notify();
+        self.sidebar()
     }
 
     /// 切换右面板。传入当前已选中的页签表示「收起它」。
@@ -519,6 +521,14 @@ impl ShellEntity {
         self.set_density(settings.density, cx);
         self.set_nav(settings.default_view, cx);
         self.pending_source = settings.active_source.plugin_id().map(str::to_owned);
+
+        // 侧栏承担主导航与来源切换，忽略旧配置里可能残留的 Hidden 值。
+        if matches!(
+            settings.default_sidebar,
+            Some(SidebarState::Expanded | SidebarState::Icons)
+        ) {
+            self.sidebar_override = settings.default_sidebar;
+        }
 
         if self.breakpoint != Breakpoint::Narrow {
             self.right_panel = settings.default_panel;

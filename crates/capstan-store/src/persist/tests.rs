@@ -210,6 +210,32 @@ fn adopt_legacy_never_merges_into_an_existing_dir() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn clear_cover_index_removes_only_cover_index_rows() {
+    let dir = temp_dir("clear-cover-index");
+    let handle = super::PersistenceHandle::open(dir.clone()).unwrap();
+    handle.init();
+    let id = capstan_core::TrackId(42);
+    handle.save_likes(vec![id]);
+    handle.flush();
+    handle.cover_index_record(id, Some(100), Some(200), 0xdead_beef);
+    assert_eq!(
+        handle.cover_index_lookup(id, Some(100), Some(200)),
+        Some(0xdead_beef)
+    );
+
+    handle.clear_cover_index();
+
+    assert_eq!(handle.cover_index_lookup(id, Some(100), Some(200)), None);
+    assert_eq!(
+        handle.load_bootstrap().likes,
+        vec![id],
+        "清空封面索引不能影响收藏等用户数据"
+    );
+    drop(handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn temp_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("mp-next-persist-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

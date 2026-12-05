@@ -73,7 +73,12 @@ impl RootView {
                 }
                 // `load` 是唯一的装载口，续播、点歌、队列跳转都会走到这里。
                 PlaybackEvent::TrackChanged => {
-                    let played = this.playback.read(cx).current().map(|track| track.id);
+                    let played = this
+                        .playback
+                        .read(cx)
+                        .current()
+                        .filter(|track| !track.is_remote())
+                        .map(|track| track.id);
                     if let Some(id) = played {
                         let library = this.library.clone();
                         library.update(cx, |library, cx| library.record_played(id, cx));
@@ -469,15 +474,23 @@ impl RootView {
         };
 
         let on_shell = cx.observe(&shell, |this, shell, cx| {
-            let (panel, panel_overlay, lyrics) = {
+            let (panel, panel_overlay, lyrics, nav) = {
                 let shell = shell.read(cx);
                 (
                     shell.right_panel(),
                     shell.right_panel_overlays(),
                     shell.shows_lyrics(),
+                    shell.nav_section(),
                 )
             };
             this.sync_overlay_closing(panel, panel_overlay, lyrics, cx);
+            if nav != this.last_nav {
+                this.last_nav = nav;
+                if nav == NavSection::Settings {
+                    this.settings_panel
+                        .update(cx, SettingsPanel::refresh_cache_usage);
+                }
+            }
             this.refresh_settings_snapshot(cx);
         });
 
@@ -522,10 +535,13 @@ impl RootView {
                 this.dispatch_plugin_event("queue_changed", &payload, cx);
             });
 
-        // 任务栏缩略图借用封面缓存的最高档；解码完成后拷贝一份 BGRA 过去。
+        // 任务栏缩略图借用封面缓存；来源浮层打开时同步响应用户头像就绪。
         let on_cover = cx.subscribe(&covers, |this, _, event: &CoverCacheEvent, cx| {
             if let CoverCacheEvent::Ready(key) = event {
                 this.on_cover_ready(*key, cx);
+            }
+            if this.shell.read(cx).source_switcher_open() {
+                cx.notify();
             }
         });
 

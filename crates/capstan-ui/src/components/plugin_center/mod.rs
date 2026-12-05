@@ -23,7 +23,7 @@ use crate::platform::*;
 use crate::shell::{MusicSource, NavSection, ShellEntity};
 use crate::theme;
 
-const CONTENT_MAX_W: f32 = 940.0;
+const CONTENT_MAX_W: f32 = 1200.0;
 const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// 插件中心向外发出的事件。根视图收到后刷新音乐来源、侧栏歌单、页面缓存与歌词提供方。

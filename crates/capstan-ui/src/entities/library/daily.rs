@@ -258,7 +258,7 @@ impl LibraryEntity {
         }
 
         let liked_ids: HashSet<TrackId> = self.liked_tracks(cx).into_iter().collect();
-        let recent = self.user.recents.newest(RECENT_WINDOW).to_vec();
+        let recent = self.local_recent_ids(RECENT_WINDOW);
         let ids = daily_ids(self.playlist.tracks(), &liked_ids, &recent, date);
         *self.user.daily_cache.borrow_mut() = Some(DailyCache {
             date,

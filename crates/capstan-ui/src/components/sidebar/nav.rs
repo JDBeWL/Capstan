@@ -1,207 +1,232 @@
-//! 侧栏的导航项。首页与曲库，以及图标态下替代整个列表的那一项。
-//! 都走 [`crate::shell::go_to`]。先记一条历史再跳，顶栏的 ← 因此能退回来源页。
-//! 当前项整格黄块、右下切角、墨字加粗。颜色之外还有形状与字重两个通道。
+//! 侧栏导航项与底部工具项的渲染与激活判据。
+//! 默认主题使用柔和胶囊底与强调字色，工业与贴图主题沿用滑块底板与眉标。
+
+use capstan_plugin_host::PluginHostManager;
 
 use crate::common::{anim, thousands, tooltip};
-use crate::entities::LibraryEntity;
+use crate::entities::{LibraryEntity, Scope};
 use crate::icon::{Glyph, icon_inherit};
 use crate::platform::*;
 use crate::shell::{NavSection, ShellEntity};
 use crate::theme;
 
-pub(super) struct NavDeps {
-    pub(super) shell: Entity<ShellEntity>,
-    pub(super) library: Entity<LibraryEntity>,
+/// 主导航项之间的纵向间距，滑块步进与列表排布共用此值。
+pub(super) const NAV_GAP: f32 = 2.0;
+/// 图标态方形按钮边长。
+pub(super) const ICON_TILE: f32 = 40.0;
+
+/// 展开态主导航单行高度；默认主题为紧凑单行，工业与贴图主题留出英文眉标空间。
+pub(super) fn nav_item_height() -> f32 {
+    if theme::is_plain() {
+        40.0
+    } else {
+        theme::SIDEBAR_ITEM_H
+    }
 }
 
-/// 悬停进入导航项时的回调。曲库项用它让计数重新落定。
+/// 底部工具项单行高度，略低于主导航以区分视觉层级。
+pub(super) fn utility_item_height() -> f32 {
+    if theme::is_plain() { 36.0 } else { 40.0 }
+}
+
+/// 导航项选中态前景色；默认主题取强调文字色，工业与贴图主题取底板反白或墨字。
+pub(super) fn active_fg() -> Rgba {
+    if theme::is_plain() {
+        theme::active_row_fg()
+    } else {
+        theme::text_on_accent()
+    }
+}
+
+/// 悬停进入导航项时的回调，供曲库项重播计数落定动画。
 pub(super) type HoverEnter = Box<dyn Fn(&mut Window, &mut App)>;
 
-/// 导航项的全部外观参数。参数多于 clippy 的阈值，打包传递。
-struct NavItem {
-    id: &'static str,
-    glyph: Glyph,
-    english: &'static str,
-    label: &'static str,
-    count: Option<NavCount>,
-    show_label: bool,
-    selected: bool,
-}
-
-struct NavCount {
-    value: usize,
-    epoch: u64,
-}
-
-/// 曲库项比首页多一个计数和悬停回调。
-pub(super) struct LibraryItem {
-    pub(super) id: &'static str,
-    pub(super) label: &'static str,
-    pub(super) show_label: bool,
+/// 主导航项外观参数。
+pub(super) struct NavItemSpec<'a> {
+    pub(super) id: ElementId,
+    pub(super) glyph: Glyph,
+    pub(super) english: &'a str,
+    pub(super) label: String,
+    pub(super) count: Option<NavCount>,
     pub(super) selected: bool,
-    pub(super) count: usize,
-    pub(super) epoch: u64,
     pub(super) on_hover: Option<HoverEnter>,
 }
 
-/// 「首页」项。记一条历史再跳，并退出作用域。
-pub(super) fn home_item(
-    id: &'static str,
-    label: &'static str,
-    show_label: bool,
-    selected: bool,
-    deps: NavDeps,
+pub(super) struct NavCount {
+    pub(super) value: usize,
+    pub(super) epoch: u64,
+}
+
+/// 本地来源主导航的当前激活下标：0 首页、1 曲库、2 音乐库。
+/// 处于收藏或自建歌单作用域时仍归属「音乐库」，其余曲库切面归属「曲库」。
+pub(super) fn local_active_index(nav: NavSection, scope: &Scope) -> Option<usize> {
+    let in_collection = matches!(scope, Scope::Favorites | Scope::Collection(_));
+    if nav == NavSection::Home {
+        Some(0)
+    } else if nav == NavSection::Library || (nav.in_library() && in_collection) {
+        Some(2)
+    } else if nav.in_library() {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// 插件异常或安全模式摘要，用于在「插件中心」入口上给出非侵入提示。
+pub(super) fn plugin_alert(
+    host: Option<&PluginHostManager>,
+) -> Option<(&'static str, &'static str)> {
+    let overview = host?.status_overview();
+    if overview.safe_mode {
+        Some(("安全模式", "安全模式已开启，第三方插件已暂停"))
+    } else if overview.tripped > 0 || overview.load_errors > 0 {
+        Some(("异常", "存在已熔断或加载异常的插件"))
+    } else {
+        None
+    }
+}
+
+/// 把插件导航页声明的内置图标名映射到宿主矢量字形，避免插件注入任意 SVG。
+pub(super) fn plugin_page_glyph(icon: Option<&str>) -> Glyph {
+    match icon.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("home") => Glyph::Home,
+        Some("search") => Glyph::Search,
+        Some("album" | "disc") => Glyph::Album,
+        Some("artist" | "user") => Glyph::Artist,
+        Some("list" | "playlist") => Glyph::List,
+        Some("queue") => Glyph::Queue,
+        Some("heart" | "favorite" | "like") => Glyph::Heart,
+        Some("clock" | "recent" | "history") => Glyph::Clock,
+        Some("folder" | "files") => Glyph::Folder,
+        Some("lyrics") => Glyph::Lyrics,
+        Some("settings") => Glyph::Settings,
+        _ => Glyph::Music,
+    }
+}
+
+/// 导航列表的滑动激活底板，覆盖展开态与图标态。
+pub(super) fn slide_plate(top: f32, height: f32, icon_only: bool) -> AnyElement {
+    let mut plate = div().absolute().left_0().top(px(top)).h(px(height));
+    plate = if icon_only {
+        plate.w(px(ICON_TILE))
+    } else {
+        plate.w_full()
+    };
+
+    if theme::is_textured() {
+        let mut textured =
+            plate
+                .shadow(theme::card_shadow())
+                .child(crate::common::shittim_assets::slice3(
+                    crate::common::shittim_assets::AssetId::NavigatorBg,
+                    crate::common::shittim_assets::plate_bake(),
+                ));
+        if !icon_only {
+            textured = textured.child(
+                div()
+                    .absolute()
+                    .left(px(4.))
+                    .top(px(9.))
+                    .bottom(px(9.))
+                    .w(px(3.))
+                    .rounded_full()
+                    .bg(theme::text_on_accent()),
+            );
+        }
+        return textured.into_any_element();
+    }
+
+    if theme::is_plain() {
+        return plate
+            .rounded(px(theme::radius_sm()))
+            .bg(theme::active_row_bg())
+            .into_any_element();
+    }
+
+    plate
+        .rounded(px(theme::radius_sm()))
+        .bg(theme::accent())
+        .child(crate::common::ornament::cut_br(
+            theme::CUT_SM,
+            theme::window_base(),
+        ))
+        .into_any_element()
+}
+
+/// 展开态主导航行，不自带选中底色（由外层 [`slide_plate`] 绘制）。
+pub(super) fn nav_row(
+    spec: NavItemSpec<'_>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let NavDeps { shell, library, .. } = deps;
-
-    let mut item = nav_item_shell(
-        NavItem {
-            id,
-            glyph: Glyph::Home,
-            english: "Home",
-            label,
-            count: None,
-            show_label,
-            selected,
-        },
-        None,
-    )
-    .on_click(move |_, _, cx| crate::shell::go_to(NavSection::Home, &shell, &library, cx));
-
-    if !show_label {
-        item = item.tooltip(tooltip::builder(label));
-    }
-    item.into_any_element()
-}
-
-/// 「曲库」项。回到整个曲库（全部曲目），切到 `Tracks`。右侧计数是真实曲目数。
-pub(super) fn library_item(item: LibraryItem, deps: NavDeps) -> AnyElement {
-    let NavDeps { shell, library, .. } = deps;
-    let LibraryItem {
-        id,
-        label,
-        show_label,
-        selected,
-        count,
-        epoch,
-        on_hover,
-    } = item;
-
-    let mut item = nav_item_shell(
-        NavItem {
-            id,
-            glyph: Glyph::Folder,
-            english: "Library",
-            label,
-            count: Some(NavCount {
-                value: count,
-                epoch,
-            }),
-            show_label,
-            selected,
-        },
-        on_hover,
-    )
-    .on_click(move |_, _, cx| crate::shell::go_to(NavSection::Tracks, &shell, &library, cx));
-
-    if !show_label {
-        item = item.tooltip(tooltip::builder(format!(
-            "{label} │ {} 首",
-            thousands(count)
-        )));
-    }
-    item.into_any_element()
-}
-
-/// 「曲库」是否选中。在看曲库的切面，且没有停在某个具体条目里。
-pub(super) fn library_item_selected(nav: NavSection, scoped: bool) -> bool {
-    nav.in_library() && !scoped
-}
-
-/// 展开态滑动块的目标。0 首页、1 曲库；搜索页不属于任何一项。
-pub(super) fn active_index(section: NavSection, scoped: bool) -> Option<usize> {
-    if section == NavSection::Home {
-        Some(0)
-    } else if library_item_selected(section, scoped) {
-        Some(1)
-    } else {
-        None
-    }
-}
-
-/// 图标态与展开态同一套判据，主区在曲库切面（含某个条目）就点亮库图标。
-pub(super) fn icon_index(section: NavSection) -> Option<usize> {
-    if section == NavSection::Home {
-        Some(0)
-    } else if section.in_library() {
-        Some(1)
-    } else {
-        None
-    }
-}
-
-/// 导航项共用的外壳，不绑行为，点击由调用方接。
-/// 选中底色由外层的滑动块负责，行只改文字色；否则整行底色会盖住滑过来的黄块。
-fn nav_item_shell(item: NavItem, on_hover: Option<HoverEnter>) -> Stateful<Div> {
-    let NavItem {
+    let NavItemSpec {
         id,
         glyph,
         english,
         label,
         count,
-        show_label,
         selected,
-    } = item;
+        on_hover,
+    } = spec;
 
-    let mut item = div()
+    let plain = theme::is_plain();
+    let textured = theme::is_textured();
+    let selected_fg = active_fg();
+    let row_h = nav_item_height();
+
+    let mut row = div()
         .id(id)
         .relative()
         .flex_none()
-        .h(px(theme::SIDEBAR_ITEM_H))
+        .w_full()
+        .h(px(row_h))
         .rounded(px(theme::radius_sm()))
         .flex()
         .items_center()
-        .cursor_pointer();
-
-    item = if show_label {
-        item.gap(px(theme::GAP_MD))
-            .px(px(theme::GAP_MD))
-            .pr(px(theme::GAP_MD + theme::cut_inset(theme::CUT_SM)))
-    } else {
-        // 与 lib_fallback_item 同尺寸同居中，收起侧栏后上下两个图标才落回同一条竖线。
-        item.w(px(theme::SIDEBAR_ITEM_H)).justify_center()
-    };
-
-    let shittim = theme::is_textured();
-    let selected_fg = theme::text_on_accent();
-
-    let mut item = item
-        // 选中行压在底板上；Shittim 为深海蓝晶格底配纯白字，Endfield 为黄块配墨字。
-        .when(selected, |item| item.text_color(selected_fg))
-        .when(!selected, |item| item.text_color(theme::text_muted()))
-        .hover(|style| {
-            // 当前项由外层滑动板绘制，悬停不再铺一层底，免得盖住正在滑动的块。
+        .gap(px(theme::GAP_MD))
+        .px(px(theme::GAP_MD))
+        .pr(px(theme::GAP_MD + theme::cut_inset(theme::CUT_SM)))
+        .cursor_pointer()
+        .role(Role::Tab)
+        .aria_selected(selected)
+        .when(selected, |el| el.text_color(selected_fg))
+        .when(!selected, |el| el.text_color(theme::text_muted()))
+        .hover(move |style| {
             if selected {
                 style.text_color(selected_fg)
             } else {
                 style.bg(theme::elevated()).text_color(theme::text())
             }
         })
+        .on_click(on_click)
         .child(
             div()
                 .flex_none()
+                .w(px(18.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .w(px(20.))
-                .child(icon_inherit(glyph, 18.)),
+                .child(icon_inherit(glyph, 17.)),
         );
 
-    if show_label {
+    if plain {
+        row = row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(theme::FONT_BODY))
+                .font_weight(if selected {
+                    theme::WEIGHT_TITLE
+                } else {
+                    theme::WEIGHT_BUTTON
+                })
+                .child(label),
+        );
+    } else {
         let eyebrow = if selected {
             crate::common::section::eyebrow_colored(
                 english,
-                if shittim {
+                if textured {
                     selected_fg.opacity(0.85)
                 } else {
                     selected_fg
@@ -211,7 +236,7 @@ fn nav_item_shell(item: NavItem, on_hover: Option<HoverEnter>) -> Stateful<Div> 
         } else {
             crate::common::section::eyebrow(english)
         };
-        item = item.child(
+        row = row.child(
             div()
                 .flex_1()
                 .min_w_0()
@@ -228,92 +253,276 @@ fn nav_item_shell(item: NavItem, on_hover: Option<HoverEnter>) -> Stateful<Div> 
                         .child(label),
                 ),
         );
-        if let Some(NavCount { value, epoch }) = count {
+    }
+
+    if let Some(NavCount { value, epoch }) = count {
+        let count_color = if selected {
+            if plain {
+                selected_fg.opacity(0.82)
+            } else {
+                selected_fg
+            }
+        } else {
+            theme::text_faint()
+        };
+        if theme::is_industrial() {
             let counter = div()
                 .flex_none()
                 .font(theme::field_font())
                 .text_size(px(theme::FONT_EYEBROW))
-                .text_color(if selected {
-                    selected_fg
-                } else {
-                    theme::text_faint()
-                });
-            // 打开时用 600ms，之后每次悬停进入换一个 id 重播 360ms；
-            // 移出悬停不改 id，计数保持落定后的样子。
+                .text_color(count_color);
             let duration = if epoch == 0 {
                 anim::MOTION_SCRAMBLE_MS
             } else {
                 anim::MOTION_SCRAMBLE_HOVER_MS
             };
-            item = item.child(anim::scramble_content(
+            row = row.child(anim::scramble_content(
                 SharedString::from(format!("side-count-{value}-{epoch}")),
                 0,
                 duration,
                 counter,
                 move |progress| anim::scramble(&thousands(value), progress),
             ));
+        } else if value > 0 {
+            row = row.child(
+                div()
+                    .flex_none()
+                    .font(theme::field_font())
+                    .text_size(px(theme::FONT_CAPTION))
+                    .text_color(count_color)
+                    .child(thousands(value)),
+            );
         }
     }
 
     if let Some(on_hover) = on_hover {
-        item = item.on_hover(move |hovered, window, cx| {
+        row = row.on_hover(move |hovered, window, cx| {
             if *hovered {
                 on_hover(window, cx);
             }
         });
     }
 
-    item
+    row.into_any_element()
 }
 
-/// 图标态下替代整个列表的那一项。只要主区停在曲库切面（含某个条目）就点亮，
-/// 与展开态的「曲库」项一致；搜索页不属于曲库，不亮。
-pub(super) fn lib_fallback_item(selected: bool, deps: NavDeps) -> AnyElement {
-    let NavDeps { shell, library, .. } = deps;
+/// 展开态底部工具项（插件中心、设置），独立绘制选中态与可选状态徽标。
+pub(super) fn utility_row(
+    id: &'static str,
+    glyph: Glyph,
+    label: &'static str,
+    selected: bool,
+    badge: Option<(&'static str, &'static str)>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let plain = theme::is_plain();
+    let active_text = active_fg();
+    let active_fill = if plain {
+        theme::active_row_bg()
+    } else {
+        theme::accent()
+    };
 
-    let selected_fg = theme::text_on_accent();
-
-    div()
-        .id("side-lib-fallback")
+    let mut row = div()
+        .id(id)
         .relative()
         .flex_none()
-        .size(px(theme::SIDEBAR_ITEM_H))
+        .w_full()
+        .h(px(utility_item_height()))
+        .rounded(px(theme::radius_sm()))
+        .flex()
+        .items_center()
+        .gap(px(theme::GAP_MD))
+        .px(px(theme::GAP_MD))
+        .pr(px(theme::GAP_MD + theme::cut_inset(theme::CUT_SM)))
+        .cursor_pointer()
+        .role(Role::Button)
+        .aria_label(label)
+        .when(selected, |el| el.bg(active_fill).text_color(active_text))
+        .when(!selected, |el| el.text_color(theme::text_muted()))
+        .hover(move |style| {
+            if selected {
+                style.text_color(active_text)
+            } else {
+                style.bg(theme::elevated()).text_color(theme::text())
+            }
+        })
+        .on_click(on_click)
+        .child(
+            div()
+                .flex_none()
+                .w(px(18.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon_inherit(glyph, 16.)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(theme::FONT_BODY))
+                .font_weight(if selected {
+                    theme::WEIGHT_TITLE
+                } else {
+                    theme::WEIGHT_BUTTON
+                })
+                .child(label),
+        );
+
+    if selected && !plain {
+        row = row.child(crate::common::ornament::cut_br(
+            theme::CUT_SM,
+            theme::window_base(),
+        ));
+    }
+
+    if let Some((badge_text, tip)) = badge {
+        let (badge_fill, badge_ink) = if selected && !plain {
+            (theme::control(), theme::text_on_control())
+        } else {
+            (theme::accent(), theme::text_on_accent())
+        };
+        row = row
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(6.))
+                    .py(px(1.5))
+                    .rounded(px(theme::radius_sm()))
+                    .bg(badge_fill)
+                    .text_color(badge_ink)
+                    .text_size(px(theme::FONT_MICRO))
+                    .font_weight(theme::WEIGHT_BUTTON)
+                    .child(badge_text),
+            )
+            .tooltip(tooltip::builder(tip));
+    }
+
+    row.into_any_element()
+}
+
+/// 图标态方形导航或工具按钮；`draw_bg` 为 `false` 时由外层滑块绘制选中底。
+pub(super) fn icon_tile(
+    id: impl Into<ElementId>,
+    glyph: Glyph,
+    tip: String,
+    selected: bool,
+    draw_bg: bool,
+    alert_dot: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let plain = theme::is_plain();
+    let active_text = active_fg();
+    let active_fill = if plain {
+        theme::active_row_bg()
+    } else {
+        theme::accent()
+    };
+
+    let mut tile = div()
+        .id(id)
+        .relative()
+        .flex_none()
+        .size(px(ICON_TILE))
         .rounded(px(theme::radius_sm()))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .when(selected, |item| item.text_color(selected_fg))
-        .when(!selected, |item| item.text_color(theme::text_muted()))
-        .hover(|style| {
+        .when(selected && draw_bg, |el| el.bg(active_fill))
+        .when(selected, |el| el.text_color(active_text))
+        .when(!selected, |el| el.text_color(theme::text_muted()))
+        .hover(move |style| {
             if selected {
-                style.text_color(selected_fg)
+                style.text_color(active_text)
             } else {
                 style.bg(theme::elevated()).text_color(theme::text())
             }
         })
-        .on_click(move |_, _, cx| crate::shell::go_to(NavSection::Tracks, &shell, &library, cx))
-        .child(icon_inherit(Glyph::Folder, 18.))
-        .tooltip(tooltip::builder("曲库"))
-        .into_any_element()
+        .on_click(on_click)
+        .child(icon_inherit(glyph, 18.))
+        .tooltip(tooltip::builder(tip));
+
+    if selected && draw_bg && !plain {
+        tile = tile.child(crate::common::ornament::cut_br(
+            theme::CUT_SM,
+            theme::window_base(),
+        ));
+    }
+
+    if alert_dot {
+        tile = tile.child(
+            div()
+                .absolute()
+                .top(px(7.))
+                .right(px(7.))
+                .size(px(7.))
+                .rounded_full()
+                .bg(if selected && !plain {
+                    theme::text_on_accent()
+                } else {
+                    theme::accent()
+                }),
+        );
+    }
+
+    tile.into_any_element()
+}
+
+/// 跳转到本地主区段；若已停留在该区段且无作用域，仅收起歌词遮罩。
+pub(super) fn navigate_local(
+    target: NavSection,
+    shell: &Entity<ShellEntity>,
+    library: &Entity<LibraryEntity>,
+    cx: &mut App,
+) {
+    let current = shell.read(cx).nav_section();
+    let scoped = library.read(cx).scope().is_scoped();
+    if current == target && !scoped {
+        shell.update(cx, ShellEntity::close_lyrics);
+        return;
+    }
+    crate::shell::go_to(target, shell, library, cx);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{active_index, icon_index};
+    use super::local_active_index;
+    use crate::entities::Scope;
     use crate::shell::NavSection;
+    use capstan_core::CollectionId;
 
     #[test]
-    fn slide_block_only_lands_on_a_current_item() {
-        assert_eq!(active_index(NavSection::Home, false), Some(0));
-        assert_eq!(active_index(NavSection::Tracks, false), Some(1));
-        assert_eq!(active_index(NavSection::Albums, false), Some(1));
-        assert_eq!(active_index(NavSection::Tracks, true), None);
-        assert_eq!(active_index(NavSection::Search, false), None);
-
-        assert_eq!(icon_index(NavSection::Home), Some(0));
-        assert_eq!(icon_index(NavSection::Tracks), Some(1));
-        assert_eq!(icon_index(NavSection::Artists), Some(1));
-        assert_eq!(icon_index(NavSection::Search), None);
+    fn local_nav_maps_sections_and_collection_scopes_consistently() {
+        assert_eq!(local_active_index(NavSection::Home, &Scope::All), Some(0));
+        assert_eq!(local_active_index(NavSection::Tracks, &Scope::All), Some(1));
+        assert_eq!(local_active_index(NavSection::Albums, &Scope::All), Some(1));
+        assert_eq!(
+            local_active_index(NavSection::Artists, &Scope::All),
+            Some(1)
+        );
+        assert_eq!(
+            local_active_index(NavSection::Tracks, &Scope::Album("A".to_owned())),
+            Some(1)
+        );
+        assert_eq!(
+            local_active_index(NavSection::Library, &Scope::All),
+            Some(2)
+        );
+        assert_eq!(
+            local_active_index(NavSection::Tracks, &Scope::Favorites),
+            Some(2),
+            "我喜欢的音乐属于音乐库，进入详情时仍应点亮「音乐库」"
+        );
+        assert_eq!(
+            local_active_index(NavSection::Tracks, &Scope::Collection(CollectionId(7))),
+            Some(2),
+            "自建歌单属于音乐库，进入详情时仍应点亮「音乐库」"
+        );
+        assert_eq!(local_active_index(NavSection::Search, &Scope::All), None);
+        assert_eq!(local_active_index(NavSection::Settings, &Scope::All), None);
+        assert_eq!(local_active_index(NavSection::Plugins, &Scope::All), None);
     }
 }

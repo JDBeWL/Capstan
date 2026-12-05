@@ -45,9 +45,12 @@ impl LyricsView {
         }
         self.shown_cover.clone_from(&next_image);
 
-        let prev_cover = prev_track
-            .as_ref()
-            .and_then(|t| self.covers.read(cx).ready(t.id, cover_px));
+        let prev_cover = prev_track.as_ref().and_then(|t| {
+            let covers = self.covers.read(cx);
+            covers
+                .ready(t.id, cover_px)
+                .or_else(|| covers.fallback_ready(t.id, cover_px))
+        });
         // 缺少任一封面时退回单张，避免并排布局出现空位。
         let pair_images = match (&prev_cover, &next_image) {
             (Some(prev), Some(next)) if mixing => Some((Arc::clone(prev), Arc::clone(next))),
@@ -213,6 +216,14 @@ impl LyricsView {
                     )
                     .when(has_track, |row| row.child(heart)),
             )
+            .when(theme::is_industrial(), |col| {
+                col.child(
+                    div()
+                        .w(px(120.))
+                        .my(px(2.))
+                        .child(crate::common::ornament::tri_strip()),
+                )
+            })
             .child(artist_el)
             .child(album_el)
             .child(meta_compact(display, duration))

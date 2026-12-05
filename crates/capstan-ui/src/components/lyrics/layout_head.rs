@@ -210,7 +210,65 @@ pub(super) fn sample_rate_label(rate: u32) -> String {
     }
 }
 
-pub(super) fn split_budget(avail_w: f32, left_w: f32) -> f32 {
+/// 分栏歌词舞台的响应式几何参数，同时受可用宽度与视口高度约束。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SplitStage {
+    pub(super) pad_x: f32,
+    pub(super) gap: f32,
+    pub(super) cover_px: f32,
+    pub(super) left_w: f32,
+}
+
+/// 根据可用宽高推导分栏舞台的封面尺寸、列宽与间距；封面高度不超过剩余垂直空间，避免矮宽屏裁剪。
+pub(super) fn split_stage_metrics(avail_w: f32, avail_h: f32) -> SplitStage {
+    let (target_cover, pad_x, gap): (f32, f32, f32) = if avail_w >= 1640.0 {
+        (460.0, 72.0, 88.0)
+    } else if avail_w >= 1340.0 {
+        (400.0, 64.0, 72.0)
+    } else if avail_w >= 1060.0 {
+        (340.0, 48.0, 56.0)
+    } else {
+        (270.0, 40.0, 44.0)
+    };
+    let max_cover_by_h = (avail_h - 248.0).clamp(240.0, 500.0);
+    let cover_px = target_cover.min(max_cover_by_h);
+    SplitStage {
+        pad_x,
+        gap,
+        cover_px,
+        left_w: cover_px + 20.0,
+    }
+}
+
+pub(super) fn split_budget(avail_w: f32, stage: SplitStage) -> f32 {
     let inner_w = avail_w.min(theme::CONTENT_MAX_W);
-    (inner_w - 96.0 - left_w - 56.0).max(220.0)
+    (inner_w - 2.0 * stage.pad_x - stage.left_w - stage.gap).max(220.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{split_budget, split_stage_metrics};
+
+    #[test]
+    fn split_stage_scales_on_wide_displays_and_respects_height_cap() {
+        let standard = split_stage_metrics(1280.0, 608.0);
+        let wide = split_stage_metrics(1920.0, 968.0);
+        assert!(
+            wide.cover_px > standard.cover_px,
+            "1080p 宽屏封面 {} 应大于 720p 默认窗口 {}",
+            wide.cover_px,
+            standard.cover_px
+        );
+        assert!(
+            split_budget(1920.0, wide) > split_budget(1280.0, standard),
+            "宽屏歌词列预算应随容器宽度增长"
+        );
+
+        let short_ultrawide = split_stage_metrics(1920.0, 560.0);
+        assert!(
+            short_ultrawide.cover_px <= 320.0,
+            "矮宽屏封面 {} 必须受视口高度约束，避免纵向裁剪",
+            short_ultrawide.cover_px
+        );
+    }
 }

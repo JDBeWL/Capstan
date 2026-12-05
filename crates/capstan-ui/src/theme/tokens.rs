@@ -304,11 +304,11 @@ pub const GAP_XL: f32 = 24.0;
 pub const UNPLAYABLE_OPACITY: f32 = 0.5;
 
 /// 顶部栏高度。
-pub const TOP_BAR_H: f32 = 64.0;
+pub const TOP_BAR_H: f32 = 48.0;
 /// 底栏高度。窄窗口只换排布，不再加高。
 pub const BOTTOM_BAR_H: f32 = 64.0;
-/// 主内容区最大阅读宽度。
-pub const CONTENT_MAX_W: f32 = 1240.0;
+/// 主内容区最大阅读宽度，兼顾 1080p 满铺与 2K/4K 宽屏的居中比例。
+pub const CONTENT_MAX_W: f32 = 1760.0;
 
 /// 页面内容的左右边距。页头、区块与卡片共用这一条竖线。
 pub const PAGE_PAD: f32 = GAP_XL;

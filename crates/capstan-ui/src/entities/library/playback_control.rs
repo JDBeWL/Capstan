@@ -300,11 +300,8 @@ impl LibraryEntity {
         } else {
             // 优先最近没播过的歌，每次起手都不重复上一轮。
             let recent: HashSet<TrackId> = self
-                .user
-                .recents
-                .newest(super::daily::RECENT_WINDOW)
-                .iter()
-                .copied()
+                .local_recent_ids(super::daily::RECENT_WINDOW)
+                .into_iter()
                 .collect();
             let fresh: Vec<TrackId> = playable
                 .iter()

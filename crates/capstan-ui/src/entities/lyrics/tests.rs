@@ -576,3 +576,46 @@ fn plugin_lyrics_preserve_translation_and_romaji() {
         Some("mou tonari ni wa inakatta")
     );
 }
+
+#[test]
+fn plugin_lyrics_reject_credit_only_and_instrumental_documents() {
+    let raw = capstan_plugin_host::PluginLyricDocument {
+        lines: vec![
+            capstan_plugin_host::PluginLyricLine {
+                start_ms: 0,
+                end_ms: 1000,
+                words: vec![capstan_plugin_host::PluginLyricWord {
+                    start_ms: 0,
+                    end_ms: 1000,
+                    text: "作词 : 某人".to_owned(),
+                }],
+                translation: None,
+                romaji: None,
+            },
+            capstan_plugin_host::PluginLyricLine {
+                start_ms: 1000,
+                end_ms: 2000,
+                words: vec![capstan_plugin_host::PluginLyricWord {
+                    start_ms: 1000,
+                    end_ms: 2000,
+                    text: "作曲 : 平行四界Quadimension".to_owned(),
+                }],
+                translation: None,
+                romaji: None,
+            },
+        ],
+        offset_ms: 0,
+        synced: true,
+    };
+    let candidate = capstan_lyrics::DynamicLyricCandidate {
+        provider: capstan_lyrics::LyricProviderId::new("plugin:community.netease"),
+        provider_song_id: "song:2".to_owned(),
+        title: "荼蘼".to_owned(),
+        artists: vec!["平行四界Quadimension".to_owned()],
+        album: Some("荼蘼".to_owned()),
+        duration: Some(Duration::from_secs(170)),
+        score: 100,
+    };
+    let err = plugin_lyric_to_document(&raw, "网易云音乐", &candidate).unwrap_err();
+    assert_eq!(err, LyricsError::NoLyrics);
+}

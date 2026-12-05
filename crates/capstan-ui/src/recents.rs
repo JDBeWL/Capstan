@@ -41,6 +41,11 @@ impl Recents {
         &self.ids[..limit.min(self.ids.len())]
     }
 
+    /// 全部记录，最近在前。
+    pub fn all(&self) -> &[TrackId] {
+        &self.ids
+    }
+
     pub fn is_empty(&self) -> bool {
         self.ids.is_empty()
     }

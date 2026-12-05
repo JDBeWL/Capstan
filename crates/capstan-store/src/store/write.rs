@@ -428,6 +428,10 @@ pub(crate) fn cover_index_record_in(
     Ok(())
 }
 
+pub(crate) fn clear_cover_index_in(conn: &Connection) -> Result<usize, StoreError> {
+    Ok(conn.execute("DELETE FROM cover_index", [])?)
+}
+
 pub(crate) fn id_to_sql(id: TrackId) -> i64 {
     i64::from_ne_bytes(id.0.to_ne_bytes())
 }

@@ -2,6 +2,8 @@
 mod tests {
     use super::super::appearance::{provider_chip_colors, provider_display_order};
     use super::super::audio::pretty_keys;
+    use super::super::{format_cache_usage, format_clear_summary};
+    use crate::persist::{CacheScope, CacheUsage, ClearReport};
     use crate::theme;
     use capstan_lyrics::LyricProvider;
 
@@ -54,6 +56,41 @@ mod tests {
         assert_eq!(
             provider_display_order(&[Netease, Kugou]),
             [Netease, Kugou, QqMusic]
+        );
+    }
+
+    #[test]
+    fn cache_usage_and_clear_summaries_cover_empty_partial_and_skipped_cases() {
+        assert_eq!(format_cache_usage(None), "正在计算…");
+        assert_eq!(format_cache_usage(Some(CacheUsage::default())), "0 B");
+        assert_eq!(
+            format_cache_usage(Some(CacheUsage {
+                cover_files: 3,
+                cover_bytes: 2 * 1024 * 1024,
+                stream_files: 1,
+                stream_bytes: 10 * 1024 * 1024,
+            })),
+            "12.0 MB（封面 2.0 MB · 流媒体 10.0 MB）"
+        );
+
+        assert_eq!(
+            format_clear_summary(CacheScope::Covers, ClearReport::default()),
+            "已清空封面缓存（磁盘无缓存文件）"
+        );
+        assert_eq!(
+            format_clear_summary(CacheScope::Streams, ClearReport::default()),
+            "流媒体缓存已为空"
+        );
+        assert_eq!(
+            format_clear_summary(
+                CacheScope::All,
+                ClearReport {
+                    removed_files: 5,
+                    freed_bytes: 5 * 1024 * 1024,
+                    skipped_files: 1,
+                }
+            ),
+            "已清理全部缓存 5 个文件（释放 5.0 MB），1 个使用中的文件已保留"
         );
     }
 }

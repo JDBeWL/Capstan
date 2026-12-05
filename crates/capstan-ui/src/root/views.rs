@@ -133,10 +133,8 @@ pub(super) fn build_views(
         Sidebar::new(
             shell.clone(),
             library.clone(),
-            playback.clone(),
             covers.clone(),
-            toast.clone(),
-            settings.clone(),
+            search.clone(),
             plugin_host.cloned(),
             cx,
         )
@@ -207,15 +205,7 @@ pub(super) fn build_views(
             cx,
         )
     });
-    let top_bar = cx.new(|cx| {
-        TopBar::new(
-            shell.clone(),
-            library.clone(),
-            search.clone(),
-            plugin_host.cloned(),
-            cx,
-        )
-    });
+    let top_bar = cx.new(|cx| TopBar::new(shell.clone(), library.clone(), settings.clone(), cx));
     let plugin_center = cx.new(|cx| {
         PluginCenterView::new(
             plugin_host.cloned(),
