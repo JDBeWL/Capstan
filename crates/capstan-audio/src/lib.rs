@@ -1,7 +1,6 @@
-//! 音频内核。cpal 的 `Stream` 不实现 `Send`，音频对象只能活在一条专属线程上。
-//! 共享输出与独占输出共用非实时混音推流管线 [`pipeline::MixPipeline`] 与无锁采样环 [`ring::SampleRing`]，
-//! 实时输出回调严格零分配、零锁。
-//! UI 经 [`PlayerCommand`] / [`PlayerEvent`] 两条单向通道与它打交道，高频进度走带序列锁的 [`Snapshot`]。
+//! 音频内核。cpal 的 `Stream` 不实现 `Send`，音频对象只能活在一条专属线程上，共享输出
+//! 与独占输出共用非实时混音管线 [`pipeline::MixPipeline`] 和无锁采样环 [`ring::SampleRing`]。
+//! 实时回调零分配、零锁；UI 经 [`PlayerCommand`]、[`PlayerEvent`] 交互，进度走 [`Snapshot`]。
 
 pub mod backend;
 pub mod command;

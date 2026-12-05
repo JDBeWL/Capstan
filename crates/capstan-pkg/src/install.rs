@@ -1,8 +1,6 @@
-//! 主题包安装：从仓库链接或包直链下载 ZIP，走统一的安全解压与验收，再原子替换到
-//! 用户数据目录的 `themes/`。网络层只在这里使用阻塞 `reqwest`，调用方应放到后台线程。
-//!
-//! 更新策略：先把旧目录改名为 `.bak`，新包提交成功后再删备份；提交失败则恢复旧目录，
-//! 保证「检查更新失败」不会把已安装主题弄丢。
+//! 主题包安装。从仓库链接或包直链下载 ZIP，经统一的安全解压与验收后原子替换到
+//! 用户数据目录的 `themes/`；网络层只在这里使用阻塞 `reqwest`，调用方应放到后台线程。
+//! 更新时旧目录先改名为 `.bak`，提交成功后再删备份，失败则恢复，不会弄丢已安装主题。
 
 use std::fs;
 use std::io::Read;
@@ -42,10 +40,9 @@ pub struct InstalledPlugin {
     pub permissions: PermissionSet,
 }
 
-/// 两阶段插件安装的「暂存等待确认」句柄。
-///
-/// 供 UI 渲染安装/升级确认卡（来源、版本、SHA-256 指纹、权限列表与升级新增权限 diff）；
-/// 若用户取消（结构体被 `Drop` 且未调用 [`commit_prepared_plugin`]），会自动清理暂存目录与临时压缩包。
+/// 两阶段插件安装的「暂存等待确认」句柄，供 UI 渲染安装或升级确认卡，内容含来源、
+/// 版本、SHA-256 指纹、权限列表与升级新增权限。用户取消时结构体被 `Drop` 且未调用
+/// [`commit_prepared_plugin`]，暂存目录与临时压缩包会自动清理。
 #[derive(Debug)]
 pub struct PendingPluginInstall {
     pub id: String,
@@ -96,10 +93,9 @@ pub enum PluginUpdateCheck {
     Available(Box<PendingPluginInstall>),
 }
 
-/// 从用户粘贴的链接安装或更新主题包。
-///
-/// 支持仓库主页、Tag/Release、Monorepo 子目录与 `.capstan-theme` 直链。
-/// 仓库链接优先用源码归档 ZIP（无需 Release 资产）；找不到 `main` 时自动尝试 `master`。
+/// 从用户粘贴的链接安装或更新主题包。支持仓库主页、Tag、Release、Monorepo 子目录
+/// 与 `.capstan-theme` 直链；仓库链接优先用源码归档 ZIP，无需 Release 资产，
+/// 找不到 `main` 时自动尝试 `master`。
 pub fn install_theme_from_link(
     input: &str,
     themes_root: &Path,
@@ -191,12 +187,9 @@ pub fn install_theme_from_link(
     finish_install(&staged, themes_root, &record, Some(&zip_path))
 }
 
-/// 两阶段安装（第一步）：从独立仓库链接或 `.capstan-pkg` 直链下载、校验并暂存插件，
-/// 返回等待用户确认权限卡的 [`PendingPluginInstall`]。
-///
-/// - 仓库链接优先通过托管平台 Release API 查找预编译 `.capstan-pkg` 资产及可选 `SHA256SUMS` / `.sha256`；
-/// - 若仓库未发布预编译 `.capstan-pkg`，直接返回可操作提示，绝不在用户机器上执行任意构建脚本；
-/// - 若目标插件已安装，自动读取旧清单计算 [`PermissionDelta`] 供升级二次确认。
+/// 两阶段安装的第一步，从仓库链接或 `.capstan-pkg` 直链下载、校验并暂存插件，
+/// 返回等待确认权限卡的 [`PendingPluginInstall`]。仓库链接优先取 Release 预编译资产，
+/// 未发布时直接提示而不在本机构建；升级时读取旧清单计算 [`PermissionDelta`]。
 pub fn prepare_plugin_from_link(
     input: &str,
     plugins_root: &Path,
@@ -665,10 +658,8 @@ fn finish_plugin_install(
     }
 }
 
-/// 从仓库链接安装仓库内声明的全部插件包。
-///
-/// 仓库根有 `capstan-repo.toml` 时按索引里的 `kind = "plugin"` 条目逐个暂存安装；
-/// 没有索引时退回单插件安装。
+/// 从仓库链接安装仓库内声明的全部插件包。根目录有 `capstan-repo.toml` 时，
+/// 按索引里的 `kind = "plugin"` 条目逐个暂存安装；没有索引时退回单插件安装。
 pub fn install_plugins_from_link(
     input: &str,
     plugins_root: &Path,
@@ -776,10 +767,9 @@ pub fn install_plugins_from_link(
     result
 }
 
-/// 从仓库链接安装仓库内声明的全部主题包。
-///
-/// 仓库根目录有 `capstan-repo.toml` 时按索引批量安装其中的 `kind = "theme"` 条目；
-/// 没有索引时退回单包安装，行为与 [`install_theme_from_link`] 一致。
+/// 从仓库链接安装仓库内声明的全部主题包。根目录有 `capstan-repo.toml` 时，
+/// 按索引批量安装 `kind = "theme"` 条目；没有索引时退回单包安装，
+/// 行为与 [`install_theme_from_link`] 一致。
 pub fn install_themes_from_link(
     input: &str,
     themes_root: &Path,

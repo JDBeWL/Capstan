@@ -145,11 +145,9 @@ pub fn stripe_fill(angle: f32, width: f32, gap: f32, color: Rgba) -> AnyElement 
     .into_any_element()
 }
 
-/// 两角各一片极淡的等高线，不闭合。几何由 [`crate::common::contour`] 生成，
-/// 坡度叠加涟漪，只留横穿整片的开放线。
-///
-/// 纹理主题本身已有贴图背景，不再叠加等高线；切换主题时旧背景若被
-/// GPUI 复用，这里的短路也能避免旧主题的细线残留。
+/// 两角各一片极淡的等高线，不闭合。几何由 [`crate::common::contour`] 生成，坡度
+/// 叠加涟漪，只留横穿整片的开放线。纹理主题已有贴图背景，不再叠加等高线；切换
+/// 主题时旧背景若被 GPUI 复用，这里的短路也能避免旧主题的细线残留。
 pub fn contour_fill() -> AnyElement {
     if theme::is_textured() {
         return div().absolute().into_any_element();
@@ -440,10 +438,9 @@ fn stamp(
     }
 }
 
-/// 页面背景。槽位决定等高线、堆叠贴图或纯色。
-///
-/// 以主题代次作为元素 ID：切主题时强制重建背景子树，避免旧主题的
-/// `canvas` 图层（尤其是等高线/水印）在新主题下残留成细线。
+/// 页面背景，槽位决定等高线、堆叠贴图或纯色。以主题代次作为元素 ID，切主题时
+/// 强制重建背景子树，避免旧主题的 `canvas` 图层（尤其是等高线或水印）在新主题
+/// 下残留成细线。
 pub fn page_backdrop() -> AnyElement {
     div()
         .id(SharedString::from(format!(

@@ -1,9 +1,6 @@
-//! 仓库链接解析。零 Git、零本地工具链：把用户粘贴的链接规范化成
-//! 「平台 + 仓库 + 引用 + 子目录」或「包文件直链」，后续下载只需 `reqwest`。
-//!
-//! 支持：GitHub / GitLab / Gitea / Codeberg 仓库主页、Tag、Release、
-//! Monorepo 子目录、`github:owner/repo[/sub][@ref]` 简写，以及 `.capstan-theme`
-//! / `.capstan-pkg` 直链。
+//! 仓库链接解析。零 Git、零本地工具链，把用户粘贴的链接规范化成「平台 + 仓库 +
+//! 引用 + 子目录」或「包文件直链」，后续下载只需 `reqwest`。覆盖 GitHub、GitLab、
+//! Gitea、Codeberg 的仓库主页、Tag 与 Release，以及 Monorepo 子目录与简写形式。
 
 use serde::{Deserialize, Serialize};
 

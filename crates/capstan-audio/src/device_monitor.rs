@@ -86,12 +86,9 @@ impl Drop for DeviceMonitor {
     }
 }
 
-/// Windows：注册系统设备通知，并保留低频快照校验兜底。
-///
-/// 实测仅靠 `IMMNotificationClient` 时，部分 USB DAC 在插入瞬间会先触发 `OnDeviceAdded`，
-/// 隔 150~400ms 才真正变为 `DEVICE_STATE_ACTIVE`（此时 cpal 才能枚举到），且部分驱动会丢通知；
-/// 同时必须让 `DeviceEnumerator` 与注册句柄一同保活。因此在事件触发后立即合并 100ms 突发回调并
-/// 通知控制线程，并在 350ms 后补做一次稳定复检，空闲时每秒对比一次设备快照作为兜底。
+/// Windows 注册系统设备通知，并用低频快照校验兜底。部分 USB DAC 触发 `OnDeviceAdded`
+/// 后要隔 150~400ms 才进入 `DEVICE_STATE_ACTIVE`，部分驱动还会丢通知，因此回调先合并
+/// 100ms 突发，350ms 后复检，空闲时每秒比对一次快照；枚举器与注册句柄须一同保活。
 #[cfg(windows)]
 fn event_loop(
     signals: &Sender<DeviceSignal>,

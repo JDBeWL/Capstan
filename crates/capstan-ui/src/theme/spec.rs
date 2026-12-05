@@ -1,7 +1,5 @@
-//! 内置 `Default` 主题规格。
-//!
-//! 主程序只编译进 `Default`；Endfield、Shittim 等主题全部由主题包提供。
-//! 这里保留一套最小的派生逻辑，供主题包缺失时兜底。
+//! 内置 `Default` 主题规格。主程序只编译进 `Default`，Endfield、Shittim 等主题全部
+//! 由主题包提供；这里保留一套最小的派生逻辑，供主题包缺失时兜底。
 
 use capstan_theme::{
     CardShadow, Corner, CornerCut, FontFallbacks, Geometry, Motion, Radius, ThemeTokens, Typography,

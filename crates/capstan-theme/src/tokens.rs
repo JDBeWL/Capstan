@@ -335,10 +335,8 @@ impl TokenOverrides {
         }
     }
 
-    /// 先把显式值压到基线，再按规则补齐未显式给出的派生色。
-    ///
-    /// 派生只读取最终的基础色，所以社区主题改一个 `signal` 就能让选中行、条纹与
-    /// 战术高亮一起跟着变，而不必逐条配置。
+    /// 先把显式值压到基线，再按规则补齐未显式给出的派生色。派生只读取最终的基础色，
+    /// 因此社区主题只改一个 `signal`，选中行、条纹与战术高亮就会一起变化，不必逐条配置。
     #[must_use]
     pub fn resolve(&self, base: &ThemeTokens) -> ThemeTokens {
         let mut out = *base;

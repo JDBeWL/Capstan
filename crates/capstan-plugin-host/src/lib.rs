@@ -1,7 +1,6 @@
-//! 插件宿主：把注册表、权限门控、HTTP 代理、存储、凭据与熔断器装在一起。
-//!
-//! 本 crate 不依赖 GPUI，也不依赖 `wasmtime`；WASM 实例由 `capstan-plugin-wasm`
-//! 通过 trait 注入，方便单独测试宿主策略。
+//! 插件宿主，把注册表、权限门控、HTTP 代理、存储、凭据与熔断器装在一起。
+//! 本 crate 不依赖 GPUI，也不依赖 `wasmtime`。WASM 实例由 `capstan-plugin-wasm`
+//! 通过 trait 注入，宿主策略可以脱离运行时单独测试。
 
 pub mod bus;
 pub mod config;

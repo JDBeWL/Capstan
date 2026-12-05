@@ -1,7 +1,6 @@
-//! 托管平台 Release 资产解析（GitHub / GitLab / Gitea / Codeberg）。
-//!
-//! 独立功能插件仓库通过 Release 分发预编译的 `.capstan-pkg` 与可选 `SHA256SUMS`；
-//! 主题包同样优先取 Release `.capstan-theme`，若无 Release 则由调用方回退到分支源码归档。
+//! 托管平台 Release 资产解析，覆盖 GitHub、GitLab、Gitea 与 Codeberg。独立功能插件
+//! 仓库通过 Release 分发预编译的 `.capstan-pkg` 与可选 `SHA256SUMS`；主题包同样优先
+//! 取 Release `.capstan-theme`，若无 Release 则由调用方回退到分支源码归档。
 
 use std::io::Read;
 use std::time::Duration;

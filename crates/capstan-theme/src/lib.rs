@@ -1,7 +1,6 @@
-//! Capstan 主题引擎的纯数据层：`theme.toml` 解析、语义令牌合并与派生、目录包加载。
-//!
-//! 不依赖 GPUI。UI 只把 [`ThemeTokens`] 映射成 `Rgba`、把 [`Slot`] 交给表面渲染器；
-//! 这样主题包可以在无窗口测试与 CI 里完整验收。
+//! Capstan 主题引擎的纯数据层，负责 `theme.toml` 解析、语义令牌合并与派生、目录包
+//! 加载。不依赖 GPUI，UI 只把 [`ThemeTokens`] 映射成 `Rgba`、把 [`Slot`] 交给表面
+//! 渲染器，因此主题包可以在无窗口测试与 CI 里完整验收。
 
 pub mod color;
 pub mod error;

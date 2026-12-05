@@ -512,10 +512,9 @@ fn is_hex_rgb(raw: &str) -> bool {
     hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// 包内相对路径：非空、正斜杠分隔、无 `..`、无盘符、无前导斜杠、无控制字符。
-///
-/// 主题包与插件包共用同一套判定；`capstan-theme` 里有一份等价实现，
-/// 因为主题 crate 不依赖插件契约，两份都只做纯字符串判断，不会出现语义漂移。
+/// 包内相对路径必须非空、以正斜杠分隔，且不含 `..`、盘符、前导斜杠与控制字符。
+/// 主题包与插件包共用同一套判定。主题 crate 不依赖插件契约，因此 `capstan-theme`
+/// 里保留一份等价的纯字符串实现，两侧语义不会漂移。
 #[must_use]
 pub fn is_safe_relative_path(raw: &str) -> bool {
     if raw.is_empty() || raw.starts_with('/') || raw.starts_with('\\') || raw.contains(':') {

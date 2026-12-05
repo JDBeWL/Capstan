@@ -157,11 +157,9 @@ fn render_ass(lyrics: &Lyrics, source_label: &str) -> String {
     out
 }
 
-/// 原文行按 `{\kf}` 逐字写出。`{\kf}` 的单位是厘秒，和 ASS 时间戳同一精度。
-///
-/// 每个字的时长不能单独向上取整：15 个字各多算不到 9 ms，累积起来能把行尾顶出去，
-/// 而 `Dialogue` 的结束时刻是向下取整的绝对时间。读回时落在行尾之后的尾字会被丢掉，
-/// 于是「写出去再读回来」少一个字。这里改成按绝对厘秒定位，并一律夹在行内。
+/// 原文行按 `{\kf}` 逐字写出。`{\kf}` 的单位是厘秒，与 ASS 时间戳精度相同；每个字的
+/// 时长不能单独向上取整，15 个字各多算不到 9 ms，累积后会把行尾顶出去。`Dialogue`
+/// 的结束时刻向下取整，回读时行尾之后的尾字会被丢弃，因此这里按绝对厘秒定位并夹在行内。
 fn original_ass_text(line: &LyricLine) -> String {
     let spelled: String = line.words.iter().map(|word| word.text.as_str()).collect();
     if line.words.len() <= 1 || spelled != line.text {

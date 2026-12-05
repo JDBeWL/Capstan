@@ -207,10 +207,9 @@ impl AnalysisEntity {
         self.results.contains_key(&id)
     }
 
-    /// 丢掉这些曲目的内存分析结果，让它们重新可被排队分析。
-    /// 文件内容被替换（重读标签发现指纹对不上）或曲目被移出曲库时都要走这里：
-    /// 结果按 id 缓存，不丢的话 [`Self::request`] 会认为「已经分析过」，旧 BPM 永远跟着这个 id。
-    /// 磁盘缓存故意保留，撤销删除或再次导入时能从缓存直接恢复，不必重新解码。
+    /// 丢掉这些曲目的内存分析结果，让它们重新可被排队分析。文件内容被替换或曲目被
+    /// 移出曲库时都要走这里，因为结果按 id 缓存，不丢的话 [`Self::request`] 会认为
+    /// 「已经分析过」，旧 BPM 会一直跟着这个 id。磁盘缓存保留，撤销删除后可直接恢复。
     pub fn forget(&mut self, ids: &[TrackId], cx: &mut Context<Self>) {
         let mut changed = false;
         for id in ids {

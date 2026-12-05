@@ -1,7 +1,6 @@
-//! 扩展包安装层：仓库链接解析、多包索引、安全 ZIP 解压、SHA-256、来源记录与主题包下载安装。
-//!
-//! 解析与验收不触网；只有 [`install_theme_from_link`] 会在后台线程发起 HTTP 下载，
-//! 因此安装核心可被本地 ZIP 与 `wiremock` 完整测试。
+//! 扩展包安装层，负责仓库链接解析、多包索引、安全 ZIP 解压、SHA-256、来源记录与
+//! 主题包下载安装。解析与验收不触网，只有 [`install_theme_from_link`] 会在后台线程
+//! 发起 HTTP 下载，因此安装核心可被本地 ZIP 与 `wiremock` 完整测试。
 
 pub mod digest;
 pub mod error;

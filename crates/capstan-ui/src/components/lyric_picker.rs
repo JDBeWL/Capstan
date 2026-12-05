@@ -327,9 +327,9 @@ impl LyricPicker {
         let title = self.title_input.read(cx).value().to_string();
         let artists = self.artist_input.read(cx).value().to_string();
         let query = manual_query(&track, &title, &artists);
-        // 这里刻意不清空 `candidates` 与 `errors`：弹窗高度是按候选列表撑开的，
-        // 搜索一开始就清空会让窗口先缩回去、结果回来再涨起来，整个过程高度抖两次。
-        // 旧列表继续占位，等 `on_search_finished` 用新结果整体替换，只变一次。
+        // 这里不清空 `candidates` 与 `errors`，因为弹窗高度按候选列表撑开，搜索开始时清空
+        // 会使窗口先收缩、结果返回后再扩张，高度变化两次。旧列表继续占位，由
+        // `on_search_finished` 用新结果整体替换，高度只变化一次。
         self.selected = None;
         self.preview = None;
         self.preview_candidate = None;

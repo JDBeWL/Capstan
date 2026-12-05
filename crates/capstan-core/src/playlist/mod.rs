@@ -1,8 +1,6 @@
-//! 曲库与播放队列的正交领域模型。
-//!
-//! [`TrackCatalog`] 只管曲目、导入顺序、排序与分析 BPM；[`PlaybackQueue`] 只管播放顺序、
-//! 显式队列、游标与 [`OrderMode`] / [`RepeatMode`] 两条独立模式轴。`Playlist` 是两者的
-//! 兼容门面，旧调用点可以继续按原有 API 使用。
+//! 曲库与播放队列的正交领域模型。[`TrackCatalog`] 只管曲目、导入顺序、排序与分析
+//! BPM；[`PlaybackQueue`] 只管播放顺序、显式队列、游标与 [`OrderMode`]、[`RepeatMode`]
+//! 两条独立模式轴。`Playlist` 是两者的兼容门面，旧调用点可按原有 API 继续使用。
 
 mod catalog;
 mod queue;

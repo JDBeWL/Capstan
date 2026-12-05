@@ -1,8 +1,6 @@
-//! Capstan 的扩展契约层：包 ID、权限模型、插件清单、媒体与事件 DTO，以及 WIT 定义。
-//!
-//! 本 crate 只有数据与纯函数：不依赖 GPUI，也不依赖 `wasmtime`。
-//! 宿主（`capstan-plugin-host`）与插件（任意 Component Model 语言）共用同一份契约，
-//! 从而避免 ABI、字段名与权限语义在两侧各写一遍后漂移。
+//! Capstan 的扩展契约层，包含包 ID、权限模型、插件清单、媒体与事件 DTO，以及 WIT
+//! 定义。本 crate 只有数据与纯函数，不依赖 GPUI 与 `wasmtime`；宿主和插件共用同一份
+//! 契约，避免 ABI、字段名与权限语义在两侧各写一遍后漂移。
 
 pub mod error;
 pub mod events;

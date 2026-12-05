@@ -1,6 +1,6 @@
-//! 内部块级 PCM 音频流抽象，替代 `rodio::Source`。
-//! 所有解码器、重采样器、声道转换器与混音源共享这一套类型，支持块级 `read_interleaved`
-//! 以降低热路径上的逐样本虚分发开销，同时保留 `Iterator<Item = f32>` 便于测试与组合。
+//! 内部块级 PCM 音频流抽象。
+//! 所有解码器、重采样器、声道转换器与混音源共享这一套类型，块级 `read_interleaved`
+//! 摊薄热路径上的逐样本虚分发开销，`Iterator<Item = f32>` 则供组合器复用。
 
 use std::num::{NonZeroU16, NonZeroU32};
 use std::time::Duration;

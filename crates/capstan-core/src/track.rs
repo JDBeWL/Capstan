@@ -144,7 +144,7 @@ impl FileStamp {
     }
 
     /// 确定的「换了一份文件」：两边都读到了时间戳且对不上。与 [`Self::matches`] 的 `false`
-    /// 不同，这里不把「拿不准」算成变化——旧存档没有指纹，重读一遍不该把整库分析结果作废，
+    /// 不同，这里不把「拿不准」算成变化。旧存档没有指纹，重读一遍不该把整库分析结果作废，
     /// 而那些结果在下次启动读缓存时会因指纹不符被自然丢弃。
     pub fn replaced_by(&self, other: &Self) -> bool {
         self.modified.is_some() && other.modified.is_some() && !self.matches(other)

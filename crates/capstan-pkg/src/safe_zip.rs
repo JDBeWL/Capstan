@@ -1,10 +1,6 @@
-//! 安全 ZIP 解压。安装链路的第一个硬防线：
-//!
-//! * 拦截 Zip-Slip：绝对路径、`..`、盘符、反斜杠统一归一化后逐段检查；
-//! * 拦截 ZIP 炸弹：文件数、单文件体积、解压总体积三重上限，且实际写入量再校验一次；
-//! * 拦截符号链接与特殊文件，避免解压后在用户目录里制造任意指向。
-//!
-//! `.capstan-theme` 与 `.capstan-pkg` 都走这里，解压结果再由主题/插件各自的校验器验收。
+//! 安全 ZIP 解压，安装链路的第一道防线。绝对路径、`..`、盘符与反斜杠统一归一化后
+//! 逐段检查以拦截 Zip-Slip；文件数、单文件体积与解压总体积设三重上限，并按实际写入量
+//! 再校验一次以拦截 ZIP 炸弹；符号链接与特殊文件一律拒绝，解压结果再由各自的校验器验收。
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -226,10 +222,9 @@ fn normalize_entry_name(raw: &str, max_depth: usize) -> Result<String, PkgError>
     Ok(segments.join("/"))
 }
 
-/// 在解压目录里定位包根：包含 `manifest`（`theme.toml` / `manifest.toml`）的目录。
-///
-/// 归档通常带一层 `repo-main/` 前缀；Monorepo 还可能在更深处。`subpath`
-/// 优先精确命中，其次按后缀匹配（`repo-main/packages/themes/x` 以 `packages/themes/x` 结尾）。
+/// 在解压目录里定位包根，即包含 `manifest`（`theme.toml` 或 `manifest.toml`）的目录。
+/// 归档通常带一层 `repo-main/` 前缀，Monorepo 还可能更深。`subpath` 优先精确命中，
+/// 其次按后缀匹配，如 `repo-main/packages/themes/x` 以 `packages/themes/x` 结尾。
 pub fn find_package_root(
     root: &Path,
     subpath: Option<&str>,

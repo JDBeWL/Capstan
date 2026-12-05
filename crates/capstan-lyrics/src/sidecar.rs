@@ -113,8 +113,8 @@ fn replace_sidecars_with_rename(
 }
 
 /// 不留备份的替换：先删掉旧侧文件，再把临时文件改名就位。
-/// 留着备份必须先把旧文件改名走，而 Windows 上 `rename` 的目标存在就会失败——
-/// 所以「不备份」只能是删。旧内容就此消失，调用方必须在界面上问过用户。
+/// 留着备份必须先把旧文件改名走，而 Windows 上 `rename` 的目标存在就会失败，
+/// 所以「不备份」只能选择删除。旧内容就此消失，调用方必须在界面上问过用户。
 fn overwrite_sidecars(
     temporary: &Path,
     target: &Path,
@@ -142,10 +142,9 @@ fn overwrite_sidecars(
     Ok(())
 }
 
-/// 回读校验：写出去的东西必须还能被自己读回来。
-///
-/// 逐字区间允许零时长——QQ 把 `(`、`”`、`・` 这类不发声的符号标成 `(t,0)`，导出时就是
-/// `{\kf0}`，读回来正好是起点等于终点的字。要求严格正时长会把整首歌判成坏时间轴。
+/// 回读校验，写出去的内容必须还能被读回来。逐字区间允许零时长，QQ 把 `(`、`”`、
+/// `・` 这类不发声的符号标成 `(t,0)`，导出为 `{\kf0}`，读回来正好是起点等于终点
+/// 的字；要求严格正时长会把整首歌判成坏时间轴。
 fn validate_body(body: &str) -> Result<(), LyricsError> {
     let parsed = capstan_core::lyrics::parse_document(body);
     if parsed.lines.is_empty() {

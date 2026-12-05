@@ -1,7 +1,6 @@
-//! 后台异步文件打开、跳转与预填工作线程（`capstan-audio-loader`）。
-//! 将磁盘打开、容器索引（如 `WavPack` 整文件读取）与 `prefill` 从音频控制线程剥离，
-//! 确保慢盘或大文件切歌期间，控制线程仍能微秒级响应暂停、音量与连续快切。
-//! 通过单调递增的世代号（`load_gen` / `preload_gen`）自动丢弃过期的在途加载请求。
+//! 后台异步文件打开、跳转与预填工作线程（`capstan-audio-loader`）。将磁盘打开、
+//! 容器索引（如 `WavPack` 整文件读取）与 `prefill` 从控制线程剥离，确保慢盘或大文件
+//! 切歌期间仍能微秒级响应暂停、音量与快切；世代号 `load_gen` 与 `preload_gen` 丢弃过期请求。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

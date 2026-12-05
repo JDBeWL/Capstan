@@ -1,7 +1,5 @@
-//! 已激活主题的全局快照。
-//!
-//! UI 只读这一层：色板、圆角、动效、字体回退与表面槽位都从这里取。
-//! 读取路径带线程本地缓存，按代次失效；切换主题只写一次全局状态并推进代次。
+//! 已激活主题的全局快照。UI 只读这一层，色板、圆角、动效、字体回退与表面槽位都从
+//! 这里取。读取路径带线程本地缓存，按代次失效；切换主题只写一次全局状态并推进代次。
 //! 内置 `Default` 是唯一编译进二进制的主题，其余主题包从用户数据目录加载。
 
 use std::cell::RefCell;
@@ -111,10 +109,9 @@ pub fn themes_dir() -> Option<PathBuf> {
     capstan_store::persist::data_dir().map(|dir| dir.join("themes"))
 }
 
-/// 主题包搜索路径：用户数据目录，以及显式指定的开发期目录。
-///
-/// 正式主题包独立发布；主仓库不内置 `packages/themes` 约定。
-/// 本地验收时设置 `CAPSTAN_THEME_DEV_ROOT` 指向临时主题根目录即可。
+/// 主题包搜索路径，包括用户数据目录与显式指定的开发期目录。正式主题包独立发布，
+/// 主仓库不内置 `packages/themes` 约定；本地验收时把 `CAPSTAN_THEME_DEV_ROOT`
+/// 指向临时主题根目录即可。
 #[must_use]
 pub fn theme_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
@@ -178,10 +175,8 @@ pub fn uninstall(id: &str) -> Result<bool, String> {
     Ok(was_active)
 }
 
-/// 按包内清单的 ID 定位目录。
-///
-/// 不能直接拼 `themes/<id>`：开发期仓库目录叫 `shittim`，而包 ID 是
-/// `official.shittim`；已安装目录又确实叫 ID。两种布局都要兼容。
+/// 按包内清单的 ID 定位目录。不能直接拼 `themes/<id>`，因为开发期仓库目录叫
+/// `shittim`，包 ID 却是 `official.shittim`；已安装目录又确实叫 ID，两种布局都须兼容。
 fn locate_package(id: &str) -> Option<PathBuf> {
     for root in theme_roots() {
         let direct = root.join(id);

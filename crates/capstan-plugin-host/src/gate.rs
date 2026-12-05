@@ -44,10 +44,9 @@ impl PermissionGate {
         }
     }
 
-    /// 校验插件通过 `host-http` 主动发起的 API 请求：
-    /// - 仅允许 `http` / `https`；
-    /// - 公网地址必须命中 `network` 域名白名单；
-    /// - 回环/链路本地/私网地址默认一律拦截（防 SSRF），仅在显式授予 `network.private` 时放行。
+    /// 校验插件通过 `host-http` 主动发起的 API 请求。仅允许 `http` 与 `https`；公网地址
+    /// 必须命中 `network` 域名白名单；回环、链路本地与私网地址默认一律拦截以防 SSRF，
+    /// 仅在显式授予 `network.private` 时放行。
     pub fn authorize_url(&self, raw: &str) -> Result<Url, HostError> {
         let url = parse_http_url(&self.plugin, raw)?;
         let host = extract_host(&self.plugin, raw, &url)?;
@@ -65,10 +64,9 @@ impl PermissionGate {
         Ok(url)
     }
 
-    /// 校验插件返回的音频流 / 封面地址（由宿主音频与封面引擎拉取）：
-    /// - 支持 `network` 白名单、`media_domains` 通配白名单，或 `media_cdn = true` 的公网 CDN 拉取；
-    /// - 无论是否开启 `media_cdn`，回环/链路本地/私网地址都强制防 SSRF 拦截，
-    ///   除非插件显式获得 `network.private` 权限（面向局域网自建服如 Navidrome / Jellyfin）。
+    /// 校验插件返回的音频流与封面地址，由宿主音频及封面引擎拉取。支持 `network` 白名单、
+    /// `media_domains` 通配白名单，或 `media_cdn = true` 的公网 CDN 拉取。回环、链路本地
+    /// 与私网地址一律按 SSRF 拦截，除非插件显式获得 `network.private` 权限访问局域网自建服务。
     pub fn authorize_media_url(&self, raw: &str) -> Result<Url, HostError> {
         let url = parse_http_url(&self.plugin, raw)?;
         let host = extract_host(&self.plugin, raw, &url)?;

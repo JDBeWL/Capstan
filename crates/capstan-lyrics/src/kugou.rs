@@ -38,7 +38,7 @@ pub(crate) fn search(
         .ok_or_else(|| LyricsError::InvalidPayload("酷狗歌词搜索需要曲目时长".into()))?;
     // 主路径：先在曲库里找到这首歌，拿它的音源 hash，再按 hash 取歌词。
     // 歌词接口只对「官方推荐」那一小部分词条建了关键词索引，日文歌、OST、翻唱几乎
-    // 只有 UGC 词条，不带 hash 一律返回空数组——不管换什么关键词都搜不到。
+    // 只有 UGC 词条，不带 hash 一律返回空数组。不管换什么关键词都搜不到。
     let mut candidates = match by_hash(http, query, duration, control) {
         Ok(items) => items,
         // 曲库那条链路不通时退回关键词，别把整条路堵死；取消与超时必须原样上报，

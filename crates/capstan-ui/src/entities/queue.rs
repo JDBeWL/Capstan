@@ -1,8 +1,6 @@
-//! 队列实体：播放队列的偏好、种子与切歌方向的状态所有者。
-//!
-//! 队列顺序与游标仍由 `capstan_core::Playlist` 维护，这里只持有 UI 层的
-//! 播放模式、排序、随机种子与切歌方向。字段用 `Cell` 共享给 `LibraryEntity`
-//! 做同步读写，事件只由本实体发出。
+//! 队列实体，持有播放队列的偏好、种子与切歌方向。队列顺序与游标仍由
+//! `capstan_core::Playlist` 维护，这里只保存 UI 层的播放模式、排序、随机种子与切歌
+//! 方向；字段用 `Cell` 共享给 `LibraryEntity` 同步读写，事件只由本实体发出。
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -18,10 +16,9 @@ pub enum QueueEvent {
     Changed,
 }
 
-/// 可在 `LibraryEntity` 中同步读写的队列状态。
-///
-/// UI 单线程，`Cell` 只用于避免每次读取都拿 `Entity` 的 `App` 引用；
-/// 状态本身由 [`QueueEntity`] 持有，`LibraryEntity` 只保存共享句柄。
+/// 可在 `LibraryEntity` 中同步读写的队列状态。UI 单线程，`Cell` 只用于避免每次
+/// 读取都拿 `Entity` 的 `App` 引用；状态本身由 [`QueueEntity`] 持有，
+/// `LibraryEntity` 只保存共享句柄。
 pub struct QueueState {
     pub(crate) now_playing: Cell<Option<TrackId>>,
     pub(crate) seed: Cell<u64>,

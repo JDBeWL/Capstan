@@ -1,6 +1,4 @@
-//! 通用表面渲染器。
-//!
-//! 组件只说「画哪个槽位」，不再认识主题名、内嵌贴图名或学院。
+//! 通用表面渲染器。组件只说「画哪个槽位」，不再认识主题名、内嵌贴图名或学院；
 //! 槽位不存在时返回空元素，由调用方决定是否保留布局占位。
 
 use capstan_theme::{BakeMode as ThemeBakeMode, ColorRef, ImageFit, Slot, SlotLayer};

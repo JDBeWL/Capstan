@@ -1,7 +1,6 @@
 //! 媒体源 DTO。字段与 `wit/capstan-plugin.wit` 的 `types` 接口一一对应。
-//!
-//! 这些类型只描述「插件说什么」，不描述「宿主怎么播」：
-//! 宿主拿到 [`StreamSpec`] 后由原生 Rust 数据面完成 Range 拉流、缓存与解码。
+//! 这些类型只描述「插件说什么」，不描述「宿主怎么播」；宿主拿到 [`StreamSpec`]
+//! 后由原生 Rust 数据面完成 Range 拉流、缓存与解码。
 
 use std::collections::BTreeMap;
 use std::fmt;

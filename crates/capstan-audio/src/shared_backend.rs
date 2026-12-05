@@ -1,8 +1,6 @@
-//! 基于纯 `cpal` 回调的实时安全共享输出后端（零 `rodio` 依赖）。
-//! 与独占后端共用 [`crate::pipeline::MixPipeline`] 与无锁 [`crate::ring::SampleRing`]：
-//! 解码、rubato sinc 重采样、声道转换、双轨 EQ / 滤镜 / 回声 / WSOLA 全部跑在非实时推送线程；
-//! `cpal` 实时音频回调仅执行无锁 `RingReader::read`、按帧平滑增益斜坡与格式转换，
-//! 全程零堆分配、零释放、零阻塞锁。
+//! 基于纯 `cpal` 回调的实时安全共享输出后端，不依赖 `rodio`。与独占后端共用
+//! [`crate::pipeline::MixPipeline`] 与无锁采样环，解码、重采样、声道转换、双轨 EQ、
+//! 滤镜、回声与 WSOLA 都在非实时线程完成，回调只做无锁读取、增益斜坡与格式转换，零分配、零锁。
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -253,7 +251,7 @@ fn approach(current: f32, target: f32, step: f32) -> f32 {
     }
 }
 
-/// 包装一条已打开的 `cpal` 共享输出流（便于单测注入虚拟输出流）。
+/// 包装一条已打开的 `cpal` 共享输出流，具体类型由 `OpenSharedFn` 注入。
 trait SharedOutputStream: 'static {}
 impl SharedOutputStream for Stream {}
 

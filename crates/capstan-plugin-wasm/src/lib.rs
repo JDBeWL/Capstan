@@ -1,8 +1,6 @@
-//! WASM 插件运行时边界。
-//!
-//! 提供 Component Model 编译/校验、完整 WIT 绑定调用与 epoch 超时中断：所有实例共享一个
-//! epoch ticker，实例化与每次导出调用前都会设置 deadline，死循环或长时间占用会被 trap，
-//! 不会卡住 UI 或音频线程。本 crate 刻意不依赖 GPUI。
+//! WASM 插件运行时边界，提供 Component Model 编译与校验、完整 WIT 绑定调用以及
+//! epoch 超时中断。所有实例共享一个 epoch ticker，实例化与每次导出调用前都会设置
+//! deadline，死循环或长时间占用会被 trap，不会卡住 UI 或音频线程。本 crate 不依赖 GPUI。
 
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -157,10 +155,9 @@ impl PluginRuntime {
             .map_err(|error| RuntimeError::Compile(error.to_string()))
     }
 
-    /// 用同一套 epoch 预算执行一个最小核心模块的 `run` 导出。
-    ///
-    /// 这是宿主的探针/连通性检查入口，也用于验证 trap 隔离；插件业务接口走
-    /// Component 绑定，不会直接调用任意核心模块。
+    /// 用同一套 epoch 预算执行一个最小核心模块的 `run` 导出。这是宿主的探针与连通性
+    /// 检查入口，也用于验证 trap 隔离；插件业务接口走 Component 绑定，不会直接调用
+    /// 任意核心模块。
     pub fn probe_core(&self, wasm: &[u8]) -> Result<(), RuntimeError> {
         let module = Module::new(&self.engine, wasm)
             .map_err(|error| RuntimeError::Compile(error.to_string()))?;

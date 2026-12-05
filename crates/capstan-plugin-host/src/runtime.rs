@@ -1,7 +1,6 @@
-//! 插件运行时管理器：把注册表、安全模式、熔断看门狗、事件总线与可注入的 WASM 后端串成闭环。
-//!
-//! 本模块不依赖 `wasmtime`：`capstan-plugin-wasm` 实现 [`PluginRuntimeBackend`]，
-//! 由 `capstan-app` 在二进制装配层注入，`capstan-ui` 只面对 [`PluginHostManager`]。
+//! 插件运行时管理器，把注册表、安全模式、熔断看门狗、事件总线与可注入的 WASM 后端
+//! 串成闭环。本模块不依赖 `wasmtime`；WASM 后端实现 [`PluginRuntimeBackend`]，由
+//! `capstan-app` 在装配层注入，`capstan-ui` 只面对 [`PluginHostManager`]。
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek};

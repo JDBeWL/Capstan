@@ -1,7 +1,6 @@
-//! 用户数据实体：喜欢与关注的状态所有者。
-//!
-//! 它独立于曲库目录与播放队列持有 `Likes`/`Follows`，变更时只发自己的事件，
-//! 不调用 `LibraryEntity::notify`。曲库通过 `Entity<UserDataEntity>` 读写。
+//! 用户数据实体，持有喜欢与关注的状态。它独立于曲库目录与播放队列持有
+//! `Likes` 与 `Follows`，变更时只发自己的事件，不调用 `LibraryEntity::notify`；
+//! 曲库通过 `Entity<UserDataEntity>` 读写。
 
 use std::collections::HashSet;
 
