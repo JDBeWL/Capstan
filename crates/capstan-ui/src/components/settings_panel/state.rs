@@ -19,6 +19,16 @@ pub struct SettingsPanel {
     pub(super) drop_active: bool,
     /// 根视图推入的只读快照：输出格式、窗口宽度与曲库统计。
     pub(super) snapshot: SettingsSnapshot,
+    /// 正在把旧缓存搬到新位置；期间禁用两个按钮，避免并发迁移。
+    pub(super) cache_moving: bool,
+    /// 最近一次缓存迁移的结果说明。
+    pub(super) cache_status: Option<String>,
+    /// 缓存迁移的后台任务，持有它才不会被提前回收。
+    pub(super) cache_task: Option<Task<()>>,
+    /// 缓存上限滑块拖动中的预览值；松手时才落盘并下发。
+    pub(super) cache_budget_drag: Option<CacheBudget>,
+    pub(super) cache_slider_hovered: bool,
+    pub(super) cache_slider_bounds: Option<Bounds<Pixels>>,
     /// 快捷键卡的展开态，本地状态、不落盘。
     pub(super) shortcuts_open: bool,
     /// 面板整块可纵向滚动，矮窗口下「导入」以下会被裁掉。
@@ -51,6 +61,12 @@ impl SettingsPanel {
             plugin_host,
             drop_active: false,
             snapshot,
+            cache_moving: false,
+            cache_status: None,
+            cache_task: None,
+            cache_budget_drag: None,
+            cache_slider_hovered: false,
+            cache_slider_bounds: None,
             shortcuts_open: false,
             scroll: ScrollHandle::new(),
             _subs: vec![sub],
@@ -255,6 +271,110 @@ impl SettingsPanel {
             return;
         }
         self.snapshot = snapshot;
+        cx.notify();
+    }
+
+    pub(super) fn cache_budget_at(&self, x: Pixels) -> CacheBudget {
+        let Some(bounds) = self.cache_slider_bounds else {
+            return CacheBudget::default();
+        };
+        budget_from_track(
+            f32::from(x),
+            f32::from(bounds.origin.x),
+            f32::from(bounds.size.width),
+        )
+    }
+
+    /// 结束缓存上限拖动，松手后统一落盘并同步给封面与流媒体缓存。
+    pub(super) fn commit_cache_budget_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(budget) = self.cache_budget_drag.take() {
+            self.settings
+                .update(cx, |settings, cx| settings.set_cache_budget(budget, cx));
+            cx.notify();
+        }
+    }
+
+    /// 调起目录选择器换缓存位置。
+    pub(super) fn pick_cache_dir(&mut self, cx: &mut Context<Self>) {
+        if self.cache_moving {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from("选择缓存位置")),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            if let Some(path) = paths.into_iter().next() {
+                let _ = this.update(cx, |panel, cx| panel.start_cache_move(Some(path), cx));
+            }
+        })
+        .detach();
+    }
+
+    /// 换缓存位置。先在后台把旧缓存整体搬过去，成功后才切换根目录并落盘设置；
+    /// 失败时根目录不动，缓存仍在原位置可用。
+    pub(super) fn start_cache_move(&mut self, target: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.cache_moving {
+            return;
+        }
+        let Some(from) = crate::persist::cache_root() else {
+            self.cache_status = Some("找不到当前的缓存目录，未做改动".to_owned());
+            cx.notify();
+            return;
+        };
+        let Some(to) = target.clone().or_else(crate::persist::data_dir) else {
+            self.cache_status = Some("找不到默认的数据目录，未做改动".to_owned());
+            cx.notify();
+            return;
+        };
+        // 互为父子时迁移会把缓存搬进自己里面，目录结构直接坏掉，必须先拒绝。
+        if to.starts_with(&from) || from.starts_with(&to) {
+            self.cache_status = Some("新位置不能是当前缓存目录本身或其子目录".to_owned());
+            cx.notify();
+            return;
+        }
+        if to == from {
+            self.cache_status = Some("缓存已经在这个目录里".to_owned());
+            cx.notify();
+            return;
+        }
+
+        self.cache_moving = true;
+        self.cache_status = Some("正在迁移缓存…".to_owned());
+        let settings = self.settings.clone();
+        let executor = cx.background_executor().clone();
+        self.cache_task = Some(cx.spawn(async move |this, cx| {
+            let result = executor
+                .spawn(async move { crate::persist::migrate(&from, &to) })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.cache_moving = false;
+                match result {
+                    Ok(report) => {
+                        crate::persist::set_cache_root(target.clone());
+                        settings.update(cx, |settings, cx| {
+                            settings.set_cache_dir(target.clone(), cx);
+                        });
+                        panel.cache_status = Some(format!(
+                            "已迁移 {} 个文件（{}）",
+                            report.files,
+                            human_bytes(report.bytes)
+                        ));
+                        cx.emit(SettingsPanelEvent::CacheDirChanged);
+                    }
+                    Err(error) => {
+                        panel.cache_status =
+                            Some(format!("迁移失败，缓存仍在原位置：{error}"));
+                    }
+                }
+                cx.notify();
+            });
+        }));
         cx.notify();
     }
 
@@ -727,14 +847,8 @@ impl Render for SettingsPanel {
             ))
             .child(block_row(roots_block(&self.snapshot.library, window, cx)));
 
-        let cache_budget_handler: Picker = Rc::new({
-            let entity = self.settings.clone();
-            move |index, cx| {
-                if let Some(&budget) = CacheBudget::ALL.get(index) {
-                    entity.update(cx, |settings, cx| settings.set_cache_budget(budget, cx));
-                }
-            }
-        });
+        let shown_cache_budget = self.cache_budget_drag.unwrap_or(settings.cache_budget);
+        let cache_slider_active = self.cache_slider_hovered || self.cache_budget_drag.is_some();
         let body = div()
             .w_full()
             .flex()
@@ -755,8 +869,11 @@ impl Render for SettingsPanel {
             .child(import_section)
             .child(data_section(
                 &self.snapshot.library,
-                settings.cache_budget,
-                &cache_budget_handler,
+                shown_cache_budget,
+                cache_slider_active,
+                settings.cache_dir.as_deref(),
+                self.cache_moving,
+                self.cache_status.as_deref(),
                 window,
                 cx,
             ))

@@ -40,6 +40,24 @@ pub enum SettingsPanelEvent {
     RefreshTags,
     /// 打开独立插件中心页。
     OpenPluginCenter,
+    /// 缓存根目录已切换并迁移完成，封面缓存要改指新位置。
+    CacheDirChanged,
 }
 
 pub use state::*;
+
+/// 字节数转成给人看的单位。迁移结果只报个大概，不追求精确到字节。
+pub(crate) fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} {}", UNITS[0])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}

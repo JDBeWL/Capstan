@@ -80,6 +80,8 @@ pub struct RootView {
     toast: Entity<ToastEntity>,
     /// 仅用于每帧写入窗口缩放因子，供封面按真实 DPI 取档。
     covers: Entity<CoverCache>,
+    /// 换缓存位置后要重建封面索引，得留着句柄。
+    persistence: crate::persist::PersistenceHandle,
     focus: FocusHandle,
     /// 由 `render` 的拖拽回调读写。gpui 会把外部拖拽的 `Entered/Pending` 翻译成一次 `MouseMove`。
     drop_active: bool,
@@ -140,6 +142,8 @@ impl RootView {
     ) -> Self {
         // 先读盘，下面的实体按它初始化。
         let stored = Settings::load();
+        // 缓存根目录必须先落定：封面缓存与流媒体缓存都按它取路径。
+        crate::persist::set_cache_root(stored.cache_dir.clone());
         let sys_appearance = crate::platform::window_appearance(window);
         // 主题风格与明暗必须在建控件之前确定，组件库浮层按创建时的主题取色。
         crate::platform::apply_theme(
@@ -173,7 +177,7 @@ impl RootView {
         });
         let shell = cx.new(|cx| ShellEntity::new(window, cx));
         // 封面 L2 放在独立目录，与用户自建歌单封面（covers/）隔离，可随时清空重建。
-        let cover_dir = Some(persistence.data_dir().join("cover-cache"));
+        let cover_dir = crate::persist::cover_dir();
         let covers = cx.new(|_| CoverCache::new(cover_dir, Some(persistence.clone())));
         let settings = cx.new(|cx| {
             let mut entity = SettingsEntity::new(stored.clone(), cx);
@@ -294,6 +298,7 @@ impl RootView {
             analysis,
             mix_editor,
             covers,
+            persistence: persistence.clone(),
             focus,
             drop_active: false,
             panel_closing: None,
@@ -505,6 +510,13 @@ impl RootView {
             SettingsPanelEvent::OpenPluginCenter => {
                 self.shell
                     .update(cx, |shell, cx| shell.open_plugin_center(None, cx));
+            }
+            SettingsPanelEvent::CacheDirChanged => {
+                // 迁移已由面板做完，这里只把封面缓存改指新位置。流媒体缓存按需取路径，无需处理。
+                let dir = crate::persist::cover_dir();
+                let persistence = self.persistence.clone();
+                self.covers
+                    .update(cx, |covers, cx| covers.set_cache_dir(dir, Some(persistence), cx));
             }
         }
     }

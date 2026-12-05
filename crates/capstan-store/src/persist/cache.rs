@@ -1,0 +1,266 @@
+//! 缓存根目录。默认与数据目录同处；用户可以在设置里改到任意文件夹，
+//! 改动时把已有的封面缩略图与流媒体缓存整体搬到新位置。
+
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, PoisonError, RwLock};
+
+use super::data_dir;
+
+/// 封面缩略图二级缓存的子目录名。
+pub const COVER_SUBDIR: &str = "cover-cache";
+/// 远程流媒体落盘缓存的子目录名。
+pub const STREAM_SUBDIR: &str = "stream-cache";
+/// 迁移时搬走的子目录。曲库、设置与日志都不在其中，换位置不会动它们。
+const CACHE_SUBDIRS: [&str; 2] = [COVER_SUBDIR, STREAM_SUBDIR];
+
+static ROOT: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+
+fn slot() -> &'static RwLock<Option<PathBuf>> {
+    ROOT.get_or_init(|| RwLock::new(None))
+}
+
+/// 记住用户选的缓存根目录；`None` 表示回到数据目录。
+pub fn set_root(dir: Option<PathBuf>) {
+    *slot().write().unwrap_or_else(PoisonError::into_inner) = dir;
+}
+
+/// 当前生效的缓存根目录。用户没选过就是数据目录。
+pub fn root() -> Option<PathBuf> {
+    slot()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .or_else(data_dir)
+}
+
+/// 封面缩略图缓存目录。
+pub fn cover_dir() -> Option<PathBuf> {
+    root().map(|dir| dir.join(COVER_SUBDIR))
+}
+
+/// 流媒体缓存目录。
+pub fn stream_dir() -> Option<PathBuf> {
+    root().map(|dir| dir.join(STREAM_SUBDIR))
+}
+
+/// 一次迁移搬走了多少东西。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Migration {
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// 把 `from` 下的缓存整体搬到 `to`。同卷走 `rename`；跨卷或目标已存在时逐个文件
+/// 「先复制、核对大小、再删源」，中途失败时源文件都还在，重跑一次即可接着搬。
+pub fn migrate(from: &Path, to: &Path) -> io::Result<Migration> {
+    let mut report = Migration::default();
+    if from == to {
+        return Ok(report);
+    }
+    fs::create_dir_all(to)?;
+    for name in CACHE_SUBDIRS {
+        let src = from.join(name);
+        if !src.is_dir() {
+            continue;
+        }
+        let dst = to.join(name);
+        if !dst.exists() {
+            let (files, bytes) = measure(&src);
+            if fs::rename(&src, &dst).is_ok() {
+                report.files += files;
+                report.bytes += bytes;
+                continue;
+            }
+        }
+        fs::create_dir_all(&dst)?;
+        move_files(&src, &dst, &mut report)?;
+        // 搬空之后源目录只剩删不掉的残留，留个空壳不影响下次迁移。
+        let _ = fs::remove_dir_all(&src);
+    }
+    Ok(report)
+}
+
+fn measure(dir: &Path) -> (u64, u64) {
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.is_dir() {
+            let (sub_files, sub_bytes) = measure(&entry.path());
+            files += sub_files;
+            bytes += sub_bytes;
+        } else if metadata.is_file() {
+            files += 1;
+            bytes += metadata.len();
+        }
+    }
+    (files, bytes)
+}
+
+fn move_files(src: &Path, dst: &Path, report: &mut Migration) -> io::Result<()> {
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            fs::create_dir_all(&target)?;
+            move_files(&path, &target, report)?;
+            continue;
+        }
+        // 写了一半的临时文件没有价值，搬过去只会被当成坏缓存。
+        if path.extension().is_some_and(|ext| ext == "tmp") {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let size = entry.metadata()?.len();
+        if target.exists() {
+            // 缓存键是内容哈希，同名即同内容；索引日志是追加写的，两份都要留下。
+            if entry.file_name() == "index.log" {
+                let text = fs::read(&path)?;
+                let mut file = fs::OpenOptions::new().append(true).open(&target)?;
+                file.write_all(&text)?;
+            }
+            // 源文件可能仍被播放中的流握着，删不掉就留着，不为它中断整次迁移。
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        fs::copy(&path, &target)?;
+        if fs::metadata(&target)?.len() != size {
+            let _ = fs::remove_file(&target);
+            return Err(io::Error::other(format!("{} 复制不完整", path.display())));
+        }
+        let _ = fs::remove_file(&path);
+        report.files += 1;
+        report.bytes += size;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{COVER_SUBDIR, STREAM_SUBDIR, measure, migrate, move_files, root, set_root};
+    use std::path::{Path, PathBuf};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("capstan-cache-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn migration_moves_both_cache_dirs_and_empties_the_source() {
+        let from = temp_dir("migrate-from");
+        let to = temp_dir("migrate-to");
+        write(&from.join(COVER_SUBDIR).join("a.thumb"), "thumb");
+        write(&from.join(STREAM_SUBDIR).join("b.media"), "media");
+
+        let report = migrate(&from, &to).expect("迁移不该失败");
+
+        assert_eq!(report.files, 2);
+        assert_eq!(report.bytes, 10);
+        assert!(to.join(COVER_SUBDIR).join("a.thumb").is_file());
+        assert!(to.join(STREAM_SUBDIR).join("b.media").is_file());
+        assert!(!from.join(COVER_SUBDIR).exists(), "搬空后源目录应被收走");
+        std::fs::remove_dir_all(&from).unwrap();
+        std::fs::remove_dir_all(&to).unwrap();
+    }
+
+    #[test]
+    fn migration_into_the_same_dir_is_a_no_op() {
+        let dir = temp_dir("migrate-same");
+        write(&dir.join(COVER_SUBDIR).join("a.thumb"), "thumb");
+
+        let report = migrate(&dir, &dir).expect("同目录迁移不该失败");
+
+        assert_eq!(report.files, 0);
+        assert!(dir.join(COVER_SUBDIR).join("a.thumb").is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 目标已有同名文件时保留目标；`index.log` 是追加写的，两份内容都要留下。
+    #[test]
+    fn existing_targets_are_kept_and_index_logs_are_appended() {
+        let from = temp_dir("merge-from");
+        let to = temp_dir("merge-to");
+        write(&from.join(COVER_SUBDIR).join("a.thumb"), "old");
+        write(&from.join(COVER_SUBDIR).join("index.log"), "from\n");
+        write(&to.join(COVER_SUBDIR).join("a.thumb"), "new");
+        write(&to.join(COVER_SUBDIR).join("index.log"), "to\n");
+
+        let report = migrate(&from, &to).expect("合并迁移不该失败");
+
+        assert_eq!(report.files, 0, "同名文件不该算作搬走");
+        assert_eq!(
+            std::fs::read_to_string(to.join(COVER_SUBDIR).join("a.thumb")).unwrap(),
+            "new",
+            "目标已有的缓存优先"
+        );
+        assert_eq!(
+            std::fs::read_to_string(to.join(COVER_SUBDIR).join("index.log")).unwrap(),
+            "to\nfrom\n",
+            "索引日志要合并而不是覆盖"
+        );
+        std::fs::remove_dir_all(&from).unwrap();
+        std::fs::remove_dir_all(&to).unwrap();
+    }
+
+    #[test]
+    fn half_written_temp_files_are_dropped_instead_of_moved() {
+        let from = temp_dir("tmp-from");
+        let to = temp_dir("tmp-to");
+        write(&from.join(STREAM_SUBDIR).join(".x.1.2.tmp"), "partial");
+        write(&from.join(STREAM_SUBDIR).join("x.media"), "whole");
+        std::fs::create_dir_all(to.join(STREAM_SUBDIR)).unwrap();
+
+        let mut report = super::Migration::default();
+        move_files(
+            &from.join(STREAM_SUBDIR),
+            &to.join(STREAM_SUBDIR),
+            &mut report,
+        )
+        .expect("逐文件迁移不该失败");
+
+        assert_eq!(report.files, 1);
+        assert!(to.join(STREAM_SUBDIR).join("x.media").is_file());
+        assert!(!to.join(STREAM_SUBDIR).join(".x.1.2.tmp").exists());
+        std::fs::remove_dir_all(&from).unwrap();
+        std::fs::remove_dir_all(&to).unwrap();
+    }
+
+    #[test]
+    fn measure_counts_nested_files() {
+        let dir = temp_dir("measure");
+        write(&dir.join("a.thumb"), "12345");
+        write(&dir.join("nested").join("b.thumb"), "123");
+
+        assert_eq!(measure(&dir), (2, 8));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 全局根目录只有一个槽位，单独一条用例覆盖，避免与其它用例并行时互相干扰。
+    #[test]
+    fn root_follows_the_override_and_falls_back_to_the_data_dir() {
+        let chosen = temp_dir("root-override");
+        set_root(Some(chosen.clone()));
+        assert_eq!(root(), Some(chosen.clone()));
+        assert_eq!(super::cover_dir(), Some(chosen.join(COVER_SUBDIR)));
+        assert_eq!(super::stream_dir(), Some(chosen.join(STREAM_SUBDIR)));
+
+        set_root(None);
+        assert_eq!(root(), super::data_dir());
+        std::fs::remove_dir_all(&chosen).unwrap();
+    }
+}

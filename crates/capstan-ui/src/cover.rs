@@ -174,6 +174,29 @@ impl CoverCache {
         }
     }
 
+    /// 换磁盘缓存目录。已解码的位图留在内存里继续用，只把二级缓存与索引改指新位置；
+    /// 迁移由调用方在切目录之前做完，这里不做任何文件搬运。
+    pub fn set_cache_dir(
+        &mut self,
+        dir: Option<PathBuf>,
+        persistence: Option<crate::persist::PersistenceHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        let index = Arc::new(match &dir {
+            Some(dir) => CoverIndex::load(dir, persistence),
+            None => CoverIndex::default(),
+        });
+        if let Some(dir) = &dir {
+            let dir = dir.clone();
+            let _ = std::thread::Builder::new()
+                .name("cover-cache-prune".to_owned())
+                .spawn(move || prune_cache(&dir));
+        }
+        self.cache_dir = dir.map(Arc::new);
+        self.index = index;
+        cx.notify();
+    }
+
     /// 调整封面内存与磁盘缩略图缓存上限（由统一缓存设置驱动）。
     pub fn set_budget(&mut self, mem_bytes: usize, disk_bytes: u64, cx: &mut Context<Self>) {
         self.limit = mem_bytes.max(32 * 1024 * 1024);

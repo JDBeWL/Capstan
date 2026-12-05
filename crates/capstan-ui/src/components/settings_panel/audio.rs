@@ -141,10 +141,34 @@ pub(super) fn shortcuts_section(
     block
 }
 
+const CACHE_SLIDER_HIT_H: f32 = 22.0;
+const CACHE_SLIDER_TRACK_H: f32 = 4.0;
+const CACHE_SLIDER_TRACK_H_ACTIVE: f32 = 6.0;
+const CACHE_SLIDER_THUMB_R: f32 = 6.0;
+
+pub(super) fn budget_from_track(x: f32, origin: f32, width: f32) -> CacheBudget {
+    let usable = width - 2.0 * CACHE_SLIDER_THUMB_R;
+    if usable <= 0.0 {
+        return CacheBudget::from_gb(CacheBudget::MIN_GB);
+    }
+    let ratio = ((x - origin - CACHE_SLIDER_THUMB_R) / usable).clamp(0.0, 1.0);
+    let span = (CacheBudget::MAX_GB - CacheBudget::MIN_GB) as f32;
+    let gb = CacheBudget::MIN_GB + (ratio * span).round() as u32;
+    CacheBudget::from_gb(gb)
+}
+
+pub(super) fn budget_ratio(budget: CacheBudget) -> f32 {
+    let span = (CacheBudget::MAX_GB - CacheBudget::MIN_GB) as f32;
+    (budget.gb().saturating_sub(CacheBudget::MIN_GB) as f32 / span).clamp(0.0, 1.0)
+}
+
 pub(super) fn data_section(
     library: &LibrarySnapshot,
     cache_budget: CacheBudget,
-    on_cache_budget: &Picker,
+    cache_slider_active: bool,
+    cache_dir: Option<&std::path::Path>,
+    cache_moving: bool,
+    cache_status: Option<&str>,
     window: &mut Window,
     cx: &mut Context<SettingsPanel>,
 ) -> Div {
@@ -166,12 +190,11 @@ pub(super) fn data_section(
 
     let shittim = theme::is_textured();
     let dark = theme::mode().is_dark();
-    let mut content = div()
+    let stats_card = div()
         .relative()
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(theme::GAP_MD))
         .when(shittim, |el| {
             el.p(px(theme::GAP_LG))
                 .child(crate::common::shittim_assets::slice9(
@@ -181,25 +204,253 @@ pub(super) fn data_section(
                 ))
         })
         .child(stats);
-    if let Some(dir) = data_dir() {
-        content = content.child(path_row("数据目录", dir.display().to_string()));
-    }
 
-    let cache_choices: Vec<(&'static str, bool)> = CacheBudget::ALL
-        .iter()
-        .map(|budget| (budget.label(), *budget == cache_budget))
-        .collect();
+    let panel = cx.entity();
+    let ratio = budget_ratio(cache_budget);
+    let track_height = if cache_slider_active {
+        CACHE_SLIDER_TRACK_H_ACTIVE
+    } else {
+        CACHE_SLIDER_TRACK_H
+    };
+    let weak = panel.downgrade();
+    let capture = move |bounds: Bounds<Pixels>, _window: &mut Window, cx: &mut App| {
+        weak.update(cx, |this, _| this.cache_slider_bounds = Some(bounds))
+            .ok();
+    };
+
+    let cache_slider = div()
+        .id("cache-budget-slider")
+        .tab_index(TAB_STOP)
+        .focus_visible(theme::focus_ring)
+        .role(Role::Slider)
+        .aria_label("缓存上限")
+        .relative()
+        .w_full()
+        .h(px(CACHE_SLIDER_HIT_H))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                this.cache_budget_drag = Some(this.cache_budget_at(event.position.x));
+                cx.notify();
+            }),
+        )
+        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+            if this.cache_budget_drag.is_some() {
+                let next = this.cache_budget_at(event.position.x);
+                if this.cache_budget_drag != Some(next) {
+                    this.cache_budget_drag = Some(next);
+                    cx.notify();
+                }
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
+                this.commit_cache_budget_drag(cx);
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
+                this.commit_cache_budget_drag(cx);
+            }),
+        )
+        .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+            if this.cache_slider_hovered != *hovered {
+                this.cache_slider_hovered = *hovered;
+                cx.notify();
+            }
+        }))
+        .child(
+            div()
+                .absolute()
+                .left(px(CACHE_SLIDER_THUMB_R))
+                .right(px(CACHE_SLIDER_THUMB_R))
+                .top_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(track_height))
+                        .when(shittim, Styled::rounded_full)
+                        .bg(theme::track())
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .h_full()
+                                .w(relative(ratio))
+                                .when(shittim, Styled::rounded_full)
+                                .when(shittim, |el| {
+                                    el.bg(linear_gradient(
+                                        90.0,
+                                        linear_color_stop(theme::accent(), 0.0),
+                                        linear_color_stop(theme::cyan(), 1.0),
+                                    ))
+                                })
+                                .when(!shittim, |el| el.bg(theme::control())),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(relative(0.5))
+                                .mt(px(-CACHE_SLIDER_THUMB_R))
+                                .left(relative(ratio))
+                                .ml(px(-CACHE_SLIDER_THUMB_R))
+                                .size(px(CACHE_SLIDER_THUMB_R * 2.0))
+                                .when(shittim, |el| {
+                                    el.rounded_full()
+                                        .bg(theme::cyan())
+                                        .border_2()
+                                        .border_color(theme::panel())
+                                })
+                                .when(!shittim, |el| {
+                                    el.bg(if cache_slider_active {
+                                        theme::accent()
+                                    } else {
+                                        theme::control()
+                                    })
+                                }),
+                        ),
+                ),
+        )
+        .child(
+            canvas(
+                capture,
+                |_bounds: Bounds<Pixels>, _state: (), _window: &mut Window, _cx: &mut App| {},
+            )
+            .absolute()
+            .size_full(),
+        );
+
+    let budget_block = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(theme::GAP_XS))
+        .pt(px(theme::GAP_SM))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(theme::GAP_MD))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(theme::GAP_SM))
+                        .child(icon(Glyph::Folder, 14., theme::text_muted()))
+                        .child(
+                            div()
+                                .text_size(px(theme::FONT_CAPTION))
+                                .text_color(theme::text_muted())
+                                .child("缓存上限（封面与流媒体）"),
+                        ),
+                )
+                .child(
+                    div()
+                        .font(theme::field_font())
+                        .text_size(px(theme::FONT_BODY))
+                        .font_weight(theme::WEIGHT_TITLE)
+                        .text_color(theme::text())
+                        .child(cache_budget.label()),
+                ),
+        )
+        .child(cache_slider)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .font(theme::field_font())
+                .text_size(px(theme::FONT_MICRO))
+                .text_color(theme::text_faint())
+                .child(format!("{} GB", CacheBudget::MIN_GB))
+                .child(format!("{} GB", CacheBudget::MAX_GB)),
+        );
+
+    let mut paths_group = div().w_full().flex().flex_col().gap(px(theme::GAP_XS));
+    if let Some(dir) = data_dir() {
+        paths_group = paths_group.child(path_row("数据目录", dir.display().to_string()));
+    }
+    paths_group = paths_group.child(path_row(
+        "缓存目录",
+        crate::persist::cache_root().map_or_else(
+            || "未确定".to_owned(),
+            |dir| dir.display().to_string(),
+        ),
+    ));
+
+    // 数据目录、缓存目录与缓存上限统一放在同一块，避免路径与缓存设置被统计卡片拆散。
+    let mut storage_block = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(theme::GAP_SM))
+        .child(sub_title("存储与缓存"))
+        .child(paths_group)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(theme::GAP_SM))
+                .child(text_button_animated(
+                    "cache-dir-pick",
+                    if cache_moving {
+                        "正在迁移"
+                    } else {
+                        "更改缓存位置"
+                    },
+                    ButtonKind::Secondary,
+                    window,
+                    cx,
+                    {
+                        let panel = panel.clone();
+                        move |_, _, cx| panel.update(cx, SettingsPanel::pick_cache_dir)
+                    },
+                ))
+                // 只有自定义过位置才需要「恢复默认」，否则点了什么都不会发生。
+                .when(cache_dir.is_some(), |row| {
+                    row.child(text_button_animated(
+                        "cache-dir-reset",
+                        "恢复默认",
+                        ButtonKind::Ghost,
+                        window,
+                        cx,
+                        {
+                            let panel = panel.clone();
+                            move |_, _, cx| {
+                                panel.update(cx, |panel, cx| {
+                                    panel.start_cache_move(None, cx);
+                                });
+                            }
+                        },
+                    ))
+                }),
+        );
+    if let Some(status) = cache_status {
+        storage_block = storage_block.child(
+            div()
+                .text_size(px(theme::FONT_CAPTION))
+                .text_color(theme::text_muted())
+                .child(status.to_owned()),
+        );
+    }
+    storage_block = storage_block.child(budget_block);
 
     section("Data", "数据")
-        .child(choice_row(
-            window,
-            cx,
-            Glyph::Folder,
-            "缓存上限（封面与流媒体）",
-            &cache_choices,
-            on_cache_budget,
-        ))
-        .child(block_row(content))
+        .child(block_row(stats_card))
+        .child(block_row(storage_block))
 }
 
 /// 音乐文件夹。把「记住哪些目录」摆出来，并且能加、能重扫、能移除。
@@ -630,6 +881,11 @@ impl SettingsEntity {
         self.update_and_save(cx, |settings| settings.cache_budget = budget);
     }
 
+    /// 缓存根目录。`None` 表示跟随数据目录。落盘后由根视图负责把旧缓存搬过去。
+    pub fn set_cache_dir(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.update_and_save(cx, |settings| settings.cache_dir = dir);
+    }
+
     /// 侧栏「你的音乐库」卡片的列表粒度。`None` 表示跟随主区区段。
     pub fn set_library_listing(&mut self, listing: Option<Listing>, cx: &mut Context<Self>) {
         self.update_and_save(cx, |settings| settings.library_listing = listing);
@@ -703,5 +959,39 @@ impl SettingsEntity {
     /// 列宽拖动时列表只在停手后调一次，这里落盘的也就是最终值。
     pub fn set_track_columns(&mut self, columns: TrackColumns, cx: &mut Context<Self>) {
         self.update_and_save(cx, |settings| settings.track_columns = columns.clamped());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CACHE_SLIDER_THUMB_R, budget_from_track, budget_ratio};
+    use crate::settings::CacheBudget;
+
+    #[test]
+    fn cache_slider_maps_track_edges_and_every_gb_stop() {
+        let width = 312.0;
+        assert_eq!(budget_from_track(0.0, 0.0, width), CacheBudget::from_gb(1));
+        assert_eq!(budget_from_track(-50.0, 0.0, width), CacheBudget::from_gb(1));
+        assert_eq!(
+            budget_from_track(width, 0.0, width),
+            CacheBudget::from_gb(16)
+        );
+        assert_eq!(
+            budget_from_track(width + 50.0, 0.0, width),
+            CacheBudget::from_gb(16)
+        );
+
+        let usable = width - 2.0 * CACHE_SLIDER_THUMB_R;
+        for gb in CacheBudget::MIN_GB..=CacheBudget::MAX_GB {
+            let budget = CacheBudget::from_gb(gb);
+            let x = CACHE_SLIDER_THUMB_R + budget_ratio(budget) * usable;
+            assert_eq!(budget_from_track(x, 0.0, width), budget);
+        }
+    }
+
+    #[test]
+    fn degenerate_cache_slider_width_falls_back_to_min() {
+        assert_eq!(budget_from_track(10.0, 0.0, 4.0), CacheBudget::from_gb(1));
+        assert_eq!(budget_from_track(0.0, 0.0, 0.0), CacheBudget::from_gb(1));
     }
 }

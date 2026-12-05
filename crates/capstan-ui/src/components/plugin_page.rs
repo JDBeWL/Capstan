@@ -459,10 +459,8 @@ pub(crate) fn build_plugin_playback(
     item: &MediaItem,
     opened: OpenedStream,
 ) -> (Track, MediaInput) {
-    let cache_dir = crate::persist::data_dir().map_or_else(
-        || std::env::temp_dir().join("capstan-stream-cache"),
-        |dir| dir.join("stream-cache"),
-    );
+    let cache_dir = crate::persist::stream_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join("capstan-stream-cache"));
     let item_id = item.id.as_str().to_owned();
     let title = item.title.clone();
     let live_hint = item.is_live;

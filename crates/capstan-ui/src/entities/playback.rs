@@ -677,10 +677,9 @@ fn load_command_for(track: &Track, autoplay: bool) -> PlayerCommand {
             autoplay,
         },
         TrackSource::Remote { url, live, .. } => {
-            let cache_dir = crate::persist::data_dir().map_or_else(
-                || std::env::temp_dir().join("capstan-stream-cache"),
-                |dir| dir.join("stream-cache"),
-            );
+            let cache_dir = crate::persist::stream_dir().unwrap_or_else(|| {
+                std::env::temp_dir().join("capstan-stream-cache")
+            });
             let path_part = url.split(['?', '#']).next().unwrap_or(url);
             let is_hls = path_part.to_ascii_lowercase().ends_with(".m3u8");
             let input = if is_hls {

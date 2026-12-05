@@ -1,6 +1,7 @@
 //! JSON 持久化层，找数据目录 → 读文件 → 读不懂退默认 → 建目录 → 写临时文件 → rename 覆盖。
 //! 数据目录只读、文件被外部改坏都只记日志，不阻塞启动。
 
+mod cache;
 mod error;
 
 use std::collections::{HashMap, HashSet};
@@ -21,6 +22,10 @@ use serde::de::DeserializeOwned;
 
 use crate::store::{self, StoreError};
 
+pub use cache::{
+    COVER_SUBDIR, Migration, STREAM_SUBDIR, cover_dir, migrate, root as cache_root,
+    set_root as set_cache_root, stream_dir,
+};
 pub use error::PersistError;
 
 const APP_DIR: &str = "Capstan";

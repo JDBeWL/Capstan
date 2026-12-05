@@ -53,48 +53,55 @@ impl WindowRect {
     }
 }
 
-/// 统一缓存预算档位（涵盖封面位图内存 LRU、封面磁盘缩略图与远程流媒体磁盘缓存）。
-/// 引入网络流媒体源后默认给足 1 GB，避免封面与流媒体缓存频繁淘汰重刷。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CacheBudget {
-    Mb512,
-    #[default]
-    Gb1,
-    Gb2,
-    Gb4,
+/// 统一缓存预算（涵盖封面位图内存 LRU、封面磁盘缩略图与远程流媒体磁盘缓存）。
+/// 取值 1..=16 GB，默认 1 GB，避免封面与流媒体缓存频繁淘汰重刷。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CacheBudget(u32);
+
+impl Default for CacheBudget {
+    fn default() -> Self {
+        Self(Self::DEFAULT_GB)
+    }
 }
 
 impl CacheBudget {
-    pub const ALL: [Self; 4] = [Self::Mb512, Self::Gb1, Self::Gb2, Self::Gb4];
+    pub const MIN_GB: u32 = 1;
+    pub const MAX_GB: u32 = 16;
+    pub const DEFAULT_GB: u32 = 1;
 
     #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Mb512 => "512 MB",
-            Self::Gb1 => "1 GB",
-            Self::Gb2 => "2 GB",
-            Self::Gb4 => "4 GB",
+    pub const fn from_gb(gb: u32) -> Self {
+        if gb < Self::MIN_GB {
+            Self(Self::MIN_GB)
+        } else if gb > Self::MAX_GB {
+            Self(Self::MAX_GB)
+        } else {
+            Self(gb)
         }
+    }
+
+    #[must_use]
+    pub const fn gb(self) -> u32 {
+        self.0
+    }
+
+    #[must_use]
+    pub fn label(self) -> String {
+        format!("{} GB", self.0)
     }
 
     #[must_use]
     pub const fn total_bytes(self) -> u64 {
-        match self {
-            Self::Mb512 => 512 * 1024 * 1024,
-            Self::Gb1 => 1024 * 1024 * 1024,
-            Self::Gb2 => 2 * 1024 * 1024 * 1024,
-            Self::Gb4 => 4 * 1024 * 1024 * 1024,
-        }
+        (self.0 as u64) * 1024 * 1024 * 1024
     }
 
-    /// 封面内存 LRU 预算（避免网络曲目 + 本地曲库同屏时反复淘汰闪烁）。
+    /// 封面内存 LRU 预算（避免网络曲目 + 本地曲库同屏时反复淘汰闪烁，同时给内存设上限）。
     #[must_use]
     pub const fn cover_memory_bytes(self) -> usize {
-        match self {
-            Self::Mb512 => 128 * 1024 * 1024,
-            Self::Gb1 => 256 * 1024 * 1024,
-            Self::Gb2 => 384 * 1024 * 1024,
-            Self::Gb4 => 512 * 1024 * 1024,
+        match self.0 {
+            0..=1 => 256 * 1024 * 1024,
+            2 => 384 * 1024 * 1024,
+            _ => 512 * 1024 * 1024,
         }
     }
 
@@ -108,6 +115,42 @@ impl CacheBudget {
     #[must_use]
     pub const fn stream_disk_bytes(self) -> u64 {
         self.total_bytes() - self.cover_disk_bytes()
+    }
+}
+
+impl Serialize for CacheBudget {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u32(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for CacheBudget {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Gb(u32),
+            Legacy(String),
+        }
+
+        match Repr::deserialize(deserializer)? {
+            Repr::Gb(gb) => Ok(Self::from_gb(gb)),
+            Repr::Legacy(name) => match name.as_str() {
+                "Mb512" | "Gb1" => Ok(Self::from_gb(1)),
+                "Gb2" => Ok(Self::from_gb(2)),
+                "Gb4" => Ok(Self::from_gb(4)),
+                other => Err(serde::de::Error::unknown_variant(
+                    other,
+                    &["Mb512", "Gb1", "Gb2", "Gb4"],
+                )),
+            },
+        }
     }
 }
 
@@ -225,6 +268,8 @@ pub struct Settings {
     pub resume_position: bool,
     /// 统一缓存上限（封面内存/磁盘缓存 + 远程流媒体缓存），默认 1 GB。
     pub cache_budget: CacheBudget,
+    /// 缓存根目录。`None` 表示跟随数据目录；改动时旧位置上的封面与流媒体缓存整体搬过去。
+    pub cache_dir: Option<std::path::PathBuf>,
     /// 用户要的音量，取值 0..=1。静音时这里存的仍是静音前的值，见 [`Settings::muted`]。
     pub volume: f32,
     /// 退出时是否处于静音。
@@ -279,6 +324,7 @@ impl Default for Settings {
             lyrics_show_romaji: false,
             resume_position: true,
             cache_budget: CacheBudget::default(),
+            cache_dir: None,
             volume: 1.0,
             muted: false,
             preferred_device: None,
@@ -539,6 +585,7 @@ mod tests {
         assert_eq!(settings.sort_key, SortKey::ImportOrder, "默认按导入顺序");
         assert!(!settings.follow_playback, "默认不跟随播放滚动");
         assert_eq!(settings.window, None, "首次启动按默认尺寸居中");
+        assert_eq!(settings.cache_dir, None, "默认缓存跟随数据目录");
     }
 
     #[test]
@@ -610,7 +657,8 @@ mod tests {
             lyrics_providers: vec![LyricProvider::Kugou, LyricProvider::QqMusic],
             lyrics_save_to_disk: false,
             lyrics_show_romaji: true,
-            cache_budget: super::CacheBudget::Gb2,
+            cache_budget: super::CacheBudget::from_gb(8),
+            cache_dir: Some(std::path::PathBuf::from("/tmp/capstan-cache")),
             resume_position: false,
             volume: 0.35,
             muted: true,
@@ -718,5 +766,28 @@ mod tests {
         let fitted = rect.fit(&[(0.0, 0.0, 1920.0, 1040.0)]).expect("位置有效");
         assert_eq!(fitted.width, super::MIN_WINDOW_W);
         assert_eq!(fitted.height, super::MIN_WINDOW_H);
+    }
+
+    #[test]
+    fn cache_budget_clamps_range_and_reads_legacy_variants() {
+        use super::CacheBudget;
+
+        assert_eq!(CacheBudget::from_gb(0).gb(), 1);
+        assert_eq!(CacheBudget::from_gb(1).gb(), 1);
+        assert_eq!(CacheBudget::from_gb(12).gb(), 12);
+        assert_eq!(CacheBudget::from_gb(16).gb(), 16);
+        assert_eq!(CacheBudget::from_gb(64).gb(), 16);
+
+        let legacy_512: Settings = serde_json::from_str(r#"{"cache_budget":"Mb512"}"#).unwrap();
+        assert_eq!(legacy_512.cache_budget, CacheBudget::from_gb(1));
+        let legacy_2: Settings = serde_json::from_str(r#"{"cache_budget":"Gb2"}"#).unwrap();
+        assert_eq!(legacy_2.cache_budget, CacheBudget::from_gb(2));
+        let legacy_4: Settings = serde_json::from_str(r#"{"cache_budget":"Gb4"}"#).unwrap();
+        assert_eq!(legacy_4.cache_budget, CacheBudget::from_gb(4));
+
+        let numeric: Settings = serde_json::from_str(r#"{"cache_budget":10}"#).unwrap();
+        assert_eq!(numeric.cache_budget, CacheBudget::from_gb(10));
+        let clamped_high: Settings = serde_json::from_str(r#"{"cache_budget":99}"#).unwrap();
+        assert_eq!(clamped_high.cache_budget, CacheBudget::from_gb(16));
     }
 }
