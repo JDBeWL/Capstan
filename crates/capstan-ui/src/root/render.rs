@@ -219,6 +219,8 @@ impl Render for RootView {
             // 命中缓存后 `WM_NCHITTEST` 落回 HTCLIENT，窗口无法拖动。
             .child(self.top_bar.clone())
             .child(self.main_content(&frame, cx))
+            // 歌词层排在底栏之前：盖住顶栏与侧栏，同时让底栏上沿探出的进度条滑柄不被削平。
+            .children(self.lyrics_layers(&frame, window, cx))
             // 底栏不含窗口控制区，缓存安全；尺寸固定，内容只在自身通知时变化。
             .child(
                 self.bottom_bar.clone().cached(
@@ -228,7 +230,7 @@ impl Render for RootView {
                 ),
             )
             // 浮层排在最后，后画的在上面。
-            .children(self.overlays(&frame, window, cx))
+            .children(self.overlays(&frame, cx))
     }
 }
 
@@ -574,20 +576,27 @@ impl RootView {
             .into_any_element()
     }
 
-    /// 浮在整棵树之上的浮层，含全屏歌词遮罩、窄屏右面板、过渡编辑器、歌词选择器与提示条。
-    /// 返回 `Vec` 而不是包一层 `div()`，多一个 flex 子项会把根布局挤歪。
-    fn overlays(&self, frame: &Frame, window: &Window, cx: &App) -> Vec<AnyElement> {
-        let mut layers = Vec::new();
-        if frame.lyrics_open || self.lyrics_closing {
-            let right_inset = if frame.right_panel.is_some() && !frame.panel_overlay {
-                theme::RIGHT_PANEL_W
-            } else {
-                0.0
-            };
-            layers.push(self.lyrics_overlay(frame, right_inset, cx));
-            // 歌词层盖住顶栏时单独挂载无缓存的拖拽条与右上角窗口控件，保持可拖动与三键可达。
-            layers.push(lyrics_window_chrome(window, right_inset));
+    /// 全屏歌词遮罩及顶部窗口控件，置于底栏之前，避免遮挡底栏进度条上探滑柄。
+    fn lyrics_layers(&self, frame: &Frame, window: &Window, cx: &App) -> Vec<AnyElement> {
+        if !(frame.lyrics_open || self.lyrics_closing) {
+            return Vec::new();
         }
+        let right_inset = if frame.right_panel.is_some() && !frame.panel_overlay {
+            theme::RIGHT_PANEL_W
+        } else {
+            0.0
+        };
+        vec![
+            self.lyrics_overlay(frame, right_inset, cx),
+            // 歌词层盖住顶栏时单独挂载无缓存的拖拽条与右上角窗口控件，保持可拖动与三键可达。
+            lyrics_window_chrome(window, right_inset),
+        ]
+    }
+
+    /// 浮在整棵树与底栏之上的浮层，含窄屏右面板、过渡编辑器、歌词选择器、来源浮层与提示条。
+    /// 返回 `Vec` 而不是包一层 `div()`，多一个 flex 子项会把根布局挤歪。
+    fn overlays(&self, frame: &Frame, cx: &App) -> Vec<AnyElement> {
+        let mut layers = Vec::new();
         let overlay_panel = frame
             .right_panel
             .filter(|_| frame.panel_overlay)
