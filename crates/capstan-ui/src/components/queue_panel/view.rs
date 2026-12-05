@@ -444,7 +444,15 @@ fn queue_row(
 
     if !current {
         row = row
-            .child(div().absolute().inset_0().bg(theme::hover()).opacity(hover))
+            .child(
+                div()
+                    .absolute()
+                    .when(theme::wipes_on_hover(), |el| {
+                        el.left_0().top_0().bottom_0().w(relative(hover))
+                    })
+                    .when(!theme::wipes_on_hover(), |el| el.inset_0().opacity(hover))
+                    .bg(theme::hover()),
+            )
             .child(
                 div()
                     .absolute()

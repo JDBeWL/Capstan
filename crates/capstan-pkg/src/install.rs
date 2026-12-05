@@ -169,7 +169,7 @@ pub fn install_theme_from_link(
         PackageKind::Theme,
         subpath.as_deref(),
         "0.1.0",
-        "0.9.0",
+        capstan_theme::THEME_HOST_COMPAT,
     )?;
     let record = SourceRecord {
         schema_version: 1,
@@ -925,7 +925,7 @@ fn install_dir(
             PackageKind::Theme,
             subpath.as_deref(),
             "0.1.0",
-            "0.9.0",
+            capstan_theme::THEME_HOST_COMPAT,
         )?
     } else {
         let extension = path
@@ -944,7 +944,7 @@ fn install_dir(
             PackageKind::Theme,
             subpath.as_deref(),
             "0.1.0",
-            "0.9.0",
+            capstan_theme::THEME_HOST_COMPAT,
         )?
     };
     let record = SourceRecord {

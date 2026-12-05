@@ -7,7 +7,8 @@ use crate::theme;
 
 /// 三种空状态共用的外框。
 fn empty_frame() -> Div {
-    let shittim = theme::is_textured();
+    let shittim =
+        crate::common::shittim_assets::available(crate::common::shittim_assets::AssetId::DialogBg);
     let dark = theme::mode().is_dark();
     div()
         .relative()

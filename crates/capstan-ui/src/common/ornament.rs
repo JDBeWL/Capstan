@@ -15,7 +15,13 @@ pub fn tri_strip() -> AnyElement {
 
 /// 启动首帧的顶部强调条，从左往右扫满，只播一次。
 pub fn tri_strip_sweep() -> AnyElement {
-    if !theme::is_industrial() {
+    let sweep = match crate::theme::SurfaceRenderer::slot("window.top_strip") {
+        Some(capstan_theme::Slot::TriColorStrip { sweep_on_start, .. }) => sweep_on_start,
+        Some(_) => false,
+        // 兼容没有声明顶部槽位的旧工业主题。
+        None => theme::is_industrial(),
+    };
+    if !sweep {
         return div().into_any_element();
     }
     let duration_ms = crate::common::anim::MOTION_SWEEP_MS;
@@ -42,55 +48,69 @@ pub fn tri_strip_sweep() -> AnyElement {
 
 /// 右下角切角。`backdrop` 是块所在容器的底色，用来盖掉三角区域；仅 `Endfield` 绘制。
 pub fn cut_br(size: f32, backdrop: Rgba) -> AnyElement {
-    if !theme::is_industrial() {
-        // 不画的时候也必须离流：这个空 div 会作为 flex 子项参与排布，父级设了 `gap` 的话
-        // 就会在末尾多出一格，把前面的内容整体推偏（按钮里正好是 4px）。
-        return div().absolute().into_any_element();
-    }
-
-    canvas(
-        |_bounds, _window, _cx| (),
-        move |bounds, (), window, _cx| {
-            let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
-            let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-            let mut path = Path::new(point(px(x), px(y + h)));
-            path.line_to(point(px(x + w), px(y)));
-            path.line_to(point(px(x + w), px(y + h)));
-            window.paint_path(path, backdrop);
-        },
-    )
-    .absolute()
-    .bottom_0()
-    .right_0()
-    .w(px(size))
-    .h(px(size))
-    .into_any_element()
+    cut_corner(capstan_theme::Corner::Br, size, backdrop)
 }
 
 /// 左上角切角，仅 `Endfield` 风格绘制。
 pub fn cut_tl(size: f32, backdrop: Rgba) -> AnyElement {
-    if !theme::is_industrial() {
-        // 同 `cut_br`：不画时也要离流，别给父级的 `gap` 留下一个空位。
+    cut_corner(capstan_theme::Corner::Tl, size, backdrop)
+}
+
+/// 按主题声明的角与基准尺寸绘制切角。未启用或该角不在清单里时返回空元素。
+pub fn cut_corner(corner: capstan_theme::Corner, size: f32, backdrop: Rgba) -> AnyElement {
+    if !theme::corner_cut_enabled() || !theme::cuts_corner(corner) {
+        // 不画的时候也必须离流：这个空 div 会作为 flex 子项参与排布，父级设了 `gap` 的话
+        // 就会在末尾多出一格，把前面的内容整体推偏（按钮里正好是 4px）。
         return div().absolute().into_any_element();
     }
+    cut_corner_raw(corner, size * theme::corner_cut_scale(), backdrop)
+}
 
-    canvas(
+/// 不受主题几何约束的原始切角，供 `cut_plate` 槽位自行声明角与尺寸。
+pub fn cut_corner_raw(corner: capstan_theme::Corner, size: f32, backdrop: Rgba) -> AnyElement {
+    if !size.is_finite() || size <= 0.0 {
+        return div().absolute().into_any_element();
+    }
+    let cut = canvas(
         |_bounds, _window, _cx| (),
         move |bounds, (), window, _cx| {
             let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
             let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-            let mut path = Path::new(point(px(x), px(y)));
-            path.line_to(point(px(x + w), px(y)));
-            path.line_to(point(px(x), px(y + h)));
+            let mut path = Path::new(match corner {
+                capstan_theme::Corner::Tl => point(px(x), px(y)),
+                capstan_theme::Corner::Tr => point(px(x + w), px(y)),
+                capstan_theme::Corner::Bl => point(px(x), px(y + h)),
+                capstan_theme::Corner::Br => point(px(x + w), px(y + h)),
+            });
+            match corner {
+                capstan_theme::Corner::Tl => {
+                    path.line_to(point(px(x + w), px(y)));
+                    path.line_to(point(px(x), px(y + h)));
+                }
+                capstan_theme::Corner::Tr => {
+                    path.line_to(point(px(x), px(y)));
+                    path.line_to(point(px(x + w), px(y + h)));
+                }
+                capstan_theme::Corner::Bl => {
+                    path.line_to(point(px(x + w), px(y + h)));
+                    path.line_to(point(px(x), px(y)));
+                }
+                capstan_theme::Corner::Br => {
+                    path.line_to(point(px(x), px(y + h)));
+                    path.line_to(point(px(x + w), px(y)));
+                }
+            }
             window.paint_path(path, backdrop);
         },
     )
-    .absolute()
-    .top_0()
-    .left_0()
-    .w(px(size))
-    .h(px(size))
-    .into_any_element()
+    .absolute();
+    let cut = match corner {
+        capstan_theme::Corner::Tl => cut.top_0().left_0(),
+        capstan_theme::Corner::Tr => cut.top_0().right_0(),
+        capstan_theme::Corner::Bl => cut.bottom_0().left_0(),
+        capstan_theme::Corner::Br => cut.bottom_0().right_0(),
+    };
+    cut.w(px(size)).h(px(size)).into_any_element()
 }
 
 /// 贴在容器底边的一条 1px 分隔线。绝对定位，不占布局。
@@ -148,11 +168,14 @@ pub fn stripe_fill(angle: f32, width: f32, gap: f32, color: Rgba) -> AnyElement 
 /// 两角各一片极淡的等高线，不闭合。几何由 [`crate::common::contour`] 生成，坡度
 /// 叠加涟漪，只留横穿整片的开放线。纹理主题已有贴图背景，不再叠加等高线；切换
 /// 主题时旧背景若被 GPUI 复用，这里的短路也能避免旧主题的细线残留。
-pub fn contour_fill() -> AnyElement {
+///
+/// `ink` 为主题槽位给出的颜色引用，缺省沿用正文墨色；`inset` 收紧绘制区域，
+/// `density` 控制等值线密度（1.0 为基准）。
+pub fn contour_fill(ink: Option<Rgba>, inset: f32, density: f32) -> AnyElement {
     if theme::is_textured() {
         return div().absolute().into_any_element();
     }
-    canvas(
+    let surface = canvas(
         |_bounds, _window, _cx| (),
         move |bounds, (), window, _cx| {
             let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
@@ -161,7 +184,7 @@ pub fn contour_fill() -> AnyElement {
             if w < 200.0 || h < 150.0 {
                 return;
             }
-            let ink = theme::text();
+            let ink = ink.unwrap_or_else(theme::text);
             // 右上。页头右侧那条空带，线从上边垂下来。
             let band_w = (w * 0.46).clamp(240.0, 460.0);
             let band_h = (h * 0.20).clamp(96.0, 148.0);
@@ -172,6 +195,7 @@ pub fn contour_fill() -> AnyElement {
                 (band_w, band_h),
                 CONTOUR_SEED_TOP,
                 scale,
+                density,
             );
             // 左下。贴着左边与下边的一小片。它压在曲目上，比页头那条带淡一档。
             let corner_w = (w * 0.32).clamp(200.0, 340.0);
@@ -183,12 +207,27 @@ pub fn contour_fill() -> AnyElement {
                 (corner_w, corner_h),
                 CONTOUR_SEED_BOTTOM,
                 scale,
+                density,
             );
         },
     )
     .absolute()
-    .size_full()
-    .into_any_element()
+    .size_full();
+    let inset = if inset.is_finite() {
+        inset.max(0.0)
+    } else {
+        0.0
+    };
+    let surface = if inset > 0.0 {
+        surface
+            .top(px(inset))
+            .left(px(inset))
+            .right(px(inset))
+            .bottom(px(inset))
+    } else {
+        surface.inset_0()
+    };
+    surface.into_any_element()
 }
 
 /// 一整片等高线的墨色。只做底色质感，深色主题里同样是一层薄墨。
@@ -210,8 +249,9 @@ fn paint_patch(
     extent: (f32, f32),
     seed: u32,
     scale: f32,
+    density: f32,
 ) {
-    let Some(image) = patch_image(window, extent, seed, scale, ink) else {
+    let Some(image) = patch_image(window, extent, seed, scale, ink, density) else {
         return;
     };
     let bounds = Bounds {
@@ -232,10 +272,18 @@ struct PatchKey {
     seed: u32,
     ink: u32,
     scale_pct: u16,
+    density_pct: u16,
 }
 
 impl PatchKey {
-    fn new(generation: u64, extent: (f32, f32), seed: u32, scale: f32, ink: Rgba) -> Self {
+    fn new(
+        generation: u64,
+        extent: (f32, f32),
+        seed: u32,
+        scale: f32,
+        ink: Rgba,
+        density: f32,
+    ) -> Self {
         Self {
             generation,
             width_steps: (extent.0 / PATCH_STEP).ceil().max(1.0) as i32,
@@ -243,6 +291,7 @@ impl PatchKey {
             seed,
             ink: u32::from(ink),
             scale_pct: (scale * 100.0).round() as u16,
+            density_pct: (density * 100.0).round() as u16,
         }
     }
 
@@ -273,6 +322,7 @@ fn patch_image(
     seed: u32,
     scale: f32,
     ink: Rgba,
+    density: f32,
 ) -> Option<std::sync::Arc<RenderImage>> {
     // 向上取整，烘出的图不小于要贴的矩形，缩放只发生在档内，不会发糊。
     let key = PatchKey::new(
@@ -281,6 +331,7 @@ fn patch_image(
         seed,
         scale,
         ink,
+        density,
     );
     let hit = PATCH_IMAGES.with(|cache| {
         cache
@@ -294,7 +345,7 @@ fn patch_image(
     }
 
     let bake_extent = key.bake_extent();
-    let patched = crate::common::contour::patch(bake_extent.0, bake_extent.1, seed);
+    let patched = crate::common::contour::patch(bake_extent.0, bake_extent.1, seed, density);
     let image = std::sync::Arc::new(RenderImage::new([bake(&patched, bake_extent, scale, ink)?]));
     let evicted = PATCH_IMAGES.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -464,7 +515,7 @@ mod tests {
 
     #[test]
     fn patch_key_bake_extent_uses_quantized_dimensions_not_theme_generation() {
-        let key = PatchKey::new(3, (460.0, 148.0), 42, 1.5, Rgba::default());
+        let key = PatchKey::new(3, (460.0, 148.0), 42, 1.5, Rgba::default(), 1.0);
         let (w, h) = key.bake_extent();
         assert_eq!(w, 464.0, "宽度应按 16px 向上取整，不能受主题代次影响");
         assert_eq!(h, 160.0, "高度应按 16px 向上取整，不能拿宽度当高度");

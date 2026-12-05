@@ -958,11 +958,22 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn zoom(&self) {
+        // GPUI 把这个入口当作「切换最大化」用（见 `Window::zoom_window` 的文档），
+        // 但 Win32 的 SW_MAXIMIZE 对已最大化的窗口是空操作，必须显式还原。
         unsafe {
             if IsWindowVisible(self.0.hwnd).as_bool() {
-                ShowWindowAsync(self.0.hwnd, SW_MAXIMIZE).ok().log_err();
+                let command = if self.state.is_maximized() {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                ShowWindowAsync(self.0.hwnd, command).ok().log_err();
             } else if let Some(mut status) = self.state.initial_placement.take() {
-                status.state = WindowOpenState::Maximized;
+                status.state = if matches!(status.state, WindowOpenState::Maximized) {
+                    WindowOpenState::Windowed
+                } else {
+                    WindowOpenState::Maximized
+                };
                 self.state.initial_placement.set(Some(status));
             }
         }

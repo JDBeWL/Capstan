@@ -451,7 +451,7 @@ impl RootView {
         crate::common::anim::enter(
             id,
             0,
-            theme::MOTION_PANEL_IN_MS,
+            theme::motion_panel_in_ms(),
             8.0,
             div()
                 .flex_none()
@@ -465,7 +465,7 @@ impl RootView {
         .into_any_element()
     }
 
-    /// 停靠面板收起时浮在右侧播放 240ms 后退出。曲目区域已按「面板已移除」重排，
+    /// 停靠面板收起时浮在右侧播放退出动画后退出。曲目区域已按「面板已移除」重排，
     /// 不能再让旧面板占着 flex 列，否则网格列数会先变宽、内容被挤一下。
     fn closing_docked_panel(&self, tab: PanelTab, frame: &Frame) -> AnyElement {
         let panel = match tab {
@@ -481,12 +481,12 @@ impl RootView {
             .border_l_1()
             .border_color(theme::border())
             .bg(theme::bg())
-            // 退出动画的 240ms 内不得再让点击穿透到已展开的内容上。
+            // 退出动画期间不得再让点击穿透到已展开的内容上。
             .occlude()
             .child(panel)
             .with_animation(
                 SharedString::from(format!("panel-dock-out-{}", panel_id(tab))),
-                Animation::new(Duration::from_millis(theme::MOTION_PANEL_OUT_MS))
+                Animation::new(Duration::from_millis(theme::motion_panel_out_ms()))
                     .with_easing(theme::ease_mech()),
                 |el, delta| el.opacity(1.0 - delta).right(px(-24.0 * delta)),
             )
@@ -549,7 +549,7 @@ impl RootView {
         let card: AnyElement = if closing {
             card.with_animation(
                 SharedString::from(format!("panel-overlay-out-{}", panel_id(tab))),
-                Animation::new(Duration::from_millis(theme::MOTION_PANEL_OUT_MS))
+                Animation::new(Duration::from_millis(theme::motion_panel_out_ms()))
                     .with_easing(theme::ease_mech()),
                 |el, delta| el.opacity(1.0 - delta).right(px(-24.0 * delta)),
             )
@@ -558,7 +558,7 @@ impl RootView {
             // 从右侧推入。右侧内缩量从 -24 回到 0，透明度同时亮起。
             card.with_animation(
                 id,
-                Animation::new(Duration::from_millis(theme::MOTION_PAGE_MS))
+                Animation::new(Duration::from_millis(theme::motion_page_ms()))
                     .with_easing(theme::ease_mech()),
                 |el, delta| el.opacity(delta).right(px(-24.0 * (1.0 - delta))),
             )
@@ -700,7 +700,9 @@ fn drop_hint() -> impl IntoElement {
         .justify_center()
         .bg(theme::scrim_heavy())
         .child({
-            let shittim = theme::is_textured();
+            let shittim = crate::common::shittim_assets::available(
+                crate::common::shittim_assets::AssetId::DialogBg,
+            );
             let dark = theme::mode().is_dark();
             div()
                 .relative()

@@ -16,15 +16,20 @@ pub use manifest::{
     AppearanceLabels, AvatarShape, BakeMode, CardShadow, ColorRef, Corner, CornerCut, Durations,
     Easing, FontFallbacks, Geometry, HoverEffect, ImageFit, LeadingIndicator, Motion, Palettes,
     Radius, Slot, SlotLayer, SpinnerStyle, THEME_SCHEMA_VERSION, Theme, ThemeManifest,
-    ThemeVariant, Typography, VariantLabel, is_safe_relative_path,
+    ThemeVariant, Typography, VariantLabel, is_safe_relative_path, known_slot_names,
 };
 pub use package::{MAX_MANIFEST_BYTES, MAX_THEME_PACKAGE_BYTES, ThemeAsset, ThemePackage};
 pub use tokens::{
-    Appearance, BUILTIN_DARK, BUILTIN_LIGHT, ThemeTokens, TokenOverrides, token_names,
+    Appearance, BUILTIN_DARK, BUILTIN_LIGHT, ThemeTokens, TokenOverrides, default_tokens,
+    token_names,
 };
 
 /// 唯一内置主题。主程序不捆绑终末地与蔚蓝档案。
 pub const BUILTIN_THEME_ID: &str = "builtin.default";
+
+/// 主题包宿主兼容基线。安装器与运行时共用同一条基线，保证同一份包在两处
+/// 得到一致结论；正式产品版本追上后改这一处即可。
+pub const THEME_HOST_COMPAT: &str = "0.9.0";
 
 /// 内置主题的显示名。
 pub const BUILTIN_THEME_NAME: &str = "Default";

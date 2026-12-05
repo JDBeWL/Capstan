@@ -614,12 +614,16 @@ pub(super) fn showcase_frame(
 
     let Some(card) = card else {
         let dark = theme::mode().is_dark();
+        let dialog_bg = shittim
+            && crate::common::shittim_assets::available(
+                crate::common::shittim_assets::AssetId::DialogBg,
+            );
         let empty = div()
             .relative()
             .size_full()
             .rounded(px(radius))
             .overflow_hidden()
-            .when(!shittim, |el| {
+            .when(!dialog_bg, |el| {
                 el.bg(theme::bg())
                     .border_1()
                     .border_color(border_col)
@@ -627,7 +631,7 @@ pub(super) fn showcase_frame(
                         theme::text().opacity(0.05),
                     ))
             })
-            .when(shittim, |el| {
+            .when(dialog_bg, |el| {
                 el.shadow(theme::card_shadow())
                     .child(crate::common::shittim_assets::slice9(
                         crate::common::shittim_assets::AssetId::DialogBg,

@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use image::ImageFormat;
 
+use capstan_theme::ImageFit;
+
 use crate::platform::*;
 use crate::theme;
 
@@ -43,9 +45,9 @@ pub enum BakeMode {
     MosaicAdaptive { dark: bool },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct AssetMeta {
-    bytes: &'static [u8],
+    bytes: Arc<[u8]>,
     w: u32,
     h: u32,
     /// 9-slice / 3-slice 边框像素：`[left, top, right, bottom]`。
@@ -55,7 +57,8 @@ struct AssetMeta {
 macro_rules! asset_meta {
     ($file:literal, $w:expr, $h:expr, [$l:expr, $t:expr, $r:expr, $b:expr]) => {
         AssetMeta {
-            bytes: crate::theme::runtime::asset_bytes(concat!("assets/", $file)).unwrap_or(&[]),
+            bytes: crate::theme::runtime::asset_bytes(concat!("assets/", $file))
+                .unwrap_or_default(),
             w: $w,
             h: $h,
             borders: [$l, $t, $r, $b],
@@ -423,7 +426,7 @@ pub(crate) fn bake_pixels(rgba: &mut [u8], mode: BakeMode) {
 
 fn decode_and_bake(asset: AssetId, bake: BakeMode) -> Option<Arc<RenderImage>> {
     let meta = asset.meta();
-    let img = image::load_from_memory_with_format(meta.bytes, ImageFormat::Png).ok()?;
+    let img = image::load_from_memory_with_format(&meta.bytes, ImageFormat::Png).ok()?;
     let mut rgba = img.into_rgba8();
     let w = rgba.width();
     let h = rgba.height();
@@ -524,7 +527,7 @@ fn decode_theme_asset(
     target_size: Option<(u32, u32)>,
 ) -> Option<(Arc<RenderImage>, u32, u32)> {
     let bytes = crate::theme::runtime::asset_bytes(asset)?;
-    let img = image::load_from_memory(bytes).ok()?;
+    let img = image::load_from_memory(bytes.as_ref()).ok()?;
     let mut rgba = img.into_rgba8();
     if let Some((tw, th)) = target_size {
         let tw = tw.clamp(1, MAX_UPSCALE_PX);
@@ -641,18 +644,19 @@ pub fn slice9_asset(
     .into_any_element()
 }
 
-/// 普通图片槽位。`cover` 目前按容器铺满处理，保留参数供后续裁切。
-pub fn image_asset(asset: &str, _cover: bool, opacity: f32) -> AnyElement {
+/// 普通图片槽位。按 `ImageFit` 处理 cover / contain / tile；容器负责裁剪溢出部分。
+pub fn image_asset(asset: &str, fit: ImageFit, opacity: f32) -> AnyElement {
     let asset = asset.to_owned();
     div()
         .absolute()
         .inset_0()
+        .overflow_hidden()
         .opacity(opacity)
         .child(
             canvas(
                 move |_bounds, _window, _cx| (),
                 move |bounds, (), window, _cx| {
-                    let Some((img, _, _)) =
+                    let Some((img, src_w, src_h)) =
                         get_theme_image(window, &asset, BakeMode::AsIs, [0, 0, 0, 0])
                     else {
                         return;
@@ -661,20 +665,60 @@ pub fn image_asset(asset: &str, _cover: bool, opacity: f32) -> AnyElement {
                     let oy = f32::from(bounds.origin.y);
                     let w = f32::from(bounds.size.width);
                     let h = f32::from(bounds.size.height);
-                    paint_subrect(
-                        window,
-                        &img,
-                        SubRect {
-                            dest_x: ox,
-                            dest_y: oy,
-                            dest_w: w,
-                            dest_h: h,
-                            u0: 0.0,
-                            v0: 0.0,
-                            u1: 1.0,
-                            v1: 1.0,
-                        },
-                    );
+                    let sw = src_w.max(1) as f32;
+                    let sh = src_h.max(1) as f32;
+                    match fit {
+                        ImageFit::Tile => {
+                            let (tile_w, tile_h) = clamp_tile_size(sw, sh, w, h);
+                            let mut y = oy;
+                            while y < oy + h {
+                                let mut x = ox;
+                                while x < ox + w {
+                                    let draw_w = tile_w.min(ox + w - x);
+                                    let draw_h = tile_h.min(oy + h - y);
+                                    paint_subrect(
+                                        window,
+                                        &img,
+                                        SubRect {
+                                            dest_x: x,
+                                            dest_y: y,
+                                            dest_w: draw_w,
+                                            dest_h: draw_h,
+                                            u0: 0.0,
+                                            v0: 0.0,
+                                            u1: draw_w / tile_w,
+                                            v1: draw_h / tile_h,
+                                        },
+                                    );
+                                    x += tile_w;
+                                }
+                                y += tile_h;
+                            }
+                        }
+                        ImageFit::Cover | ImageFit::Contain => {
+                            let scale = if fit == ImageFit::Cover {
+                                (w / sw).max(h / sh)
+                            } else {
+                                (w / sw).min(h / sh)
+                            };
+                            let dw = sw * scale;
+                            let dh = sh * scale;
+                            paint_subrect(
+                                window,
+                                &img,
+                                SubRect {
+                                    dest_x: ox + (w - dw) / 2.0,
+                                    dest_y: oy + (h - dh) / 2.0,
+                                    dest_w: dw,
+                                    dest_h: dh,
+                                    u0: 0.0,
+                                    v0: 0.0,
+                                    u1: 1.0,
+                                    v1: 1.0,
+                                },
+                            );
+                        }
+                    }
                 },
             )
             .size_full(),
@@ -743,6 +787,25 @@ pub fn image_asset_sized(
 }
 
 /// 按逻辑瓦片尺寸平铺主题包内的图片。
+/// 单帧最多绘制的平铺瓦片数。极小瓦片在 4K 面积上会放大成百万次绘制，
+/// 超过上限时按比例放大瓦片，宁可纹理变粗也不让界面卡死。
+const MAX_TILES_PER_FRAME: f32 = 4096.0;
+
+fn clamp_tile_size(tile_w: f32, tile_h: f32, w: f32, h: f32) -> (f32, f32) {
+    let tile_w = tile_w.max(1.0);
+    let tile_h = tile_h.max(1.0);
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return (tile_w, tile_h);
+    }
+    let cols = (w / tile_w).ceil().max(1.0);
+    let rows = (h / tile_h).ceil().max(1.0);
+    if cols * rows <= MAX_TILES_PER_FRAME {
+        return (tile_w, tile_h);
+    }
+    let scale = (cols * rows / MAX_TILES_PER_FRAME).sqrt();
+    (tile_w * scale, tile_h * scale)
+}
+
 pub fn tiled_asset(
     asset: &str,
     bake: BakeMode,
@@ -767,8 +830,7 @@ pub fn tiled_asset(
                     let oy = f32::from(bounds.origin.y);
                     let w = f32::from(bounds.size.width);
                     let h = f32::from(bounds.size.height);
-                    let tile_w = tile_w.max(1.0);
-                    let tile_h = tile_h.max(1.0);
+                    let (tile_w, tile_h) = clamp_tile_size(tile_w, tile_h, w, h);
                     let mut y = 0.0;
                     while y < h {
                         let draw_h = tile_h.min(h - y);
@@ -836,6 +898,16 @@ pub fn plate_bake() -> BakeMode {
     BakeMode::CrystalTint {
         color: theme::accent_rgb(),
     }
+}
+
+/// 当前主题是否能为该内置贴图提供可绘制来源：优先同名槽位，其次包内同名资产。
+/// 第三方贴图主题不一定携带 Shittim 的整套贴图，调用方据此退回纯色/描边样式。
+#[must_use]
+pub fn available(asset: AssetId) -> bool {
+    asset
+        .slot_name()
+        .is_some_and(|slot| crate::theme::SurfaceRenderer::has(slot))
+        || crate::theme::runtime::asset_bytes(&format!("assets/{}", asset.file_name())).is_some()
 }
 
 /// 铺满父容器的水平 3-slice 贴图绘制，保留斜边端帽不拉伸。

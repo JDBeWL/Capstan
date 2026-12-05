@@ -1,4 +1,6 @@
 use super::runtime;
+use std::cell::RefCell;
+
 use super::*;
 use capstan_theme::{Rgba8, ThemeTokens};
 
@@ -45,14 +47,10 @@ pub(crate) struct Palette {
     pub(crate) signal: u32,
     pub(crate) on_signal: u32,
     pub(crate) accent_hover: u32,
-    pub(crate) mark_color: u32,
-    pub(crate) mark_alpha: f32,
     pub(crate) hover: u32,
     pub(crate) cursor: u32,
     pub(crate) tag_bg: u32,
     pub(crate) tag_fg: u32,
-    pub(crate) scrim: u32,
-    pub(crate) scrim_alpha: f32,
     pub(crate) danger: u32,
     pub(crate) on_danger: u32,
     pub(crate) control: u32,
@@ -61,64 +59,6 @@ pub(crate) struct Palette {
     pub(crate) on_control_hover: u32,
     pub(crate) trace: u32,
 }
-
-const DEFAULT_LIGHT: Palette = Palette {
-    paper: 0xffffff,
-    panel: 0xffffff,
-    ink: 0x161616,
-    ink2: 0x59595c,
-    faint: 0x5c5c62,
-    rule: 0xe8e8ed,
-    rule_soft: 0xf0f0f4,
-    chip: 0xf5f5f7,
-    signal: 0x335eea,
-    on_signal: 0xffffff,
-    accent_hover: 0x284fd4,
-    mark_color: 0x335eea,
-    mark_alpha: 0.18,
-    hover: 0xf5f5f7,
-    cursor: 0xd6ddf6,
-    tag_bg: 0xeef0f4,
-    tag_fg: 0x2b2d38,
-    scrim: 0x000000,
-    scrim_alpha: 0.45,
-    danger: 0xd93025,
-    on_danger: 0xffffff,
-    control: 0x335eea,
-    on_control: 0xffffff,
-    control_hover: 0x284fd4,
-    on_control_hover: 0xffffff,
-    trace: 0x335eea,
-};
-
-const DEFAULT_DARK: Palette = Palette {
-    paper: 0x222222,
-    panel: 0x222222,
-    ink: 0xffffff,
-    ink2: 0xc8c8ce,
-    faint: 0xb2b2ba,
-    rule: 0x353538,
-    rule_soft: 0x2c2c2f,
-    chip: 0x323234,
-    signal: 0x335eea,
-    on_signal: 0xffffff,
-    accent_hover: 0x284fd4,
-    mark_color: 0x557aff,
-    mark_alpha: 0.26,
-    hover: 0x2a2a2d,
-    cursor: 0x3b4257,
-    tag_bg: 0x38383c,
-    tag_fg: 0xf4f4f6,
-    scrim: 0x000000,
-    scrim_alpha: 0.62,
-    danger: 0xff6b6b,
-    on_danger: 0x161616,
-    control: 0x335eea,
-    on_control: 0xffffff,
-    control_hover: 0x284fd4,
-    on_control_hover: 0xffffff,
-    trace: 0x82a8ff,
-};
 
 /// 打包存储当前主题态，避免切换风格、明暗与学院时读到半更新组合。
 pub fn mode() -> Appearance {
@@ -149,11 +89,26 @@ pub(crate) fn tokens() -> ThemeTokens {
     runtime::active().tokens
 }
 
-fn palette() -> Palette {
-    palette_from_tokens(&tokens())
+thread_local! {
+    static PALETTE_CACHE: RefCell<Option<(u64, Palette)>> = const { RefCell::new(None) };
 }
 
-fn rgb24(color: Rgba8) -> u32 {
+fn palette() -> Palette {
+    let generation = runtime::generation();
+    PALETTE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((cached, palette)) = cache.as_ref()
+            && *cached == generation
+        {
+            return *palette;
+        }
+        let palette = palette_from_tokens(&tokens());
+        *cache = Some((generation, palette));
+        palette
+    })
+}
+
+pub(crate) fn rgb24(color: Rgba8) -> u32 {
     (u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b)
 }
 
@@ -170,14 +125,10 @@ fn palette_from_tokens(tokens: &ThemeTokens) -> Palette {
         signal: rgb24(tokens.signal),
         on_signal: rgb24(tokens.on_signal),
         accent_hover: rgb24(tokens.accent_hover),
-        mark_color: rgb24(tokens.mark),
-        mark_alpha: tokens.mark.alpha_f32(),
         hover: rgb24(tokens.hover),
         cursor: rgb24(tokens.cursor),
         tag_bg: rgb24(tokens.tag_bg),
         tag_fg: rgb24(tokens.tag_fg),
-        scrim: rgb24(tokens.scrim),
-        scrim_alpha: tokens.scrim.alpha_f32(),
         danger: rgb24(tokens.danger),
         on_danger: rgb24(tokens.on_danger),
         control: rgb24(tokens.control),
@@ -198,13 +149,7 @@ pub(crate) fn rgba8(color: Rgba8) -> Rgba {
     )
 }
 
-/// 内置 Default 的静态色板。主题包激活后 UI 读取 [`tokens`]，不再走这里。
-pub(crate) fn default_palette(mode: Appearance) -> &'static Palette {
-    match mode {
-        Appearance::Light => &DEFAULT_LIGHT,
-        Appearance::Dark => &DEFAULT_DARK,
-    }
-}
+/// 内置 Default 的静态色板已移除：内置令牌与主题包统一走 `capstan_theme::default_tokens()`。
 
 pub(super) fn c(value: u32) -> Rgba {
     rgb(value)

@@ -165,10 +165,9 @@ pub(crate) fn plugin_source_visual(
             radius,
         );
     };
-    let industrial = theme::is_industrial();
-    let avatar_radius = if industrial { 0.0 } else { size / 2.0 };
+    let avatar_radius = theme::avatar_radius(size);
     let badge_size = (size * 0.44).clamp(11.0, 16.0);
-    let badge_radius = if industrial { 0.0 } else { badge_size / 2.0 };
+    let badge_radius = theme::avatar_radius(badge_size);
     div()
         .relative()
         .flex_none()

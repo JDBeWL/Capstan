@@ -156,14 +156,7 @@ pub fn theme_supports_mode(
     manifest: &capstan_theme::ThemeManifest,
     mode: capstan_theme::Appearance,
 ) -> bool {
-    let has_light = !manifest.palettes.light.is_empty()
-        || manifest.variants.iter().any(|v| !v.light.is_empty());
-    let has_dark =
-        !manifest.palettes.dark.is_empty() || manifest.variants.iter().any(|v| !v.dark.is_empty());
-    match mode {
-        capstan_theme::Appearance::Light => has_light || !has_dark,
-        capstan_theme::Appearance::Dark => has_dark || !has_light,
-    }
+    manifest.supports_appearance(mode)
 }
 
 #[cfg(test)]

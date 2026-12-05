@@ -881,7 +881,11 @@ fn section_caption(english: &str, label: &str) -> AnyElement {
 }
 
 fn sidebar_divider() -> AnyElement {
-    if theme::is_textured() {
+    if theme::is_textured()
+        && crate::common::shittim_assets::available(
+            crate::common::shittim_assets::AssetId::TitleDivider,
+        )
+    {
         div()
             .flex_none()
             .px(px(8.))
@@ -945,7 +949,9 @@ fn brand_mark() -> impl IntoElement {
 
 /// 侧栏顶部字标。贴图主题仅在右侧展示当前变体名牌，不在字标左侧绘制徽章图标。
 fn brand_row() -> AnyElement {
-    let shittim = theme::is_textured();
+    let shittim = crate::common::shittim_assets::available(
+        crate::common::shittim_assets::AssetId::NavigatorBg,
+    );
 
     div()
         .flex_none()

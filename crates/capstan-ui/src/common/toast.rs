@@ -131,22 +131,27 @@ impl Render for ToastEntity {
         let action_label = pending.action_label;
         let has_action = !leaving && pending.action.is_some() && !action_label.is_empty();
 
-        let shittim = theme::is_textured();
+        let action_plate =
+            crate::common::shittim_assets::available(crate::common::shittim_assets::AssetId::OkBtn);
+        let shittim = crate::theme::SurfaceRenderer::has("toast")
+            || crate::common::shittim_assets::available(
+                crate::common::shittim_assets::AssetId::ToastBg,
+            );
         let action_button = has_action.then(|| {
             let entity = cx.entity().downgrade();
             let mut btn = div()
                 .id("toast-action")
                 .relative()
                 .flex_none()
-                .px(px(if shittim {
+                .px(px(if action_plate {
                     theme::GAP_MD
                 } else {
                     theme::GAP_SM
                 }))
-                .py(px(if shittim { 4.0 } else { 2.0 }))
+                .py(px(if action_plate { 4.0 } else { 2.0 }))
                 .text_size(px(theme::FONT_CAPTION))
                 .font_weight(theme::WEIGHT_BUTTON)
-                .text_color(if shittim {
+                .text_color(if action_plate {
                     theme::text_on_accent()
                 } else {
                     theme::text_on_control()
@@ -158,7 +163,7 @@ impl Render for ToastEntity {
                 .role(Role::Button)
                 .aria_label("撤销");
 
-            if shittim {
+            if action_plate {
                 btn = btn.hover(|style| style.opacity(0.92)).child(
                     crate::common::shittim_assets::slice3(
                         crate::common::shittim_assets::AssetId::OkBtn,

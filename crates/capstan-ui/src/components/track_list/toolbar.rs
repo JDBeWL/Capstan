@@ -344,7 +344,7 @@ fn scan_counts(found: usize, total: usize) -> String {
 
 /// 扫描进度指示。状态块 + 墨字 = 需要注意，不用红绿。
 fn scan_indicator(progress: ScanProgress) -> impl IntoElement {
-    let mark = if theme::is_textured() {
+    let mark = if theme::uses_concentric_spinner() {
         crate::common::shittim::halo_spinner("scan-halo", 14.0, true).into_any_element()
     } else {
         div()

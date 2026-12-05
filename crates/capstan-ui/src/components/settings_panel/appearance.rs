@@ -1,5 +1,7 @@
 use super::*;
 
+use std::sync::Arc;
+
 pub(super) const CONTENT_MAX_W: f32 = 1080.0;
 /// 版本号相对「关闭」按钮的基线下沉量。前者是 12px 字段字，后者是 14px 半粗正文，
 /// 两者按盒子中心对齐，但中文的字面压在基线之下约 2px，数字正好坐在基线上，看上去
@@ -448,6 +450,7 @@ pub(super) fn installed_theme_grid(
         active: bool,
         removable: bool,
         root: Option<PathBuf>,
+        preview: Option<PathBuf>,
         tokens: capstan_theme::ThemeTokens,
         geometry: capstan_theme::Geometry,
     }
@@ -485,8 +488,9 @@ pub(super) fn installed_theme_grid(
         active: active_id == theme::runtime::BUILTIN_ID,
         removable: false,
         root: None,
-        tokens: capstan_theme::ThemeTokens::builtin(pkg_mode),
-        geometry: capstan_theme::Geometry::default(),
+        preview: None,
+        tokens: capstan_theme::default_tokens(pkg_mode),
+        geometry: crate::theme::runtime::builtin_geometry(),
     });
 
     for installed in catalog.themes() {
@@ -526,7 +530,7 @@ pub(super) fn installed_theme_grid(
         let (tokens, geometry) = match resolved {
             Some(t) => (t.tokens, t.geometry),
             None => (
-                capstan_theme::ThemeTokens::builtin(preview_mode),
+                capstan_theme::default_tokens(preview_mode),
                 installed.package.manifest.geometry.clone(),
             ),
         };
@@ -538,6 +542,7 @@ pub(super) fn installed_theme_grid(
             active,
             removable,
             root: Some(installed.package.root().to_path_buf()),
+            preview: installed.preview.clone(),
             tokens,
             geometry,
         });
@@ -556,6 +561,7 @@ pub(super) fn installed_theme_grid(
                 card.active,
                 card.removable,
                 card.root.as_deref(),
+                card.preview.as_deref(),
                 &card.tokens,
                 &card.geometry,
                 settings,
@@ -583,6 +589,18 @@ pub(super) fn installed_theme_grid(
                 .child(status.to_owned()),
         );
     }
+    if !catalog.errors().is_empty() {
+        let mut errors = div().w_full().flex().flex_col().gap(px(2.));
+        for error in catalog.errors() {
+            errors = errors.child(
+                div()
+                    .text_size(px(theme::FONT_MICRO))
+                    .text_color(theme::danger())
+                    .child(format!("{}：{}", error.path.display(), error.message)),
+            );
+        }
+        container = container.child(errors);
+    }
     container
 }
 
@@ -595,6 +613,7 @@ fn theme_card(
     active: bool,
     removable: bool,
     root: Option<&std::path::Path>,
+    preview_path: Option<&std::path::Path>,
     tokens: &capstan_theme::ThemeTokens,
     geometry: &capstan_theme::Geometry,
     settings: &Entity<SettingsEntity>,
@@ -743,6 +762,18 @@ fn theme_card(
         );
 
     // 切角主题在预览区左上角补三色条与切角特征，一眼区分工业风与圆角风。
+    if let Some(preview_path) = preview_path {
+        preview = preview.child(
+            img(crate::platform::ImageSource::Resource(
+                crate::platform::Resource::Path(Arc::from(preview_path)),
+            ))
+            .absolute()
+            .inset_0()
+            .size_full()
+            .object_fit(ObjectFit::Cover),
+        );
+    }
+
     if corner_cut {
         preview = preview
             .child(

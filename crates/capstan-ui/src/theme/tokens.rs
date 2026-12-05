@@ -50,12 +50,70 @@ pub fn card_shadow() -> Vec<BoxShadow> {
     }]
 }
 
-/// 切角内边距让位量。没有切角的主题返回 0。
+/// 切角内边距让位量。没有切角的主题返回 0；切角尺寸按主题包的基准尺寸缩放。
 pub fn cut_inset(cut: f32) -> f32 {
-    if runtime::active().geometry.corner_cut.enabled {
-        cut
+    if corner_cut_enabled() {
+        cut * corner_cut_scale()
     } else {
         0.0
+    }
+}
+
+/// 主题是否启用切角且至少声明了一个角。
+#[must_use]
+pub fn corner_cut_enabled() -> bool {
+    let corner_cut = &runtime::active().geometry.corner_cut;
+    corner_cut.enabled && !corner_cut.corners.is_empty()
+}
+
+/// 主题声明的切角基准尺寸。内置与官方主题为 8，切角尺寸按它等比缩放。
+#[must_use]
+pub fn corner_cut_size() -> f32 {
+    let size = runtime::active().geometry.corner_cut.size;
+    if size.is_finite() { size.max(0.0) } else { 8.0 }
+}
+
+/// 切角缩放系数。调用方仍传语义尺寸（6/8/24），这里统一映射到主题基准。
+#[must_use]
+pub fn corner_cut_scale() -> f32 {
+    corner_cut_size() / 8.0
+}
+
+/// 主题是否声明了某个角的切角。
+#[must_use]
+pub fn cuts_corner(corner: capstan_theme::Corner) -> bool {
+    runtime::active()
+        .geometry
+        .corner_cut
+        .corners
+        .contains(&corner)
+}
+
+/// 悬停动效档位。
+#[must_use]
+pub fn hover_effect() -> capstan_theme::HoverEffect {
+    runtime::active().motion.hover_effect
+}
+
+/// 悬停填充是否从左向右擦入。
+#[must_use]
+pub fn wipes_on_hover() -> bool {
+    hover_effect() == capstan_theme::HoverEffect::WipeHorizontal
+}
+
+/// 悬停是否瞬时切换，不采样进度。
+#[must_use]
+pub fn hover_is_instant() -> bool {
+    hover_effect() == capstan_theme::HoverEffect::Instant
+}
+
+/// 头像圆角。方形直接取 0，圆角方形取一个介于圆与方之间的半径。
+#[must_use]
+pub fn avatar_radius(size: f32) -> f32 {
+    match runtime::active().geometry.artist_avatar_shape {
+        capstan_theme::AvatarShape::Circle => size / 2.0,
+        capstan_theme::AvatarShape::Square => 0.0,
+        capstan_theme::AvatarShape::Rounded => size * 0.28,
     }
 }
 
@@ -401,19 +459,10 @@ pub fn ease_ui_std() -> impl Fn(f32) -> f32 {
     cubic_bezier(curve[0], curve[1], curve[2], curve[3])
 }
 
-/// 一次操作的回应急在 100–400ms；单个入场 ≤ 650ms。
-pub const MOTION_PRESS_MS: u64 = 100;
+/// 列表行进场。主题包暂未提供独立档位，先保留固定值。
 pub const MOTION_ROW_MS: u64 = 200;
-/// 悬停回应。按钮 280ms mech，列表行 250ms snap。
-pub const MOTION_HOVER_MS: u64 = 280;
-pub const MOTION_HOVER_ROW_MS: u64 = 250;
-pub const MOTION_PANEL_IN_MS: u64 = 280;
-/// 抽屉退出 240ms；遮罩与歌词退出 160ms。
-pub const MOTION_PANEL_OUT_MS: u64 = 240;
+/// 遮罩与歌词退出；面板与页签已改走 `motion_*_ms()`。
 pub const MOTION_OVERLAY_OUT_MS: u64 = 160;
-pub const MOTION_PAGE_MS: u64 = 360;
-pub const MOTION_TOAST_IN_MS: u64 = 280;
-pub const MOTION_TOAST_OUT_MS: u64 = 160;
 
 pub fn motion_hover_ms() -> u64 {
     runtime::active().motion.durations_ms.hover
@@ -449,6 +498,12 @@ pub fn motion_seg_ms() -> u64 {
 
 pub fn motion_nav_ms() -> u64 {
     runtime::active().motion.durations_ms.nav
+}
+
+/// 主题是否要求同心光环加载器。
+#[must_use]
+pub fn uses_concentric_spinner() -> bool {
+    runtime::active().motion.spinner_style == capstan_theme::SpinnerStyle::ConcentricHalo
 }
 
 /// CSS `cubic-bezier(x1, y1, x2, y2)` 的求值。牛顿迭代解 x(u) = t，再取 y(u)。

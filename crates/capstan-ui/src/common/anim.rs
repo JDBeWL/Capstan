@@ -808,7 +808,7 @@ pub fn unknown_progress_with_motion(reduce: bool) -> AnyElement {
     const CELLS: usize = 24;
     const RUN: usize = 6;
 
-    if theme::is_textured() {
+    if theme::uses_concentric_spinner() {
         let bar = if reduce {
             div()
                 .flex_1()

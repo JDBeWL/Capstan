@@ -3,6 +3,10 @@
 //! `pub use gpui::*` 会导入同名 `test` 宏，测试模块不得使用 glob 导入。
 
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 pub use gpui::*;
 
@@ -90,7 +94,60 @@ pub fn apply_theme(
     if let Err(error) = crate::theme::runtime::activate(theme_id, variant, appearance) {
         log::warn!("激活主题 {theme_id} 失败，已回退 Default：{error}");
     }
-    sync_component_theme(appearance, cx);
+    register_theme_fonts(cx);
+    // 主题可能不支持请求的明暗模式，激活层会就地回退；组件库必须跟随实际模式。
+    let applied = crate::theme::runtime::active().appearance;
+    sync_component_theme(applied, cx);
+}
+
+/// 已注册过的主题字体：路径 + 文件大小 + 修改时间。
+/// 主题更新后同名文件内容会变，只按路径去重会把旧字体一直留在字体库里。
+type FontFingerprint = (PathBuf, u64, u128);
+static REGISTERED_THEME_FONTS: OnceLock<Mutex<HashSet<FontFingerprint>>> = OnceLock::new();
+
+fn font_fingerprint(path: &PathBuf) -> Option<FontFingerprint> {
+    let metadata = fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_nanos());
+    Some((path.clone(), metadata.len(), modified))
+}
+
+fn register_theme_fonts(cx: &mut App) {
+    let active = crate::theme::runtime::active();
+    let Some(root) = active.root.as_deref() else {
+        return;
+    };
+    let fonts = active.typography.fonts.clone();
+    if fonts.is_empty() {
+        return;
+    }
+
+    let registered = REGISTERED_THEME_FONTS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut registered = registered
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for relative in fonts {
+        let path = root.join(&relative);
+        let Some(fingerprint) = font_fingerprint(&path) else {
+            log::warn!("主题字体读取失败：{}", path.display());
+            continue;
+        };
+        if registered.contains(&fingerprint) {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            log::warn!("主题字体读取失败：{}", path.display());
+            continue;
+        };
+        if let Err(error) = cx.text_system().add_fonts(vec![Cow::Owned(bytes)]) {
+            log::error!("加载主题字体 {} 失败：{error}", path.display());
+        } else {
+            registered.insert(fingerprint);
+        }
+    }
 }
 
 fn sync_component_theme(appearance: crate::theme::Appearance, cx: &mut App) {

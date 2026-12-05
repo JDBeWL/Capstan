@@ -199,7 +199,9 @@ pub(super) fn data_section(
         stats = stats.child(stat_cell(label, thousands(count)));
     }
 
-    let shittim = theme::is_textured();
+    let shittim = crate::common::shittim_assets::available(
+        crate::common::shittim_assets::AssetId::DialogPlainBg,
+    );
     let dark = theme::mode().is_dark();
     let stats_card = div()
         .relative()
@@ -836,14 +838,20 @@ impl SettingsEntity {
     pub fn set_theme(&mut self, theme_id: String, variant: Option<String>, cx: &mut Context<Self>) {
         let installed = self.catalog.find(&theme_id).cloned();
         let variant = variant.or_else(|| {
-            installed.as_ref().and_then(|theme| {
-                theme
-                    .package
-                    .manifest
+            let theme = installed.as_ref()?;
+            let manifest = &theme.package.manifest;
+            // 重新点选当前主题时保留用户已选变体；只有该变体已被主题更新删除，
+            // 才退回包内第一个变体。
+            if self.settings.theme_id == theme_id
+                && let Some(current) = self.settings.theme_variant.as_deref()
+                && manifest
                     .variants
-                    .first()
-                    .map(|variant| variant.id.clone())
-            })
+                    .iter()
+                    .any(|variant| variant.id == current)
+            {
+                return Some(current.to_owned());
+            }
+            manifest.variants.first().map(|variant| variant.id.clone())
         });
         self.update_and_save(cx, |settings| {
             settings.theme_id = theme_id;

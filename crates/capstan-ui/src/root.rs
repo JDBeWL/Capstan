@@ -704,7 +704,7 @@ impl RootView {
         let executor = cx.background_executor().clone();
         self._panel_close = Some(cx.spawn(async move |this, cx| {
             executor
-                .timer(Duration::from_millis(crate::theme::MOTION_PANEL_OUT_MS))
+                .timer(Duration::from_millis(crate::theme::motion_panel_out_ms()))
                 .await;
             this.update(cx, |this, cx| {
                 if this.panel_closing.is_some() {

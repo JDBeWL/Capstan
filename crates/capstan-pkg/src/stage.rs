@@ -146,6 +146,7 @@ fn stage_inner(
     let summary = match kind {
         PackageKind::Theme => {
             let package = ThemePackage::load_dir(&root)?;
+            package.manifest.check_host_version(host_capstan)?;
             PackageSummary::Theme {
                 id: package.manifest.id.clone(),
                 name: package.manifest.name.clone(),
@@ -258,6 +259,7 @@ fn inspect_root(
     match kind {
         PackageKind::Theme => {
             let package = ThemePackage::load_dir(root)?;
+            package.manifest.check_host_version(host_capstan)?;
             Ok(PackageSummary::Theme {
                 id: package.manifest.id.clone(),
                 name: package.manifest.name.clone(),
@@ -499,6 +501,37 @@ network = ["api.example.com"]
             dest.file_name().and_then(|name| name.to_str()),
             Some("test.stage")
         );
+    }
+
+    const FUTURE_THEME: &str = r##"
+schema_version = 1
+id = "test.future"
+name = "Future"
+version = "1.0.0"
+min_capstan_version = "9.0.0"
+
+[palettes.light]
+signal = "#335eea"
+"##;
+
+    #[test]
+    fn rejects_a_theme_that_requires_a_newer_host() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let zip_path = temp.path().join("future-theme.zip");
+        write_zip(
+            &zip_path,
+            &[("theme-main/theme.toml", FUTURE_THEME.as_bytes())],
+        );
+        let error = stage_zip(
+            &zip_path,
+            &temp.path().join("staging"),
+            PackageKind::Theme,
+            None,
+            "0.1.0",
+            "0.9.0",
+        )
+        .expect_err("低版本宿主必须拒绝高版本主题");
+        assert!(error.to_string().contains("9.0.0"), "{error}");
     }
 
     #[test]

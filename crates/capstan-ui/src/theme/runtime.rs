@@ -18,10 +18,17 @@ use super::{Appearance, Flavor};
 pub const BUILTIN_ID: &str = "builtin.default";
 /// 主题包解压后总体积上限，与安装器一致。
 const MAX_ASSET_BYTES: u64 = 32 * 1024 * 1024;
+/// 单次激活最多加载的资产文件数。
+const MAX_ASSET_FILES: usize = 256;
+/// 资产目录最大递归层级。
+const MAX_ASSET_DEPTH: usize = 4;
 
 static ACTIVE: RwLock<Option<Arc<ActiveTheme>>> = RwLock::new(None);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-static ASSETS: RwLock<BTreeMap<String, &'static [u8]>> = RwLock::new(BTreeMap::new());
+static ASSETS: RwLock<BTreeMap<String, Arc<[u8]>>> = RwLock::new(BTreeMap::new());
+/// 当前资产表对应的包指纹。根目录、清单大小/修改时间或 assets 目录变化时才重载。
+type AssetStamp = (PathBuf, u64, u128, u128);
+static ASSET_STAMP: RwLock<Option<AssetStamp>> = RwLock::new(None);
 
 thread_local! {
     static CACHE: RefCell<Option<(u64, Arc<ActiveTheme>)>> = const { RefCell::new(None) };
@@ -138,7 +145,29 @@ pub fn activate(id: &str, variant: Option<&str>, appearance: Appearance) -> Resu
         set_builtin(appearance);
         return Err(format!("主题 {id} 未安装"));
     };
-    match activate_from_dir(&root, variant, appearance) {
+    let package = match ThemePackage::load_dir(&root) {
+        Ok(package) => package,
+        Err(error) => {
+            set_builtin(appearance);
+            return Err(error.to_string());
+        }
+    };
+    // 存档里的变体可能已被主题更新删除；这时回退到包内第一个变体，
+    // 而不是让整套主题降级成 Default。
+    let variant = match variant {
+        Some(current)
+            if package
+                .manifest
+                .variants
+                .iter()
+                .any(|variant| variant.id == current) =>
+        {
+            Some(current.to_owned())
+        }
+        Some(_) => package.manifest.variants.first().map(|v| v.id.clone()),
+        None => None,
+    };
+    match activate_package(package, variant.as_deref(), appearance) {
         Ok(()) => Ok(()),
         Err(error) => {
             set_builtin(appearance);
@@ -218,9 +247,30 @@ pub fn activate_from_dir(
     appearance: Appearance,
 ) -> Result<(), String> {
     let package = ThemePackage::load_dir(root).map_err(|error| error.to_string())?;
+    activate_package(package, variant, appearance)
+}
+
+/// 从已加载的包激活。变体失效与明暗不支持都在这里收口，保证落进 `ActiveTheme`
+/// 的模式就是 UI 实际使用的模式。
+fn activate_package(
+    package: ThemePackage,
+    variant: Option<&str>,
+    appearance: Appearance,
+) -> Result<(), String> {
+    let requested = theme_appearance(appearance);
+    let pkg_appearance = if package.manifest.supports_appearance(requested) {
+        requested
+    } else if requested == capstan_theme::Appearance::Dark {
+        capstan_theme::Appearance::Light
+    } else {
+        capstan_theme::Appearance::Dark
+    };
     let theme = package
-        .theme(theme_appearance(appearance), variant)
+        .theme(pkg_appearance, variant)
         .map_err(|error| error.to_string())?;
+    if theme.tokens.is_pure_black_surface() {
+        log::warn!("主题 {} 使用纯黑表面，OLED 上可能与柔和阴影脱节", theme.id);
+    }
     let flavor = if theme.geometry.corner_cut.enabled {
         Flavor::Industrial
     } else if theme.slots.values().any(|slot| {
@@ -246,7 +296,11 @@ pub fn activate_from_dir(
         name: theme.name,
         variant: theme.variant_id,
         variant_label,
-        appearance,
+        appearance: if pkg_appearance == capstan_theme::Appearance::Dark {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        },
         flavor,
         tokens: theme.tokens,
         geometry: theme.geometry,
@@ -268,13 +322,21 @@ fn builtin(appearance: Appearance) -> ActiveTheme {
         variant_label: None,
         appearance,
         flavor: Flavor::Plain,
-        tokens: spec::tokens(appearance),
+        tokens: builtin_tokens(appearance),
         geometry: spec::geometry(),
         motion: spec::motion(),
         typography: spec::typography(),
         slots: BTreeMap::new(),
         root: None,
     }
+}
+
+pub(crate) fn builtin_tokens(mode: Appearance) -> ThemeTokens {
+    spec::tokens(mode)
+}
+
+pub(crate) fn builtin_geometry() -> Geometry {
+    spec::geometry()
 }
 
 fn store(theme: Arc<ActiveTheme>) {
@@ -293,8 +355,38 @@ fn theme_appearance(mode: Appearance) -> capstan_theme::Appearance {
     }
 }
 
+/// 主题包资产指纹：根目录、清单大小/修改时间、assets 目录修改时间。
+fn asset_stamp(root: &Path) -> AssetStamp {
+    let manifest = root.join("theme.toml");
+    let manifest_len = fs::metadata(&manifest).map_or(0, |metadata| metadata.len());
+    let modified_nanos = |path: &Path| {
+        fs::metadata(path)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |duration| duration.as_nanos())
+    };
+    (
+        root.to_path_buf(),
+        manifest_len,
+        modified_nanos(&manifest),
+        modified_nanos(&root.join("assets")),
+    )
+}
+
 /// 读取主题包 `assets/` 下的全部文件。字节只加载一次，进程内按路径复用。
 fn install_assets(root: &Path) {
+    let stamp = asset_stamp(root);
+    let unchanged = match ASSET_STAMP.read() {
+        Ok(guard) => guard.as_ref() == Some(&stamp),
+        Err(poison) => poison.into_inner().as_ref() == Some(&stamp),
+    };
+    // 切变体/明暗会重复调用激活，但资产与这两者无关；包没变化就直接复用，
+    // 避免每次重新读盘并让所有贴图缓存失效重建。
+    if unchanged {
+        return;
+    }
+
     let assets_root = root.join("assets");
     let mut loaded = BTreeMap::new();
     let mut total = 0u64;
@@ -303,43 +395,68 @@ fn install_assets(root: &Path) {
         Ok(mut guard) => *guard = loaded,
         Err(poison) => *poison.into_inner() = loaded,
     }
+    match ASSET_STAMP.write() {
+        Ok(mut guard) => *guard = Some(stamp),
+        Err(poison) => *poison.into_inner() = Some(stamp),
+    }
     GENERATION.fetch_add(1, Ordering::Release);
 }
 
-fn collect_assets(
+fn collect_assets(root: &Path, dir: &Path, out: &mut BTreeMap<String, Arc<[u8]>>, total: &mut u64) {
+    collect_assets_at(root, dir, out, total, 0);
+}
+
+fn collect_assets_at(
     root: &Path,
     dir: &Path,
-    out: &mut BTreeMap<String, &'static [u8]>,
+    out: &mut BTreeMap<String, Arc<[u8]>>,
     total: &mut u64,
+    depth: usize,
 ) {
+    if depth > MAX_ASSET_DEPTH {
+        log::warn!("主题包资产目录层级超过 {MAX_ASSET_DEPTH}，更深的内容不再加载");
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        if out.len() >= MAX_ASSET_FILES {
+            log::warn!("主题包资产文件数超过 {MAX_ASSET_FILES}，其余内容不再加载");
+            return;
+        }
         let path = entry.path();
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
         if file_type.is_dir() {
-            collect_assets(root, &path, out, total);
+            collect_assets_at(root, &path, out, total, depth + 1);
             continue;
         }
         if !file_type.is_file() {
+            continue;
+        }
+        // 先看大小再读文件，避免未引用的大文件先把内存吃满。
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let size = metadata.len();
+        if total.saturating_add(size) > MAX_ASSET_BYTES {
+            log::warn!(
+                "主题包资产超过 {MAX_ASSET_BYTES} 字节，跳过 {}",
+                path.display()
+            );
             continue;
         }
         let Ok(bytes) = fs::read(&path) else {
             continue;
         };
         *total = total.saturating_add(bytes.len() as u64);
-        if *total > MAX_ASSET_BYTES {
-            log::warn!("主题包资产超过 {MAX_ASSET_BYTES} 字节，后续资产不再加载");
-            return;
-        }
         let Ok(relative) = path.strip_prefix(root) else {
             continue;
         };
         let key = format!("assets/{}", relative.to_string_lossy().replace('\\', "/"));
-        out.insert(key, Box::leak(bytes.into_boxed_slice()));
+        out.insert(key, Arc::from(bytes));
     }
 }
 
@@ -348,16 +465,20 @@ fn clear_assets() {
         Ok(mut guard) => guard.clear(),
         Err(poison) => poison.into_inner().clear(),
     }
+    match ASSET_STAMP.write() {
+        Ok(mut guard) => *guard = None,
+        Err(poison) => *poison.into_inner() = None,
+    }
 }
 
 /// 按包内相对路径取资产字节。`shittim_assets` 的绘制原语用它替代 `include_bytes!`。
 #[must_use]
-pub fn asset_bytes(relative: &str) -> Option<&'static [u8]> {
+pub fn asset_bytes(relative: &str) -> Option<Arc<[u8]>> {
     let key = relative.replace('\\', "/");
-    let lookup = |map: &BTreeMap<String, &'static [u8]>| {
+    let lookup = |map: &BTreeMap<String, Arc<[u8]>>| {
         map.get(&key)
             .or_else(|| map.get(key.trim_start_matches("assets/")))
-            .copied()
+            .cloned()
     };
     match ASSETS.read() {
         Ok(guard) => lookup(&guard),

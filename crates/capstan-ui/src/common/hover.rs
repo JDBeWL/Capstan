@@ -44,24 +44,55 @@ fn is_active(id: &ElementId) -> bool {
 
 /// 按钮类悬停进度。
 pub fn progress(id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> f32 {
-    sample(
-        id.into(),
-        theme::motion_hover_ms(),
-        theme::ease_ui(),
-        window,
-        cx,
-    )
+    let id = id.into();
+    if theme::hover_is_instant() {
+        return if is_active(&id) { 1.0 } else { 0.0 };
+    }
+    sample(id, theme::motion_hover_ms(), theme::ease_ui(), window, cx)
 }
 
 /// 列表行悬停进度。
 pub fn row_progress(id: impl Into<ElementId>, window: &mut Window, cx: &mut App) -> f32 {
+    let id = id.into();
+    if theme::hover_is_instant() {
+        return if is_active(&id) { 1.0 } else { 0.0 };
+    }
     sample(
-        id.into(),
+        id,
         theme::motion_hover_row_ms(),
         theme::ease_ui_snap(),
         window,
         cx,
     )
+}
+
+/// 按主题的悬停档位生成填充层：`wipe_horizontal` 从左向右擦入，其余做淡入。
+/// `radius` 为 0 时保持直角，供方形行使用。
+pub fn fill(progress: f32, color: Rgba, radius: f32) -> AnyElement {
+    let radius = if radius.is_finite() {
+        radius.max(0.0)
+    } else {
+        0.0
+    };
+    if theme::wipes_on_hover() {
+        div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .bottom_0()
+            .w(relative(progress))
+            .when(radius > 0.0, |el| el.rounded(px(radius)))
+            .bg(color)
+            .into_any_element()
+    } else {
+        div()
+            .absolute()
+            .inset_0()
+            .when(radius > 0.0, |el| el.rounded(px(radius)))
+            .bg(color)
+            .opacity(progress)
+            .into_any_element()
+    }
 }
 
 fn sample(

@@ -160,15 +160,7 @@ pub fn inline_back_button(
             .cursor_pointer()
             .on_hover(crate::common::hover::bind(id))
             .on_click(on_click)
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(relative(hover))
-                    .bg(theme::accent()),
-            )
+            .child(crate::common::hover::fill(hover, theme::accent(), 0.0))
             .child(crate::common::ornament::cut_br(theme::CUT_SM, theme::bg()))
             .child(
                 div()

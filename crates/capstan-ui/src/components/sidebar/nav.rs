@@ -38,6 +38,36 @@ pub(super) fn active_fg() -> Rgba {
     }
 }
 
+/// 当前主题是否真的能画出贴图选中底板。第三方贴图主题若没有 `nav.active_plate`
+/// 槽位也没有同名贴图，就必须退回纯色选中行，否则选中项会完全看不见。
+pub(super) fn uses_texture_plate() -> bool {
+    theme::is_textured()
+        && crate::common::shittim_assets::available(
+            crate::common::shittim_assets::AssetId::NavigatorBg,
+        )
+}
+
+/// 贴图槽位是否自带前导指示条。槽位已经绘制时不再手动画第二条。
+fn slot_draws_indicator() -> bool {
+    matches!(
+        crate::theme::SurfaceRenderer::slot("nav.active_plate"),
+        Some(capstan_theme::Slot::Slice3 {
+            leading_indicator: Some(_),
+            ..
+        })
+    )
+}
+
+/// 主导航项的前景色必须与 [`slide_plate`] 实际绘制的底板匹配：
+/// 贴图底板与工业强调底板用强调色上的文字，纯色选中行用选中行前景。
+pub(super) fn nav_active_fg() -> Rgba {
+    if uses_texture_plate() || (!theme::is_plain() && !theme::is_textured()) {
+        theme::text_on_accent()
+    } else {
+        theme::active_row_fg()
+    }
+}
+
 /// 悬停进入导航项时的回调，供曲库项重播计数落定动画。
 pub(super) type HoverEnter = Box<dyn Fn(&mut Window, &mut App)>;
 
@@ -113,7 +143,7 @@ pub(super) fn slide_plate(top: f32, height: f32, icon_only: bool) -> AnyElement 
         plate.w_full()
     };
 
-    if theme::is_textured() {
+    if uses_texture_plate() {
         let mut textured =
             plate
                 .shadow(theme::card_shadow())
@@ -121,7 +151,7 @@ pub(super) fn slide_plate(top: f32, height: f32, icon_only: bool) -> AnyElement 
                     crate::common::shittim_assets::AssetId::NavigatorBg,
                     crate::common::shittim_assets::plate_bake(),
                 ));
-        if !icon_only {
+        if !icon_only && !slot_draws_indicator() {
             textured = textured.child(
                 div()
                     .absolute()
@@ -136,7 +166,7 @@ pub(super) fn slide_plate(top: f32, height: f32, icon_only: bool) -> AnyElement 
         return textured.into_any_element();
     }
 
-    if theme::is_plain() {
+    if theme::is_plain() || theme::is_textured() {
         return plate
             .rounded(px(theme::radius_sm()))
             .bg(theme::active_row_bg())
@@ -170,7 +200,7 @@ pub(super) fn nav_row(
 
     let plain = theme::is_plain();
     let textured = theme::is_textured();
-    let selected_fg = active_fg();
+    let selected_fg = nav_active_fg();
     let row_h = nav_item_height();
 
     let mut row = div()

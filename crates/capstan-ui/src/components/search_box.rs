@@ -356,7 +356,9 @@ impl Render for SearchBox {
         let show_panel = self.open && focused && !self.candidates.is_empty();
 
         let plain = theme::is_plain();
-        let shittim = theme::is_textured();
+        let shittim = crate::common::shittim_assets::available(
+            crate::common::shittim_assets::AssetId::SearchField,
+        );
         // Shittim 不参与这套描边（框线来自贴图），下面统一置为透明。
         let border_color = if plain {
             theme::transparent()

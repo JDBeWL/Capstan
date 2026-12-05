@@ -323,6 +323,13 @@ impl ThemeTokens {
     }
 }
 
+/// 由内置基线与派生规则解析出的默认令牌。内置 `Default` 与主题包共用这一份，
+/// 避免同一主题在「内置」和「打包后」两种形态下出现不同颜色。
+#[must_use]
+pub fn default_tokens(appearance: Appearance) -> ThemeTokens {
+    TokenOverrides::default().resolve(&ThemeTokens::builtin(appearance))
+}
+
 impl TokenOverrides {
     /// 给一个默认前景：黑或白，选对比度更高的那个。
     /// 社区主题只改强调色时，按钮与色块上的字不会突然读不出来。

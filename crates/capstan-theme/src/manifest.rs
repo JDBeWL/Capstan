@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::color::Rgba8;
 use crate::error::ThemeError;
 use crate::id::ThemeId;
-use crate::tokens::{Appearance, ThemeTokens, TokenOverrides};
+use crate::tokens::{Appearance, ThemeTokens, TokenOverrides, token_names};
 
 /// 当前主题包清单格式版本。
 pub const THEME_SCHEMA_VERSION: u32 = 1;
@@ -372,7 +372,23 @@ impl ColorRef {
         if self.0.starts_with('#') {
             return Rgba8::parse(&self.0).ok();
         }
-        let alias = match self.0.as_str() {
+        tokens.get(self.canonical_name()?)
+    }
+
+    /// 颜色引用是否合法：`#RRGGBB`，或已知令牌名/别名。
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        if self.0.starts_with('#') {
+            return Rgba8::parse(&self.0).is_ok();
+        }
+        let Some(name) = self.canonical_name() else {
+            return false;
+        };
+        token_names().iter().any(|candidate| *candidate == name)
+    }
+
+    fn canonical_name(&self) -> Option<&str> {
+        Some(match self.0.as_str() {
             "accent" => "signal",
             "text" => "ink",
             "text_muted" => "ink2",
@@ -380,8 +396,7 @@ impl ColorRef {
             "border" => "border_strong",
             "on_accent" | "text_on_accent" => "on_signal",
             other => other,
-        };
-        tokens.get(alias)
+        })
     }
 }
 
@@ -467,6 +482,15 @@ const fn default_watermark_dark() -> f32 {
 }
 
 impl SlotLayer {
+    fn collect_color_refs<'a>(&'a self, out: &mut Vec<&'a ColorRef>) {
+        match self {
+            Self::TopGradient { color, .. }
+            | Self::Solid { color }
+            | Self::StripePattern { color, .. } => out.push(color),
+            Self::TiledImage { .. } | Self::CornerWatermark { .. } => {}
+        }
+    }
+
     fn collect_assets<'a>(&'a self, out: &mut Vec<&'a str>) {
         match self {
             Self::TiledImage { asset, .. } | Self::CornerWatermark { asset, .. } => {
@@ -556,6 +580,53 @@ const fn default_cut() -> f32 {
 }
 
 impl Slot {
+    /// 槽位类型名，用于和 UI 的期望类型比对。
+    #[must_use]
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Solid { .. } => "solid",
+            Self::Image { .. } => "image",
+            Self::Slice3 { .. } => "slice3",
+            Self::Slice9 { .. } => "slice9",
+            Self::Stack { .. } => "stack",
+            Self::TriColorStrip { .. } => "tri_color_strip",
+            Self::ContourTerrain { .. } => "contour_terrain",
+            Self::StripePattern { .. } => "stripe_pattern",
+            Self::CutPlate { .. } => "cut_plate",
+        }
+    }
+
+    fn collect_color_refs<'a>(&'a self, out: &mut Vec<&'a ColorRef>) {
+        match self {
+            Self::Solid { color }
+            | Self::StripePattern { color, .. }
+            | Self::CutPlate { color, .. } => out.push(color),
+            Self::ContourTerrain {
+                color: Some(color), ..
+            } => out.push(color),
+            Self::ContourTerrain { color: None, .. } => {}
+            Self::Slice3 {
+                leading_indicator,
+                tint,
+                ..
+            } => {
+                if let Some(tint) = tint {
+                    out.push(tint);
+                }
+                if let Some(indicator) = leading_indicator {
+                    out.push(&indicator.color);
+                }
+            }
+            Self::Stack { layers } => {
+                for layer in layers {
+                    layer.collect_color_refs(out);
+                }
+            }
+            Self::None | Self::Image { .. } | Self::Slice9 { .. } | Self::TriColorStrip { .. } => {}
+        }
+    }
+
     fn collect_assets<'a>(&'a self, out: &mut Vec<&'a str>) {
         match self {
             Self::None
@@ -665,7 +736,28 @@ pub struct ThemeManifest {
 impl ThemeManifest {
     /// 解析 `theme.toml`。语法错误带 TOML 行号。
     pub fn parse(source: &str) -> Result<Self, ThemeError> {
+        let value: toml::Value =
+            toml::from_str(source).map_err(|error| ThemeError::Manifest(error.to_string()))?;
+        reject_unknown_token_keys(&value)?;
         toml::from_str(source).map_err(|error| ThemeError::Manifest(error.to_string()))
+    }
+
+    /// 最低宿主版本检查。主题包与插件共用同一套 SemVer 规则。
+    pub fn check_host_version(&self, host: &str) -> Result<(), ThemeError> {
+        let Some(min) = &self.min_capstan_version else {
+            return Ok(());
+        };
+        let host = Version::parse(host).map_err(|error| {
+            ThemeError::Manifest(format!("宿主版本 {host:?} 不是合法 SemVer：{error}"))
+        })?;
+        if host >= *min {
+            Ok(())
+        } else {
+            Err(ThemeError::HostTooOld {
+                required: min.to_string(),
+                host: host.to_string(),
+            })
+        }
     }
 
     /// 结构、路径与几何校验。所有资产路径在这里就检查一次，
@@ -685,13 +777,87 @@ impl ThemeManifest {
             if slot.trim().is_empty() {
                 return Err(ThemeError::Manifest("槽位名为空".to_owned()));
             }
+            let Some(expected) = expected_slot_kinds(slot) else {
+                return Err(ThemeError::Manifest(format!(
+                    "未知槽位 {slot:?}；可用槽位见 known_slot_names()"
+                )));
+            };
+            if spec.kind_name() != "none" && !expected.contains(&spec.kind_name()) {
+                return Err(ThemeError::Manifest(format!(
+                    "槽位 {slot:?} 需要 {:?}，实际为 {:?}",
+                    expected,
+                    spec.kind_name()
+                )));
+            }
             validate_slot_geometry(slot, spec)?;
+
+            let mut colors = Vec::new();
+            spec.collect_color_refs(&mut colors);
+            for color in colors {
+                if !color.is_valid() {
+                    return Err(ThemeError::Manifest(format!(
+                        "槽位 {slot:?} 引用了未知颜色 {:?}",
+                        color.as_str()
+                    )));
+                }
+            }
         }
         for asset in self.asset_paths() {
             check_relative(&asset)?;
         }
         if let Some(preview) = &self.preview {
             check_relative(preview)?;
+        }
+        self.validate_contrast()?;
+        Ok(())
+    }
+
+    /// 关键前景/背景组合的最低对比度。避免主题作者把正文或按钮文字写成
+    /// 同色系而直到运行期才发现读不清。
+    ///
+    /// 基础色板与每个变体的浅/深配色都要体检；带透明度的令牌先压到纸色上再算，
+    /// 否则半透明遮罩会被当成纯色误判。
+    fn validate_contrast(&self) -> Result<(), ThemeError> {
+        let mut combinations = Vec::with_capacity(2 * (self.variants.len() + 1));
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            combinations.push((appearance, None));
+            for variant in &self.variants {
+                combinations.push((appearance, Some(variant.id.as_str())));
+            }
+        }
+
+        for (appearance, variant) in combinations {
+            let theme = self.resolve(appearance, variant)?;
+            let tokens = &theme.tokens;
+            let paper = tokens.paper;
+            for (label, foreground, background, minimum) in [
+                ("正文/纸色", tokens.ink, tokens.paper, 4.5),
+                ("正文/板色", tokens.ink, tokens.panel, 4.5),
+                ("强调按钮文字", tokens.on_signal, tokens.signal, 3.0),
+                ("控件按钮文字", tokens.on_control, tokens.control, 3.0),
+                ("危险按钮文字", tokens.on_danger, tokens.danger, 3.0),
+                (
+                    "选中行文字",
+                    tokens.active_row_fg,
+                    tokens.active_row_bg,
+                    3.0,
+                ),
+                ("标签文字", tokens.tag_fg, tokens.tag_bg, 3.0),
+                ("对话文字", tokens.dialogue_fg, tokens.dialogue_bg, 3.0),
+                ("关注按钮文字", tokens.bond_fg, tokens.bond_bg, 3.0),
+            ] {
+                let background = flatten_over(background, paper);
+                let foreground = flatten_over(foreground, background);
+                let ratio = foreground.contrast_ratio(background);
+                if ratio + 1e-3 < minimum {
+                    let variant = variant
+                        .map(|variant| format!(" 变体 {variant}"))
+                        .unwrap_or_default();
+                    return Err(ThemeError::LowContrast(format!(
+                        "{appearance:?}{variant} {label} 仅 {ratio:.2}:1，低于 {minimum:.1}:1"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -781,6 +947,23 @@ impl ThemeManifest {
         unique.into_iter().collect()
     }
 
+    /// 主题是否提供指定明暗的配色。两侧都没有显式色板时视为都支持，
+    /// 只提供单侧时另一侧视为不支持，调用方应回退到支持的一侧。
+    #[must_use]
+    pub fn supports_appearance(&self, appearance: Appearance) -> bool {
+        let has_light = !self.palettes.light.is_empty()
+            || self
+                .variants
+                .iter()
+                .any(|variant| !variant.light.is_empty());
+        let has_dark = !self.palettes.dark.is_empty()
+            || self.variants.iter().any(|variant| !variant.dark.is_empty());
+        match appearance {
+            Appearance::Light => has_light || !has_dark,
+            Appearance::Dark => has_dark || !has_light,
+        }
+    }
+
     /// 解析成 UI 可读的完整主题。
     pub fn resolve(
         &self,
@@ -862,6 +1045,69 @@ fn check_relative(raw: &str) -> Result<(), ThemeError> {
     }
 }
 
+/// 色板表只接受 `token_names()` 里的字段。拼错的令牌会被 serde 静默忽略，
+/// 最终表现成「主题怎么调都不生效」，所以在解析阶段就拒绝。
+fn reject_unknown_token_keys(root: &toml::Value) -> Result<(), ThemeError> {
+    let known = token_names();
+    let check_table = |table: Option<&toml::Table>, path: &str| -> Result<(), ThemeError> {
+        let Some(table) = table else {
+            return Ok(());
+        };
+        for key in table.keys() {
+            if !known.contains(&key.as_str()) {
+                return Err(ThemeError::Manifest(format!(
+                    "{path} 含未知令牌 {key:?}；可用令牌见 token_names()"
+                )));
+            }
+        }
+        Ok(())
+    };
+
+    let palettes = root.get("palettes").and_then(toml::Value::as_table);
+    check_table(
+        palettes
+            .and_then(|palettes| palettes.get("light"))
+            .and_then(toml::Value::as_table),
+        "palettes.light",
+    )?;
+    check_table(
+        palettes
+            .and_then(|palettes| palettes.get("dark"))
+            .and_then(toml::Value::as_table),
+        "palettes.dark",
+    )?;
+
+    let Some(variants) = root.get("variants").and_then(toml::Value::as_array) else {
+        return Ok(());
+    };
+    for (index, variant) in variants.iter().enumerate() {
+        let Some(table) = variant.as_table() else {
+            continue;
+        };
+        let path = format!("variants[{index}]");
+        for (key, value) in table {
+            match key.as_str() {
+                "id" | "label" | "swatch_light" | "swatch_dark" | "light" | "dark" => {}
+                other if known.contains(&other) => {}
+                other => {
+                    return Err(ThemeError::Manifest(format!(
+                        "{path} 含未知令牌 {other:?}；可用令牌见 token_names()"
+                    )));
+                }
+            }
+            if key == "light" || key == "dark" {
+                check_table(value.as_table(), &format!("{path}.{key}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 把带透明度的颜色压到不透明底色上，用于对比度计算。
+fn flatten_over(color: Rgba8, base: Rgba8) -> Rgba8 {
+    color.composite_over(base)
+}
+
 /// 包内相对路径判定。与 `capstan-plugin-api` 的同名规则保持一致：
 /// 非空、正斜杠分隔、无 `..`、无盘符、无前导斜杠、无控制字符。
 #[must_use]
@@ -877,12 +1123,87 @@ pub fn is_safe_relative_path(raw: &str) -> bool {
     })
 }
 
+/// UI 当前认识的具名槽位。注册表同时约束槽位类型，避免拼错名字或把
+/// `page.backdrop` 声明成 `Image` 后被静默忽略。
+#[must_use]
+pub const fn known_slot_names() -> &'static [&'static str] {
+    &[
+        "window.top_strip",
+        "page.backdrop",
+        "section.eyebrow",
+        "section.divider",
+        "nav.active_plate",
+        "nav.tab",
+        "nav.tab_selected",
+        "dialog",
+        "dialog.plain",
+        "dialog.ok_button",
+        "button.primary",
+        "toast",
+        "search.field",
+    ]
+}
+
+fn expected_slot_kinds(name: &str) -> Option<&'static [&'static str]> {
+    match name {
+        "window.top_strip" => Some(&["tri_color_strip"]),
+        "page.backdrop" => Some(&["solid", "stack", "contour_terrain", "image", "cut_plate"]),
+        "section.eyebrow" => Some(&["stripe_pattern"]),
+        "section.divider" | "nav.active_plate" | "nav.tab" | "nav.tab_selected"
+        | "dialog.ok_button" | "button.primary" | "toast" => Some(&["slice3"]),
+        "dialog" | "dialog.plain" | "search.field" => Some(&["slice9"]),
+        _ => None,
+    }
+}
+
 fn validate_slot_geometry(slot: &str, spec: &Slot) -> Result<(), ThemeError> {
     match spec {
-        Slot::Slice3 { borders, .. } | Slot::Slice9 { borders, .. } => {
+        Slot::Slice3 {
+            borders,
+            leading_indicator,
+            ..
+        } => {
             if borders.iter().any(|value| *value > 4096) {
                 return Err(ThemeError::Manifest(format!(
                     "槽位 {slot} 的贴图边界必须 ≤ 4096 像素"
+                )));
+            }
+            if let Some(indicator) = leading_indicator
+                && (!indicator.width.is_finite()
+                    || indicator.width <= 0.0
+                    || !indicator.inset_y.is_finite()
+                    || indicator.inset_y < 0.0)
+            {
+                return Err(ThemeError::Manifest(format!(
+                    "槽位 {slot} 的前导指示条宽高必须为有限非负数"
+                )));
+            }
+        }
+        Slot::Slice9 { borders, .. } => {
+            if borders.iter().any(|value| *value > 4096) {
+                return Err(ThemeError::Manifest(format!(
+                    "槽位 {slot} 的贴图边界必须 ≤ 4096 像素"
+                )));
+            }
+        }
+        Slot::Image { opacity, .. } => {
+            if let Some(opacity) = opacity
+                && (!opacity.is_finite() || !(0.0..=1.0).contains(opacity))
+            {
+                return Err(ThemeError::Manifest(format!(
+                    "槽位 {slot} 的图片不透明度必须在 0..=1 之间"
+                )));
+            }
+        }
+        Slot::ContourTerrain { density, inset, .. } => {
+            if !density.is_finite() || *density <= 0.0 {
+                return Err(ThemeError::Manifest(format!(
+                    "槽位 {slot} 的等高线密度必须为有限正数"
+                )));
+            }
+            if !inset.is_finite() || *inset < 0.0 {
+                return Err(ThemeError::Manifest(format!(
+                    "槽位 {slot} 的等高线内缩必须为有限非负数"
                 )));
             }
         }
@@ -901,23 +1222,38 @@ fn validate_slot_geometry(slot: &str, spec: &Slot) -> Result<(), ThemeError> {
         Slot::StripePattern {
             angle, width, gap, ..
         } => {
-            if !angle.is_finite() || !width.is_finite() || !gap.is_finite() || *width <= 0.0 {
+            if !angle.is_finite()
+                || !width.is_finite()
+                || !gap.is_finite()
+                || *width <= 0.0
+                || *gap < 0.0
+            {
                 return Err(ThemeError::Manifest(format!(
                     "槽位 {slot} 的斜纹参数不合法"
                 )));
             }
         }
-        Slot::CutPlate { cut, .. } => {
+        Slot::CutPlate { cut, inset, .. } => {
             if !cut.is_finite() || *cut < 0.0 {
                 return Err(ThemeError::Manifest(format!(
                     "槽位 {slot} 的切角尺寸不合法"
+                )));
+            }
+            if !inset.is_finite() || *inset < 0.0 {
+                return Err(ThemeError::Manifest(format!(
+                    "槽位 {slot} 的内缩必须为有限非负数"
                 )));
             }
         }
         Slot::Stack { layers } => {
             for layer in layers {
                 match layer {
-                    SlotLayer::TiledImage { tile_w, tile_h, .. } => {
+                    SlotLayer::TiledImage {
+                        tile_w,
+                        tile_h,
+                        opacity,
+                        ..
+                    } => {
                         if !tile_w.is_finite()
                             || !tile_h.is_finite()
                             || *tile_w <= 0.0
@@ -927,11 +1263,32 @@ fn validate_slot_geometry(slot: &str, spec: &Slot) -> Result<(), ThemeError> {
                                 "槽位 {slot} 的平铺尺寸必须为正"
                             )));
                         }
+                        if let Some(opacity) = opacity
+                            && (!opacity.is_finite() || !(0.0..=1.0).contains(opacity))
+                        {
+                            return Err(ThemeError::Manifest(format!(
+                                "槽位 {slot} 的平铺不透明度必须在 0..=1 之间"
+                            )));
+                        }
                     }
-                    SlotLayer::TopGradient { height, .. } => {
+                    SlotLayer::TopGradient {
+                        height,
+                        alpha_light,
+                        alpha_dark,
+                        ..
+                    } => {
                         if !height.is_finite() || *height < 0.0 {
                             return Err(ThemeError::Manifest(format!(
                                 "槽位 {slot} 的渐变高度不合法"
+                            )));
+                        }
+                        if !alpha_light.is_finite()
+                            || !alpha_dark.is_finite()
+                            || !(0.0..=1.0).contains(alpha_light)
+                            || !(0.0..=1.0).contains(alpha_dark)
+                        {
+                            return Err(ThemeError::Manifest(format!(
+                                "槽位 {slot} 的渐变不透明度必须在 0..=1 之间"
                             )));
                         }
                     }
@@ -960,7 +1317,7 @@ fn validate_slot_geometry(slot: &str, spec: &Slot) -> Result<(), ThemeError> {
                 }
             }
         }
-        Slot::None | Slot::Solid { .. } | Slot::Image { .. } | Slot::ContourTerrain { .. } => {}
+        Slot::None | Slot::Solid { .. } => {}
     }
     Ok(())
 }
@@ -1059,6 +1416,114 @@ swatch_light = "#4B7BEC"
             super::Rgba8::parse("#0076DC").expect("颜色")
         );
         assert_eq!(theme.variant_id.as_deref(), Some("schale"));
+    }
+
+    #[test]
+    fn host_version_gate_uses_min_capstan_version() {
+        let manifest = ThemeManifest::parse(SAMPLE).expect("解析");
+        assert!(manifest.check_host_version("0.9.0").is_ok());
+        assert!(manifest.check_host_version("1.0.0").is_ok());
+        assert!(manifest.check_host_version("0.8.9").is_err());
+        assert!(manifest.check_host_version("nightly").is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_slots_wrong_kinds_and_bad_colors() {
+        let unknown = ThemeManifest::parse(
+            r##"
+schema_version = 1
+id = "test.bad-slot"
+name = "Bad Slot"
+version = "1.0.0"
+
+[slots."page.backgroud"]
+kind = "solid"
+color = "#ffffff"
+"##,
+        )
+        .expect("语法合法");
+        assert!(unknown.validate().is_err());
+
+        let wrong_kind = ThemeManifest::parse(
+            r##"
+schema_version = 1
+id = "test.wrong-kind"
+name = "Wrong Kind"
+version = "1.0.0"
+
+[slots."page.backdrop"]
+kind = "stripe_pattern"
+color = "#ffffff"
+angle = 45.0
+width = 1.0
+gap = 9.0
+"##,
+        )
+        .expect("语法合法");
+        assert!(wrong_kind.validate().is_err());
+
+        let bad_color = ThemeManifest::parse(
+            r##"
+schema_version = 1
+id = "test.bad-color"
+name = "Bad Color"
+version = "1.0.0"
+
+[slots."page.backdrop"]
+kind = "solid"
+color = "not_a_token"
+"##,
+        )
+        .expect("语法合法");
+        assert!(bad_color.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_token_names() {
+        let palette_typo = r##"
+schema_version = 1
+id = "test.typo"
+name = "Typo"
+version = "1.0.0"
+
+[palettes.light]
+singal = "#335eea"
+"##;
+        let error = ThemeManifest::parse(palette_typo).expect_err("拼错色板令牌必须报错");
+        assert!(error.to_string().contains("singal"), "{error}");
+
+        let variant_typo = r##"
+schema_version = 1
+id = "test.typo"
+name = "Typo"
+version = "1.0.0"
+
+[[variants]]
+id = "alpha"
+label = "Alpha"
+singal = "#335eea"
+"##;
+        let error = ThemeManifest::parse(variant_typo).expect_err("变体内拼错令牌必须报错");
+        assert!(error.to_string().contains("singal"), "{error}");
+    }
+
+    #[test]
+    fn rejects_low_contrast_body_text() {
+        let manifest = ThemeManifest::parse(
+            r##"
+schema_version = 1
+id = "test.low-contrast"
+name = "Low Contrast"
+version = "1.0.0"
+
+[palettes.light]
+ink = "#f0f0f0"
+paper = "#ffffff"
+"##,
+        )
+        .expect("语法合法");
+        let error = manifest.validate().expect_err("低对比度必须报错");
+        assert!(error.to_string().contains("对比度"), "{error}");
     }
 
     #[test]

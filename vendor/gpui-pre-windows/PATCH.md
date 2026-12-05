@@ -3,7 +3,7 @@
 本目录是 `gpui-pre-windows 0.3.10` 的 vendored 副本，上游为 `zed@08cbb88` 快照，由根
 `Cargo.toml` 的 `[patch.crates-io]` 指向此处。
 
-共三处改动。
+共四处改动。
 
 1. **四边四角缩放热区**，见 `src/events.rs::handle_hit_test_msg`。上游对无标题栏窗口只注册
    顶边的缩放热区，左、右、下三边没有原生缩放能力；应用侧兜底只能走 `Window::resize`，
@@ -34,6 +34,12 @@
      下一拍必然再收到一次 `WM_PAINT`，见 `begin_vsync_thread`。
    改后曲库页由 77% 降至 20%，歌词页由 4.3% 降至 3.5%。
 
+4. **最大化按钮可还原**，见 `src/window.rs::PlatformWindow::zoom`。gpui 的
+   `Window::zoom_window` 文档写的是「切换最大化」，但上游 Windows 实现无条件调用
+   `ShowWindowAsync(SW_MAXIMIZE)`；窗口已经最大化时它是空操作，自绘标题栏的
+   「还原」按钮因此点不动。改法是用 `IsZoomed` 判断当前状态，已最大化时改发
+   `SW_RESTORE`；隐藏窗口的初始摆放状态也在两个值之间切换。
+
 ## 换 gpui 版本时的重做步骤
 
 1. 从 `~/.cargo/registry/src/<index>/gpui-pre-windows-<ver>/` 重新复制 `src/`、`Cargo.toml`、
@@ -43,7 +49,8 @@
    第 2 处改动，并把 `move_settle_pending` 字段补进 `WindowsWindowState`。
 4. 在新版 `handle_size_change` 与 `draw_window` 中重新套用第 3 处改动，并补上
    `last_size_change`、`pending_renderer_size` 与 `last_draw` 三个字段。
-5. 同步根 `Cargo.toml` 中 `gpui` 与 `gpui-platform` 的 `=x.y.z` 钉版本，以及本目录
+5. 在新版 `PlatformWindow::zoom` 中重新套用第 4 处改动，已最大化时发 `SW_RESTORE`。
+6. 同步根 `Cargo.toml` 中 `gpui` 与 `gpui-platform` 的 `=x.y.z` 钉版本，以及本目录
    `Cargo.toml` 的 `version`。
 
 ## 许可

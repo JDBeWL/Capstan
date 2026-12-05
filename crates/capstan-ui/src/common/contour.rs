@@ -32,16 +32,26 @@ pub struct Patch {
     pub runs: Vec<Run>,
 }
 
-/// 缓存表，像素尺寸与种子对应一片等高线。
-type Cache = Vec<((i32, i32, u32), Rc<Patch>)>;
+/// 缓存表，像素尺寸、种子与密度对应一片等高线。
+type Cache = Vec<((i32, i32, u32, u32), Rc<Patch>)>;
 
 thread_local! {
     static CACHE: RefCell<Cache> = const { RefCell::new(Vec::new()) };
 }
 
-/// 取一片等高线；同样的尺寸与种子只算一次。
-pub fn patch(width: f32, height: f32, seed: u32) -> Rc<Patch> {
-    let key = (width.round() as i32, height.round() as i32, seed);
+/// 取一片等高线；同样的尺寸、种子与密度只算一次。
+pub fn patch(width: f32, height: f32, seed: u32, density: f32) -> Rc<Patch> {
+    let density = if density.is_finite() {
+        density.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let key = (
+        width.round() as i32,
+        height.round() as i32,
+        seed,
+        (density * 100.0).round() as u32,
+    );
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(index) = cache.iter().position(|(cached, _)| *cached == key) {
@@ -50,7 +60,7 @@ pub fn patch(width: f32, height: f32, seed: u32) -> Rc<Patch> {
             cache.push(hit);
             return draw;
         }
-        let built = Rc::new(Patch::build(width, height, seed));
+        let built = Rc::new(Patch::build(width, height, seed, density));
         cache.push((key, Rc::clone(&built)));
         if cache.len() > CACHE_LEN {
             cache.remove(0);
@@ -60,7 +70,7 @@ pub fn patch(width: f32, height: f32, seed: u32) -> Rc<Patch> {
 }
 
 impl Patch {
-    fn build(width: f32, height: f32, seed: u32) -> Self {
+    fn build(width: f32, height: f32, seed: u32, density: f32) -> Self {
         let terrain = Terrain::new(seed, width, height);
         let columns = ((width / CELL).round() as usize).clamp(8, 120);
         let rows = ((height / CELL).round() as usize).clamp(8, 120);
@@ -79,7 +89,10 @@ impl Patch {
             return Self { runs: Vec::new() };
         }
 
-        let count = ((high - low) * width / SPACING).round().clamp(4.0, 48.0) as usize;
+        let density = density.clamp(0.25, 4.0);
+        let count = ((high - low) * width / (SPACING / density))
+            .round()
+            .clamp(4.0, 48.0) as usize;
         let center = (width * 0.5, height * 0.5);
         let radius = (width * 0.5, height * 0.5);
         let mut runs = Vec::new();
@@ -374,7 +387,7 @@ mod tests {
 
     #[test]
     fn patch_stays_inside_its_box() {
-        let patch = super::patch(320.0, 200.0, 7);
+        let patch = super::patch(320.0, 200.0, 7, 1.0);
         assert!(!patch.runs.is_empty(), "一片里应该有线");
         for run in &patch.runs {
             for &(x, y) in &run.points {
@@ -386,14 +399,14 @@ mod tests {
 
     #[test]
     fn same_size_is_cached() {
-        let first = super::patch(280.0, 180.0, 3);
-        let again = super::patch(280.0, 180.0, 3);
+        let first = super::patch(280.0, 180.0, 3, 1.0);
+        let again = super::patch(280.0, 180.0, 3, 1.0);
         assert!(std::rc::Rc::ptr_eq(&first, &again));
     }
 
     #[test]
     fn every_run_is_inside_the_fade_range_and_some_are_solid() {
-        let patch = super::patch(300.0, 220.0, 11);
+        let patch = super::patch(300.0, 220.0, 11, 1.0);
         let mut solid = 0;
         for run in &patch.runs {
             assert!(
@@ -410,7 +423,7 @@ mod tests {
 
     #[test]
     fn index_lines_are_thicker() {
-        let patch = super::patch(300.0, 220.0, 5);
+        let patch = super::patch(300.0, 220.0, 5, 1.0);
         let heavy = patch.runs.iter().filter(|run| run.heavy).count();
         let plain = patch.runs.iter().filter(|run| !run.heavy).count();
         assert!(heavy > 0, "每隔几条要有计曲线");

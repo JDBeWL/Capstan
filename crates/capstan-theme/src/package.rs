@@ -59,6 +59,7 @@ impl ThemePackage {
         })?;
         let manifest = ThemeManifest::parse(&source)?;
         manifest.validate()?;
+        manifest.check_host_version(crate::THEME_HOST_COMPAT)?;
 
         let mut assets = Vec::with_capacity(manifest.asset_paths().len());
         let mut total_bytes = 0u64;
@@ -214,9 +215,10 @@ id = "test.escape"
 name = "Escape"
 version = "0.1.0"
 
-[slots."page.backdrop"]
-kind = "image"
+[slots."dialog"]
+kind = "slice9"
 asset = "../outside.png"
+borders = [1, 1, 1, 1]
 "#,
         )
         .expect("写清单");

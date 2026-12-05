@@ -1078,7 +1078,8 @@ pub(super) fn no_results(
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
-    let shittim = theme::is_textured();
+    let shittim =
+        crate::common::shittim_assets::available(crate::common::shittim_assets::AssetId::DialogBg);
     let dark = theme::mode().is_dark();
     div()
         .relative()

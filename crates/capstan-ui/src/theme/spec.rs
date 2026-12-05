@@ -5,89 +5,20 @@ use capstan_theme::{
     CardShadow, Corner, CornerCut, FontFallbacks, Geometry, Motion, Radius, ThemeTokens, Typography,
 };
 
-use super::{Appearance, palette};
+use super::Appearance;
 
-pub(crate) fn rgb(value: u32) -> capstan_theme::Rgba8 {
-    capstan_theme::Rgba8::from_rgb24(value)
-}
-
-fn alpha(value: f32) -> u8 {
-    (value * 255.0).round().clamp(0.0, 255.0) as u8
-}
-
-/// 内置浅色/深色的完整令牌。
+/// 内置浅色/深色的完整令牌。与主题包共用 `TokenOverrides::resolve()`，不再单独维护
+/// 一套写死的派生值；主题包只覆写 `signal` 时，内置主题与包内默认表现一致。
 pub(crate) fn tokens(mode: Appearance) -> ThemeTokens {
-    let mut tokens = from_palette(palette::default_palette(mode));
-    tokens.tactical = tokens.signal;
-    tokens.tactical_bright = tokens.accent_hover;
-    tokens.tactical_deep = tokens.accent_hover;
-    tokens.on_tactical = tokens.on_signal;
-    tokens.cyan = tokens.signal;
-    tokens.cyan_bright = tokens.accent_hover;
-    tokens.cyan_soft = token_soft_tint(mode);
-    tokens.secondary_accent = tokens.cyan;
-    tokens.border_strong = tokens.rule;
-    tokens.topbar_bg = tokens.paper;
-    tokens.stripe = tokens.ink.with_alpha(13);
-    tokens.shadow = capstan_theme::Rgba8::TRANSPARENT;
-    tokens.dialogue_bg = tokens.control;
-    tokens.dialogue_fg = tokens.on_control;
-    tokens.like_accent = tokens.trace;
-    tokens.accent_press = tokens.accent_hover;
-    tokens.button_top = tokens.control;
-    tokens.button_bevel = tokens.accent_hover;
-    tokens.active_row_bg = if mode.is_dark() {
-        rgb(0x26_31_4c)
-    } else {
-        rgb(0xea_ef_fd)
-    };
-    tokens.active_row_fg = if mode.is_dark() {
-        rgb(0x82_a8_ff)
-    } else {
-        rgb(0x33_5e_ea)
-    };
-    tokens.bond_bg = tokens.active_row_bg;
-    tokens.bond_border = tokens.active_row_bg;
-    tokens.bond_fg = tokens.active_row_fg;
-    tokens.soft_tint = token_soft_tint(mode);
-    tokens
+    capstan_theme::default_tokens(theme_appearance(mode))
 }
 
-fn token_soft_tint(mode: Appearance) -> capstan_theme::Rgba8 {
+fn theme_appearance(mode: Appearance) -> capstan_theme::Appearance {
     if mode.is_dark() {
-        rgb(0x26_31_4c)
+        capstan_theme::Appearance::Dark
     } else {
-        rgb(0xee_f2_ff)
+        capstan_theme::Appearance::Light
     }
-}
-
-fn from_palette(palette: &palette::Palette) -> ThemeTokens {
-    let mut tokens = ThemeTokens::builtin(capstan_theme::Appearance::Light);
-    tokens.paper = rgb(palette.paper);
-    tokens.panel = rgb(palette.panel);
-    tokens.ink = rgb(palette.ink);
-    tokens.ink2 = rgb(palette.ink2);
-    tokens.faint = rgb(palette.faint);
-    tokens.rule = rgb(palette.rule);
-    tokens.rule_soft = rgb(palette.rule_soft);
-    tokens.chip = rgb(palette.chip);
-    tokens.signal = rgb(palette.signal);
-    tokens.on_signal = rgb(palette.on_signal);
-    tokens.accent_hover = rgb(palette.accent_hover);
-    tokens.mark = rgb(palette.mark_color).with_alpha(alpha(palette.mark_alpha));
-    tokens.hover = rgb(palette.hover);
-    tokens.cursor = rgb(palette.cursor);
-    tokens.tag_bg = rgb(palette.tag_bg);
-    tokens.tag_fg = rgb(palette.tag_fg);
-    tokens.scrim = rgb(palette.scrim).with_alpha(alpha(palette.scrim_alpha));
-    tokens.danger = rgb(palette.danger);
-    tokens.on_danger = rgb(palette.on_danger);
-    tokens.control = rgb(palette.control);
-    tokens.on_control = rgb(palette.on_control);
-    tokens.control_hover = rgb(palette.control_hover);
-    tokens.on_control_hover = rgb(palette.on_control_hover);
-    tokens.trace = rgb(palette.trace);
-    tokens
 }
 
 pub(crate) fn geometry() -> Geometry {
@@ -136,5 +67,35 @@ pub(crate) fn typography() -> Typography {
                 "WenQuanYi Micro Hei".to_owned(),
             ],
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Appearance, tokens};
+    use capstan_theme::{Appearance as ThemeAppearance, ThemeTokens, TokenOverrides};
+
+    #[test]
+    fn builtin_tokens_match_the_theme_pack_default() {
+        for (mode, appearance) in [
+            (Appearance::Light, ThemeAppearance::Light),
+            (Appearance::Dark, ThemeAppearance::Dark),
+        ] {
+            let tokens = tokens(mode);
+            assert_eq!(
+                tokens,
+                TokenOverrides::default().resolve(&ThemeTokens::builtin(appearance))
+            );
+
+            // 这三条原先正是内置 Default 与主题包分叉的地方。
+            assert_eq!(tokens.border_strong, tokens.rule.mix(tokens.ink, 0.30));
+            assert_eq!(tokens.active_row_fg, tokens.ink);
+            assert_eq!(tokens.dialogue_bg, tokens.panel);
+            assert_eq!(tokens.bond_bg, tokens.chip);
+            assert_eq!(tokens.bond_border, tokens.border_strong);
+            assert_eq!(tokens.bond_fg, tokens.ink2);
+            assert_eq!(tokens.stripe, tokens.signal.with_alpha(89));
+            assert_ne!(tokens.shadow, capstan_theme::Rgba8::TRANSPARENT);
+        }
     }
 }

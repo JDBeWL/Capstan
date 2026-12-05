@@ -1,7 +1,7 @@
 //! 通用表面渲染器。组件只说「画哪个槽位」，不再认识主题名、内嵌贴图名或学院；
 //! 槽位不存在时返回空元素，由调用方决定是否保留布局占位。
 
-use capstan_theme::{BakeMode as ThemeBakeMode, ColorRef, ImageFit, Slot, SlotLayer};
+use capstan_theme::{BakeMode as ThemeBakeMode, ColorRef, Slot, SlotLayer};
 
 use crate::common::{ornament, shittim_assets};
 use crate::platform::*;
@@ -37,18 +37,54 @@ impl SurfaceRenderer {
     /// 页面背景。
     pub fn backdrop() -> AnyElement {
         match Self::slot("page.backdrop") {
-            Some(Slot::ContourTerrain { .. }) => div()
-                .absolute()
-                .inset_0()
-                .child(ornament::contour_fill())
-                .into_any_element(),
+            Some(Slot::ContourTerrain {
+                color,
+                density,
+                inset,
+            }) => {
+                let ink = color.as_ref().and_then(resolve);
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(ornament::contour_fill(ink, inset, density))
+                    .into_any_element()
+            }
             Some(Slot::Stack { layers }) => Self::stack(&layers),
+            Some(Slot::Image {
+                asset,
+                fit,
+                opacity,
+            }) => shittim_assets::image_asset(&asset, fit, opacity.unwrap_or(1.0)),
             Some(Slot::Solid { color }) => {
                 if let Some(color) = resolve(&color) {
                     div().absolute().inset_0().bg(color).into_any_element()
                 } else {
                     div().into_any_element()
                 }
+            }
+            Some(Slot::CutPlate {
+                color,
+                cuts,
+                cut,
+                inset,
+            }) => {
+                let fill = resolve(&color).unwrap_or_else(theme::panel);
+                let inset = if inset.is_finite() {
+                    inset.max(0.0)
+                } else {
+                    0.0
+                };
+                let mut plate = div()
+                    .absolute()
+                    .top(px(inset))
+                    .left(px(inset))
+                    .right(px(inset))
+                    .bottom(px(inset))
+                    .bg(fill);
+                for corner in cuts {
+                    plate = plate.child(ornament::cut_corner_raw(corner, cut, theme::bg()));
+                }
+                plate.into_any_element()
             }
             _ => div().into_any_element(),
         }
@@ -168,8 +204,43 @@ impl SurfaceRenderer {
                 asset,
                 borders,
                 bake,
-                ..
-            } => Some(shittim_assets::slice3_asset(&asset, borders, ui_bake(bake))),
+                leading_indicator,
+                tint,
+            } => {
+                let bake = tint
+                    .as_ref()
+                    .and_then(|tint| tint.resolve(&runtime::active().tokens))
+                    .map_or_else(
+                        || ui_bake(bake),
+                        |color| shittim_assets::BakeMode::Tint {
+                            color: super::palette::rgb24(color),
+                            alpha: 255,
+                        },
+                    );
+                let rendered = shittim_assets::slice3_asset(&asset, borders, bake);
+                let Some(indicator) = leading_indicator else {
+                    return Some(rendered);
+                };
+                let Some(color) = resolve(&indicator.color) else {
+                    return Some(rendered);
+                };
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(rendered)
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(px(indicator.inset_y))
+                                .bottom(px(indicator.inset_y))
+                                .w(px(indicator.width))
+                                .bg(color),
+                        )
+                        .into_any_element(),
+                )
+            }
             _ => None,
         }
     }
@@ -226,7 +297,7 @@ impl SurfaceRenderer {
                 opacity,
             } => Some(shittim_assets::image_asset(
                 &asset,
-                fit == ImageFit::Cover,
+                fit,
                 opacity.unwrap_or(1.0),
             )),
             _ => None,

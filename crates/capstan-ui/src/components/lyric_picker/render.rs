@@ -31,6 +31,19 @@ impl Render for LyricPicker {
             .child(provider.label());
             sources = sources.child(source);
         }
+        // 来源与预览页签共用一行：两者都是 `button_shell`，高度天然一致，
+        // 右侧歌词列表也能和左侧候选列表从同一高度起排。
+        let sources_row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(theme::GAP_MD))
+            .when(narrow, Styled::flex_wrap)
+            .child(sources)
+            .when(!narrow, |row| {
+                row.child(preview_tabs_row(self.preview_tab, cx))
+            });
 
         // 宽度按最长的文案定死。两个输入框是 `flex_1`，按钮一宽就吃它们的份额：
         // 文案在「搜索」与「搜索中…」之间切换时，整行输入框会跟着变宽变窄。
@@ -283,20 +296,6 @@ impl Render for LyricPicker {
         } else {
             empty_preview("选择候选查看预览")
         };
-        let mut preview_tabs = div().flex().gap(px(theme::GAP_SM));
-        for (id, label, value) in [
-            ("lyric-preview-effect", "效果", PreviewTab::Effect),
-            ("lyric-preview-lrc", "LRC", PreviewTab::Lrc),
-            ("lyric-preview-ass", "ASS", PreviewTab::Ass),
-        ] {
-            let active = self.preview_tab == value;
-            preview_tabs = preview_tabs.child(tab(id, label, active).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.preview_tab = value;
-                    cx.notify();
-                },
-            )));
-        }
         let preview_panel = div()
             .flex_1()
             .min_w_0()
@@ -304,7 +303,9 @@ impl Render for LyricPicker {
             .flex()
             .flex_col()
             .gap(px(theme::GAP_SM))
-            .child(preview_tabs)
+            .when(narrow, |panel| {
+                panel.child(preview_tabs_row(self.preview_tab, cx))
+            })
             .when_some(self.preview.as_ref(), |panel, document| {
                 panel.child(
                     div()
@@ -568,12 +569,30 @@ impl Render for LyricPicker {
                             ),
                     )
                     .child(search_row)
-                    .child(sources)
+                    .child(sources_row)
                     .child(content)
                     .child(footer),
             )
             .into_any_element()
     }
+}
+
+fn preview_tabs_row(current: PreviewTab, cx: &mut Context<LyricPicker>) -> Div {
+    let mut row = div().flex().gap(px(theme::GAP_SM));
+    for (id, label, value) in [
+        ("lyric-preview-effect", "效果", PreviewTab::Effect),
+        ("lyric-preview-lrc", "LRC", PreviewTab::Lrc),
+        ("lyric-preview-ass", "ASS", PreviewTab::Ass),
+    ] {
+        let active = current == value;
+        row = row.child(
+            tab(id, label, active).on_click(cx.listener(move |this, _, _, cx| {
+                this.preview_tab = value;
+                cx.notify();
+            })),
+        );
+    }
+    row
 }
 
 fn raw_preview(text: &str) -> AnyElement {

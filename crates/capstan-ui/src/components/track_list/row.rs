@@ -277,10 +277,12 @@ pub(super) fn row(
         element = element.child(
             div()
                 .absolute()
-                .inset_0()
+                .when(theme::wipes_on_hover(), |el| {
+                    el.left_0().top_0().bottom_0().w(relative(hover))
+                })
+                .when(!theme::wipes_on_hover(), |el| el.inset_0().opacity(hover))
                 .when(plain, |el| el.rounded(px(row_radius)))
-                .bg(theme::hover())
-                .opacity(hover),
+                .bg(theme::hover()),
         );
     }
 

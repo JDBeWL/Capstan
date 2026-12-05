@@ -239,8 +239,8 @@ pub struct Settings {
     pub theme_id: String,
     /// 主题包的子配色变体（例如蔚蓝档案的学院）。
     pub theme_variant: Option<String>,
-    /// 旧版视觉风格，仅用于迁移旧存档；新存档以 `theme_id` 为准。
-    #[serde(alias = "ui_style")]
+    /// 旧版视觉风格，仅用于迁移旧存档；不再写入新存档，避免每次启动重复迁移。
+    #[serde(alias = "ui_style", skip_serializing)]
     pub flavor: Flavor,
     /// 旧版学院配色，仅用于迁移；新存档写入 `theme_variant`。
     #[serde(default, alias = "shittim_school", skip_serializing)]
@@ -642,7 +642,7 @@ mod tests {
             follow_system: true,
             theme_id: "official.shittim".to_owned(),
             theme_variant: Some("millennium".to_owned()),
-            flavor: Flavor::Textured,
+            flavor: Flavor::Plain,
             legacy_shittim_school: None,
             density: Density::Comfortable,
             default_view: NavSection::Albums,

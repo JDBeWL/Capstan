@@ -70,7 +70,7 @@ impl IconButton {
         self
     }
 
-    /// 采样悬停进度，让悬停底色从左擦入。必须在渲染期调用。
+    /// 采样悬停进度，按主题的 `hover_effect` 擦入或淡入。必须在渲染期调用。
     pub fn hover_progress(mut self, window: &mut Window, cx: &mut App) -> Self {
         self.hover = Some(crate::common::hover::progress(self.id.clone(), window, cx));
         self
@@ -122,6 +122,7 @@ impl IconButton {
         let effective_color = if enabled { color } else { theme::text_faint() };
         let hover_id = id.clone();
         let shittim = theme::is_textured();
+        let instant = theme::hover_is_instant();
         let has_hover = hover.is_some();
 
         let mut element = div()
@@ -134,28 +135,17 @@ impl IconButton {
             .justify_center()
             .text_color(effective_color);
 
-        if let Some(progress) = hover {
-            if theme::is_industrial() {
-                element = element.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(relative(progress))
-                        .bg(hover_fill),
-                );
-            } else if !shittim {
-                // 默认风格保留柔和淡入；蔚蓝档案改由悬停样式瞬时铺底，与按钮外壳一致。
-                element = element.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded(px(theme::radius_sm()))
-                        .bg(hover_fill)
-                        .opacity(progress),
-                );
-            }
+        if let Some(progress) = hover
+            && !instant
+        {
+            let radius = if theme::is_industrial() {
+                0.0
+            } else if shittim {
+                theme::radius_controls()
+            } else {
+                theme::radius_sm()
+            };
+            element = element.child(crate::common::hover::fill(progress, hover_fill, radius));
         }
 
         if !theme::is_industrial() {
@@ -170,13 +160,13 @@ impl IconButton {
 
         if enabled {
             element = element.cursor_pointer();
-            if has_hover && !shittim {
+            if has_hover && !instant {
                 element = element.on_hover(crate::common::hover::bind(hover_id));
             }
             element = element
                 .hover(move |style| {
                     let style = style.text_color(hover_color);
-                    if shittim { style.bg(hover_fill) } else { style }
+                    if instant { style.bg(hover_fill) } else { style }
                 })
                 // 按下就下沉一像素。100ms 级的回应，不做过渡。
                 .active(|style| style.top(px(1.)).opacity(0.92))
@@ -290,7 +280,7 @@ pub fn button_shell(id: impl Into<ElementId>, kind: ButtonKind) -> Stateful<Div>
     button_shell_with_hover(id, kind, None)
 }
 
-/// 与 [`button_shell`] 相同，但悬停底色从左擦入。
+/// 与 [`button_shell`] 相同，但悬停底色按主题的 `hover_effect` 擦入或淡入。
 pub fn button_shell_animated(
     id: impl Into<ElementId>,
     kind: ButtonKind,
@@ -338,33 +328,11 @@ fn button_shell_with_hover(
 
     shell = match hover {
         Some(progress) => {
-            if plain {
-                shell
-                    .on_hover(crate::common::hover::bind(id))
-                    .hover(move |style| style.text_color(hover_color))
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .rounded(px(theme::radius_sm()))
-                            .bg(hover_fill)
-                            .opacity(progress),
-                    )
-            } else {
-                shell
-                    // 黄块从左擦入，盖在常态底色上、切角和文字之下。
-                    .on_hover(crate::common::hover::bind(id))
-                    .hover(move |style| style.text_color(hover_color))
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .bottom_0()
-                            .w(relative(progress))
-                            .bg(hover_fill),
-                    )
-            }
+            let radius = if plain { theme::radius_sm() } else { 0.0 };
+            shell
+                .on_hover(crate::common::hover::bind(id))
+                .hover(move |style| style.text_color(hover_color))
+                .child(crate::common::hover::fill(progress, hover_fill, radius))
         }
         None => shell.hover(move |style| style.bg(hover_fill).text_color(hover_color)),
     };
@@ -386,9 +354,8 @@ fn shittim_button_shell(
     kind: ButtonKind,
     hover: Option<f32>,
 ) -> Stateful<Div> {
-    // Shittim 用瞬时悬停，不做擦入；进度参数仅为签名对齐保留。
-    let _ = hover;
     let id = id.into();
+    let instant = theme::hover_is_instant() || hover.is_none();
     let (bg, fg, border, press_edge, hover_fill, hover_text) = match kind {
         ButtonKind::Primary => (
             theme::accent(),
@@ -456,7 +423,19 @@ fn shittim_button_shell(
         shell = shell.border_1().border_color(theme::transparent());
     }
 
-    shell.hover(move |style| style.bg(hover_fill).text_color(hover_text))
+    if instant {
+        shell.hover(move |style| style.bg(hover_fill).text_color(hover_text))
+    } else {
+        let progress = hover.unwrap_or(0.0);
+        shell
+            .on_hover(crate::common::hover::bind(id))
+            .hover(move |style| style.text_color(hover_text))
+            .child(crate::common::hover::fill(
+                progress,
+                hover_fill,
+                theme::radius_controls(),
+            ))
+    }
 }
 
 pub fn chip_colors(active: bool) -> (Rgba, Rgba) {

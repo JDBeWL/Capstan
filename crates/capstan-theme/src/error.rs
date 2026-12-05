@@ -35,4 +35,8 @@ pub enum ThemeError {
     MissingManifest(String),
     #[error("未知变体：{0}")]
     UnknownVariant(String),
+    #[error("主题包要求 Capstan ≥ {required}，当前为 {host}")]
+    HostTooOld { required: String, host: String },
+    #[error("主题对比度不足：{0}")]
+    LowContrast(String),
 }

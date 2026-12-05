@@ -680,7 +680,9 @@ pub(crate) fn hero_play_button(
             .into_any_element();
     }
 
-    if theme::is_textured() {
+    if crate::common::shittim_assets::available(
+        crate::common::shittim_assets::AssetId::BtnPrimaryYellow,
+    ) {
         return div()
             .id(el_id)
             .flex_none()
