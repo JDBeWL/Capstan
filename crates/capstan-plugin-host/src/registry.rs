@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use capstan_plugin_api::{PluginId, SettingKind};
+use capstan_plugin_api::{PluginId, PluginManifest, SettingKind};
 use serde::{Deserialize, Serialize};
 
 use crate::error::HostError;
@@ -59,7 +59,10 @@ impl PluginRegistry {
                     plugins.insert(plugin.id().clone(), plugin);
                 }
                 Err(error) => {
-                    load_errors.insert(name.into_owned(), error.to_string());
+                    // 能解析出插件 ID 时按 ID 记录，保证 reload/set_enabled/uninstall 与
+                    // 首次扫描使用同一个键；清单本身损坏时才退回目录名。
+                    let key = error_key(&entry.path(), &name);
+                    load_errors.insert(key, error.to_string());
                 }
             }
         }
@@ -100,6 +103,13 @@ impl PluginRegistry {
 
     pub fn set_enabled(&mut self, id: &PluginId, enabled: bool) -> Result<(), HostError> {
         if !self.plugins.contains_key(id) {
+            // 目录存在但加载失败时，把真实原因带出去，避免统一报 NotFound 掩盖版本不符等问题。
+            if let Some(reason) = self.load_errors.get(id.as_str()) {
+                return Err(HostError::LoadFailed {
+                    plugin: id.to_string(),
+                    reason: reason.clone(),
+                });
+            }
             return Err(HostError::NotFound(id.to_string()));
         }
         if enabled {
@@ -143,12 +153,24 @@ impl PluginRegistry {
         if !root.starts_with(&self.root) || !root.exists() {
             return Err(HostError::NotFound(id.to_string()));
         }
-        if clear_secrets && let Some(plugin) = self.plugins.get(id) {
+        if clear_secrets {
             let vault = KeyringVault::for_plugin(id.as_str());
-            for schema in &plugin.manifest.settings {
-                if matches!(schema.kind, SettingKind::Secret) {
-                    let _ = vault.delete(&schema.key);
+            let mut keys = BTreeSet::new();
+            if let Some(plugin) = self.plugins.get(id) {
+                for schema in &plugin.manifest.settings {
+                    if matches!(schema.kind, SettingKind::Secret) {
+                        keys.insert(schema.key.clone());
+                    }
                 }
+            }
+            // 插件可以用任意键名写入系统凭据库，清单里的声明只是一部分。
+            if let Some(data_root) = data_root {
+                keys.extend(crate::secrets::recorded_secret_keys(
+                    &data_root.join(id.as_str()),
+                ));
+            }
+            for key in keys {
+                let _ = vault.delete(&key);
             }
         }
         fs::remove_dir_all(&root).map_err(|source| HostError::io(&root, source))?;
@@ -180,14 +202,24 @@ impl PluginRegistry {
             .root
             .join(format!(".disabled.{}.tmp", std::process::id()));
         fs::write(&tmp, json).map_err(|source| HostError::io(&tmp, source))?;
-        if path.exists() {
-            fs::remove_file(&path).map_err(|source| HostError::io(&path, source))?;
-        }
         fs::rename(&tmp, &path).map_err(|source| {
             let _ = fs::remove_file(&tmp);
             HostError::io(path, source)
         })
     }
+}
+
+/// 加载失败条目使用的索引键：清单能解析时优先用插件 ID，否则退回目录名。
+fn error_key(dir: &Path, dir_name: &str) -> String {
+    let manifest_path = dir.join("manifest.toml");
+    match fs::metadata(&manifest_path) {
+        Ok(meta) if meta.len() <= crate::plugin::MAX_MANIFEST_BYTES => {}
+        _ => return dir_name.to_owned(),
+    }
+    fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|source| PluginManifest::parse(&source).ok())
+        .map_or_else(|| dir_name.to_owned(), |manifest| manifest.id.to_string())
 }
 
 fn load_disabled(root: &Path) -> Result<BTreeSet<PluginId>, HostError> {
@@ -211,6 +243,10 @@ fn load_disabled(root: &Path) -> Result<BTreeSet<PluginId>, HostError> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+
+    use capstan_plugin_api::PluginId;
+
+    use crate::error::HostError;
 
     use super::PluginRegistry;
 
@@ -240,5 +276,64 @@ entrypoint = "plugin.wasm"
         assert!(!reloaded.is_enabled(&id), "禁用状态必须持久化");
         reloaded.uninstall(&id).expect("卸载");
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn enabling_unloaded_plugin_reports_the_load_error() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let dir = temp.path().join("com.example.future");
+        fs::create_dir_all(&dir).expect("目录");
+        fs::write(
+            dir.join("manifest.toml"),
+            r#"
+schema_version = 1
+id = "com.example.future"
+name = "Future"
+version = "1.0.0"
+min_capstan_version = "9.0.0"
+entrypoint = "plugin.wasm"
+"#,
+        )
+        .expect("清单");
+        fs::write(dir.join("plugin.wasm"), b"\0asm").expect("入口");
+
+        let mut registry = PluginRegistry::load(temp.path(), "0.1.0", "0.9.0").expect("注册表");
+        let id = PluginId::parse("com.example.future").expect("ID");
+        match registry.set_enabled(&id, true) {
+            Err(HostError::LoadFailed { plugin, reason }) => {
+                assert_eq!(plugin, "com.example.future");
+                assert!(reason.contains("9.0.0"), "应保留真实原因：{reason}");
+            }
+            other => panic!("应返回加载失败而非 NotFound：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_errors_are_keyed_by_plugin_id_even_when_directory_differs() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let dir = temp.path().join("manually-renamed-dir");
+        fs::create_dir_all(&dir).expect("目录");
+        fs::write(
+            dir.join("manifest.toml"),
+            r#"
+schema_version = 1
+id = "com.example.mismatch"
+name = "Mismatch"
+version = "1.0.0"
+min_capstan_version = "9.0.0"
+entrypoint = "plugin.wasm"
+"#,
+        )
+        .expect("清单");
+        fs::write(dir.join("plugin.wasm"), b"\0asm").expect("入口");
+
+        let mut registry = PluginRegistry::load(temp.path(), "0.1.0", "0.9.0").expect("注册表");
+        assert!(registry.load_errors().contains_key("com.example.mismatch"));
+        assert!(!registry.load_errors().contains_key("manually-renamed-dir"));
+        let id = PluginId::parse("com.example.mismatch").expect("ID");
+        assert!(matches!(
+            registry.set_enabled(&id, true),
+            Err(HostError::LoadFailed { .. })
+        ));
     }
 }

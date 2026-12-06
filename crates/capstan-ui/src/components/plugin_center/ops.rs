@@ -624,15 +624,33 @@ impl PluginCenterView {
             return;
         };
         if !enabled {
-            match host.set_enabled(&parsed_id, false) {
-                Ok(()) => {
-                    self.status = Some(format!("已停用插件 {parsed_id}"));
-                    self.draft_dirty = true;
-                    cx.emit(PluginCenterEvent::PluginsChanged);
-                }
-                Err(error) => self.status = Some(format!("停用失败：{error}")),
-            }
-            self.rows = load_rows(Some(&host));
+            // 停用同样会触发 refresh_ui_pages()（实例化已启用插件的 WASM 并探测网络），
+            // 必须放到后台线程，避免阻塞渲染帧。
+            self.busy = true;
+            self.status = Some(format!("正在停用插件 {parsed_id}…"));
+            let executor = cx.background_executor().clone();
+            self.plugin_task = Some(cx.spawn(async move |this, cx| {
+                let result = executor
+                    .spawn(async move {
+                        let outcome = host.set_enabled(&parsed_id, false);
+                        (host, parsed_id, outcome)
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.busy = false;
+                    let (host, parsed_id, outcome) = result;
+                    match outcome {
+                        Ok(()) => {
+                            view.status = Some(format!("已停用插件 {parsed_id}"));
+                            view.draft_dirty = true;
+                            cx.emit(PluginCenterEvent::PluginsChanged);
+                        }
+                        Err(error) => view.status = Some(format!("停用失败：{error}")),
+                    }
+                    view.rows = load_rows(Some(&host));
+                    cx.notify();
+                });
+            }));
             cx.notify();
             return;
         }
@@ -675,23 +693,42 @@ impl PluginCenterView {
         let Ok(parsed_id) = PluginId::parse(id) else {
             return;
         };
-        match host.uninstall(&parsed_id, true) {
-            Ok(_) => {
-                self.status = Some(format!("已卸载插件 {parsed_id}（并清理数据目录与凭据项）"));
-                if self.shell.read(cx).plugin_center_target() == Some(id) {
-                    self.shell.update(cx, |shell, cx| {
-                        shell.set_plugin_center_target(None, cx);
-                    });
-                    self.draft = None;
-                    self.stop_account_poll();
+        // 卸载内部同样会刷新所有插件页与来源状态，放到后台线程执行。
+        let target = id.to_owned();
+        self.busy = true;
+        self.status = Some(format!("正在卸载插件 {parsed_id}…"));
+        let executor = cx.background_executor().clone();
+        self.plugin_task = Some(cx.spawn(async move |this, cx| {
+            let result = executor
+                .spawn(async move {
+                    let outcome = host.uninstall(&parsed_id, true);
+                    (host, parsed_id, outcome)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy = false;
+                let (host, parsed_id, outcome) = result;
+                match outcome {
+                    Ok(_) => {
+                        view.status =
+                            Some(format!("已卸载插件 {parsed_id}（并清理数据目录与凭据项）"));
+                        if view.shell.read(cx).plugin_center_target() == Some(target.as_str()) {
+                            view.shell.update(cx, |shell, cx| {
+                                shell.set_plugin_center_target(None, cx);
+                            });
+                            view.draft = None;
+                            view.stop_account_poll();
+                        }
+                        cx.emit(PluginCenterEvent::PluginsChanged);
+                    }
+                    Err(error) => {
+                        view.status = Some(format!("卸载失败：{error}"));
+                    }
                 }
-                cx.emit(PluginCenterEvent::PluginsChanged);
-            }
-            Err(error) => {
-                self.status = Some(format!("卸载失败：{error}"));
-            }
-        }
-        self.rows = load_rows(Some(&host));
+                view.rows = load_rows(Some(&host));
+                cx.notify();
+            });
+        }));
         cx.notify();
     }
 }

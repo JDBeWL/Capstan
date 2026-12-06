@@ -1,8 +1,46 @@
 //! 插件凭据保险箱。宿主只通过抽象 trait 暴露键值，不把明文写进插件目录；
 //! 生产实现可替换为 Windows Credential Manager / macOS Keychain / Secret Service。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
+
+const SECRET_KEY_INDEX: &str = ".secret-keys.json";
+
+/// 记录插件实际写入过的凭据键。插件可用任意键名调用 `host-secrets.set`，
+/// 卸载时必须依据这份索引清理系统凭据库，避免产生孤儿凭据。
+pub fn record_secret_key(plugin_data_dir: &Path, key: &str) -> Result<(), String> {
+    let path = plugin_data_dir.join(SECRET_KEY_INDEX);
+    let mut keys: BTreeSet<String> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|source| serde_json::from_str(&source).ok())
+        .unwrap_or_default();
+    if !keys.insert(key.to_owned()) {
+        return Ok(());
+    }
+    fs::create_dir_all(plugin_data_dir).map_err(|error| error.to_string())?;
+    let tmp = plugin_data_dir.join(format!("{SECRET_KEY_INDEX}.{}.tmp", std::process::id()));
+    fs::write(
+        &tmp,
+        serde_json::to_vec(&keys).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    fs::rename(&tmp, &path).map_err(|error| {
+        let _ = fs::remove_file(&tmp);
+        error.to_string()
+    })
+}
+
+/// 读取插件写入过的凭据键索引；索引不存在时返回空列表。
+#[must_use]
+pub fn recorded_secret_keys(plugin_data_dir: &Path) -> Vec<String> {
+    fs::read_to_string(plugin_data_dir.join(SECRET_KEY_INDEX))
+        .ok()
+        .and_then(|source| serde_json::from_str::<BTreeSet<String>>(&source).ok())
+        .map(|keys| keys.into_iter().collect())
+        .unwrap_or_default()
+}
 
 pub trait SecretVault: Send + Sync {
     fn get(&self, key: &str) -> Result<Option<String>, String>;
@@ -97,5 +135,17 @@ mod tests {
         assert_eq!(vault.get("token").expect("读取").as_deref(), Some("s3cret"));
         vault.delete("token").expect("删除");
         assert!(vault.get("token").expect("读取").is_none());
+    }
+
+    #[test]
+    fn records_secret_keys_for_uninstall_cleanup() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        super::record_secret_key(temp.path(), "token").expect("记录");
+        super::record_secret_key(temp.path(), "token").expect("重复记录");
+        super::record_secret_key(temp.path(), "refresh").expect("记录");
+        assert_eq!(
+            super::recorded_secret_keys(temp.path()),
+            vec!["refresh".to_owned(), "token".to_owned()]
+        );
     }
 }

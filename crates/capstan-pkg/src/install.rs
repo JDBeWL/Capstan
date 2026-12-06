@@ -467,16 +467,12 @@ fn build_pending_plugin(
     sha256_verified: bool,
     temporary: Option<PathBuf>,
     plugins_root: &Path,
-    host_api: &str,
-    host_capstan: &str,
+    _host_api: &str,
+    _host_capstan: &str,
 ) -> Result<PendingPluginInstall, PkgError> {
     let (id, name, version, permissions) = plugin_summary(&staged.summary)?;
-    let (existing_version, permission_delta) = inspect_existing_plugin(
-        &plugins_root.join(&id),
-        &permissions,
-        host_api,
-        host_capstan,
-    );
+    let (existing_version, permission_delta) =
+        inspect_existing_plugin(&plugins_root.join(&id), &permissions);
     let record = SourceRecord {
         schema_version: 1,
         package_id: id.clone(),
@@ -513,8 +509,6 @@ fn build_pending_plugin(
 fn inspect_existing_plugin(
     existing_dir: &Path,
     new_permissions: &PermissionSet,
-    host_api: &str,
-    host_capstan: &str,
 ) -> (Option<String>, Option<PermissionDelta>) {
     let manifest_path = existing_dir.join("manifest.toml");
     let Ok(source) = fs::read_to_string(&manifest_path) else {
@@ -524,8 +518,9 @@ fn inspect_existing_plugin(
         return (None, None);
     };
     let version = manifest.version.to_string();
-    let delta = manifest
-        .validate(host_api, host_capstan)
+    // 权限比较只依赖旧清单声明的权限，不做宿主/API 版本校验：
+    // 旧插件即使与当前宿主版本不兼容，也要能展示升级时的权限差异。
+    let delta = PermissionSet::from_spec(&manifest.permissions)
         .ok()
         .map(|old_permissions| new_permissions.delta_from(&old_permissions));
     (Some(version), delta)
@@ -1044,10 +1039,46 @@ mod tests {
     use std::fs;
 
     use super::{
-        MAX_THEME_DOWNLOAD_BYTES, download, install_plugin_from_path, install_theme_from_path,
+        MAX_THEME_DOWNLOAD_BYTES, download, inspect_existing_plugin, install_plugin_from_path,
+        install_theme_from_path,
     };
     use crate::error::PkgError;
     use crate::source::SourceRecord;
+    use capstan_plugin_api::{PermissionSet, PermissionSpec};
+
+    #[test]
+    fn permission_delta_survives_an_incompatible_old_manifest() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let dir = temp.path().join("com.example.old");
+        fs::create_dir_all(&dir).expect("目录");
+        fs::write(
+            dir.join("manifest.toml"),
+            r#"
+schema_version = 1
+id = "com.example.old"
+name = "Old"
+version = "1.0.0"
+min_capstan_version = "9.0.0"
+entrypoint = "plugin.wasm"
+
+[permissions]
+storage = true
+"#,
+        )
+        .expect("清单");
+        let new_permissions = PermissionSet::from_spec(&PermissionSpec {
+            storage: true,
+            secrets: true,
+            ..PermissionSpec::default()
+        })
+        .expect("新权限");
+        let (version, delta) = inspect_existing_plugin(&dir, &new_permissions);
+        assert_eq!(version.as_deref(), Some("1.0.0"));
+        assert!(
+            delta.is_some_and(|delta| delta.requires_confirmation()),
+            "旧清单宿主版本不兼容也必须能算出新增权限"
+        );
+    }
 
     const THEME: &str = r##"
 schema_version = 1

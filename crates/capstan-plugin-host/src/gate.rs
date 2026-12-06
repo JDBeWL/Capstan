@@ -1,12 +1,26 @@
 //! 权限门控。所有宿主能力（HTTP、媒体 CDN、凭据、存储、播放控制）都必须先经过这里，
 //! 不允许插件直接拿到 `reqwest::Client` 或文件句柄。
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use capstan_plugin_api::{Permission, PermissionSet};
 use url::Url;
 
 use crate::error::HostError;
+
+/// DNS 解析结果缓存时长，避免对同一封面/媒体域名在 UI 热路径重复解析。
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DNS_CACHE_LIMIT: usize = 256;
+
+struct DnsEntry {
+    checked_at: Instant,
+    private: bool,
+}
+
+static DNS_CACHE: OnceLock<Mutex<HashMap<String, DnsEntry>>> = OnceLock::new();
 
 #[derive(Clone, Debug)]
 pub struct PermissionGate {
@@ -50,7 +64,7 @@ impl PermissionGate {
     pub fn authorize_url(&self, raw: &str) -> Result<Url, HostError> {
         let url = parse_http_url(&self.plugin, raw)?;
         let host = extract_host(&self.plugin, raw, &url)?;
-        if is_private_or_local_host(host) {
+        if is_blocked_host(host) {
             self.require(Permission::PrivateNetwork)?;
             return Ok(url);
         }
@@ -70,7 +84,7 @@ impl PermissionGate {
     pub fn authorize_media_url(&self, raw: &str) -> Result<Url, HostError> {
         let url = parse_http_url(&self.plugin, raw)?;
         let host = extract_host(&self.plugin, raw, &url)?;
-        if is_private_or_local_host(host) {
+        if is_blocked_host(host) {
             if self.permissions.allows_private_network() {
                 return Ok(url);
             }
@@ -110,12 +124,7 @@ fn extract_host<'a>(plugin: &str, raw: &str, url: &'a Url) -> Result<&'a str, Ho
 /// 判断主机名或 IP 字面量是否指向本机、链路本地、局域网或内网保留段（SSRF 拦截基础）。
 #[must_use]
 pub fn is_private_or_local_host(host: &str) -> bool {
-    let trimmed = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let trimmed = normalize_host(host);
     if trimmed.is_empty() {
         return true;
     }
@@ -133,6 +142,52 @@ pub fn is_private_or_local_host(host: &str) -> bool {
         return true;
     }
     false
+}
+
+/// 在字面量判定之外再做一次 DNS 解析：插件把自己的公网域名 A 记录指向回环/内网时，
+/// 仅比对字符串无法发现，必须在放行前检查解析结果。
+fn is_blocked_host(host: &str) -> bool {
+    is_private_or_local_host(host) || resolves_to_private_or_local(host)
+}
+
+fn resolves_to_private_or_local(host: &str) -> bool {
+    let normalized = normalize_host(host);
+    // 已是 IP 字面量时上面的判定已经覆盖，无需再走一次解析。
+    if normalized.is_empty() || normalized.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let cache = DNS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(entries) = cache.lock()
+        && let Some(entry) = entries.get(&normalized)
+        && entry.checked_at.elapsed() < DNS_CACHE_TTL
+    {
+        return entry.private;
+    }
+    // 解析失败交给真正的连接阶段报错，这里不额外拦截，避免离线时误伤全部公网域名。
+    let private = (normalized.as_str(), 0u16)
+        .to_socket_addrs()
+        .is_ok_and(|addrs| addrs.map(|addr| addr.ip()).any(is_private_or_local_ip));
+    if let Ok(mut entries) = cache.lock() {
+        if entries.len() >= DNS_CACHE_LIMIT {
+            entries.clear();
+        }
+        entries.insert(
+            normalized,
+            DnsEntry {
+                checked_at: Instant::now(),
+                private,
+            },
+        );
+    }
+    private
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
 }
 
 /// 判断 IPv4 / IPv6 地址是否属于非公网范围（含 IPv4-mapped IPv6 与 CGNAT 100.64.0.0/10）。

@@ -8,12 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use capstan_plugin_host::{
-    CustomByteStreamReader, HttpLimits, HttpProxy, KeyringVault, LoadedPlugin, OpenedCustomStream,
-    OpenedStream, PermissionGate, PluginCall, PluginConfig, PluginLyricDocument, PluginLyricLine,
-    PluginLyricWord, PluginRuntimeBackend, PluginStorage, SecretVault,
+    CallError, CallErrorKind, CustomByteStreamReader, HttpLimits, HttpProxy, KeyringVault,
+    LoadedPlugin, OpenedCustomStream, OpenedStream, PermissionGate, PluginCall, PluginConfig,
+    PluginLyricDocument, PluginLyricLine, PluginLyricWord, PluginRuntimeBackend, PluginStorage,
+    SecretVault,
 };
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Config, Engine, Module, Store};
@@ -31,6 +32,63 @@ pub mod bindings {
     wasmtime::component::bindgen!({
         path: "../capstan-plugin-api/wit/capstan-plugin.wit",
         world: "plugin",
+    });
+}
+
+// 单能力 world 的绑定：宿主按组件实际导出逐个加载，未导出的能力返回 unsupported。
+#[allow(unsafe_code, clippy::all, clippy::pedantic, unused_variables)]
+mod media_bindings {
+    wasmtime::component::bindgen!({
+        path: "../capstan-plugin-api/wit/capstan-plugin.wit",
+        world: "media-source-plugin",
+    });
+}
+
+#[allow(unsafe_code, clippy::all, clippy::pedantic, unused_variables)]
+mod decoder_bindings {
+    wasmtime::component::bindgen!({
+        path: "../capstan-plugin-api/wit/capstan-plugin.wit",
+        world: "audio-decoder-plugin",
+    });
+}
+
+#[allow(unsafe_code, clippy::all, clippy::pedantic, unused_variables)]
+mod dsp_bindings {
+    wasmtime::component::bindgen!({
+        path: "../capstan-plugin-api/wit/capstan-plugin.wit",
+        world: "dsp-plugin",
+    });
+}
+
+#[allow(unsafe_code, clippy::all, clippy::pedantic, unused_variables)]
+mod lyrics_bindings {
+    wasmtime::component::bindgen!({
+        path: "../capstan-plugin-api/wit/capstan-plugin.wit",
+        world: "lyrics-provider-plugin",
+    });
+}
+
+#[allow(unsafe_code, clippy::all, clippy::pedantic, unused_variables)]
+mod metadata_bindings {
+    wasmtime::component::bindgen!({
+        path: "../capstan-plugin-api/wit/capstan-plugin.wit",
+        world: "metadata-provider-plugin",
+    });
+}
+
+#[allow(unsafe_code, clippy::all, clippy::pedantic, unused_variables)]
+mod ui_bindings {
+    wasmtime::component::bindgen!({
+        path: "../capstan-plugin-api/wit/capstan-plugin.wit",
+        world: "ui-contribution-plugin",
+    });
+}
+
+#[allow(unsafe_code, clippy::all, clippy::pedantic, unused_variables)]
+mod events_bindings {
+    wasmtime::component::bindgen!({
+        path: "../capstan-plugin-api/wit/capstan-plugin.wit",
+        world: "events-plugin",
     });
 }
 
@@ -71,6 +129,38 @@ pub enum RuntimeError {
     TooLarge(u64),
 }
 
+/// 把 WASM 运行期错误映射成宿主熔断器可识别的分类：只有 trap/超时/实例化失败计入熔断，
+/// 插件业务错误（包含网络与 HTTP 状态失败）不触发自动停用。
+#[allow(clippy::needless_pass_by_value)] // `?`/`map_err` 直接持有错误值，按值接收避免额外克隆调用点。
+fn call_error(error: RuntimeError) -> CallError {
+    let kind = match &error {
+        RuntimeError::Trap(_) => CallErrorKind::Trap,
+        RuntimeError::Timeout(_) => CallErrorKind::Timeout,
+        RuntimeError::Instantiate(_) => CallErrorKind::Instantiate,
+        RuntimeError::Plugin(_) => CallErrorKind::Plugin,
+        RuntimeError::Io(_)
+        | RuntimeError::Compile(_)
+        | RuntimeError::MissingEntrypoint
+        | RuntimeError::TooLarge(_) => CallErrorKind::Other,
+    };
+    CallError::new(kind, error.to_string())
+}
+
+/// 单个插件实例的线性内存上限（256 MiB）。插件每次调用都会新建实例，
+/// 若不设限，恶意组件可申请 4 GiB 线性内存把宿主直接打到 OOM。
+const MAX_INSTANCE_MEMORY_BYTES: usize = 256 * 1024 * 1024;
+const MAX_INSTANCE_TABLE_ELEMENTS: usize = 1_000_000;
+
+fn instance_limits() -> wasmtime::StoreLimits {
+    wasmtime::StoreLimitsBuilder::new()
+        .memory_size(MAX_INSTANCE_MEMORY_BYTES)
+        .table_elements(MAX_INSTANCE_TABLE_ELEMENTS)
+        .instances(16)
+        .tables(16)
+        .memories(4)
+        .build()
+}
+
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
     pub timeout: Duration,
@@ -88,14 +178,24 @@ impl Default for RuntimeConfig {
     }
 }
 
-/// 已编译、只读的插件运行时。`Engine` 可跨线程共享；每个实例必须有自己的 `Store`。
-#[derive(Debug)]
+/// 已编译、只读的插件运行时。`Engine` 与 `Linker` 均可跨线程共享；每个实例有自己的 `Store`。
 pub struct PluginRuntime {
     engine: Engine,
+    linker: Linker<HostState>,
     timeout: Duration,
     max_bytes: u64,
     ticker_stop: Arc<AtomicBool>,
     ticker: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for PluginRuntime {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PluginRuntime")
+            .field("timeout", &self.timeout)
+            .field("max_bytes", &self.max_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for PluginRuntime {
@@ -115,6 +215,10 @@ impl PluginRuntime {
         engine_config.consume_fuel(false);
         let engine = Engine::new(&engine_config)
             .map_err(|error| RuntimeError::Compile(error.to_string()))?;
+        // Linker 只依赖 Engine 与宿主导入实现，可全局复用；每个 Store 实例化时直接借用。
+        let mut linker = Linker::new(&engine);
+        PluginBindings::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+            .map_err(|error| RuntimeError::Instantiate(error.to_string()))?;
         let ticker_stop = Arc::new(AtomicBool::new(false));
         let ticker_engine = engine.clone();
         let stop = Arc::clone(&ticker_stop);
@@ -129,6 +233,7 @@ impl PluginRuntime {
             .map_err(RuntimeError::Io)?;
         Ok(Self {
             engine,
+            linker,
             timeout: config.timeout,
             max_bytes: config.max_bytes,
             ticker_stop,
@@ -161,7 +266,8 @@ impl PluginRuntime {
     pub fn probe_core(&self, wasm: &[u8]) -> Result<(), RuntimeError> {
         let module = Module::new(&self.engine, wasm)
             .map_err(|error| RuntimeError::Compile(error.to_string()))?;
-        let mut store = Store::new(&self.engine, ());
+        let mut store = Store::new(&self.engine, instance_limits());
+        store.limiter(|limits| limits);
         let ticks = (self.timeout.as_millis() / 5).max(1) as u64;
         store.epoch_deadline_callback(|_| Err(wasmtime::Error::msg("capstan-epoch-timeout")));
         store.set_epoch_deadline(ticks);
@@ -191,24 +297,49 @@ impl PluginRuntime {
         component: &Component,
         state: HostState,
     ) -> Result<PluginInstance, RuntimeError> {
-        let mut linker = Linker::new(&self.engine);
-        PluginBindings::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
-            .map_err(|error| RuntimeError::Instantiate(error.to_string()))?;
+        let mut state = state;
+        state.limits = instance_limits();
         let mut store = Store::new(&self.engine, state);
+        store.limiter(|state| &mut state.limits);
         self.arm(&mut store);
-        let bindings =
-            PluginBindings::instantiate(&mut store, component, &linker).map_err(|error| {
-                let debug = format!("{error:?}");
-                if debug.contains("capstan-epoch-timeout") {
-                    RuntimeError::Timeout(self.timeout)
-                } else {
-                    RuntimeError::Instantiate(error.to_string())
-                }
-            })?;
+        let pre = self
+            .linker
+            .instantiate_pre(component)
+            .map_err(|error| RuntimeError::Instantiate(error.to_string()))?;
+        let instance = pre
+            .instantiate(&mut store)
+            .map_err(|error| RuntimeError::Instantiate(error.to_string()))?;
+        // 每个能力独立加载：组件未导出该接口时对应句柄为 None，不再要求导出全部 7 个接口。
+        let media = media_bindings::MediaSourcePlugin::new(&mut store, &instance).ok();
+        let decoder = decoder_bindings::AudioDecoderPlugin::new(&mut store, &instance).ok();
+        let dsp = dsp_bindings::DspPlugin::new(&mut store, &instance).ok();
+        let lyrics = lyrics_bindings::LyricsProviderPlugin::new(&mut store, &instance).ok();
+        let metadata = metadata_bindings::MetadataProviderPlugin::new(&mut store, &instance).ok();
+        let ui = ui_bindings::UiContributionPlugin::new(&mut store, &instance).ok();
+        let events = events_bindings::EventsPlugin::new(&mut store, &instance).ok();
+        if media.is_none()
+            && decoder.is_none()
+            && dsp.is_none()
+            && lyrics.is_none()
+            && metadata.is_none()
+            && ui.is_none()
+            && events.is_none()
+        {
+            return Err(RuntimeError::Instantiate(
+                "组件没有导出任何受支持的插件接口".to_owned(),
+            ));
+        }
         Ok(PluginInstance {
             store,
-            bindings,
+            media,
+            decoder,
+            dsp,
+            lyrics,
+            metadata,
+            ui,
+            events,
             timeout: self.timeout,
+            deadline: None,
         })
     }
 
@@ -226,11 +357,24 @@ struct CachedComponent {
     component: Component,
 }
 
+/// 单插件实例缓存上限。实例保留线性内存与初始化状态，避免每次调用重新实例化；
+/// 上限同时约束常驻内存（每实例最多 256 MiB），超出后淘汰最早插入的实例。
+const MAX_CACHED_INSTANCES: usize = 4;
+
+struct CachedInstance {
+    len: u64,
+    modified: Option<SystemTime>,
+    config: String,
+    permissions: String,
+    instance: Arc<Mutex<PluginInstance>>,
+}
+
 /// 面向 [`capstan_plugin_host::PluginHostManager`] 的 WASM 后端适配器，由 `capstan-app` 注入。
-/// 内部按文件指纹缓存已编译 [`Component`]，避免每次 UI 渲染、搜索或事件派发重复触发 Cranelift 编译。
+/// 内部缓存已编译 [`Component`] 与已实例化的插件 `Store`，避免重复编译、实例化并保留插件内存状态。
 pub struct WasmRuntimeBackend {
     runtime: PluginRuntime,
     cache: Mutex<HashMap<PathBuf, CachedComponent>>,
+    instances: Mutex<HashMap<String, CachedInstance>>,
 }
 
 impl std::fmt::Debug for WasmRuntimeBackend {
@@ -246,6 +390,7 @@ impl WasmRuntimeBackend {
         Ok(Self {
             runtime: PluginRuntime::new(config)?,
             cache: Mutex::new(HashMap::new()),
+            instances: Mutex::new(HashMap::new()),
         })
     }
 
@@ -284,15 +429,16 @@ impl WasmRuntimeBackend {
         Ok(component)
     }
 
-    fn instantiate(&self, call: &PluginCall<'_>) -> Result<PluginInstance, String> {
+    fn instantiate(&self, call: &PluginCall<'_>) -> Result<PluginInstance, CallError> {
         let component = self
             .load_component(&call.plugin.entrypoint)
-            .map_err(|error| error.to_string())?;
+            .map_err(call_error)?;
         let plugin_id = call.plugin.id().as_str();
         let gate = PermissionGate::new(plugin_id, call.plugin.permissions.clone());
-        let http = HttpProxy::new(gate.clone(), call.limits.clone()).map_err(|e| e.to_string())?;
+        let http = HttpProxy::new(gate.clone(), call.limits.clone())
+            .map_err(|error| CallError::plugin(error.to_string()))?;
         let storage = PluginStorage::open(call.data_root.join(plugin_id).join("storage"))
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| CallError::plugin(error.to_string()))?;
         let secrets: Arc<dyn SecretVault> = Arc::new(KeyringVault::for_plugin(plugin_id));
         let state = HostState::new(
             plugin_id,
@@ -305,7 +451,62 @@ impl WasmRuntimeBackend {
         );
         self.runtime
             .instantiate_component(&component, state)
-            .map_err(|error| error.to_string())
+            .map_err(call_error)
+    }
+
+    /// 取得可复用的插件实例。仅在组件文件或配置/权限变化时重建，保留插件的线性内存状态。
+    fn instance(&self, call: &PluginCall<'_>) -> Result<Arc<Mutex<PluginInstance>>, CallError> {
+        let plugin_id = call.plugin.id().as_str().to_owned();
+        let meta = std::fs::metadata(&call.plugin.entrypoint)
+            .map_err(|error| CallError::plugin(error.to_string()))?;
+        let len = meta.len();
+        let modified = meta.modified().ok();
+        let config = format!("{:?}", call.config);
+        let permissions = format!("{:?}", call.plugin.permissions);
+        {
+            let cache = self
+                .instances
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = cache.get(&plugin_id)
+                && entry.len == len
+                && entry.modified == modified
+                && entry.config == config
+                && entry.permissions == permissions
+            {
+                return Ok(Arc::clone(&entry.instance));
+            }
+        }
+
+        let instance = Arc::new(Mutex::new(self.instantiate(call)?));
+        let mut cache = self
+            .instances
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !cache.contains_key(&plugin_id)
+            && cache.len() >= MAX_CACHED_INSTANCES
+            && let Some(evicted) = cache.keys().next().cloned()
+        {
+            cache.remove(&evicted);
+        }
+        cache.insert(
+            plugin_id,
+            CachedInstance {
+                len,
+                modified,
+                config,
+                permissions,
+                instance: Arc::clone(&instance),
+            },
+        );
+        Ok(instance)
+    }
+
+    fn evict_instance(&self, plugin_id: &str) {
+        self.instances
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(plugin_id);
     }
 }
 
@@ -415,7 +616,7 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
         logs_root: &Path,
         config: &PluginConfig,
         limits: &HttpLimits,
-    ) -> Result<(), String> {
+    ) -> Result<(), CallError> {
         let call = PluginCall {
             plugin,
             data_root,
@@ -426,36 +627,36 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
         self.with_instance(&call, "probe", |_instance| Ok(()))
     }
 
-    fn ui_pages(&self, call: &PluginCall<'_>) -> Result<Vec<ApiNavPage>, String> {
+    fn ui_pages(&self, call: &PluginCall<'_>) -> Result<Vec<ApiNavPage>, CallError> {
         self.with_instance(call, "ui_pages", |instance| {
             instance
                 .ui_pages()
                 .map(|pages| pages.into_iter().map(api_nav_page).collect())
-                .map_err(|error| error.to_string())
+                .map_err(call_error)
         })
     }
 
-    fn ui_status(&self, call: &PluginCall<'_>) -> Result<ApiSourceStatus, String> {
+    fn ui_status(&self, call: &PluginCall<'_>) -> Result<ApiSourceStatus, CallError> {
         self.with_instance(call, "ui_status", |instance| {
             instance
                 .ui_status()
                 .map(api_source_status)
-                .map_err(|error| error.to_string())
+                .map_err(call_error)
         })
     }
 
-    fn list_roots(&self, call: &PluginCall<'_>) -> Result<Vec<ApiItem>, String> {
+    fn list_roots(&self, call: &PluginCall<'_>) -> Result<Vec<ApiItem>, CallError> {
         self.with_instance(call, "list_roots", |instance| {
             instance
                 .list_roots()
                 .map(|items| items.into_iter().filter_map(api_media_item).collect())
-                .map_err(|error| error.to_string())
+                .map_err(call_error)
         })
     }
 
-    fn get_item(&self, call: &PluginCall<'_>, item_id: &str) -> Result<Option<ApiItem>, String> {
+    fn get_item(&self, call: &PluginCall<'_>, item_id: &str) -> Result<Option<ApiItem>, CallError> {
         self.with_instance(call, "get_item", |instance| {
-            Ok(resolve_media_item(instance, item_id))
+            resolve_media_item(instance, item_id)
         })
     }
 
@@ -463,20 +664,31 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
         &self,
         call: &PluginCall<'_>,
         request: &capstan_plugin_api::PageRequest,
-    ) -> Result<Vec<Block>, String> {
+    ) -> Result<Vec<Block>, CallError> {
         let request = WitPageRequest {
             page_id: request.page_id.clone(),
             cursor: request.cursor.clone(),
             query: request.query.clone(),
         };
         self.with_instance(call, "ui_render", |instance| {
-            let blocks = instance
-                .ui_render(&request)
-                .map_err(|error| error.to_string())?;
-            Ok(blocks
-                .into_iter()
-                .map(|block| block_to_api(instance, block))
-                .collect::<Vec<_>>())
+            // 整页共享一份总预算，避免每个 item 的 get_* 各自重置 18 秒。
+            instance.begin_budget();
+            let result = (|| {
+                let blocks = instance.ui_render(&request).map_err(call_error)?;
+                let mut rendered = Vec::with_capacity(blocks.len());
+                for block in blocks {
+                    if instance.budget_exhausted() {
+                        return Err(CallError::new(
+                            CallErrorKind::Timeout,
+                            "页面渲染超过总执行预算",
+                        ));
+                    }
+                    rendered.push(block_to_api(instance, block)?);
+                }
+                Ok(rendered)
+            })();
+            instance.end_budget();
+            result
         })
     }
 
@@ -485,11 +697,11 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
         call: &PluginCall<'_>,
         action_id: &str,
         payload: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), CallError> {
         self.with_instance(call, "ui_action", |instance| {
             instance
                 .ui_on_action(action_id, payload)
-                .map_err(|error| error.to_string())
+                .map_err(call_error)
         })
     }
 
@@ -498,12 +710,12 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
         call: &PluginCall<'_>,
         query: &str,
         limit: u32,
-    ) -> Result<Vec<ApiItem>, String> {
+    ) -> Result<Vec<ApiItem>, CallError> {
         self.with_instance(call, "search", |instance| {
             instance
                 .search(query, "all", None, limit)
                 .map(|page| page.items.into_iter().filter_map(api_media_item).collect())
-                .map_err(|error| error.to_string())
+                .map_err(call_error)
         })
     }
 
@@ -512,13 +724,13 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
         call: &PluginCall<'_>,
         node_id: &str,
         limit: u32,
-    ) -> Result<Vec<ApiItem>, String> {
+    ) -> Result<Vec<ApiItem>, CallError> {
         if limit > 0 {
             return self.with_instance(call, "browse", |instance| {
                 instance
                     .browse(node_id, None, limit)
                     .map(|page| page.items.into_iter().filter_map(api_media_item).collect())
-                    .map_err(|error| error.to_string())
+                    .map_err(call_error)
             });
         }
         // `limit == 0` 表示拉取完整合集，按游标分页逐页重置 WASM epoch 预算。
@@ -528,7 +740,7 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
             for _ in 0..100 {
                 let page = instance
                     .browse(node_id, cursor.as_deref(), 1000)
-                    .map_err(|error| error.to_string())?;
+                    .map_err(call_error)?;
                 collected.extend(page.items.into_iter().filter_map(api_media_item));
                 match page.next_cursor {
                     Some(next) if !next.is_empty() && cursor.as_deref() != Some(next.as_str()) => {
@@ -546,7 +758,7 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
         call: &PluginCall<'_>,
         item_id: &str,
         prefer_lossless: bool,
-    ) -> Result<ApiStream, String> {
+    ) -> Result<ApiStream, CallError> {
         self.with_instance(call, "resolve_stream", |instance| {
             instance
                 .resolve_stream(
@@ -557,7 +769,7 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
                     },
                 )
                 .map(api_stream)
-                .map_err(|error| error.to_string())
+                .map_err(call_error)
         })
     }
 
@@ -566,7 +778,7 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
         call: &PluginCall<'_>,
         item_id: &str,
         prefer_lossless: bool,
-    ) -> Result<OpenedStream, String> {
+    ) -> Result<OpenedStream, CallError> {
         let mut instance = self.instantiate(call)?;
         let stream = instance
             .resolve_stream(
@@ -576,7 +788,10 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
                     prefer_lossless,
                 },
             )
-            .map_err(|error| format!("open_stream: {error}"))?;
+            .map_err(|error| {
+                let error = call_error(error);
+                CallError::new(error.kind, format!("open_stream: {error}"))
+            })?;
         match api_stream(stream) {
             ApiStream::Http(http) => Ok(OpenedStream::Http(http)),
             ApiStream::Hls(hls) => Ok(OpenedStream::Hls(hls)),
@@ -600,11 +815,14 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
         }
     }
 
-    fn sync_like(&self, call: &PluginCall<'_>, item_id: &str, liked: bool) -> Result<(), String> {
+    fn sync_like(
+        &self,
+        call: &PluginCall<'_>,
+        item_id: &str,
+        liked: bool,
+    ) -> Result<(), CallError> {
         self.with_instance(call, "sync_like", |instance| {
-            instance
-                .sync_like(item_id, liked)
-                .map_err(|error| error.to_string())
+            instance.sync_like(item_id, liked).map_err(call_error)
         })
     }
 
@@ -615,11 +833,11 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
         artist: &str,
         album: Option<&str>,
         duration_ms: Option<u64>,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<String>, CallError> {
         self.with_instance(call, "lyrics_search", |instance| {
             instance
                 .search_lyrics(title, artist, album, duration_ms)
-                .map_err(|error| error.to_string())
+                .map_err(call_error)
         })
     }
 
@@ -627,7 +845,7 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
         &self,
         call: &PluginCall<'_>,
         candidate_id: &str,
-    ) -> Result<PluginLyricDocument, String> {
+    ) -> Result<PluginLyricDocument, CallError> {
         self.with_instance(call, "lyrics_fetch", |instance| {
             instance
                 .fetch_lyrics(candidate_id)
@@ -654,7 +872,7 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
                     offset_ms: doc.offset_ms,
                     synced: doc.synced,
                 })
-                .map_err(|error| error.to_string())
+                .map_err(call_error)
         })
     }
 
@@ -663,14 +881,14 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
         call: &PluginCall<'_>,
         kind: &str,
         payload_json: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), CallError> {
         self.with_instance(call, "deliver_event", |instance| {
             instance
                 .deliver_event(&WitHostEvent {
                     kind: kind.to_owned(),
                     payload_json: payload_json.to_owned(),
                 })
-                .map_err(|error| error.to_string())
+                .map_err(call_error)
         })
     }
 }
@@ -680,10 +898,23 @@ impl WasmRuntimeBackend {
         &self,
         call: &PluginCall<'_>,
         _operation: &str,
-        invoke: impl FnOnce(&mut PluginInstance) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let mut instance = self.instantiate(call)?;
-        invoke(&mut instance)
+        invoke: impl FnOnce(&mut PluginInstance) -> Result<T, CallError>,
+    ) -> Result<T, CallError> {
+        let instance = self.instance(call)?;
+        let result = {
+            let mut guard = instance.lock().unwrap_or_else(PoisonError::into_inner);
+            invoke(&mut guard)
+        };
+        // trap / 超时后的 Store 可能处于不一致状态，丢弃缓存，下次调用重新实例化。
+        if let Err(error) = &result
+            && matches!(
+                error.kind,
+                CallErrorKind::Trap | CallErrorKind::Timeout | CallErrorKind::Instantiate
+            )
+        {
+            self.evict_instance(call.plugin.id().as_str());
+        }
+        result
     }
 }
 
@@ -763,21 +994,269 @@ fn api_stream(stream: WitStream) -> ApiStream {
     }
 }
 
-fn resolve_media_item(instance: &mut PluginInstance, item_id: &str) -> Option<ApiItem> {
-    let wit = instance
-        .get_track(item_id)
-        .ok()
-        .flatten()
-        .or_else(|| instance.get_collection(item_id).ok().flatten())
-        .or_else(|| instance.get_album(item_id).ok().flatten())
-        .or_else(|| instance.get_artist(item_id).ok().flatten())?;
-    api_media_item(wit)
+type ItemLookup = fn(&mut PluginInstance, &str) -> Result<Option<WitItem>, RuntimeError>;
+
+fn unsupported_capability(name: &str) -> RuntimeError {
+    RuntimeError::Plugin(format!("插件未导出 {name} 接口"))
 }
 
-fn block_to_api(instance: &mut PluginInstance, block: WitBlock) -> Block {
+fn media_item_from(item: media_bindings::capstan::plugin::types::MediaItem) -> WitItem {
+    use media_bindings::capstan::plugin::types::MediaKind;
+    WitItem {
+        id: item.id,
+        kind: match item.kind {
+            MediaKind::Track => WitKind::Track,
+            MediaKind::Album => WitKind::Album,
+            MediaKind::Artist => WitKind::Artist,
+            MediaKind::Playlist => WitKind::Playlist,
+            MediaKind::Folder => WitKind::Folder,
+            MediaKind::Radio => WitKind::Radio,
+            MediaKind::Unknown => WitKind::Unknown,
+        },
+        title: item.title,
+        subtitle: item.subtitle,
+        artist: item.artist,
+        album: item.album,
+        duration_ms: item.duration_ms,
+        cover_url: item.cover_url,
+        track_no: item.track_no,
+        disc_no: item.disc_no,
+        year: item.year,
+        format_hint: item.format_hint,
+        bitrate_kbps: item.bitrate_kbps,
+        is_live: item.is_live,
+        extra: item.extra,
+    }
+}
+
+fn page_from(page: media_bindings::capstan::plugin::types::Page) -> WitPage {
+    WitPage {
+        items: page.items.into_iter().map(media_item_from).collect(),
+        next_cursor: page.next_cursor,
+    }
+}
+
+fn stream_from(stream: media_bindings::capstan::plugin::types::StreamSpec) -> WitStream {
+    use bindings::capstan::plugin::types::{CustomByteStream, HlsStream, HttpStream};
+    use media_bindings::capstan::plugin::types::StreamSpec;
+    match stream {
+        StreamSpec::Http(http) => WitStream::Http(HttpStream {
+            url: http.url,
+            headers: http.headers,
+            format_hint: http.format_hint,
+            bitrate_kbps: http.bitrate_kbps,
+            duration_ms: http.duration_ms,
+            seekable: http.seekable,
+            is_live: http.is_live,
+            expires_at_unix: http.expires_at_unix,
+        }),
+        StreamSpec::Hls(hls) => WitStream::Hls(HlsStream {
+            playlist_url: hls.playlist_url,
+            headers: hls.headers,
+            is_live: hls.is_live,
+        }),
+        StreamSpec::CustomByteStream(custom) => WitStream::CustomByteStream(CustomByteStream {
+            handle: custom.handle,
+            format_hint: custom.format_hint,
+            total_len: custom.total_len,
+            seekable: custom.seekable,
+        }),
+    }
+}
+
+fn nav_page_from(page: ui_bindings::exports::capstan::plugin::ui_contribution::NavPage) -> NavPage {
+    NavPage {
+        id: page.id,
+        title: page.title,
+        icon: page.icon,
+    }
+}
+
+fn source_status_from(
+    status: ui_bindings::exports::capstan::plugin::ui_contribution::SourceStatus,
+) -> WitSourceStatus {
+    WitSourceStatus {
+        connected: status.connected,
+        supports_auth: status.supports_auth,
+        summary: status.summary,
+        account_name: status.account_name,
+        avatar_url: status.avatar_url,
+    }
+}
+
+fn page_request_to(
+    request: &WitPageRequest,
+) -> ui_bindings::exports::capstan::plugin::ui_contribution::PageRequest {
+    ui_bindings::exports::capstan::plugin::ui_contribution::PageRequest {
+        page_id: request.page_id.clone(),
+        cursor: request.cursor.clone(),
+        query: request.query.clone(),
+    }
+}
+
+fn block_from(block: ui_bindings::exports::capstan::plugin::ui_contribution::Block) -> WitBlock {
+    use bindings::exports::capstan::plugin::ui_contribution::Action;
+    use ui_bindings::exports::capstan::plugin::ui_contribution::BlockKind;
+    WitBlock {
+        kind: match block.kind {
+            BlockKind::Heading => WitBlockKind::Heading,
+            BlockKind::Paragraph => WitBlockKind::Paragraph,
+            BlockKind::SearchBar => WitBlockKind::SearchBar,
+            BlockKind::Shelf => WitBlockKind::Shelf,
+            BlockKind::HeroRow => WitBlockKind::HeroRow,
+            BlockKind::QuickGrid => WitBlockKind::QuickGrid,
+            BlockKind::Tabs => WitBlockKind::Tabs,
+            BlockKind::Banner => WitBlockKind::Banner,
+            BlockKind::Button => WitBlockKind::Button,
+            BlockKind::TrackTable => WitBlockKind::TrackTable,
+            BlockKind::CardGrid => WitBlockKind::CardGrid,
+            BlockKind::QrCode => WitBlockKind::QrCode,
+            BlockKind::Image => WitBlockKind::Image,
+        },
+        text: block.text,
+        item_ids: block.item_ids,
+        actions: block
+            .actions
+            .into_iter()
+            .map(|action| Action {
+                id: action.id,
+                label: action.label,
+                primary: action.primary,
+            })
+            .collect(),
+        image_bytes: block.image_bytes,
+        poll_interval_ms: block.poll_interval_ms,
+    }
+}
+
+fn probe_info_from(
+    info: decoder_bindings::exports::capstan::plugin::audio_decoder::ProbeInfo,
+) -> ProbeInfo {
+    ProbeInfo {
+        format: info.format,
+        sample_rate: info.sample_rate,
+        channels: info.channels,
+    }
+}
+
+fn decoded_chunk_from(
+    chunk: decoder_bindings::exports::capstan::plugin::audio_decoder::DecodedChunk,
+) -> DecodedChunk {
+    DecodedChunk {
+        sample_rate: chunk.sample_rate,
+        channels: chunk.channels,
+        frames: chunk.frames,
+        interleaved_f32: chunk.interleaved_f32,
+        is_last: chunk.is_last,
+    }
+}
+
+fn dsp_processor_info_from(
+    info: dsp_bindings::exports::capstan::plugin::dsp::ProcessorInfo,
+) -> DspProcessorInfo {
+    DspProcessorInfo {
+        id: info.id,
+        name: info.name,
+        latency_frames: info.latency_frames,
+    }
+}
+
+fn dsp_parameter_from(
+    parameter: dsp_bindings::exports::capstan::plugin::dsp::Parameter,
+) -> DspParameter {
+    use bindings::exports::capstan::plugin::dsp::ParameterKind;
+    use dsp_bindings::exports::capstan::plugin::dsp::ParameterKind as SourceKind;
+    DspParameter {
+        key: parameter.key,
+        label: parameter.label,
+        kind: match parameter.kind {
+            SourceKind::Float => ParameterKind::Float,
+            SourceKind::Integer => ParameterKind::Integer,
+            SourceKind::Boolean => ParameterKind::Boolean,
+            SourceKind::Choice => ParameterKind::Choice,
+        },
+        min: parameter.min,
+        max: parameter.max,
+        default: parameter.default,
+        choices: parameter.choices,
+    }
+}
+
+fn lyric_document_from(
+    document: lyrics_bindings::exports::capstan::plugin::lyrics_provider::LyricDocument,
+) -> LyricDocument {
+    use bindings::exports::capstan::plugin::lyrics_provider::{LyricLine, LyricWord};
+    LyricDocument {
+        lines: document
+            .lines
+            .into_iter()
+            .map(|line| LyricLine {
+                start_ms: line.start_ms,
+                end_ms: line.end_ms,
+                words: line
+                    .words
+                    .into_iter()
+                    .map(|word| LyricWord {
+                        start_ms: word.start_ms,
+                        end_ms: word.end_ms,
+                        text: word.text,
+                    })
+                    .collect(),
+                translation: line.translation,
+                romaji: line.romaji,
+            })
+            .collect(),
+        offset_ms: document.offset_ms,
+        synced: document.synced,
+    }
+}
+
+fn cover_from(
+    cover: metadata_bindings::exports::capstan::plugin::metadata_provider::Cover,
+) -> Cover {
+    Cover {
+        bytes: cover.bytes,
+        mime: cover.mime,
+    }
+}
+
+fn tag_completion_from(
+    tags: metadata_bindings::exports::capstan::plugin::metadata_provider::TagCompletion,
+) -> TagCompletion {
+    TagCompletion {
+        title: tags.title,
+        artist: tags.artist,
+        album: tags.album,
+        year: tags.year,
+    }
+}
+
+fn resolve_media_item(
+    instance: &mut PluginInstance,
+    item_id: &str,
+) -> Result<Option<ApiItem>, CallError> {
+    let lookups: [ItemLookup; 4] = [
+        PluginInstance::get_track,
+        PluginInstance::get_collection,
+        PluginInstance::get_album,
+        PluginInstance::get_artist,
+    ];
+    for lookup in lookups {
+        match lookup(instance, item_id) {
+            Ok(Some(wit)) => return Ok(api_media_item(wit)),
+            // 超时/总预算耗尽必须立刻向上抛，不能被“换一种类型再试”吞掉。
+            Err(error @ RuntimeError::Timeout(_)) => return Err(call_error(error)),
+            // 空结果或 ID 类型不匹配：继续尝试下一个接口。
+            Ok(None) | Err(_) => {}
+        }
+    }
+    Ok(None)
+}
+
+fn block_to_api(instance: &mut PluginInstance, block: WitBlock) -> Result<Block, CallError> {
     let mut items = Vec::new();
     for item_id in &block.item_ids {
-        if let Some(item) = resolve_media_item(instance, item_id) {
+        if let Some(item) = resolve_media_item(instance, item_id)? {
             items.push(item);
         }
     }
@@ -814,7 +1293,7 @@ fn block_to_api(instance: &mut PluginInstance, block: WitBlock) -> Block {
         .unwrap_or_default();
     let action_primary = actions.first().is_none_or(|action| action.primary);
 
-    match block.kind {
+    Ok(match block.kind {
         WitBlockKind::Heading => Block::Heading {
             text: block.text,
             level: 2,
@@ -887,14 +1366,23 @@ fn block_to_api(instance: &mut PluginInstance, block: WitBlock) -> Block {
             alt: (!block.text.trim().is_empty()).then_some(block.text),
             poll_interval_ms: block.poll_interval_ms,
         },
-    }
+    })
 }
 
 /// 一次已实例化的插件。所有导出调用均附带 epoch 超时守卫与错误映射。
+/// 能力句柄按组件实际导出可选加载，缺失能力返回 unsupported。
 pub struct PluginInstance {
     pub store: Store<HostState>,
-    pub bindings: PluginBindings,
+    media: Option<media_bindings::MediaSourcePlugin>,
+    decoder: Option<decoder_bindings::AudioDecoderPlugin>,
+    dsp: Option<dsp_bindings::DspPlugin>,
+    lyrics: Option<lyrics_bindings::LyricsProviderPlugin>,
+    metadata: Option<metadata_bindings::MetadataProviderPlugin>,
+    ui: Option<ui_bindings::UiContributionPlugin>,
+    events: Option<events_bindings::EventsPlugin>,
     timeout: Duration,
+    /// 整次复合操作（如页面渲染）的总截止时间；`None` 时每次导出各用一份完整预算。
+    deadline: Option<Instant>,
 }
 
 impl PluginInstance {
@@ -902,12 +1390,16 @@ impl PluginInstance {
 
     pub fn list_roots(&mut self) -> Result<Vec<WitItem>, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(media) = self.media.as_mut() else {
+            return Err(unsupported_capability("media-source"));
+        };
+        let result = media
             .capstan_plugin_media_source()
             .call_list_roots(&mut self.store)
             .map_err(|error| self.call_error(&error))?;
-        result.map_err(|error| RuntimeError::Plugin(error.message))
+        result
+            .map(|items| items.into_iter().map(media_item_from).collect())
+            .map_err(|error| RuntimeError::Plugin(error.message))
     }
 
     pub fn browse(
@@ -917,12 +1409,16 @@ impl PluginInstance {
         limit: u32,
     ) -> Result<WitPage, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(media) = self.media.as_mut() else {
+            return Err(unsupported_capability("media-source"));
+        };
+        let result = media
             .capstan_plugin_media_source()
             .call_browse(&mut self.store, node_id, cursor, limit)
             .map_err(|error| self.call_error(&error))?;
-        result.map_err(|error| RuntimeError::Plugin(error.message))
+        result
+            .map(page_from)
+            .map_err(|error| RuntimeError::Plugin(error.message))
     }
 
     pub fn search(
@@ -933,52 +1429,72 @@ impl PluginInstance {
         limit: u32,
     ) -> Result<WitPage, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(media) = self.media.as_mut() else {
+            return Err(unsupported_capability("media-source"));
+        };
+        let result = media
             .capstan_plugin_media_source()
             .call_search(&mut self.store, query, scope, cursor, limit)
             .map_err(|error| self.call_error(&error))?;
-        result.map_err(|error| RuntimeError::Plugin(error.message))
+        result
+            .map(page_from)
+            .map_err(|error| RuntimeError::Plugin(error.message))
     }
 
     pub fn get_track(&mut self, item_id: &str) -> Result<Option<WitItem>, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(media) = self.media.as_mut() else {
+            return Err(unsupported_capability("media-source"));
+        };
+        let result = media
             .capstan_plugin_media_source()
             .call_get_track(&mut self.store, item_id)
             .map_err(|error| self.call_error(&error))?;
-        result.map_err(|error| RuntimeError::Plugin(error.message))
+        result
+            .map(|item| item.map(media_item_from))
+            .map_err(|error| RuntimeError::Plugin(error.message))
     }
 
     pub fn get_collection(&mut self, collection_id: &str) -> Result<Option<WitItem>, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(media) = self.media.as_mut() else {
+            return Err(unsupported_capability("media-source"));
+        };
+        let result = media
             .capstan_plugin_media_source()
             .call_get_collection(&mut self.store, collection_id)
             .map_err(|error| self.call_error(&error))?;
-        result.map_err(|error| RuntimeError::Plugin(error.message))
+        result
+            .map(|item| item.map(media_item_from))
+            .map_err(|error| RuntimeError::Plugin(error.message))
     }
 
     pub fn get_album(&mut self, album_id: &str) -> Result<Option<WitItem>, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(media) = self.media.as_mut() else {
+            return Err(unsupported_capability("media-source"));
+        };
+        let result = media
             .capstan_plugin_media_source()
             .call_get_album(&mut self.store, album_id)
             .map_err(|error| self.call_error(&error))?;
-        result.map_err(|error| RuntimeError::Plugin(error.message))
+        result
+            .map(|item| item.map(media_item_from))
+            .map_err(|error| RuntimeError::Plugin(error.message))
     }
 
     pub fn get_artist(&mut self, artist_id: &str) -> Result<Option<WitItem>, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(media) = self.media.as_mut() else {
+            return Err(unsupported_capability("media-source"));
+        };
+        let result = media
             .capstan_plugin_media_source()
             .call_get_artist(&mut self.store, artist_id)
             .map_err(|error| self.call_error(&error))?;
-        result.map_err(|error| RuntimeError::Plugin(error.message))
+        result
+            .map(|item| item.map(media_item_from))
+            .map_err(|error| RuntimeError::Plugin(error.message))
     }
 
     pub fn resolve_stream(
@@ -987,18 +1503,28 @@ impl PluginInstance {
         quality: WitQuality,
     ) -> Result<WitStream, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(media) = self.media.as_mut() else {
+            return Err(unsupported_capability("media-source"));
+        };
+        let quality = media_bindings::capstan::plugin::types::QualityPreference {
+            max_bitrate_kbps: quality.max_bitrate_kbps,
+            prefer_lossless: quality.prefer_lossless,
+        };
+        let result = media
             .capstan_plugin_media_source()
             .call_resolve_stream(&mut self.store, item_id, quality)
             .map_err(|error| self.call_error(&error))?;
-        result.map_err(|error| RuntimeError::Plugin(error.message))
+        result
+            .map(stream_from)
+            .map_err(|error| RuntimeError::Plugin(error.message))
     }
 
     pub fn read_stream(&mut self, handle: u64, max_bytes: u32) -> Result<Vec<u8>, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(media) = self.media.as_mut() else {
+            return Err(unsupported_capability("media-source"));
+        };
+        let result = media
             .capstan_plugin_media_source()
             .call_read_stream(&mut self.store, handle, max_bytes)
             .map_err(|error| self.call_error(&error))?;
@@ -1007,8 +1533,10 @@ impl PluginInstance {
 
     pub fn seek_stream(&mut self, handle: u64, offset: u64) -> Result<u64, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(media) = self.media.as_mut() else {
+            return Err(unsupported_capability("media-source"));
+        };
+        let result = media
             .capstan_plugin_media_source()
             .call_seek_stream(&mut self.store, handle, offset)
             .map_err(|error| self.call_error(&error))?;
@@ -1017,8 +1545,10 @@ impl PluginInstance {
 
     pub fn close_stream(&mut self, handle: u64) -> Result<(), RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(media) = self.media.as_mut() else {
+            return Err(unsupported_capability("media-source"));
+        };
+        let result = media
             .capstan_plugin_media_source()
             .call_close_stream(&mut self.store, handle)
             .map_err(|error| self.call_error(&error))?;
@@ -1027,8 +1557,10 @@ impl PluginInstance {
 
     pub fn sync_like(&mut self, item_id: &str, liked: bool) -> Result<(), RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(media) = self.media.as_mut() else {
+            return Err(unsupported_capability("media-source"));
+        };
+        let result = media
             .capstan_plugin_media_source()
             .call_sync_like(&mut self.store, item_id, liked)
             .map_err(|error| self.call_error(&error))?;
@@ -1037,8 +1569,10 @@ impl PluginInstance {
 
     pub fn report_play(&mut self, item_id: &str, played_ms: u64) -> Result<(), RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(media) = self.media.as_mut() else {
+            return Err(unsupported_capability("media-source"));
+        };
+        let result = media
             .capstan_plugin_media_source()
             .call_report_play(&mut self.store, item_id, played_ms)
             .map_err(|error| self.call_error(&error))?;
@@ -1053,18 +1587,24 @@ impl PluginInstance {
         file_name: &str,
     ) -> Result<Option<ProbeInfo>, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(decoder) = self.decoder.as_mut() else {
+            return Err(unsupported_capability("audio-decoder"));
+        };
+        let result = decoder
             .capstan_plugin_audio_decoder()
             .call_probe(&mut self.store, header, file_name)
             .map_err(|error| self.call_error(&error))?;
-        result.map_err(|error| RuntimeError::Plugin(error.message))
+        result
+            .map(|info| info.map(probe_info_from))
+            .map_err(|error| RuntimeError::Plugin(error.message))
     }
 
     pub fn open_decoder(&mut self, total_len: Option<u64>) -> Result<u64, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(decoder) = self.decoder.as_mut() else {
+            return Err(unsupported_capability("audio-decoder"));
+        };
+        let result = decoder
             .capstan_plugin_audio_decoder()
             .call_open(&mut self.store, total_len)
             .map_err(|error| self.call_error(&error))?;
@@ -1077,18 +1617,24 @@ impl PluginInstance {
         max_frames: u32,
     ) -> Result<DecodedChunk, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(decoder) = self.decoder.as_mut() else {
+            return Err(unsupported_capability("audio-decoder"));
+        };
+        let result = decoder
             .capstan_plugin_audio_decoder()
             .call_decode(&mut self.store, handle, max_frames)
             .map_err(|error| self.call_error(&error))?;
-        result.map_err(|error| RuntimeError::Plugin(error.message))
+        result
+            .map(decoded_chunk_from)
+            .map_err(|error| RuntimeError::Plugin(error.message))
     }
 
     pub fn seek_decoder(&mut self, handle: u64, frame: u64) -> Result<u64, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(decoder) = self.decoder.as_mut() else {
+            return Err(unsupported_capability("audio-decoder"));
+        };
+        let result = decoder
             .capstan_plugin_audio_decoder()
             .call_seek(&mut self.store, handle, frame)
             .map_err(|error| self.call_error(&error))?;
@@ -1097,8 +1643,10 @@ impl PluginInstance {
 
     pub fn close_decoder(&mut self, handle: u64) -> Result<(), RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(decoder) = self.decoder.as_mut() else {
+            return Err(unsupported_capability("audio-decoder"));
+        };
+        let result = decoder
             .capstan_plugin_audio_decoder()
             .call_close(&mut self.store, handle)
             .map_err(|error| self.call_error(&error))?;
@@ -1109,20 +1657,27 @@ impl PluginInstance {
 
     pub fn list_dsp_processors(&mut self) -> Result<Vec<DspProcessorInfo>, RuntimeError> {
         self.arm();
-        self.bindings
-            .capstan_plugin_dsp()
+        let Some(dsp) = self.dsp.as_mut() else {
+            return Err(unsupported_capability("dsp"));
+        };
+        dsp.capstan_plugin_dsp()
             .call_list_processors(&mut self.store)
+            .map(|items| items.into_iter().map(dsp_processor_info_from).collect())
             .map_err(|error| self.call_error(&error))
     }
 
     pub fn describe_dsp(&mut self, id: &str) -> Result<Vec<DspParameter>, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(dsp) = self.dsp.as_mut() else {
+            return Err(unsupported_capability("dsp"));
+        };
+        let result = dsp
             .capstan_plugin_dsp()
             .call_describe(&mut self.store, id)
             .map_err(|error| self.call_error(&error))?;
-        result.map_err(RuntimeError::Plugin)
+        result
+            .map(|params| params.into_iter().map(dsp_parameter_from).collect())
+            .map_err(RuntimeError::Plugin)
     }
 
     pub fn configure_dsp(
@@ -1131,8 +1686,10 @@ impl PluginInstance {
         params: &[(String, String)],
     ) -> Result<(), RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(dsp) = self.dsp.as_mut() else {
+            return Err(unsupported_capability("dsp"));
+        };
+        let result = dsp
             .capstan_plugin_dsp()
             .call_configure(&mut self.store, id, params)
             .map_err(|error| self.call_error(&error))?;
@@ -1147,8 +1704,10 @@ impl PluginInstance {
         interleaved_f32: &[f32],
     ) -> Result<Vec<f32>, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(dsp) = self.dsp.as_mut() else {
+            return Err(unsupported_capability("dsp"));
+        };
+        let result = dsp
             .capstan_plugin_dsp()
             .call_process(&mut self.store, id, sample_rate, channels, interleaved_f32)
             .map_err(|error| self.call_error(&error))?;
@@ -1165,8 +1724,10 @@ impl PluginInstance {
         duration_ms: Option<u64>,
     ) -> Result<Vec<String>, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(lyrics) = self.lyrics.as_mut() else {
+            return Err(unsupported_capability("lyrics-provider"));
+        };
+        let result = lyrics
             .capstan_plugin_lyrics_provider()
             .call_search(&mut self.store, title, artist, album, duration_ms)
             .map_err(|error| self.call_error(&error))?;
@@ -1175,12 +1736,16 @@ impl PluginInstance {
 
     pub fn fetch_lyrics(&mut self, candidate_id: &str) -> Result<LyricDocument, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(lyrics) = self.lyrics.as_mut() else {
+            return Err(unsupported_capability("lyrics-provider"));
+        };
+        let result = lyrics
             .capstan_plugin_lyrics_provider()
             .call_fetch(&mut self.store, candidate_id)
             .map_err(|error| self.call_error(&error))?;
-        result.map_err(RuntimeError::Plugin)
+        result
+            .map(lyric_document_from)
+            .map_err(RuntimeError::Plugin)
     }
 
     // --- metadata-provider ---
@@ -1191,12 +1756,16 @@ impl PluginInstance {
         album: &str,
     ) -> Result<Option<Cover>, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(metadata) = self.metadata.as_mut() else {
+            return Err(unsupported_capability("metadata-provider"));
+        };
+        let result = metadata
             .capstan_plugin_metadata_provider()
             .call_fetch_cover(&mut self.store, artist, album)
             .map_err(|error| self.call_error(&error))?;
-        result.map_err(RuntimeError::Plugin)
+        result
+            .map(|cover| cover.map(cover_from))
+            .map_err(RuntimeError::Plugin)
     }
 
     pub fn complete_tags(
@@ -1206,46 +1775,63 @@ impl PluginInstance {
         album: &str,
     ) -> Result<Option<TagCompletion>, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(metadata) = self.metadata.as_mut() else {
+            return Err(unsupported_capability("metadata-provider"));
+        };
+        let result = metadata
             .capstan_plugin_metadata_provider()
             .call_complete_tags(&mut self.store, title, artist, album)
             .map_err(|error| self.call_error(&error))?;
-        result.map_err(RuntimeError::Plugin)
+        result
+            .map(|tags| tags.map(tag_completion_from))
+            .map_err(RuntimeError::Plugin)
     }
 
     // --- ui-contribution ---
 
     pub fn ui_status(&mut self) -> Result<WitSourceStatus, RuntimeError> {
         self.arm();
-        self.bindings
-            .capstan_plugin_ui_contribution()
+        let Some(ui) = self.ui.as_mut() else {
+            return Err(unsupported_capability("ui-contribution"));
+        };
+        ui.capstan_plugin_ui_contribution()
             .call_status(&mut self.store)
+            .map(source_status_from)
             .map_err(|error| self.call_error(&error))
     }
 
     pub fn ui_pages(&mut self) -> Result<Vec<NavPage>, RuntimeError> {
         self.arm();
-        self.bindings
-            .capstan_plugin_ui_contribution()
+        let Some(ui) = self.ui.as_mut() else {
+            return Err(unsupported_capability("ui-contribution"));
+        };
+        ui.capstan_plugin_ui_contribution()
             .call_pages(&mut self.store)
+            .map(|pages| pages.into_iter().map(nav_page_from).collect())
             .map_err(|error| self.call_error(&error))
     }
 
     pub fn ui_render(&mut self, request: &WitPageRequest) -> Result<Vec<WitBlock>, RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(ui) = self.ui.as_mut() else {
+            return Err(unsupported_capability("ui-contribution"));
+        };
+        let request = page_request_to(request);
+        let result = ui
             .capstan_plugin_ui_contribution()
-            .call_render(&mut self.store, request)
+            .call_render(&mut self.store, &request)
             .map_err(|error| self.call_error(&error))?;
-        result.map_err(RuntimeError::Plugin)
+        result
+            .map(|blocks| blocks.into_iter().map(block_from).collect())
+            .map_err(RuntimeError::Plugin)
     }
 
     pub fn ui_on_action(&mut self, action_id: &str, payload: &str) -> Result<(), RuntimeError> {
         self.arm();
-        let result = self
-            .bindings
+        let Some(ui) = self.ui.as_mut() else {
+            return Err(unsupported_capability("ui-contribution"));
+        };
+        let result = ui
             .capstan_plugin_ui_contribution()
             .call_on_action(&mut self.store, action_id, payload)
             .map_err(|error| self.call_error(&error))?;
@@ -1256,9 +1842,16 @@ impl PluginInstance {
 
     pub fn deliver_event(&mut self, event: &WitHostEvent) -> Result<(), RuntimeError> {
         self.arm();
-        self.bindings
+        let Some(events) = self.events.as_mut() else {
+            return Err(unsupported_capability("events"));
+        };
+        let event = events_bindings::exports::capstan::plugin::events::HostEvent {
+            kind: event.kind.clone(),
+            payload_json: event.payload_json.clone(),
+        };
+        events
             .capstan_plugin_events()
-            .call_on_event(&mut self.store, event)
+            .call_on_event(&mut self.store, &event)
             .map_err(|error| self.call_error(&error))
     }
 
@@ -1267,8 +1860,26 @@ impl PluginInstance {
         self.store.data().logs()
     }
 
+    /// 为一次复合操作开启总预算，期间所有导出调用共享同一截止时间。
+    pub fn begin_budget(&mut self) {
+        self.deadline = Some(Instant::now() + self.timeout);
+    }
+
+    pub fn end_budget(&mut self) {
+        self.deadline = None;
+    }
+
+    #[must_use]
+    pub fn budget_exhausted(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
     fn arm(&mut self) {
-        let ticks = (self.timeout.as_millis() / 5).max(1) as u64;
+        let budget = self.deadline.map_or(self.timeout, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        let ticks = (budget.as_millis() / 5).max(1) as u64;
         self.store
             .epoch_deadline_callback(|_| Err(wasmtime::Error::msg("capstan-epoch-timeout")));
         self.store.set_epoch_deadline(ticks);
@@ -1286,6 +1897,7 @@ impl PluginInstance {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1329,6 +1941,16 @@ mod tests {
     }
 
     #[test]
+    fn rejects_modules_exceeding_the_memory_limit() {
+        let runtime = runtime(100);
+        // 8000 页 ≈ 500 MiB，超过单实例 256 MiB 上限，实例化必须失败。
+        let error = runtime
+            .probe_core(b"(module (memory 8000) (func (export \"run\")))")
+            .expect_err("超过内存上限的模块必须拒绝实例化");
+        assert!(matches!(error, RuntimeError::Instantiate(_)), "{error}");
+    }
+
+    #[test]
     fn rejects_oversized_component_files_before_compilation() {
         let temp = tempfile::tempdir().expect("临时目录");
         let path = temp.path().join("plugin.wasm");
@@ -1347,13 +1969,16 @@ mod tests {
     /// 用正式 WIT 生成一个完整 world 的 dummy Component：
     /// 它真实导出七个接口，函数体为 `unreachable`，足以验证导入链接、
     /// 导出索引与 typed call 路径，同时不会误报成功结果。
-    fn fixture_component(runtime: &PluginRuntime) -> wasmtime::component::Component {
+    fn fixture_component(
+        runtime: &PluginRuntime,
+        world_name: &str,
+    ) -> wasmtime::component::Component {
         let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../capstan-plugin-api/wit/capstan-plugin.wit");
         let mut resolve = wit_parser::Resolve::default();
         let (package, _) = resolve.push_path(&wit).expect("解析 WIT");
         let world = resolve
-            .select_world(&[package], Some("plugin"))
+            .select_world(&[package], Some(world_name))
             .expect("选择 world");
         let mut module = wit_component::dummy_module(&resolve, world, ManglingAndAbi::Standard32);
         wit_component::embed_component_metadata(
@@ -1379,7 +2004,7 @@ mod tests {
     fn instantiates_the_full_wit_fixture_and_links_host_imports() {
         let temp = tempfile::tempdir().expect("临时目录");
         let runtime = runtime(200);
-        let component = fixture_component(&runtime);
+        let component = fixture_component(&runtime, "plugin");
         let spec = PermissionSpec {
             network: vec!["api.example.com".to_owned()],
             storage: true,
@@ -1410,6 +2035,40 @@ mod tests {
             "custom-byte-stream 读写导出应已链接"
         );
         assert!(instance.logs().is_empty());
+    }
+
+    #[test]
+    fn lyrics_only_component_needs_no_stubs_for_other_capabilities() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let runtime = runtime(200);
+        let component = fixture_component(&runtime, "lyrics-provider-plugin");
+        let gate = PermissionGate::new(
+            "com.example.lyrics",
+            PermissionSet::from_spec(&PermissionSpec::default()).expect("权限"),
+        );
+        let state = HostState::new(
+            "com.example.lyrics",
+            gate.clone(),
+            HttpProxy::new(gate, HttpLimits::default()).expect("HTTP 代理"),
+            PluginConfig::new(),
+            PluginStorage::open(temp.path().join("storage")).expect("存储"),
+            Arc::new(MemoryVault::default()),
+            None,
+        );
+        let mut instance = runtime
+            .instantiate_component(&component, state)
+            .expect("纯歌词组件不需要实现 media-source 等接口");
+        assert!(
+            matches!(instance.list_roots(), Err(RuntimeError::Plugin(_))),
+            "未导出 media-source 时应返回 unsupported，而不是实例化失败"
+        );
+        assert!(
+            matches!(
+                instance.fetch_lyrics("candidate"),
+                Err(RuntimeError::Trap(_))
+            ),
+            "lyrics-provider 导出应已成功加载"
+        );
     }
 
     #[test]
@@ -1471,6 +2130,52 @@ default = "lossless"
     }
 
     #[test]
+    fn enforces_plugin_storage_quota() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let spec = PermissionSpec {
+            storage: true,
+            ..PermissionSpec::default()
+        };
+        let gate = PermissionGate::new(
+            "com.example.quota",
+            PermissionSet::from_spec(&spec).expect("权限"),
+        );
+        let http = HttpProxy::new(gate.clone(), HttpLimits::default()).expect("HTTP 代理");
+        let mut state = HostState::new(
+            "com.example.quota",
+            gate,
+            http,
+            PluginConfig::new(),
+            PluginStorage::open(temp.path().join("storage")).expect("存储"),
+            Arc::new(MemoryVault::default()),
+            None,
+        );
+
+        let oversized = vec![0u8; 4 * 1024 * 1024 + 1];
+        assert!(
+            StorageHost::write(&mut state, "big".to_owned(), oversized).is_err(),
+            "单值超过上限必须拒绝"
+        );
+        assert!(StorageHost::write(&mut state, "ok".to_owned(), vec![0u8; 1024]).is_ok());
+        assert_eq!(
+            StorageHost::list_keys(&mut state).expect("列表"),
+            vec!["ok"]
+        );
+    }
+
+    /// 读取 workspace 根 `Cargo.toml` 的产品版本，避免测试里硬编码宿主版本与真实产物脱节。
+    fn product_version() -> String {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+        let text = std::fs::read_to_string(&manifest)
+            .unwrap_or_else(|error| panic!("读取 {} 失败：{error}", manifest.display()));
+        let doc: toml::Value = toml::from_str(&text).expect("解析 workspace Cargo.toml");
+        doc["workspace"]["metadata"]["product"]["version"]
+            .as_str()
+            .expect("缺少 [workspace.metadata.product] version")
+            .to_owned()
+    }
+
+    #[test]
     fn loads_local_netease_reference_component_when_built() {
         let unpacked = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../packages/capstan-plugin-netease/dist/unpacked");
@@ -1497,7 +2202,7 @@ default = "lossless"
         let manager = capstan_plugin_host::PluginHostManager::open(
             temp.path(),
             capstan_plugin_api::API_VERSION,
-            "0.8.3",
+            product_version(),
             capstan_plugin_host::SafeMode::default(),
             Some(backend),
         )

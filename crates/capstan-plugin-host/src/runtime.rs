@@ -14,7 +14,6 @@ use capstan_plugin_api::{
     PluginId, PluginKind, SourceStatus, StreamSpec,
 };
 
-use crate::bus::EventBus;
 use crate::config::PluginConfig;
 use crate::error::HostError;
 use crate::gate::PermissionGate;
@@ -90,6 +89,59 @@ pub struct PluginCall<'a> {
     pub limits: &'a HttpLimits,
 }
 
+/// 插件调用失败的分类。熔断器只把宿主可隔离的异常（trap、超时、实例化失败）计入失败；
+/// 断网、HTTP 401 等业务/网络错误不应导致插件被自动停用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallErrorKind {
+    Trap,
+    Timeout,
+    Instantiate,
+    Plugin,
+    Unsupported,
+    Other,
+}
+
+impl CallErrorKind {
+    #[must_use]
+    pub fn counts_toward_circuit(self) -> bool {
+        matches!(self, Self::Trap | Self::Timeout | Self::Instantiate)
+    }
+}
+
+/// 后端返回的结构化调用错误。`message` 供日志与 UI 展示，`kind` 供熔断策略判断。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallError {
+    pub kind: CallErrorKind,
+    pub message: String,
+}
+
+impl CallError {
+    pub fn new(kind: CallErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn plugin(message: impl Into<String>) -> Self {
+        Self::new(CallErrorKind::Plugin, message)
+    }
+
+    #[must_use]
+    pub fn unsupported(message: impl Into<String>) -> Self {
+        Self::new(CallErrorKind::Unsupported, message)
+    }
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CallError {}
+
 /// 运行时后端抽象。`capstan-plugin-wasm` 实现它并在二进制入口注入。
 pub trait PluginRuntimeBackend: Send + Sync {
     /// 编译并校验 Component 入口文件，同时在隔离 `Store` 中完成一次链接与实例化检查。
@@ -100,15 +152,15 @@ pub trait PluginRuntimeBackend: Send + Sync {
         logs_root: &Path,
         config: &PluginConfig,
         limits: &HttpLimits,
-    ) -> Result<(), String>;
+    ) -> Result<(), CallError>;
 
     /// 声明式导航页。默认返回空列表，便于只实现校验的测试后端。
-    fn ui_pages(&self, _call: &PluginCall<'_>) -> Result<Vec<NavPage>, String> {
+    fn ui_pages(&self, _call: &PluginCall<'_>) -> Result<Vec<NavPage>, CallError> {
         Ok(Vec::new())
     }
 
     /// 插件账号与连接状态摘要，展示在「音乐来源」切换器与插件中心。
-    fn ui_status(&self, _call: &PluginCall<'_>) -> Result<SourceStatus, String> {
+    fn ui_status(&self, _call: &PluginCall<'_>) -> Result<SourceStatus, CallError> {
         Ok(SourceStatus::default())
     }
 
@@ -117,8 +169,8 @@ pub trait PluginRuntimeBackend: Send + Sync {
         &self,
         _call: &PluginCall<'_>,
         _request: &PageRequest,
-    ) -> Result<Vec<Block>, String> {
-        Err("当前运行时后端不支持声明式 UI".to_owned())
+    ) -> Result<Vec<Block>, CallError> {
+        Err(CallError::unsupported("当前运行时后端不支持声明式 UI"))
     }
 
     /// 执行页面按钮、搜索栏或表单动作。
@@ -127,12 +179,12 @@ pub trait PluginRuntimeBackend: Send + Sync {
         _call: &PluginCall<'_>,
         _action_id: &str,
         _payload: &str,
-    ) -> Result<(), String> {
-        Err("当前运行时后端不支持 UI 动作".to_owned())
+    ) -> Result<(), CallError> {
+        Err(CallError::unsupported("当前运行时后端不支持 UI 动作"))
     }
 
     /// 音乐来源的顶层目录（如个人歌单、每日推荐或收藏夹），供侧栏展示。
-    fn list_roots(&self, _call: &PluginCall<'_>) -> Result<Vec<MediaItem>, String> {
+    fn list_roots(&self, _call: &PluginCall<'_>) -> Result<Vec<MediaItem>, CallError> {
         Ok(Vec::new())
     }
 
@@ -141,7 +193,7 @@ pub trait PluginRuntimeBackend: Send + Sync {
         &self,
         _call: &PluginCall<'_>,
         _item_id: &str,
-    ) -> Result<Option<MediaItem>, String> {
+    ) -> Result<Option<MediaItem>, CallError> {
         Ok(None)
     }
 
@@ -151,8 +203,8 @@ pub trait PluginRuntimeBackend: Send + Sync {
         _call: &PluginCall<'_>,
         _query: &str,
         _limit: u32,
-    ) -> Result<Vec<MediaItem>, String> {
-        Err("当前运行时后端不支持媒体搜索".to_owned())
+    ) -> Result<Vec<MediaItem>, CallError> {
+        Err(CallError::unsupported("当前运行时后端不支持媒体搜索"))
     }
 
     /// 浏览指定合集/歌单/推荐节点下的曲目列表。
@@ -161,8 +213,8 @@ pub trait PluginRuntimeBackend: Send + Sync {
         _call: &PluginCall<'_>,
         _node_id: &str,
         _limit: u32,
-    ) -> Result<Vec<MediaItem>, String> {
-        Err("当前运行时后端不支持合集浏览".to_owned())
+    ) -> Result<Vec<MediaItem>, CallError> {
+        Err(CallError::unsupported("当前运行时后端不支持合集浏览"))
     }
 
     /// 解析远端播放地址；数据面仍由宿主原生音频引擎完成。
@@ -171,8 +223,8 @@ pub trait PluginRuntimeBackend: Send + Sync {
         _call: &PluginCall<'_>,
         _item_id: &str,
         _prefer_lossless: bool,
-    ) -> Result<StreamSpec, String> {
-        Err("当前运行时后端不支持流解析".to_owned())
+    ) -> Result<StreamSpec, CallError> {
+        Err(CallError::unsupported("当前运行时后端不支持流解析"))
     }
 
     /// 解析并打开播放流；若插件返回 `custom-byte-stream`，由后端保持对应实例存活以供分块读取。
@@ -181,11 +233,13 @@ pub trait PluginRuntimeBackend: Send + Sync {
         call: &PluginCall<'_>,
         item_id: &str,
         prefer_lossless: bool,
-    ) -> Result<OpenedStream, String> {
+    ) -> Result<OpenedStream, CallError> {
         match self.resolve_stream(call, item_id, prefer_lossless)? {
             StreamSpec::Http(http) => Ok(OpenedStream::Http(http)),
             StreamSpec::Hls(hls) => Ok(OpenedStream::Hls(hls)),
-            StreamSpec::CustomByteStream(_) => Err("当前运行时后端不支持自定义字节流".to_owned()),
+            StreamSpec::CustomByteStream(_) => {
+                Err(CallError::unsupported("当前运行时后端不支持自定义字节流"))
+            }
         }
     }
 
@@ -195,8 +249,8 @@ pub trait PluginRuntimeBackend: Send + Sync {
         _call: &PluginCall<'_>,
         _item_id: &str,
         _liked: bool,
-    ) -> Result<(), String> {
-        Err("当前运行时后端不支持收藏同步".to_owned())
+    ) -> Result<(), CallError> {
+        Err(CallError::unsupported("当前运行时后端不支持收藏同步"))
     }
 
     /// 搜索歌词候选 ID 列表。
@@ -207,7 +261,7 @@ pub trait PluginRuntimeBackend: Send + Sync {
         _artist: &str,
         _album: Option<&str>,
         _duration_ms: Option<u64>,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<String>, CallError> {
         Ok(Vec::new())
     }
 
@@ -216,8 +270,8 @@ pub trait PluginRuntimeBackend: Send + Sync {
         &self,
         _call: &PluginCall<'_>,
         _candidate_id: &str,
-    ) -> Result<PluginLyricDocument, String> {
-        Err("当前运行时后端不支持插件歌词拉取".to_owned())
+    ) -> Result<PluginLyricDocument, CallError> {
+        Err(CallError::unsupported("当前运行时后端不支持插件歌词拉取"))
     }
 
     /// 投递播放/曲库生命周期事件。
@@ -226,7 +280,7 @@ pub trait PluginRuntimeBackend: Send + Sync {
         _call: &PluginCall<'_>,
         _kind: &str,
         _payload_json: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), CallError> {
         Ok(())
     }
 }
@@ -322,7 +376,6 @@ pub struct PluginHostManager {
     host_api: String,
     host_capstan: String,
     safe_mode: SafeMode,
-    events: EventBus,
     limits: HttpLimits,
     backend: Option<Arc<dyn PluginRuntimeBackend>>,
     state: Mutex<ManagerState>,
@@ -349,7 +402,6 @@ impl PluginHostManager {
             host_api,
             host_capstan,
             safe_mode,
-            events: EventBus::new(256),
             limits: HttpLimits::default(),
             backend,
             state: Mutex::new(ManagerState {
@@ -390,11 +442,6 @@ impl PluginHostManager {
     #[must_use]
     pub fn safe_mode(&self) -> &SafeMode {
         &self.safe_mode
-    }
-
-    #[must_use]
-    pub fn events(&self) -> &EventBus {
-        &self.events
     }
 
     /// 唯一真源：插件声明式设置始终持久化在 `plugins-data/<id>/config.json`，
@@ -514,7 +561,9 @@ impl PluginHostManager {
             }
         }
         for (id, reason) in failures {
-            let _ = self.record_failure(&id, &reason);
+            if reason.kind.counts_toward_circuit() {
+                let _ = self.record_failure(&id, &reason.message);
+            }
         }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.pages = pages;
@@ -538,7 +587,7 @@ impl PluginHostManager {
                 let mut status = self
                     .backend
                     .as_ref()
-                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .ok_or_else(|| CallError::unsupported("WASM 运行时未启用"))?
                     .ui_status(call)?;
                 let gate =
                     PermissionGate::new(call.plugin.id().as_str(), call.plugin.permissions.clone());
@@ -572,7 +621,7 @@ impl PluginHostManager {
                 let mut items = self
                     .backend
                     .as_ref()
-                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .ok_or_else(|| CallError::unsupported("WASM 运行时未启用"))?
                     .list_roots(call)?;
                 let gate =
                     PermissionGate::new(call.plugin.id().as_str(), call.plugin.permissions.clone());
@@ -595,7 +644,7 @@ impl PluginHostManager {
                 let mut item = self
                     .backend
                     .as_ref()
-                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .ok_or_else(|| CallError::unsupported("WASM 运行时未启用"))?
                     .get_item(call, item_id)?;
                 if let Some(entry) = &mut item {
                     let gate = PermissionGate::new(
@@ -628,7 +677,7 @@ impl PluginHostManager {
                 let mut items = self
                     .backend
                     .as_ref()
-                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .ok_or_else(|| CallError::unsupported("WASM 运行时未启用"))?
                     .search(call, query, limit)?;
                 let gate =
                     PermissionGate::new(call.plugin.id().as_str(), call.plugin.permissions.clone());
@@ -662,7 +711,7 @@ impl PluginHostManager {
                 let mut blocks = self
                     .backend
                     .as_ref()
-                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .ok_or_else(|| CallError::unsupported("WASM 运行时未启用"))?
                     .ui_render(call, &request)?;
                 let gate =
                     PermissionGate::new(call.plugin.id().as_str(), call.plugin.permissions.clone());
@@ -692,7 +741,7 @@ impl PluginHostManager {
             |call| {
                 self.backend
                     .as_ref()
-                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .ok_or_else(|| CallError::unsupported("WASM 运行时未启用"))?
                     .ui_action(call, action_id, payload)
             },
         )
@@ -714,7 +763,7 @@ impl PluginHostManager {
                 let mut items = self
                     .backend
                     .as_ref()
-                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .ok_or_else(|| CallError::unsupported("WASM 运行时未启用"))?
                     .browse(call, node_id, limit)?;
                 let gate =
                     PermissionGate::new(call.plugin.id().as_str(), call.plugin.permissions.clone());
@@ -766,9 +815,25 @@ impl PluginHostManager {
             }
         }
         for (id, reason) in failures {
-            let _ = self.record_failure(&id, &reason);
+            if reason.kind.counts_toward_circuit() {
+                let _ = self.record_failure(&id, &reason.message);
+            }
         }
         groups
+    }
+
+    /// 复核插件派生出的媒体地址（HLS 变体/分片、403 续签短链），供宿主音频引擎在播放线程调用。
+    pub fn authorize_plugin_media_url(&self, plugin_id: &str, url: &str) -> Result<(), HostError> {
+        let id =
+            PluginId::parse(plugin_id).map_err(|error| HostError::Runtime(error.to_string()))?;
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let plugin = guard
+            .registry
+            .get(&id)
+            .ok_or_else(|| HostError::NotFound(plugin_id.to_owned()))?;
+        PermissionGate::new(plugin.id().as_str(), plugin.permissions.clone())
+            .authorize_media_url(url)
+            .map(|_| ())
     }
 
     /// 解析远端流，并在放行给宿主音频引擎前强制执行 `authorize_media_url`（防 SSRF）。
@@ -787,7 +852,7 @@ impl PluginHostManager {
                 let stream = self
                     .backend
                     .as_ref()
-                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .ok_or_else(|| CallError::unsupported("WASM 运行时未启用"))?
                     .resolve_stream(call, item_id, prefer_lossless)?;
                 authorize_stream_spec(call.plugin, &stream)?;
                 Ok(stream)
@@ -811,7 +876,7 @@ impl PluginHostManager {
                 let stream = self
                     .backend
                     .as_ref()
-                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .ok_or_else(|| CallError::unsupported("WASM 运行时未启用"))?
                     .open_stream(call, item_id, prefer_lossless)?;
                 authorize_opened_stream(call.plugin, &stream)?;
                 Ok(stream)
@@ -829,7 +894,7 @@ impl PluginHostManager {
             |call| {
                 self.backend
                     .as_ref()
-                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .ok_or_else(|| CallError::unsupported("WASM 运行时未启用"))?
                     .sync_like(call, item_id, liked)
             },
         )
@@ -871,7 +936,7 @@ impl PluginHostManager {
             |call| {
                 self.backend
                     .as_ref()
-                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .ok_or_else(|| CallError::unsupported("WASM 运行时未启用"))?
                     .lyrics_search(call, title, artist, album, duration_ms)
             },
         )
@@ -891,7 +956,7 @@ impl PluginHostManager {
             |call| {
                 self.backend
                     .as_ref()
-                    .ok_or_else(|| "WASM 运行时未启用".to_owned())?
+                    .ok_or_else(|| CallError::unsupported("WASM 运行时未启用"))?
                     .lyrics_fetch(call, candidate_id)
             },
         )
@@ -915,8 +980,10 @@ impl PluginHostManager {
                 config: &config,
                 limits: &self.limits,
             };
-            if let Err(reason) = backend.deliver_event(&call, kind, payload_json) {
-                let _ = self.record_failure(plugin.id(), &reason);
+            if let Err(reason) = backend.deliver_event(&call, kind, payload_json)
+                && reason.kind.counts_toward_circuit()
+            {
+                let _ = self.record_failure(plugin.id(), &reason.message);
             }
         }
     }
@@ -978,7 +1045,7 @@ impl PluginHostManager {
         operation: &str,
         required_permission: Permission,
         check_permission: impl FnOnce(&LoadedPlugin) -> bool,
-        invoke: impl FnOnce(&PluginCall<'_>) -> Result<T, String>,
+        invoke: impl FnOnce(&PluginCall<'_>) -> Result<T, CallError>,
     ) -> Result<T, HostError> {
         if self.safe_mode.enabled {
             return Err(HostError::SafeModeActive("安全模式".to_owned()));
@@ -1022,7 +1089,9 @@ impl PluginHostManager {
                 Ok(value)
             }
             Err(reason) => {
-                let tripped = self.record_failure(&id, &reason);
+                // 只有宿主可隔离的异常才进入熔断计数；断网、HTTP 401 等业务错误直接返回。
+                let tripped = reason.kind.counts_toward_circuit()
+                    && self.record_failure(&id, &reason.message);
                 if tripped {
                     Err(HostError::CircuitOpen {
                         plugin: plugin_id.to_owned(),
@@ -1175,13 +1244,15 @@ impl PluginHostManager {
                 &config,
                 &self.limits,
             ) {
-                let tripped = self.record_failure(id, &reason);
-                if tripped {
-                    return Err(HostError::CircuitOpen {
-                        plugin: id.to_string(),
-                    });
+                if reason.kind.counts_toward_circuit() {
+                    let tripped = self.record_failure(id, &reason.message);
+                    if tripped {
+                        return Err(HostError::CircuitOpen {
+                            plugin: id.to_string(),
+                        });
+                    }
                 }
-                return Err(HostError::Runtime(reason));
+                return Err(HostError::Runtime(reason.message));
             }
             self.record_success(id);
         }
@@ -1216,16 +1287,13 @@ impl PluginHostManager {
         result
     }
 
-    /// 记录一次运行期失败；若达到熔断阈值则自动停用插件并返回 `true`。
+    /// 记录一次运行期失败；达到阈值时打开熔断冷却并返回 `true`。
+    /// 这里只打开熔断器，不改写用户在注册表里的启停意图，冷却结束后即可半开探测自动恢复。
     pub fn record_failure(&self, id: &PluginId, reason: &str) -> bool {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let slot = guard.watchdogs.entry(id.clone()).or_default();
         slot.last_error = Some(reason.to_owned());
-        let tripped = slot.watchdog.record_failure(Instant::now());
-        if tripped {
-            let _ = guard.registry.set_enabled(id, false);
-        }
-        tripped
+        slot.watchdog.record_failure(Instant::now())
     }
 
     pub fn record_success(&self, id: &PluginId) {
@@ -1237,32 +1305,32 @@ impl PluginHostManager {
     }
 }
 
-fn authorize_stream_spec(plugin: &LoadedPlugin, stream: &StreamSpec) -> Result<(), String> {
+fn authorize_stream_spec(plugin: &LoadedPlugin, stream: &StreamSpec) -> Result<(), CallError> {
     let gate = PermissionGate::new(plugin.id().as_str(), plugin.permissions.clone());
     match stream {
         StreamSpec::Http(http) => gate
             .authorize_media_url(&http.url)
             .map(|_| ())
-            .map_err(|error| error.to_string()),
+            .map_err(|error| CallError::plugin(error.to_string())),
         StreamSpec::Hls(hls) => gate
             .authorize_media_url(&hls.playlist_url)
             .map(|_| ())
-            .map_err(|error| error.to_string()),
+            .map_err(|error| CallError::plugin(error.to_string())),
         StreamSpec::CustomByteStream(_) => Ok(()),
     }
 }
 
-fn authorize_opened_stream(plugin: &LoadedPlugin, stream: &OpenedStream) -> Result<(), String> {
+fn authorize_opened_stream(plugin: &LoadedPlugin, stream: &OpenedStream) -> Result<(), CallError> {
     let gate = PermissionGate::new(plugin.id().as_str(), plugin.permissions.clone());
     match stream {
         OpenedStream::Http(http) => gate
             .authorize_media_url(&http.url)
             .map(|_| ())
-            .map_err(|error| error.to_string()),
+            .map_err(|error| CallError::plugin(error.to_string())),
         OpenedStream::Hls(hls) => gate
             .authorize_media_url(&hls.playlist_url)
             .map(|_| ())
-            .map_err(|error| error.to_string()),
+            .map_err(|error| CallError::plugin(error.to_string())),
         OpenedStream::Custom(_) => Ok(()),
     }
 }
@@ -1355,7 +1423,10 @@ mod tests {
         StreamSpec,
     };
 
-    use super::{PluginCall, PluginHostManager, PluginRuntimeBackend, PluginRuntimeState};
+    use super::{
+        CallError, CallErrorKind, PluginCall, PluginHostManager, PluginRuntimeBackend,
+        PluginRuntimeState,
+    };
     use crate::config::PluginConfig;
     use crate::error::HostError;
     use crate::http::HttpLimits;
@@ -1396,11 +1467,11 @@ provider = true
             _logs_root: &Path,
             _config: &PluginConfig,
             _limits: &HttpLimits,
-        ) -> Result<(), String> {
+        ) -> Result<(), CallError> {
             Ok(())
         }
 
-        fn ui_pages(&self, _call: &PluginCall<'_>) -> Result<Vec<NavPage>, String> {
+        fn ui_pages(&self, _call: &PluginCall<'_>) -> Result<Vec<NavPage>, CallError> {
             Ok(vec![NavPage {
                 id: "home".to_owned(),
                 title: "演示".to_owned(),
@@ -1411,7 +1482,7 @@ provider = true
         fn ui_status(
             &self,
             _call: &PluginCall<'_>,
-        ) -> Result<capstan_plugin_api::SourceStatus, String> {
+        ) -> Result<capstan_plugin_api::SourceStatus, CallError> {
             Ok(capstan_plugin_api::SourceStatus {
                 connected: true,
                 supports_auth: true,
@@ -1421,7 +1492,7 @@ provider = true
             })
         }
 
-        fn list_roots(&self, _call: &PluginCall<'_>) -> Result<Vec<MediaItem>, String> {
+        fn list_roots(&self, _call: &PluginCall<'_>) -> Result<Vec<MediaItem>, CallError> {
             Ok(vec![MediaItem {
                 id: MediaItemId::parse("pl:1").expect("ID"),
                 kind: MediaKind::Playlist,
@@ -1445,7 +1516,7 @@ provider = true
             &self,
             _call: &PluginCall<'_>,
             request: &PageRequest,
-        ) -> Result<Vec<Block>, String> {
+        ) -> Result<Vec<Block>, CallError> {
             Ok(vec![Block::Paragraph {
                 text: format!("page={}", request.page_id),
             }])
@@ -1456,7 +1527,7 @@ provider = true
             _call: &PluginCall<'_>,
             query: &str,
             _limit: u32,
-        ) -> Result<Vec<MediaItem>, String> {
+        ) -> Result<Vec<MediaItem>, CallError> {
             Ok(vec![MediaItem {
                 id: MediaItemId::parse("track-1").expect("ID"),
                 kind: MediaKind::Track,
@@ -1481,7 +1552,7 @@ provider = true
             _call: &PluginCall<'_>,
             item_id: &str,
             _prefer_lossless: bool,
-        ) -> Result<StreamSpec, String> {
+        ) -> Result<StreamSpec, CallError> {
             Ok(StreamSpec::Http(HttpStream {
                 url: format!("https://example.test/{item_id}.flac"),
                 headers: Vec::new(),
@@ -1503,8 +1574,8 @@ provider = true
             _logs_root: &Path,
             _config: &PluginConfig,
             _limits: &HttpLimits,
-        ) -> Result<(), String> {
-            Err("simulated wasm trap".to_owned())
+        ) -> Result<(), CallError> {
+            Err(CallError::new(CallErrorKind::Trap, "simulated wasm trap"))
         }
     }
 
@@ -1551,6 +1622,62 @@ provider = true
             rows[0].runtime_state,
             PluginRuntimeState::Tripped { failures: 3, .. }
         ));
+        assert!(
+            rows[0].enabled,
+            "熔断只应打开冷却窗口，不应把插件持久化停用"
+        );
+    }
+
+    #[test]
+    fn business_errors_do_not_trip_the_circuit_breaker() {
+        struct NetworkErrorBackend;
+
+        impl PluginRuntimeBackend for NetworkErrorBackend {
+            fn validate_and_probe(
+                &self,
+                _plugin: &LoadedPlugin,
+                _data_root: &Path,
+                _logs_root: &Path,
+                _config: &PluginConfig,
+                _limits: &HttpLimits,
+            ) -> Result<(), CallError> {
+                Ok(())
+            }
+
+            fn search(
+                &self,
+                _call: &PluginCall<'_>,
+                _query: &str,
+                _limit: u32,
+            ) -> Result<Vec<MediaItem>, CallError> {
+                Err(CallError::plugin("HTTP 401 Unauthorized"))
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("临时目录");
+        seed_plugin(temp.path());
+        let manager = PluginHostManager::open(
+            temp.path(),
+            "0.1.0",
+            "0.9.0",
+            SafeMode::default(),
+            Some(Arc::new(NetworkErrorBackend)),
+        )
+        .expect("管理器");
+
+        for _ in 0..5 {
+            assert!(manager.search_all("probe", 5).is_empty());
+        }
+        let rows = manager.list_summaries();
+        assert!(
+            !matches!(rows[0].runtime_state, PluginRuntimeState::Tripped { .. }),
+            "断网/HTTP 401 不应触发熔断：{:?}",
+            rows[0].runtime_state
+        );
+        assert!(rows[0].enabled);
+        let overview = manager.status_overview();
+        assert_eq!(overview.tripped, 0);
+        assert_eq!(overview.enabled, 1);
     }
 
     #[test]
@@ -1638,7 +1765,7 @@ provider = true
                 _logs_root: &Path,
                 _config: &PluginConfig,
                 _limits: &HttpLimits,
-            ) -> Result<(), String> {
+            ) -> Result<(), CallError> {
                 Ok(())
             }
 
@@ -1647,7 +1774,7 @@ provider = true
                 _call: &PluginCall<'_>,
                 query: &str,
                 _limit: u32,
-            ) -> Result<Vec<MediaItem>, String> {
+            ) -> Result<Vec<MediaItem>, CallError> {
                 Ok(vec![MediaItem {
                     id: MediaItemId::parse("ssrf-1").expect("ID"),
                     kind: MediaKind::Track,
@@ -1672,7 +1799,7 @@ provider = true
                 _call: &PluginCall<'_>,
                 _item_id: &str,
                 _prefer_lossless: bool,
-            ) -> Result<StreamSpec, String> {
+            ) -> Result<StreamSpec, CallError> {
                 Ok(StreamSpec::Http(HttpStream {
                     url: "http://169.254.169.254/latest/meta-data/".to_owned(),
                     headers: Vec::new(),

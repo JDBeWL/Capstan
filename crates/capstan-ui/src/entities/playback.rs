@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use capstan_audio::{
     AudioDeviceInfo, AudioHandle, MediaInput, MixPlan, NextTrack, OutputMode, PlaybackState,
-    PlayerCommand, PlayerEvent, Snapshot,
+    PlayerCommand, PlayerEvent, Snapshot, UrlGuard,
 };
 use capstan_core::{Track, TrackSource};
+use capstan_plugin_host::PluginHostManager;
 
 use crate::platform::*;
 
@@ -112,6 +113,8 @@ pub struct PlaybackEntity {
     progress: Option<Task<()>>,
     /// 进度任务是否仍在运行。任务自行退出时置假，下次播放重新拉起。
     progress_live: bool,
+    /// 插件宿主，用于在恢复队列时继续复核 HLS 分片与续签地址。
+    plugin_host: Option<Arc<PluginHostManager>>,
 }
 
 impl EventEmitter<PlaybackEvent> for PlaybackEntity {}
@@ -120,6 +123,7 @@ impl PlaybackEntity {
     pub fn new(
         initial_device: Option<String>,
         exclusive_factory: capstan_audio::ExclusiveOpenFn,
+        plugin_host: Option<Arc<PluginHostManager>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let (tx, rx) = capstan_audio::event_channel();
@@ -195,6 +199,7 @@ impl PlaybackEntity {
             _events: events_task,
             progress: None,
             progress_live: false,
+            plugin_host,
         }
     }
 
@@ -369,7 +374,7 @@ impl PlaybackEntity {
 
     /// 装载曲目。`current` 与状态乐观更新，时长稍后由 `PlayerEvent::Loaded` 校正。
     pub fn load(&mut self, track: Track, autoplay: bool, cx: &mut Context<Self>) {
-        let command = load_command_for(&track, autoplay);
+        let command = load_command_for(&track, autoplay, self.plugin_host.as_ref());
         self.load_with_command(track, command, autoplay, cx);
     }
 
@@ -430,7 +435,7 @@ impl PlaybackEntity {
         // 乐观写入恢复进度，确保紧随其后的首曲混音规划按真实续播位置计算提前量。
         self.snapshot
             .set_position(if live { Duration::ZERO } else { position });
-        self.send(load_command_for(&track, false));
+        self.send(load_command_for(&track, false, self.plugin_host.as_ref()));
         if !live {
             self.send(PlayerCommand::Seek(position));
         }
@@ -670,7 +675,11 @@ impl PlaybackEntity {
     }
 }
 
-fn load_command_for(track: &Track, autoplay: bool) -> PlayerCommand {
+fn load_command_for(
+    track: &Track,
+    autoplay: bool,
+    plugin_host: Option<&Arc<PluginHostManager>>,
+) -> PlayerCommand {
     match &track.source {
         TrackSource::Local => PlayerCommand::Load {
             path: track.path.clone(),
@@ -681,11 +690,19 @@ fn load_command_for(track: &Track, autoplay: bool) -> PlayerCommand {
                 .unwrap_or_else(|| std::env::temp_dir().join("capstan-stream-cache"));
             let path_part = url.split(['?', '#']).next().unwrap_or(url);
             let is_hls = path_part.to_ascii_lowercase().ends_with(".m3u8");
-            let input = if is_hls {
+            let mut input = if is_hls {
                 MediaInput::hls(url.clone(), cache_dir).with_live(*live)
             } else {
                 MediaInput::http(url.clone(), cache_dir).with_live(*live)
             };
+            if let (Some(host), Some((plugin_id, _))) = (plugin_host, track.plugin_origin()) {
+                let host = Arc::clone(host);
+                let plugin_id = plugin_id.to_owned();
+                input = input.with_url_guard(UrlGuard::new(move |target: &str| {
+                    host.authorize_plugin_media_url(&plugin_id, target)
+                        .map_err(|error| error.to_string())
+                }));
+            }
             PlayerCommand::LoadInput { input, autoplay }
         }
     }
@@ -717,6 +734,7 @@ impl PlaybackEntity {
             _events: Task::ready(()),
             progress: None,
             progress_live: false,
+            plugin_host: None,
         }
     }
 }
@@ -793,7 +811,7 @@ mod tests {
     #[test]
     fn remote_tracks_build_http_and_hls_load_commands() {
         let http = Track::remote("https://example.test/song.flac?sig=1", "Song", false);
-        match super::load_command_for(&http, true) {
+        match super::load_command_for(&http, true, None) {
             super::PlayerCommand::LoadInput {
                 input: super::MediaInput::Http { url, live, .. },
                 autoplay,
@@ -806,7 +824,7 @@ mod tests {
         }
 
         let hls = Track::remote("https://example.test/radio/index.M3U8", "Radio", true);
-        match super::load_command_for(&hls, false) {
+        match super::load_command_for(&hls, false, None) {
             super::PlayerCommand::LoadInput {
                 input: super::MediaInput::Hls { url, live, .. },
                 autoplay,

@@ -21,6 +21,10 @@ use crate::bindings::capstan::plugin::types::Host as TypesHost;
 
 /// 单插件日志文件软上限（2 MiB），超限时截断重开避免刷爆磁盘。
 const MAX_PLUGIN_LOG_BYTES: u64 = 2 * 1024 * 1024;
+/// 插件存储配额：单值上限、键数量上限与总占用上限，防止插件写满磁盘。
+const MAX_STORAGE_VALUE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STORAGE_KEYS: usize = 512;
+const MAX_STORAGE_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 
 /// 一次插件实例的宿主数据。`Store<HostState>` 持有它，插件无法绕过权限门控直接拿资源。
 pub struct HostState {
@@ -32,6 +36,8 @@ pub struct HostState {
     secrets: Arc<dyn SecretVault>,
     log_path: Option<PathBuf>,
     logs: Vec<String>,
+    /// 线性内存/表增长上限，由 `Store::limiter` 读取，防止插件把宿主打到 OOM。
+    pub(crate) limits: wasmtime::StoreLimits,
 }
 
 impl HostState {
@@ -54,6 +60,7 @@ impl HostState {
             secrets,
             log_path,
             logs: Vec::new(),
+            limits: wasmtime::StoreLimits::default(),
         }
     }
 
@@ -140,6 +147,33 @@ impl StorageHost for HostState {
         self.gate
             .require(Permission::Storage)
             .map_err(|error| error.to_string())?;
+        if value.len() > MAX_STORAGE_VALUE_BYTES {
+            return Err(format!("单个存储值超过 {MAX_STORAGE_VALUE_BYTES} 字节上限"));
+        }
+        let existing = self.storage.size(&key).map_err(|error| error.to_string())?;
+        if !self
+            .storage
+            .exists(&key)
+            .map_err(|error| error.to_string())?
+            && self
+                .storage
+                .list()
+                .map_err(|error| error.to_string())?
+                .len()
+                >= MAX_STORAGE_KEYS
+        {
+            return Err(format!("存储键数量超过 {MAX_STORAGE_KEYS} 上限"));
+        }
+        let used = self
+            .storage
+            .used_bytes()
+            .map_err(|error| error.to_string())?
+            .saturating_sub(existing);
+        if used.saturating_add(value.len() as u64) > MAX_STORAGE_TOTAL_BYTES {
+            return Err(format!(
+                "插件存储总占用超过 {MAX_STORAGE_TOTAL_BYTES} 字节上限"
+            ));
+        }
         self.storage
             .write(&key, &value)
             .map_err(|error| error.to_string())
@@ -172,7 +206,14 @@ impl SecretsHost for HostState {
         self.gate
             .require(Permission::Secrets)
             .map_err(|error| error.to_string())?;
-        self.secrets.set(&key, &value)
+        self.secrets.set(&key, &value)?;
+        // 记录实际使用过的键，卸载时据此清理凭据库；索引写入失败不影响本次设置。
+        if let Some(data_dir) = self.storage.root().parent()
+            && let Err(error) = capstan_plugin_host::record_secret_key(data_dir, &key)
+        {
+            self.append_log_file(&format!("[warn] 记录凭据键 {key} 失败：{error}"));
+        }
+        Ok(())
     }
 
     fn delete(&mut self, key: String) -> Result<(), String> {

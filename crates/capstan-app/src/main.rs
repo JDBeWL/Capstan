@@ -123,7 +123,14 @@ fn main() {
             capstan_ui::platform::rooted(view, window, cx)
         });
         match open_result {
-            Ok(_) => startup_guard.mark_healthy(),
+            Ok(_) => {
+                // 窗口打开不等于启动稳定：插件宿主的后台实例化、首屏渲染与网络探测仍在进行。
+                // 给一段观察期后再清零崩溃计数，后台线程导致的崩溃仍然计入下次安全模式判定。
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    startup_guard.mark_healthy();
+                });
+            }
             Err(err) => log::error!("打开主窗口失败：{err}"),
         }
     });

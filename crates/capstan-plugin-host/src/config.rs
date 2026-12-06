@@ -39,9 +39,7 @@ impl PluginConfig {
             .map_err(|error| HostError::Config(error.to_string()))?;
         let tmp = parent.join(format!(".{}.tmp", std::process::id()));
         fs::write(&tmp, json).map_err(|source| HostError::io(&tmp, source))?;
-        if path.exists() {
-            fs::remove_file(path).map_err(|source| HostError::io(path, source))?;
-        }
+        // 直接 rename 原子替换旧配置，避免先删后改名在崩溃时丢失原文件。
         fs::rename(&tmp, path).map_err(|source| {
             let _ = fs::remove_file(&tmp);
             HostError::io(path, source)

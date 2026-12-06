@@ -85,9 +85,7 @@ fn save_marker(path: &Path, marker: &StartupMarker) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let json = serde_json::to_vec(marker).unwrap_or_default();
     fs::write(&tmp, json)?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
+    // rename 覆盖是原子的；不先删目标，避免崩溃窗口把标记文件删掉而漏记异常启动。
     fs::rename(&tmp, path)
 }
 

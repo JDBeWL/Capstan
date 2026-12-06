@@ -50,9 +50,7 @@ impl PluginStorage {
         let path = self.path_for(key)?;
         let tmp = self.root.join(format!(".{key}.{}.tmp", std::process::id()));
         fs::write(&tmp, value).map_err(|source| HostError::io(&tmp, source))?;
-        if path.exists() {
-            fs::remove_file(&path).map_err(|source| HostError::io(&path, source))?;
-        }
+        // `fs::rename` 在 Windows/Unix 上都会原子覆盖目标文件，先删目标反而制造丢数据窗口。
         fs::rename(&tmp, &path).map_err(|source| {
             let _ = fs::remove_file(&tmp);
             HostError::io(path, source)
@@ -84,6 +82,43 @@ impl PluginStorage {
         }
         keys.sort();
         Ok(keys)
+    }
+
+    /// 单个键已占用的字节数；键不存在时返回 0。
+    pub fn size(&self, key: &str) -> Result<u64, HostError> {
+        let path = self.path_for(key)?;
+        match fs::metadata(&path) {
+            Ok(meta) => Ok(meta.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(source) => Err(HostError::io(path, source)),
+        }
+    }
+
+    /// 键是否已存在（空文件也算存在）。
+    pub fn exists(&self, key: &str) -> Result<bool, HostError> {
+        Ok(self.path_for(key)?.is_file())
+    }
+
+    /// 目录内所有有效键的字节总和，用于写入前的配额判断。
+    pub fn used_bytes(&self) -> Result<u64, HostError> {
+        let entries =
+            fs::read_dir(&self.root).map_err(|source| HostError::io(&self.root, source))?;
+        let mut total = 0u64;
+        for entry in entries {
+            let entry = entry.map_err(|source| HostError::io(self.root.clone(), source))?;
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            if !entry.file_name().to_string_lossy().starts_with('.') {
+                total = total.saturating_add(
+                    entry
+                        .metadata()
+                        .map_err(|source| HostError::io(entry.path(), source))?
+                        .len(),
+                );
+            }
+        }
+        Ok(total)
     }
 }
 

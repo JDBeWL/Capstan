@@ -62,6 +62,39 @@ impl PartialEq for UrlRefresher {
 
 impl Eq for UrlRefresher {}
 
+type UrlCheck = dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync;
+
+/// 媒体 URL 门控回调。宿主在播放线程上用它复核 HLS 变体/分片与 403 续签地址，
+/// 把插件权限校验覆盖到播放列表文本派生出的每一个请求地址。
+#[derive(Clone)]
+pub struct UrlGuard(Arc<UrlCheck>);
+
+impl UrlGuard {
+    pub fn new(
+        check: impl Fn(&str) -> std::result::Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(check))
+    }
+
+    fn check(&self, url: &str) -> Result<()> {
+        (self.0)(url).map_err(|reason| AudioError::Network(format!("媒体地址被拒绝：{reason}")))
+    }
+}
+
+impl std::fmt::Debug for UrlGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UrlGuard(..)")
+    }
+}
+
+impl PartialEq for UrlGuard {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for UrlGuard {}
+
 /// 插件自定义字节流（例如 `custom-byte-stream`）的最小抽象。
 /// 宿主把它适配为 Symphonia 的 `MediaSource`，上层无需直接依赖 Symphonia 类型。
 pub trait ByteStreamSource: Read + Seek + Send {
@@ -157,6 +190,7 @@ pub enum MediaInput {
         format_hint: Option<String>,
         live: bool,
         refresh: Option<UrlRefresher>,
+        guard: Option<UrlGuard>,
     },
     Hls {
         url: String,
@@ -164,6 +198,7 @@ pub enum MediaInput {
         headers: Vec<(String, String)>,
         format_hint: Option<String>,
         live: bool,
+        guard: Option<UrlGuard>,
     },
     Custom {
         label: String,
@@ -188,6 +223,7 @@ impl MediaInput {
             format_hint: None,
             live: false,
             refresh: None,
+            guard: None,
         }
     }
 
@@ -199,6 +235,7 @@ impl MediaInput {
             headers: Vec::new(),
             format_hint: None,
             live: false,
+            guard: None,
         }
     }
 
@@ -256,6 +293,18 @@ impl MediaInput {
     pub fn with_refresh(mut self, refresher: UrlRefresher) -> Self {
         if let Self::Http { refresh, .. } = &mut self {
             *refresh = Some(refresher);
+        }
+        self
+    }
+
+    /// 绑定媒体 URL 门控（覆盖 HLS 播放列表、变体、分片与续签地址）。
+    #[must_use]
+    pub fn with_url_guard(mut self, guard: UrlGuard) -> Self {
+        match &mut self {
+            Self::Http { guard: slot, .. } | Self::Hls { guard: slot, .. } => {
+                *slot = Some(guard);
+            }
+            Self::Local(_) | Self::Custom { .. } => {}
         }
         self
     }
@@ -323,10 +372,11 @@ impl MediaInput {
                 headers,
                 live,
                 refresh,
+                guard,
                 ..
             } => {
                 if *live {
-                    LiveHttpMediaSource::open(url, headers, refresh.as_ref())
+                    LiveHttpMediaSource::open(url, headers, refresh.as_ref(), guard.as_ref())
                         .map(|source| Box::new(source) as Box<dyn MediaSource>)
                 } else {
                     BufferedHttpMediaSource::open_maybe_live(
@@ -334,6 +384,7 @@ impl MediaInput {
                         cache_dir,
                         headers,
                         refresh.as_ref(),
+                        guard.as_ref(),
                     )
                 }
             }
@@ -341,9 +392,15 @@ impl MediaInput {
                 url,
                 cache_dir,
                 headers,
+                guard,
                 ..
-            } => HlsMediaSource::with_headers(url, cache_dir, headers)
-                .map(|source| Box::new(source) as Box<dyn MediaSource>),
+            } => HlsMediaSource::with_headers_and_guard(
+                url,
+                cache_dir,
+                headers,
+                guard.as_ref(),
+            )
+            .map(|source| Box::new(source) as Box<dyn MediaSource>),
             Self::Custom { factory, .. } => factory
                 .open()
                 .map(|source| Box::new(ByteStreamAdapter::new(source)) as Box<dyn MediaSource>),
@@ -361,9 +418,11 @@ impl LiveHttpMediaSource {
         url: &str,
         headers: &[(String, String)],
         refresh: Option<&UrlRefresher>,
+        guard: Option<&UrlGuard>,
     ) -> Result<Self> {
+        guard_url(guard, url)?;
         let client = http_client(None)?;
-        let response = send_with_refresh(&client, url, headers, false, refresh)?;
+        let response = send_with_refresh(&client, url, headers, false, refresh, guard)?;
         Ok(Self { response })
     }
 }
@@ -424,11 +483,23 @@ impl BufferedHttpMediaSource {
         headers: &[(String, String)],
         refresh: Option<&UrlRefresher>,
     ) -> Result<Self> {
+        Self::with_options_and_guard(url, cache_dir, headers, refresh, None)
+    }
+
+    pub fn with_options_and_guard(
+        url: &str,
+        cache_dir: &Path,
+        headers: &[(String, String)],
+        refresh: Option<&UrlRefresher>,
+        guard: Option<&UrlGuard>,
+    ) -> Result<Self> {
+        guard_url(guard, url)?;
         fs::create_dir_all(cache_dir).map_err(AudioError::FileOpen)?;
         let cache = cache_file(cache_dir, url);
         if !cache.is_file() {
             let client = http_client(Some(Duration::from_secs(60)))?;
-            let mut response = send_with_refresh(&client, url, headers, true, refresh)?;
+            let mut response =
+                send_with_refresh(&client, url, headers, true, refresh, guard)?;
             stream_to_cache(&mut response, &cache)?;
             prune_stream_cache(cache_dir, stream_cache_budget());
         }
@@ -441,14 +512,16 @@ impl BufferedHttpMediaSource {
         cache_dir: &Path,
         headers: &[(String, String)],
         refresh: Option<&UrlRefresher>,
+        guard: Option<&UrlGuard>,
     ) -> Result<Box<dyn MediaSource>> {
+        guard_url(guard, url)?;
         fs::create_dir_all(cache_dir).map_err(AudioError::FileOpen)?;
         let cache = cache_file(cache_dir, url);
         if cache.is_file() {
             return Self::from_cache(&cache).map(|source| Box::new(source) as Box<dyn MediaSource>);
         }
         let client = http_client(None)?;
-        let mut response = send_with_refresh(&client, url, headers, true, refresh)?;
+        let mut response = send_with_refresh(&client, url, headers, true, refresh, guard)?;
         let has_known_length = response.content_length().is_some()
             || response
                 .headers()
@@ -507,10 +580,20 @@ impl HlsMediaSource {
     }
 
     pub fn with_headers(url: &str, cache_dir: &Path, headers: &[(String, String)]) -> Result<Self> {
+        Self::with_headers_and_guard(url, cache_dir, headers, None)
+    }
+
+    pub fn with_headers_and_guard(
+        url: &str,
+        cache_dir: &Path,
+        headers: &[(String, String)],
+        guard: Option<&UrlGuard>,
+    ) -> Result<Self> {
+        guard_url(guard, url)?;
         fs::create_dir_all(cache_dir).map_err(AudioError::FileOpen)?;
         let cache = cache_file(cache_dir, &format!("hls:{url}"));
         if !cache.is_file() {
-            materialize_hls(url, &cache, headers)?;
+            materialize_hls(url, &cache, headers, guard)?;
             prune_stream_cache(cache_dir, stream_cache_budget());
         }
         let source = BufferedHttpMediaSource::from_cache(&cache)?;
@@ -664,11 +747,17 @@ fn parse_playlist(base: &Url, text: &str) -> Result<Playlist> {
     }
 }
 
-fn materialize_hls(url: &str, cache: &Path, headers: &[(String, String)]) -> Result<()> {
+fn materialize_hls(
+    url: &str,
+    cache: &Path,
+    headers: &[(String, String)],
+    guard: Option<&UrlGuard>,
+) -> Result<()> {
     let client = http_client(Some(Duration::from_secs(60)))?;
     let base = Url::parse(url).map_err(|error| AudioError::Network(error.to_string()))?;
     let mut current = base;
     for _ in 0..2 {
+        guard_url(guard, current.as_str())?;
         let request = apply_headers(client.get(current.as_str()), headers)?;
         let response = request
             .send()
@@ -697,6 +786,8 @@ fn materialize_hls(url: &str, cache: &Path, headers: &[(String, String)]) -> Res
                 let write_result = (|| -> Result<()> {
                     let mut out = File::create(&tmp).map_err(AudioError::FileOpen)?;
                     for segment in segments {
+                        // 分片地址来自播放列表文本，必须逐个过权限与 SSRF 门控。
+                        guard_url(guard, segment.as_str())?;
                         let req = apply_headers(client.get(segment.as_str()), headers)?;
                         let mut resp = req
                             .send()
@@ -733,9 +824,11 @@ fn send_with_refresh(
     headers: &[(String, String)],
     with_range: bool,
     refresh: Option<&UrlRefresher>,
+    guard: Option<&UrlGuard>,
 ) -> Result<Response> {
     let mut current = url.to_owned();
     for attempt in 0..2 {
+        guard_url(guard, &current)?;
         let mut request = client.get(&current);
         if with_range {
             request = request.header(RANGE, "bytes=0-");
@@ -807,9 +900,18 @@ fn shared_remote_client() -> Result<&'static Client> {
         .ok_or_else(|| AudioError::Network("无法初始化共享 HTTP 客户端".to_owned()))
 }
 
+fn guard_url(guard: Option<&UrlGuard>, url: &str) -> Result<()> {
+    match guard {
+        Some(guard) => guard.check(url),
+        None => Ok(()),
+    }
+}
+
 fn http_client(timeout: Option<Duration>) -> Result<Client> {
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(15))
+        // 禁止自动跟随重定向：公网地址 302 到内网会绕过插件权限与 SSRF 校验。
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent("Capstan/MediaInput");
     if let Some(timeout) = timeout {
         builder = builder.timeout(timeout);
@@ -927,6 +1029,36 @@ mod tests {
     }
 
     #[test]
+    fn hls_segments_are_rejected_by_url_guard() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let server = runtime.block_on(wiremock::MockServer::start());
+        runtime.block_on(async {
+            wiremock::Mock::given(wiremock::matchers::path("/master.m3u8"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(
+                    "#EXTM3U\n#EXTINF:1,\n/internal-seg.ts\n#EXT-X-ENDLIST\n",
+                ))
+                .mount(&server)
+                .await;
+        });
+        let guard = super::UrlGuard::new(|url: &str| {
+            if url.contains("/internal-seg") {
+                Err("内网分片".to_owned())
+            } else {
+                Ok(())
+            }
+        });
+        let result = HlsMediaSource::with_headers_and_guard(
+            &format!("{}/master.m3u8", server.uri()),
+            temp.path(),
+            &[],
+            Some(&guard),
+        );
+        let error = result.err().expect("分片地址必须经过门控");
+        assert!(error.to_string().contains("内网分片"), "{error}");
+    }
+
+    #[test]
     fn http_source_refreshes_after_403_and_410() {
         let temp = tempfile::tempdir().unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -982,7 +1114,7 @@ mod tests {
                 .await;
         });
         let mut source =
-            LiveHttpMediaSource::open(&format!("{}/live", server.uri()), &[], None).unwrap();
+            LiveHttpMediaSource::open(&format!("{}/live", server.uri()), &[], None, None).unwrap();
         assert!(!source.is_seekable());
         assert_eq!(source.byte_len(), None);
         assert!(source.seek(SeekFrom::Start(0)).is_err());

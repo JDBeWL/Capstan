@@ -157,8 +157,14 @@ impl RootView {
             cx,
         );
 
-        let playback = cx
-            .new(|cx| PlaybackEntity::new(stored.preferred_device.clone(), exclusive_factory, cx));
+        let playback = cx.new(|cx| {
+            PlaybackEntity::new(
+                stored.preferred_device.clone(),
+                exclusive_factory,
+                plugin_host.clone(),
+                cx,
+            )
+        });
         let user_data = cx.new(|_| {
             crate::entities::UserDataEntity::new(
                 persistence.clone(),

@@ -25,6 +25,8 @@ pub enum HostError {
     },
     #[error("插件 {0} 未安装或已被禁用")]
     NotFound(String),
+    #[error("插件 {plugin} 加载失败：{reason}")]
+    LoadFailed { plugin: String, reason: String },
     #[error("插件 {plugin} 不允许访问 {url}")]
     NetworkDenied { plugin: String, url: String },
     #[error("HTTP 请求失败：{0}")]

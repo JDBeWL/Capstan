@@ -7,7 +7,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use capstan_audio::{ByteStreamSource, CustomSourceFactory, MediaInput, UrlRefresher};
+use capstan_audio::{ByteStreamSource, CustomSourceFactory, MediaInput, UrlGuard, UrlRefresher};
 use capstan_core::Track;
 use capstan_plugin_api::ui::{BannerTone, Block, Card};
 use capstan_plugin_api::{MediaItem, MediaKind, StreamSpec};
@@ -464,6 +464,17 @@ pub(crate) fn build_plugin_playback(
     let title = item.title.clone();
     let live_hint = item.is_live;
 
+    // 播放线程上复核 HLS 变体/分片与续签地址，避免播放列表文本里的内网地址绕过权限门控。
+    let url_guard = {
+        let guard_host = Arc::clone(host);
+        let guard_plugin = plugin_id.to_owned();
+        UrlGuard::new(move |url: &str| {
+            guard_host
+                .authorize_plugin_media_url(&guard_plugin, url)
+                .map_err(|error| error.to_string())
+        })
+    };
+
     let (url, live, duration_ms, input) = match opened {
         OpenedStream::Http(http) => {
             let live = http.is_live || live_hint;
@@ -482,6 +493,7 @@ pub(crate) fn build_plugin_playback(
                 .with_headers(http.headers)
                 .with_format_hint(format_hint)
                 .with_live(live)
+                .with_url_guard(url_guard.clone())
                 .with_refresh(refresher);
             (http.url, live, http.duration_ms.or(item.duration_ms), input)
         }
@@ -490,7 +502,8 @@ pub(crate) fn build_plugin_playback(
             let input = MediaInput::hls(hls.playlist_url.clone(), cache_dir)
                 .with_headers(hls.headers)
                 .with_format_hint(item.format_hint.clone())
-                .with_live(live);
+                .with_live(live)
+                .with_url_guard(url_guard.clone());
             (hls.playlist_url, live, item.duration_ms, input)
         }
         OpenedStream::Custom(custom) => {
