@@ -66,7 +66,7 @@ impl RootView {
                     let step = this.library.update(cx, |library, _| library.step_on_end());
                     this.apply_step(step, cx);
                     if let Some(payload) = payload {
-                        this.dispatch_plugin_event("track_finished", &payload, cx);
+                        this.dispatch_plugin_event("track_finished", payload);
                     }
                     this.sync_resume_watcher(cx);
                     this.sync_taskbar_state(cx);
@@ -94,7 +94,7 @@ impl RootView {
                         .current()
                         .map(RootView::plugin_track_payload);
                     if let Some(payload) = payload {
-                        this.dispatch_plugin_event("track_changed", &payload, cx);
+                        this.dispatch_plugin_event("track_changed", payload);
                     }
                 }
                 PlaybackEvent::StateChanged => {
@@ -112,7 +112,7 @@ impl RootView {
                         "state": format!("{state:?}").to_ascii_lowercase(),
                     })
                     .to_string();
-                    this.dispatch_plugin_event("playback_state_changed", &payload, cx);
+                    this.dispatch_plugin_event("playback_state_changed", payload);
                 }
                 // 音频已无缝或混音接入下一首。先提交曲库光标与高亮，再由播放实体接管元信息；
                 // 这条路径不得走 `load`，否则会重新装载并破坏接缝。
@@ -194,7 +194,7 @@ impl RootView {
                         "refreshed": refreshed,
                     })
                     .to_string();
-                    this.dispatch_plugin_event("library_updated", &payload, cx);
+                    this.dispatch_plugin_event("library_updated", payload);
                 }
                 // 用户主动点的「重读全部标签」跑完了。
                 LibraryEvent::Refreshed { count, dropped } => {
@@ -213,7 +213,7 @@ impl RootView {
                         "dropped": dropped,
                     })
                     .to_string();
-                    this.dispatch_plugin_event("library_updated", &payload, cx);
+                    this.dispatch_plugin_event("library_updated", payload);
                 }
                 // 这些曲目的分析结果过期了：文件被换过，或者行已经被剔出曲库。
                 // 内存结果按 id 缓存，不丢掉的话同一首歌会一直显示上一份音频的 BPM 与调性。
@@ -521,7 +521,7 @@ impl RootView {
                             "liked": liked,
                         })
                         .to_string();
-                        this.dispatch_plugin_event("like_toggled", &payload, cx);
+                        this.dispatch_plugin_event("like_toggled", payload);
                     }
                 }
                 cx.notify();
@@ -532,7 +532,7 @@ impl RootView {
                 this.sync_preload(cx);
                 let len = this.library.read(cx).queue_len();
                 let payload = serde_json::json!({ "queue_len": len }).to_string();
-                this.dispatch_plugin_event("queue_changed", &payload, cx);
+                this.dispatch_plugin_event("queue_changed", payload);
             });
 
         // 任务栏缩略图借用封面缓存；来源浮层打开时同步响应用户头像就绪。

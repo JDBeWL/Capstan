@@ -17,6 +17,7 @@ pub mod plugin_center;
 pub mod plugin_detail;
 pub mod plugin_page;
 pub mod queue_panel;
+mod remote_track;
 pub mod search_box;
 pub mod search_page;
 pub mod seek_bar;

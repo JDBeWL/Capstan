@@ -72,13 +72,13 @@ pub(super) fn header(panel: &Entity<SettingsPanel>) -> impl IntoElement {
         .pt(px(theme::GAP_XL))
         .pb(px(theme::GAP_LG))
         .px(px(theme::PAGE_PAD))
-        .child(div().h(px(theme::GAP_LG)).flex().items_center().child(
-            crate::common::section::eyebrow(if theme::is_textured() {
-                "Schale / Config"
-            } else {
-                "Config / 设置"
-            }),
-        ))
+        .child(
+            div()
+                .h(px(theme::GAP_LG))
+                .flex()
+                .items_center()
+                .child(crate::common::section::eyebrow("Config / 设置")),
+        )
         .child(
             div()
                 .w_full()

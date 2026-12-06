@@ -4,7 +4,6 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 
 use capstan_core::{AlbumGroup, ArtistGroup, Track, TrackId, format_duration};
 use capstan_plugin_api::{MediaItem, MediaKind};
@@ -17,7 +16,7 @@ use crate::components::detail::{HeroInfo, hero_for};
 use crate::components::plugin_page;
 use crate::cover::{CoverCache, CoverCacheEvent};
 use crate::entities::{LibraryEntity, PlaybackEntity, Scope, filter};
-use crate::icon::{Glyph, icon, icon_inherit};
+use crate::icon::{Glyph, icon_inherit};
 use crate::platform::*;
 use crate::shell::{Breakpoint, MusicSource, NavSection, PluginDetailRef, ShellEntity};
 use crate::theme;

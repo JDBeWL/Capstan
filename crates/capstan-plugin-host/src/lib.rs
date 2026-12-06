@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod error;
+pub mod event_queue;
 pub mod gate;
 pub mod http;
 pub mod plugin;
@@ -16,6 +17,7 @@ pub mod watchdog;
 
 pub use config::PluginConfig;
 pub use error::HostError;
+pub use event_queue::EventDispatcher;
 pub use gate::{PermissionGate, is_private_or_local_host, is_private_or_local_ip};
 pub use http::{HostRequest, HostResponse, HttpLimits, HttpProxy};
 pub use plugin::LoadedPlugin;

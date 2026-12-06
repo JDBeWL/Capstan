@@ -94,7 +94,7 @@ fn main() {
             }
         };
 
-        let persistence = match capstan_ui::persist::PersistenceHandle::open(data_dir) {
+        let persistence = match capstan_ui::persist::PersistenceHandle::open_shared(data_dir) {
             Ok(handle) => handle,
             Err(err) => {
                 log::error!("初始化持久化失败：{err}");

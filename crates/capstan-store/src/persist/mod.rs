@@ -296,10 +296,12 @@ pub fn write_stats() -> (u64, u64) {
     })
 }
 
-static WRITER: OnceLock<Writer> = OnceLock::new();
+static WRITER: OnceLock<Arc<Writer>> = OnceLock::new();
 
 fn writer() -> &'static Writer {
-    WRITER.get_or_init(|| Writer::start(None))
+    WRITER
+        .get_or_init(|| Arc::new(Writer::start(None)))
+        .as_ref()
 }
 
 #[derive(Default)]
@@ -339,6 +341,19 @@ impl PersistenceHandle {
             root: Arc::new(root),
             writer: Arc::new(writer),
         })
+    }
+
+    /// 生产入口：把句柄的写线程安装为进程级共享写入器。
+    ///
+    /// 设置、队列、简历等旧 JSON API 仍通过自由函数写入；它们必须和曲库 SQLite
+    /// 共用同一条 `capstan-persist` 线程，否则一次启动会留下两个写线程与两套队列。
+    /// 测试与需要隔离根目录的调用方继续使用 [`Self::open`]。
+    pub fn open_shared(root: PathBuf) -> Result<Self, PersistError> {
+        let handle = Self::open(root)?;
+        if WRITER.set(Arc::clone(&handle.writer)).is_err() {
+            log::warn!("持久化写入器已初始化，open_shared 句柄将保持独立写线程");
+        }
+        Ok(handle)
     }
 
     pub fn data_dir(&self) -> &Path {

@@ -129,6 +129,8 @@ pub struct RootView {
     controller: AppController,
     /// 插件宿主管理器（由二进制装配层注入 WASM 后端；安全模式或降级时仍可用于查看与管理）。
     plugin_host: Option<Arc<capstan_plugin_host::PluginHostManager>>,
+    /// 有界、串行的插件生命周期事件队列；UI 线程只投递，不直接进入 WASM。
+    plugin_events: Option<capstan_plugin_host::EventDispatcher>,
     /// 启动/安装后刷新插件导航页的后台任务。
     plugin_pages_task: Option<Task<()>>,
     /// 上次触发预载的播放队列代次。收藏/关注等通知不再无条件重算预载。
@@ -281,6 +283,9 @@ impl RootView {
         let last_panel_overlay = shell.read(cx).right_panel_overlays();
         let last_lyrics = shell.read(cx).shows_lyrics();
         let last_nav = shell.read(cx).nav_section();
+        let plugin_events = plugin_host
+            .as_ref()
+            .map(|host| capstan_plugin_host::EventDispatcher::new(Arc::clone(host)));
         let mut view = Self {
             playback,
             library,
@@ -337,6 +342,7 @@ impl RootView {
             window_title: String::new(),
             controller,
             plugin_host,
+            plugin_events,
             plugin_pages_task: None,
             last_queue_revision: 0,
             _subscriptions: Vec::new(),
@@ -470,20 +476,12 @@ impl RootView {
             .update(cx, |lyrics, _| lyrics.sync_plugin_providers());
     }
 
-    /// 把播放生命周期事件投递给已启用插件。WASM 调用放到背景执行器，绝不阻塞 UI 帧。
-    fn dispatch_plugin_event(&self, kind: &str, payload: &str, cx: &mut Context<Self>) {
-        let Some(host) = self.plugin_host.clone() else {
+    /// 把播放生命周期事件投递到有界串行队列。队列满时丢弃最新一条，绝不阻塞 UI 帧。
+    fn dispatch_plugin_event(&self, kind: &str, payload: String) {
+        let Some(events) = &self.plugin_events else {
             return;
         };
-        let kind = kind.to_owned();
-        let payload = payload.to_owned();
-        let executor = cx.background_executor().clone();
-        cx.spawn(async move |_, _| {
-            executor
-                .spawn(async move { host.dispatch_event(&kind, &payload) })
-                .await;
-        })
-        .detach();
+        let _ = events.publish(kind, payload);
     }
 
     /// 插件事件里的曲目摘要。

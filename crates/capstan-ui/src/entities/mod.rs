@@ -8,6 +8,7 @@ mod library;
 pub mod lyrics;
 mod playback;
 mod queue;
+pub mod settings;
 pub mod user_data;
 
 pub use analysis::{AnalysisEntity, AnalysisEvent, AnalysisPriority};
@@ -23,4 +24,5 @@ pub use lyrics::{
 };
 pub use playback::{MIX_TITLE_HANDOFF, PlaybackEntity, PlaybackEvent};
 pub use queue::{QueueEntity, QueueEvent};
+pub use settings::SettingsEntity;
 pub use user_data::{UserDataEntity, UserDataEvent};
