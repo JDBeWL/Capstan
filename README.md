@@ -44,16 +44,21 @@
 
 | crate | 功能 | 规模 |
 |---|---|---|
-| `capstan-core` | 曲目与标签模型、播放队列语义、分组、歌词解析、文件名推测、目录扫描 | ~7.7k 行 |
-| `capstan-store` | SQLite 曲库、分析缓存与封面索引，JSON 数据目录，单写线程增量落盘 | ~2.2k 行 |
-| `capstan-audio` | 解码链、播放线程、共享输出、命令 / 事件通道、进度快照、无缝与混音推流 | ~15k 行 |
-| `capstan-audio-simd` | 采样转 PCM 的 AVX2 / SSE2 内核，标量兜底 | ~0.55k 行 |
-| `capstan-audio-exclusive` | WASAPI 独占输出、格式协商、渲染线程与失联重建 | ~3.0k 行 |
-| `capstan-analysis` | 离线 BPM / 节拍 / 乐句 / 能量 / 响度 / 调性分析、智能混排与自动混音规划 | ~4.8k 行 |
-| `capstan-lyrics` | 多源歌词搜索、匹配、罗马音与侧文件事务写入 | ~5.7k 行 |
-| `capstan-taskbar` | Windows 任务栏缩略图与缩略图工具栏，FFI 与窗口子类化隔离在此 | ~0.85k 行 |
-| `capstan-ui` | GPUI 视图与组件、播放 / 曲库 / 歌词实体、主题令牌 | ~51k 行 |
-| `capstan-app` | 二进制入口、全局快捷键绑定 | ~0.33k 行 |
+| `capstan-core` | 曲目与标签模型、播放队列语义、分组、歌词解析、文件名推测、目录扫描 | ~6.7k 行 |
+| `capstan-store` | SQLite 曲库、分析缓存与封面索引，JSON 数据目录，单写线程增量落盘 | ~2.7k 行 |
+| `capstan-audio` | 解码链、播放线程、共享输出、命令 / 事件通道、进度快照、无缝与混音推流 | ~14k 行 |
+| `capstan-audio-simd` | 采样转 PCM 的 AVX2 / SSE2 内核，标量兜底 | ~0.49k 行 |
+| `capstan-audio-exclusive` | WASAPI 独占输出、格式协商、渲染线程与失联重建；非 Windows 平台提供显式不可用空实现 | ~2.8k 行 |
+| `capstan-analysis` | 离线 BPM / 节拍 / 乐句 / 能量 / 响度 / 调性分析、智能混排与自动混音规划 | ~3.9k 行 |
+| `capstan-lyrics` | 多源歌词搜索、匹配、罗马音与侧文件事务写入 | ~6.2k 行 |
+| `capstan-pkg` | 插件包 / 主题包下载、校验、解压与原子安装 | ~3.9k 行 |
+| `capstan-plugin-api` | 插件 WIT 契约、宿主事件与媒体模型 | ~2.3k 行 |
+| `capstan-plugin-host` | 插件清单门控、HTTP 代理、存储、密钥、串行事件派发与看门狗 | ~3.6k 行 |
+| `capstan-plugin-wasm` | wasmtime 运行时、组件实例缓存、宿主导入与字节流适配 | ~2.5k 行 |
+| `capstan-theme` | 主题 manifest、令牌、资源包与对比度校验 | ~2.6k 行 |
+| `capstan-taskbar` | Windows 任务栏缩略图与缩略图工具栏，FFI 与窗口子类化隔离在此 | ~0.89k 行 |
+| `capstan-ui` | GPUI 视图与组件、播放 / 曲库 / 歌词实体、主题运行时 | ~63k 行 |
+| `capstan-app` | 二进制入口、全局快捷键绑定与崩溃诊断装配 | ~0.29k 行 |
 
 ## 快速上手开发
 
@@ -79,18 +84,27 @@ cargo c    # clippy --workspace --all-targets -- -D warnings
 cargo t    # test --workspace
 ```
 
-CI 另有一条 grep 断言，确保 `gpui` 只出现在 `crates/capstan-ui/src/platform.rs`。
+CI 另有三类门禁：`gpui` 只允许出现在 `crates/capstan-ui/src/platform.rs` 的 grep 断言；
+Windows 上完整跑 fmt / clippy / test；Ubuntu、macOS、Windows 三平台矩阵执行
+`cargo check --workspace` 与带 broken-intra-doc-links 检查的 `cargo doc --workspace --no-deps`。
 
 其他常用命令：
 
 ```bash
-cargo doc --workspace --no-deps                    # CI 不执行，intra-doc 链接失效仅在此处报告
+cargo doc --workspace --no-deps                    # 本地检查 Rustdoc；CI 会在三平台执行
 CAPSTAN_DEBUG_IMPORT="<path-to-file>" cargo run -p capstan-app   # 指定另一批测试素材
+CAPSTAN_LOG=debug cargo run -p capstan-app         # 调整日志级别（off/error/warn/info/debug/trace）
 ```
 
 用户数据位于 `%APPDATA%\Capstan\`，macOS 为 `~/Library/Application Support/Capstan`，Linux 为 `$XDG_DATA_HOME/Capstan`：
 `capstan.db` 存曲库、分析缓存、收藏、关注、最近播放、自建歌单与封面索引；`settings.json` `resume.json` `queue.json` `queue-order.json` `mix_overrides.json` `roots.json` `search-history.json` 存小状态；
-外加 `covers/` 与 `logs/app.log`。如需重建数据目录，删除该目录即可。
+外加 `covers/` 与 `logs/`。日志写入 `logs/app.log`，单文件 5 MiB、保留三份历史；panic 的位置与 backtrace 追加到 `logs/crash.log`。如需重建数据目录，删除该目录即可。
+
+## 平台支持
+
+- **Windows**：完整功能，包括 WASAPI 独占输出、任务栏缩略图与工具栏、无边框窗口缩放。
+- **macOS / Linux**：workspace 纳入 `cargo check` 矩阵；共享输出可用，WASAPI 独占后端返回“不支持”并自动回退。任务栏集成使用空实现。
+- 音源、插件与主题包格式跨平台一致；平台差异集中在 `capstan-taskbar`、`capstan-audio-exclusive` 和 GPUI 平台层。
 
 ## 许可
 

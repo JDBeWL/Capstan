@@ -1,6 +1,6 @@
 [package]
 name = "capstan-app"
-version = "0.4.2"
+version = "0.4.3"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -17,10 +17,10 @@ capstan-audio-exclusive = { path = "../capstan-audio-exclusive" }
 capstan-plugin-api = { workspace = true }
 capstan-plugin-host = { workspace = true }
 capstan-plugin-wasm = { workspace = true }
-log = "0.4"
+log = { workspace = true }
 
 [build-dependencies]
-toml = "1"
+toml = { workspace = true }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

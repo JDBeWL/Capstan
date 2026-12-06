@@ -1,6 +1,6 @@
 [package]
 name = "capstan-ui"
-version = "0.8.12"
+version = "0.8.13"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -27,7 +27,7 @@ gpui-base = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # release 下没有控制台（windows_subsystem="windows"），日志必须落文件，见 src/logging.rs
-log = "0.4"
+log = { workspace = true }
 # 持久化边界：SQLite 与 JSON 数据目录都在 capstan-store，视图层不直接依赖 rusqlite。
 thiserror = { workspace = true }
 # 只为「按时间问候」取本地小时数；gpui 已依赖 chrono，不新增依赖树。
@@ -46,4 +46,4 @@ workspace = true
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 tempfile = "3"
-toml = { version = "1" }
+toml = { workspace = true }

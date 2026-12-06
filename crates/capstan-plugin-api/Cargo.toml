@@ -1,6 +1,6 @@
 [package]
 name = "capstan-plugin-api"
-version = "0.3.1"
+version = "0.3.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -10,7 +10,7 @@ description = "Capstan extension contracts: ids, permissions, manifests, media D
 serde = { workspace = true }
 semver = { version = "1", features = ["serde"] }
 thiserror = { workspace = true }
-toml = { version = "1" }
+toml = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

@@ -1,13 +1,16 @@
 //! Capstan 入口。
 // 防止 Windows 下的 panic 弹窗阻断日志收集，并在 release 下关闭命令行窗口。
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
 mod keymap;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use capstan_audio::{AudioBackend, AudioError, ExclusiveOpenFn};
+#[cfg(windows)]
+use capstan_audio::AudioBackend;
+use capstan_audio::{AudioError, ExclusiveOpenFn};
+#[cfg(windows)]
 use capstan_audio_exclusive::ExclusiveBackend;
 use capstan_plugin_api::API_VERSION;
 use capstan_plugin_host::{PluginHostManager, PluginRuntimeBackend, StartupCrashGuard};
@@ -17,9 +20,11 @@ use capstan_ui::platform::*;
 use capstan_ui::settings::{self, Settings};
 
 fn main() {
+    // 日志与 panic hook 必须在任何可能失败的初始化之前就位；release 没有控制台。
+    capstan_ui::logging::init();
+    capstan_ui::logging::install_panic_hook();
+
     application().run(|cx: &mut App| {
-        // 日志必须先初始化。
-        capstan_ui::logging::init();
         // 组件库必须在开窗之前初始化。
         capstan_ui::platform::init(cx);
         keymap::bind(cx);
@@ -55,13 +60,15 @@ fn main() {
         let data_dir = capstan_ui::persist::data_dir();
         let Some(data_dir) = data_dir else {
             log::error!("找不到用户数据目录，无法启动持久化");
+            cx.quit();
             return;
         };
 
         // 安全模式与启动崩溃循环保护：连续异常退出或 `--safe-mode` 自动停用全部第三方插件。
         let (startup_guard, safe_mode) =
             StartupCrashGuard::begin_startup(&data_dir, std::env::args_os());
-        if safe_mode.enabled {
+        let safe_mode_enabled = safe_mode.enabled;
+        if safe_mode_enabled {
             log::warn!(
                 "安全模式已激活（{}），第三方插件全部保持停用",
                 safe_mode.reason.as_deref().unwrap_or("未提供原因")
@@ -69,7 +76,7 @@ fn main() {
         }
 
         // 插件宿主与 WASM 运行时在二进制装配层构造并注入，UI 不直接依赖 wasmtime。
-        let wasm_backend: Option<Arc<dyn PluginRuntimeBackend>> = if safe_mode.enabled {
+        let wasm_backend: Option<Arc<dyn PluginRuntimeBackend>> = if safe_mode_enabled {
             None
         } else {
             match WasmRuntimeBackend::new(&RuntimeConfig::default()) {
@@ -98,6 +105,7 @@ fn main() {
             Ok(handle) => handle,
             Err(err) => {
                 log::error!("初始化持久化失败：{err}");
+                cx.quit();
                 return;
             }
         };
@@ -124,25 +132,53 @@ fn main() {
         });
         match open_result {
             Ok(_) => {
-                // 窗口打开不等于启动稳定：插件宿主的后台实例化、首屏渲染与网络探测仍在进行。
-                // 给一段观察期后再清零崩溃计数，后台线程导致的崩溃仍然计入下次安全模式判定。
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(10));
-                    startup_guard.mark_healthy();
-                });
+                if !safe_mode_enabled {
+                    // 正常退出与正常窗口关闭都算健康启动。安全模式保留未清零的计数，
+                    // 避免一次「安全模式下的正常退出」掩盖上一轮插件崩溃。
+                    let quit_guard = startup_guard.clone();
+                    std::mem::forget(cx.on_app_quit(move |_| {
+                        quit_guard.mark_healthy();
+                        async {}
+                    }));
+                    let close_guard = startup_guard.clone();
+                    std::mem::forget(cx.on_window_closed(move |_, _| {
+                        close_guard.mark_healthy();
+                    }));
+
+                    // 窗口打开不等于启动稳定：插件宿主的后台实例化、首屏渲染与网络探测仍在进行。
+                    // 给一段观察期后再清零崩溃计数，后台线程导致的崩溃仍然计入下次安全模式判定。
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(10));
+                        startup_guard.mark_healthy();
+                    });
+                }
             }
-            Err(err) => log::error!("打开主窗口失败：{err}"),
+            Err(err) => {
+                log::error!("打开主窗口失败：{err}");
+                cx.quit();
+            }
         }
     });
 }
 
 /// 独占后端的构造入口。装配只发生在二进制 crate：
 /// `capstan-ui` 只持有工厂类型，不依赖 `capstan-audio-exclusive`。
+#[cfg(windows)]
 fn exclusive_factory() -> ExclusiveOpenFn {
     Box::new(|device| {
         ExclusiveBackend::open(device)
             .map(|backend| Box::new(backend) as Box<dyn AudioBackend>)
             .map_err(|err| AudioError::Exclusive(err.to_string()))
+    })
+}
+
+/// 非 Windows 平台没有 WASAPI 独占后端；工厂直接失败，由音频线程回退共享输出。
+#[cfg(not(windows))]
+fn exclusive_factory() -> ExclusiveOpenFn {
+    Box::new(|_device| {
+        Err(AudioError::Exclusive(
+            "WASAPI 独占输出仅在 Windows 上可用".to_owned(),
+        ))
     })
 }
 

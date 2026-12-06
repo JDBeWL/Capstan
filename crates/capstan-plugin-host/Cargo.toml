@@ -1,6 +1,6 @@
 [package]
 name = "capstan-plugin-host"
-version = "0.2.3"
+version = "0.2.4"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -10,17 +10,17 @@ description = "Capstan plugin host: manifest gate, HTTP proxy, storage, secrets,
 capstan-plugin-api = { workspace = true }
 capstan-pkg = { workspace = true }
 keyring = "4"
-log = "0.4"
+log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-toml = "1"
+toml = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = [
     "blocking",
     "rustls-tls-native-roots",
     "system-proxy",
 ] }
-url = "2"
+url = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

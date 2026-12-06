@@ -1,13 +1,13 @@
 [package]
 name = "capstan-taskbar"
-version = "0.3.1"
+version = "0.3.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Windows taskbar thumbnail and thumbnail-toolbar integration."
 
 [dependencies]
-log = "0.4"
+log = { workspace = true }
 async-channel = "2.5"
 
 [target.'cfg(windows)'.dependencies]

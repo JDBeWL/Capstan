@@ -2,22 +2,33 @@
 //! 格式协商优先采用声源本身的采样率与声道数，不可得时退回标准档位并对声源重采样。
 //! 仅在 Windows 上可编译。线程分工。控制线程负责协商、建链与命令下发；渲染线程持有独占流并搬运样本；推送线程按水位写入采样环。
 
+#[cfg(windows)]
 mod backend;
+#[cfg(windows)]
 mod device;
 mod error;
+mod format;
+#[cfg(windows)]
 mod render;
+#[cfg(not(windows))]
+mod stub;
 // 仅这个模块需要 Win32 FFI；crate 其余部分仍受 `unsafe_code = "deny"` 约束。
+#[cfg(windows)]
 #[allow(unsafe_code)]
 mod rt;
 
+#[cfg(windows)]
 pub use backend::ExclusiveBackend;
 pub use capstan_audio::{
     MIN_LEAD_EXCLUSIVE, RING_SAMPLES, RingReader, RingWriter, RubatoResampleSource, SampleRing,
 };
-pub use device::ExclusiveFormat;
 pub use error::{ExclusiveError, Result};
+pub use format::ExclusiveFormat;
+#[cfg(not(windows))]
+pub use stub::ExclusiveBackend;
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod hardware {
     use std::time::Duration;
 
@@ -413,7 +424,8 @@ mod hardware {
 }
 
 /// 注入式测试设施，假设备流 + 不碰声卡的 WAV 素材。真机用例仍走 `hardware`。
-#[cfg(test)]
+#[cfg(all(test, windows))]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 pub(crate) mod test_support {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;

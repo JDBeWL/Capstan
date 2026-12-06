@@ -1,6 +1,6 @@
 [package]
 name = "capstan-audio"
-version = "0.6.5"
+version = "0.6.6"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -23,13 +23,13 @@ rubato = { workspace = true }
 audioadapter-buffers = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
-log = "0.4"
+log = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = [
     "blocking",
     "rustls-tls-native-roots",
     "system-proxy",
 ] }
-url = "2"
+url = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # 仅用它的安全封装注册 IMMNotificationClient，不在本 crate 引入 unsafe。

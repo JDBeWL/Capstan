@@ -1,6 +1,6 @@
 [package]
 name = "capstan-plugin-wasm"
-version = "0.2.4"
+version = "0.2.5"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -19,7 +19,7 @@ wasmtime = { version = "51", default-features = false, features = [
 
 [dev-dependencies]
 tempfile = "3"
-toml = "1"
+toml = { workspace = true }
 # 测试用 WAT 文本构造模块；生产构建不启用 `wat`，避免把文本解析器带进运行时。
 wasmtime = { version = "51", default-features = false, features = ["wat"] }
 wit-component = { version = "0.263", features = ["dummy-module"] }

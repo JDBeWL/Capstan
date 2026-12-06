@@ -372,7 +372,7 @@ impl ColorRef {
         if self.0.starts_with('#') {
             return Rgba8::parse(&self.0).ok();
         }
-        tokens.get(self.canonical_name()?)
+        tokens.get(self.canonical_name())
     }
 
     /// 颜色引用是否合法：`#RRGGBB`，或已知令牌名/别名。
@@ -381,14 +381,12 @@ impl ColorRef {
         if self.0.starts_with('#') {
             return Rgba8::parse(&self.0).is_ok();
         }
-        let Some(name) = self.canonical_name() else {
-            return false;
-        };
-        token_names().iter().any(|candidate| *candidate == name)
+        let name = self.canonical_name();
+        token_names().contains(&name)
     }
 
-    fn canonical_name(&self) -> Option<&str> {
-        Some(match self.0.as_str() {
+    fn canonical_name(&self) -> &str {
+        match self.0.as_str() {
             "accent" => "signal",
             "text" => "ink",
             "text_muted" => "ink2",
@@ -396,7 +394,7 @@ impl ColorRef {
             "border" => "border_strong",
             "on_accent" | "text_on_accent" => "on_signal",
             other => other,
-        })
+        }
     }
 }
 
@@ -601,11 +599,10 @@ impl Slot {
         match self {
             Self::Solid { color }
             | Self::StripePattern { color, .. }
-            | Self::CutPlate { color, .. } => out.push(color),
-            Self::ContourTerrain {
+            | Self::CutPlate { color, .. }
+            | Self::ContourTerrain {
                 color: Some(color), ..
             } => out.push(color),
-            Self::ContourTerrain { color: None, .. } => {}
             Self::Slice3 {
                 leading_indicator,
                 tint,
@@ -623,7 +620,11 @@ impl Slot {
                     layer.collect_color_refs(out);
                 }
             }
-            Self::None | Self::Image { .. } | Self::Slice9 { .. } | Self::TriColorStrip { .. } => {}
+            Self::ContourTerrain { color: None, .. }
+            | Self::None
+            | Self::Image { .. }
+            | Self::Slice9 { .. }
+            | Self::TriColorStrip { .. } => {}
         }
     }
 
@@ -742,7 +743,7 @@ impl ThemeManifest {
         toml::from_str(source).map_err(|error| ThemeError::Manifest(error.to_string()))
     }
 
-    /// 最低宿主版本检查。主题包与插件共用同一套 SemVer 规则。
+    /// 最低宿主版本检查。主题包与插件共用同一套 `SemVer` 规则。
     pub fn check_host_version(&self, host: &str) -> Result<(), ThemeError> {
         let Some(min) = &self.min_capstan_version else {
             return Ok(());
@@ -1463,7 +1464,7 @@ gap = 9.0
         assert!(wrong_kind.validate().is_err());
 
         let bad_color = ThemeManifest::parse(
-            r##"
+            r#"
 schema_version = 1
 id = "test.bad-color"
 name = "Bad Color"
@@ -1472,7 +1473,7 @@ version = "1.0.0"
 [slots."page.backdrop"]
 kind = "solid"
 color = "not_a_token"
-"##,
+"#,
         )
         .expect("语法合法");
         assert!(bad_color.validate().is_err());

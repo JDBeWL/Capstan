@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-analysis"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "audioadapter-buffers",
  "capstan-audio",
@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-app"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "capstan-audio",
  "capstan-audio-exclusive",
@@ -878,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-audio"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "ape-decoder",
  "async-channel",
@@ -904,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-audio-exclusive"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "capstan-audio",
  "capstan-audio-simd",
@@ -955,7 +955,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-pkg"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "capstan-plugin-api",
  "capstan-theme",
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-plugin-api"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "semver",
  "serde",
@@ -984,7 +984,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-plugin-host"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "capstan-pkg",
  "capstan-plugin-api",
@@ -1003,7 +1003,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-plugin-wasm"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "capstan-plugin-api",
  "capstan-plugin-host",
@@ -1017,7 +1017,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-store"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "capstan-analysis",
  "capstan-core",
@@ -1030,7 +1030,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-taskbar"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-channel",
  "image",
@@ -1040,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-theme"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "semver",
  "serde",
@@ -1051,7 +1051,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-ui"
-version = "0.8.12"
+version = "0.8.13"
 dependencies = [
  "async-channel",
  "capstan-analysis",

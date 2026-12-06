@@ -717,7 +717,7 @@ impl LyricsView {
         cx.notify();
     }
 
-    /// 当前句逐字层，作为兄弟视图挂载，见 [`ActiveRow`]。
+    /// 当前句逐字层，作为兄弟视图挂载，见 `ActiveRow`。
     pub fn active_row(&self) -> &Entity<ActiveRow> {
         &self.active_row
     }
