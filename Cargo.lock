@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-analysis"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "audioadapter-buffers",
  "capstan-audio",
@@ -878,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-audio"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "ape-decoder",
  "async-channel",
@@ -904,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-audio-exclusive"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "capstan-audio",
  "capstan-audio-simd",
@@ -922,7 +922,7 @@ version = "0.2.1"
 
 [[package]]
 name = "capstan-core"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "criterion",
  "encoding_rs",
@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-lyrics"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.22.1",
  "capstan-core",
@@ -1001,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-plugin-wasm"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "capstan-plugin-api",
  "capstan-plugin-host",
@@ -1015,7 +1015,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-store"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "capstan-analysis",
  "capstan-core",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-ui"
-version = "0.8.9"
+version = "0.8.10"
 dependencies = [
  "async-channel",
  "capstan-analysis",
