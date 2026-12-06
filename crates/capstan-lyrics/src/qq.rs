@@ -11,6 +11,9 @@ use capstan_core::lyrics::Lyrics;
 use lyrics_helper::parsers::xml_utils::{XmlNode, create};
 use serde_json::{Value, json};
 
+/// QRC 压缩载荷的输入上限（base64 文本长度）。再大基本只能是恶意构造的炸弹。
+const MAX_ENCRYPTED_QRC_BYTES: usize = 256 * 1024;
+
 pub(crate) fn search(
     http: &HttpClient,
     query: &SearchQuery,
@@ -316,6 +319,10 @@ fn decode_lrc_payload(raw: &str) -> Result<Lyrics, LyricsError> {
 
 fn parse_auxiliary(raw: &str, encrypted: bool) -> Option<Lyrics> {
     let text = if encrypted {
+        // 压缩载荷先限长：base64 解压后可膨胀数百倍，是典型的资源耗尽点。
+        if raw.len() > MAX_ENCRYPTED_QRC_BYTES {
+            return None;
+        }
         lyrics_helper::decrypt_qrc(raw)?
     } else {
         raw.to_owned()

@@ -5,7 +5,7 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::digest::verify_sha256;
 use crate::error::PkgError;
@@ -454,7 +454,10 @@ fn find_first_plugin_archive(dir: &Path) -> Option<PathBuf> {
         })
         .collect();
     matches.sort();
-    matches.into_iter().next()
+    // 文件名形如 `name-0.2.2.capstan-pkg`；按版本号降序选最新，而不是字典序把 v0.1.0 装回去。
+    matches
+        .into_iter()
+        .max_by_key(|path| crate::version_key(path))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1001,9 +1004,7 @@ fn finish_install(
 
 /// 下载到本地文件，超过上限立即中止，避免大文件或无限流占满磁盘。
 pub fn download(url: &str, dest: &Path, max_bytes: u64) -> Result<(), PkgError> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .user_agent("Capstan/ThemeInstaller")
+    let client = crate::http_client()
         .build()
         .map_err(|error| PkgError::Network(error.to_string()))?;
     let mut response = client

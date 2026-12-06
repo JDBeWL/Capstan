@@ -101,10 +101,29 @@ impl SourceRecord {
             source,
         })?;
         if target.exists() {
-            fs::remove_file(&target).map_err(|source| PkgError::Io {
-                path: target.clone(),
-                source,
-            })?;
+            // 先写临时文件，再尝试原子覆盖；只有 Windows 拒绝覆盖时才删旧文件，
+            // 避免「删完旧文件后 rename 失败」的数据丢失窗口。
+            match fs::rename(&tmp, &target) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    fs::remove_file(&target).map_err(|source| PkgError::Io {
+                        path: target.clone(),
+                        source,
+                    })?;
+                }
+                Err(source) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(PkgError::Io {
+                        path: target.clone(),
+                        source,
+                    });
+                }
+            }
         }
         fs::rename(&tmp, &target).map_err(|source| {
             let _ = fs::remove_file(&tmp);

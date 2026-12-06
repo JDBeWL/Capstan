@@ -1,8 +1,10 @@
+#[cfg(test)]
+use crate::Endpoints;
 use crate::provider::{
     DynamicLyricCandidate, ExternalLyricProvider, LyricCandidate, LyricProvider, LyricProviderId,
     SearchQuery,
 };
-use crate::{Endpoints, HttpClient, LyricDocument, LyricsError, RequestControl};
+use crate::{HttpClient, LyricDocument, LyricsError, RequestControl};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
@@ -167,6 +169,7 @@ impl LyricsService {
         })
     }
 
+    #[cfg(test)]
     pub fn for_test(endpoints: Endpoints) -> Self {
         Self {
             http: HttpClient::for_test_endpoints(endpoints),

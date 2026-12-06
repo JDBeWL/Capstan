@@ -240,15 +240,51 @@ pub struct HttpClient {
     allow_http: bool,
 }
 
+/// 重定向目标不能是回环/私网/链路本地地址；歌词接口被劫持时不应变成内网探测器。
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
+fn is_private_host(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+                    || v4.is_documentation()
+                    || v4.octets()[0] == 0
+                    || v4.octets()[0] >= 240
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    let host = host.to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+}
+
 impl HttpClient {
     pub fn new() -> Result<Self, LyricsError> {
         Self::with_endpoints(Endpoints::default(), false)
     }
 
+    #[cfg(test)]
     pub fn for_test(base: &str) -> Self {
         Self::for_test_endpoints(Endpoints::for_test(base))
     }
 
+    #[cfg(test)]
     pub(crate) fn for_test_endpoints(endpoints: Endpoints) -> Self {
         Self::with_endpoints(endpoints, true)
             .unwrap_or_else(|error| panic!("cannot build test HTTP client: {error}"))
@@ -263,7 +299,9 @@ impl HttpClient {
                 let downgrade = attempt.previous().last().is_some_and(|previous| {
                     previous.scheme() == "https" && attempt.url().scheme() != "https"
                 });
-                if downgrade || attempt.previous().len() >= 10 {
+                // 重定向目标同样不能是内网/回环：歌词 API 被劫持时不能把请求引到本地服务。
+                let private = is_private_host(attempt.url());
+                if downgrade || private || attempt.previous().len() >= 10 {
                     attempt.stop()
                 } else {
                     attempt.follow()

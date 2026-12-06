@@ -24,13 +24,18 @@ impl PluginStorage {
     }
 
     fn path_for(&self, key: &str) -> Result<PathBuf, HostError> {
+        // 前导点会被 `list`/`used_bytes` 当作临时文件忽略，允许它等于把配额整体
+        // 绕过；尾点与 Windows 保留设备名则会造成别名或打开失败。
+        let reserved_stem = key.split('.').next().unwrap_or(key).trim_end();
         let valid = !key.is_empty()
             && key.len() <= 128
             && key
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-            && key != "."
-            && key != "..";
+            && !key.starts_with('.')
+            && !key.ends_with('.')
+            && key != ".."
+            && !is_reserved_device_name(reserved_stem);
         if !valid {
             return Err(HostError::Config(format!("非法存储键 {key:?}")));
         }
@@ -122,6 +127,21 @@ impl PluginStorage {
     }
 }
 
+/// Windows 设备名对扩展名不敏感：`CON.txt` 与 `CON` 等价。
+fn is_reserved_device_name(stem: &str) -> bool {
+    let upper = stem.trim().to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let Some(rest) = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+    else {
+        return false;
+    };
+    rest.len() == 1 && matches!(rest.as_bytes()[0], b'1'..=b'9')
+}
+
 #[cfg(test)]
 mod tests {
     use super::PluginStorage;
@@ -140,5 +160,28 @@ mod tests {
         assert!(storage.write("a/b", b"x").is_err());
         storage.remove("state.json").expect("删除");
         assert!(storage.list().expect("列表").is_empty());
+    }
+
+    #[test]
+    fn rejects_dot_prefixed_and_windows_device_names() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let storage = PluginStorage::open(temp.path()).expect("存储");
+        for key in [
+            ".blob1",
+            "trailing.",
+            "CON",
+            "nul",
+            "con.txt",
+            "com1",
+            "LPT9.dat",
+        ] {
+            assert!(
+                storage.write(key, b"x").is_err(),
+                "{key:?} 必须被拒绝，否则可绕过配额或命中设备名"
+            );
+        }
+        // 含点但不是保留名的普通键仍可用。
+        storage.write("state.v1.json", b"{}").expect("普通键");
+        assert_eq!(storage.used_bytes().expect("占用"), 2);
     }
 }

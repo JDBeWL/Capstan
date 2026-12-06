@@ -3,6 +3,7 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -21,7 +22,6 @@ pub const STREAM_CACHE_BUDGET: u64 = 768 * 1024 * 1024;
 const DEFAULT_MAX_REMOTE_BYTES: usize = 32 * 1024 * 1024;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_STREAM_BUDGET: AtomicU64 = AtomicU64::new(STREAM_CACHE_BUDGET);
-static REMOTE_FETCH_CLIENT: OnceLock<Client> = OnceLock::new();
 
 /// 动态调整流媒体磁盘缓存预算（由设置面板的统一缓存上限驱动）。
 pub fn set_stream_cache_budget(bytes: u64) {
@@ -394,13 +394,8 @@ impl MediaInput {
                 headers,
                 guard,
                 ..
-            } => HlsMediaSource::with_headers_and_guard(
-                url,
-                cache_dir,
-                headers,
-                guard.as_ref(),
-            )
-            .map(|source| Box::new(source) as Box<dyn MediaSource>),
+            } => HlsMediaSource::with_headers_and_guard(url, cache_dir, headers, guard.as_ref())
+                .map(|source| Box::new(source) as Box<dyn MediaSource>),
             Self::Custom { factory, .. } => factory
                 .open()
                 .map(|source| Box::new(ByteStreamAdapter::new(source)) as Box<dyn MediaSource>),
@@ -498,8 +493,7 @@ impl BufferedHttpMediaSource {
         let cache = cache_file(cache_dir, url);
         if !cache.is_file() {
             let client = http_client(Some(Duration::from_secs(60)))?;
-            let mut response =
-                send_with_refresh(&client, url, headers, true, refresh, guard)?;
+            let mut response = send_with_refresh(&client, url, headers, true, refresh, guard)?;
             stream_to_cache(&mut response, &cache)?;
             prune_stream_cache(cache_dir, stream_cache_budget());
         }
@@ -632,17 +626,44 @@ impl MediaSource for HlsMediaSource {
 }
 
 /// 下载受大小限制的远程二进制资源（如远程封面），复用工作区 `reqwest` 与系统代理。
+///
+/// 默认按公网 SSRF 策略校验：只允许 `http`/`https`，拒绝回环、私网、链路本地、
+/// 保留段与 IPv4 嵌入型 IPv6，并使用连接期 DNS 复核的专用客户端。插件或主题
+/// 提供的封面地址不可信，不能直接交给 `reqwest`。
 pub fn fetch_remote_bytes(
     url: &str,
     headers: &[(String, String)],
     max_bytes: usize,
 ) -> Result<Vec<u8>> {
+    let guard = public_url_guard();
+    fetch_remote_bytes_guarded(url, headers, max_bytes, &guard)
+}
+
+/// 带调用方门控的远程资源拉取。媒体来源需要局域网或自定义策略时使用这一入口。
+pub fn fetch_remote_bytes_guarded(
+    url: &str,
+    headers: &[(String, String)],
+    max_bytes: usize,
+    guard: &UrlGuard,
+) -> Result<Vec<u8>> {
+    let client = safe_remote_client()?;
+    fetch_remote_bytes_via(client, url, headers, max_bytes, guard)
+}
+
+/// 实际拉取逻辑。`client` 由调用方提供，测试可以用不带公网解析器的本地客户端。
+fn fetch_remote_bytes_via(
+    client: &Client,
+    url: &str,
+    headers: &[(String, String)],
+    max_bytes: usize,
+    guard: &UrlGuard,
+) -> Result<Vec<u8>> {
+    guard.check(url)?;
     let limit = if max_bytes == 0 {
         DEFAULT_MAX_REMOTE_BYTES
     } else {
         max_bytes
     };
-    let client = shared_remote_client()?;
     let mut request = client.get(url);
     request = apply_headers(request, headers)?;
     let response = request
@@ -758,7 +779,12 @@ fn materialize_hls(
     let mut current = base;
     for _ in 0..2 {
         guard_url(guard, current.as_str())?;
-        let request = apply_headers(client.get(current.as_str()), headers)?;
+        let request = apply_headers_if_same_origin(
+            client.get(current.as_str()),
+            headers,
+            url,
+            current.as_str(),
+        )?;
         let response = request
             .send()
             .map_err(|error| AudioError::Network(error.to_string()))?;
@@ -788,7 +814,12 @@ fn materialize_hls(
                     for segment in segments {
                         // 分片地址来自播放列表文本，必须逐个过权限与 SSRF 门控。
                         guard_url(guard, segment.as_str())?;
-                        let req = apply_headers(client.get(segment.as_str()), headers)?;
+                        let req = apply_headers_if_same_origin(
+                            client.get(segment.as_str()),
+                            headers,
+                            url,
+                            segment.as_str(),
+                        )?;
                         let mut resp = req
                             .send()
                             .map_err(|error| AudioError::Network(error.to_string()))?;
@@ -833,7 +864,7 @@ fn send_with_refresh(
         if with_range {
             request = request.header(RANGE, "bytes=0-");
         }
-        request = apply_headers(request, headers)?;
+        request = apply_headers_if_same_origin(request, headers, url, &current)?;
         let response = request
             .send()
             .map_err(|error| AudioError::Network(error.to_string()))?;
@@ -875,11 +906,30 @@ fn stream_to_cache(response: &mut Response, cache: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 只有同源（scheme + host + 有效端口）才附带调用方提供的认证头。HLS 分片、
+/// 403 续签后的新地址可能落到另一个 CDN 域，把 Authorization/Cookie 无条件
+/// 透传过去等于把凭据送给任意重定向目标。
+fn apply_headers_if_same_origin(
+    request: reqwest::blocking::RequestBuilder,
+    headers: &[(String, String)],
+    origin: &str,
+    target: &str,
+) -> Result<reqwest::blocking::RequestBuilder> {
+    if same_origin(origin, target) {
+        apply_headers(request, headers)
+    } else {
+        Ok(request)
+    }
+}
+
 fn apply_headers(
     mut request: reqwest::blocking::RequestBuilder,
     headers: &[(String, String)],
 ) -> Result<reqwest::blocking::RequestBuilder> {
     for (name, value) in headers {
+        if is_forbidden_header(name) {
+            continue;
+        }
         let header_name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|error| AudioError::Network(format!("无效请求头名称 {name}：{error}")))?;
         let header_value = HeaderValue::from_str(value)
@@ -889,15 +939,183 @@ fn apply_headers(
     Ok(request)
 }
 
-fn shared_remote_client() -> Result<&'static Client> {
-    if let Some(client) = REMOTE_FETCH_CLIENT.get() {
+/// 与插件宿主保持同一套逐跳头黑名单：`Host` 会绕过虚拟主机判定，
+/// `Proxy-Authorization` 会泄露宿主代理凭据，`Range` 由媒体层自行控制。
+fn is_forbidden_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "transfer-encoding"
+            | "content-length"
+            | "connection"
+            | "upgrade"
+            | "te"
+            | "trailer"
+            | "expect"
+            | "range"
+    )
+}
+
+/// 同源判定：`scheme + host + 有效端口`。认证头只能在同一源内复用。
+fn same_origin(left: &str, right: &str) -> bool {
+    let (Ok(left), Ok(right)) = (Url::parse(left), Url::parse(right)) else {
+        return false;
+    };
+    left.scheme() == right.scheme()
+        && left.host_str() == right.host_str()
+        && left.port_or_known_default() == right.port_or_known_default()
+}
+
+fn safe_remote_client() -> Result<&'static Client> {
+    static SAFE_CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(client) = SAFE_CLIENT.get() {
         return Ok(client);
     }
-    let client = http_client(Some(Duration::from_secs(20)))?;
-    let _ = REMOTE_FETCH_CLIENT.set(client);
-    REMOTE_FETCH_CLIENT
+    let client = Client::builder()
+        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        // 连接期解析结果二次过滤，堵住 DNS Rebinding。
+        .dns_resolver(Arc::new(PublicOnlyResolver))
+        .user_agent("Capstan/MediaInput")
+        .build()
+        .map_err(|error| AudioError::Network(error.to_string()))?;
+    let _ = SAFE_CLIENT.set(client);
+    SAFE_CLIENT
         .get()
-        .ok_or_else(|| AudioError::Network("无法初始化共享 HTTP 客户端".to_owned()))
+        .ok_or_else(|| AudioError::Network("无法初始化安全 HTTP 客户端".to_owned()))
+}
+
+/// 默认公网 SSRF 策略：字面量 + DNS 预检均拒绝非公网地址。
+fn public_url_guard() -> UrlGuard {
+    UrlGuard::new(|raw| {
+        let url = Url::parse(raw).map_err(|error| format!("无效地址：{error}"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err("只允许 http/https".to_owned());
+        }
+        let host = url.host_str().ok_or_else(|| "地址缺少主机名".to_owned())?;
+        if host_is_private_literal(host) {
+            return Err(format!("非公网主机 {host}"));
+        }
+        if resolves_to_non_public(host) {
+            return Err(format!("域名 {host} 解析到非公网地址"));
+        }
+        Ok(())
+    })
+}
+
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
+fn host_is_private_literal(host: &str) -> bool {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return !is_public_ip(ip);
+    }
+    trimmed == "localhost"
+        || trimmed.ends_with(".localhost")
+        || trimmed.ends_with(".local")
+        || trimmed.ends_with(".internal")
+        || !trimmed.contains('.')
+}
+
+fn resolves_to_non_public(host: &str) -> bool {
+    if host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let Ok(addrs) = (host, 0u16).to_socket_addrs() else {
+        return false;
+    };
+    let mut any = false;
+    for addr in addrs {
+        any = true;
+        if !is_public_ip(addr.ip()) {
+            return true;
+        }
+    }
+    !any
+}
+
+/// 连接阶段的 DNS 解析器：只要有一个地址不是公网就拒绝整个域名。
+#[derive(Clone, Copy, Debug, Default)]
+struct PublicOnlyResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = (host.as_str(), 0u16)
+                .to_socket_addrs()
+                .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?
+                .collect();
+            if addrs.is_empty() {
+                return Err("域名没有解析到任何地址".into());
+            }
+            if addrs.iter().any(|addr| !is_public_ip(addr.ip())) {
+                return Err(format!("域名 {host} 解析到非公网地址，已拦截").into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// 与 `capstan-plugin-host` 的判定保持一致的非公网地址集合。
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
+            let benchmark = o[0] == 198 && matches!(o[1], 18 | 19);
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || cgnat
+                || benchmark
+                || o[0] == 0
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || o[0] >= 240)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            let ula = (s[0] & 0xfe00) == 0xfc00;
+            let link_local = (s[0] & 0xffc0) == 0xfe80;
+            let site_local = (s[0] & 0xffc0) == 0xfec0;
+            let documentation = s[0] == 0x2001 && s[1] == 0x0db8;
+            let teredo = s[0] == 0x2001 && s[1] == 0;
+            let nat64 = s[0] == 0x0064
+                && s[1] == 0xff9b
+                && s[2] == 0
+                && s[3] == 0
+                && s[4] == 0
+                && s[5] == 0;
+            let six_to_four = s[0] == 0x2002;
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || ula
+                || link_local
+                || site_local
+                || documentation
+                || teredo
+                || nat64
+                || six_to_four)
+        }
+    }
 }
 
 fn guard_url(guard: Option<&UrlGuard>, url: &str) -> Result<()> {
@@ -945,7 +1163,7 @@ mod tests {
 
     use super::{
         BufferedHttpMediaSource, HlsMediaSource, LiveHttpMediaSource, MediaInput, Playlist,
-        UrlRefresher, fetch_remote_bytes, parse_playlist, prune_stream_cache,
+        UrlRefresher, parse_playlist, prune_stream_cache,
     };
     use symphonia::core::io::MediaSource;
     use url::Url;
@@ -1035,9 +1253,10 @@ mod tests {
         let server = runtime.block_on(wiremock::MockServer::start());
         runtime.block_on(async {
             wiremock::Mock::given(wiremock::matchers::path("/master.m3u8"))
-                .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(
-                    "#EXTM3U\n#EXTINF:1,\n/internal-seg.ts\n#EXT-X-ENDLIST\n",
-                ))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_string("#EXTM3U\n#EXTINF:1,\n/internal-seg.ts\n#EXT-X-ENDLIST\n"),
+                )
                 .mount(&server)
                 .await;
         });
@@ -1164,6 +1383,24 @@ mod tests {
     }
 
     #[test]
+    fn default_public_guard_blocks_ssrf_targets() {
+        let guard = super::public_url_guard();
+        for url in [
+            "http://127.0.0.1:8080/a",
+            "http://[::1]/a",
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.0.0.5/a",
+            "http://0.0.0.0/a",
+            "file:///etc/passwd",
+            "http://localhost/a",
+        ] {
+            assert!(guard.check(url).is_err(), "{url} 必须被拦截");
+        }
+        // 公网 IP 字面量不触发 DNS，可确定放行。
+        assert!(guard.check("https://1.1.1.1/a").is_ok());
+    }
+
+    #[test]
     fn fetch_remote_bytes_enforces_size_limit() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let server = runtime.block_on(wiremock::MockServer::start());
@@ -1177,9 +1414,27 @@ mod tests {
                 .mount(&server)
                 .await;
         });
-        let ok = fetch_remote_bytes(&format!("{}/small", server.uri()), &[], 16).unwrap();
+        let client = super::http_client(None).unwrap();
+        let allow_all = super::UrlGuard::new(|_| Ok(()));
+        let ok = super::fetch_remote_bytes_via(
+            &client,
+            &format!("{}/small", server.uri()),
+            &[],
+            16,
+            &allow_all,
+        )
+        .unwrap();
         assert_eq!(ok, b"hello");
-        assert!(fetch_remote_bytes(&format!("{}/big", server.uri()), &[], 16).is_err());
+        assert!(
+            super::fetch_remote_bytes_via(
+                &client,
+                &format!("{}/big", server.uri()),
+                &[],
+                16,
+                &allow_all,
+            )
+            .is_err()
+        );
     }
 
     #[test]

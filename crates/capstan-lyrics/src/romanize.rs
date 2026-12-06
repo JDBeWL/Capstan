@@ -116,13 +116,26 @@ fn token_boundaries(
     original: &Lyrics,
     tokens: &[&str],
 ) -> Option<Vec<usize>> {
+    // 动态规划是 O(words x tokens^2)；正常歌词行远低于该规模。恶意长行（数千 token）
+    // 会卡死 UI，超过上限直接放弃对齐，让上层回退到整行对齐。
+    const MAX_WORDS: usize = 64;
+    const MAX_TOKENS: usize = 256;
+    if source.words.len() > MAX_WORDS || tokens.len() > MAX_TOKENS {
+        return None;
+    }
     let ranges = word_ranges(source, targets, original)?;
+    // 预计算每个词的读音，避免在 O(W*T^2) 内层反复 concat + to_romaji。
+    let readings: Vec<Vec<String>> = source
+        .words
+        .iter()
+        .map(|word| word_readings(&word.text))
+        .collect();
     let mut forward = vec![HashSet::new(); source.words.len() + 1];
     forward[0].insert(0);
-    for (index, word) in source.words.iter().enumerate() {
+    for (index, readings) in readings.iter().enumerate() {
         for start in forward[index].clone() {
             for end in start + 1..=tokens.len() {
-                if token_transition(word, tokens, start, end) {
+                if token_transition_readings(&source.words[index], readings, tokens, start, end) {
                     forward[index + 1].insert(end);
                 }
             }
@@ -137,7 +150,13 @@ fn token_boundaries(
     for index in (0..source.words.len()).rev() {
         for end in backward[index + 1].clone() {
             for start in 0..end {
-                if token_transition(&source.words[index], tokens, start, end) {
+                if token_transition_readings(
+                    &source.words[index],
+                    &readings[index],
+                    tokens,
+                    start,
+                    end,
+                ) {
                     backward[index].insert(start);
                 }
             }
@@ -186,7 +205,13 @@ fn word_ranges(
     (word_index == source.words.len()).then_some(ranges)
 }
 
-fn token_transition(word: &LyricWord, tokens: &[&str], start: usize, end: usize) -> bool {
+fn token_transition_readings(
+    word: &LyricWord,
+    readings: &[String],
+    tokens: &[&str],
+    start: usize,
+    end: usize,
+) -> bool {
     if end <= start {
         return false;
     }
@@ -194,7 +219,7 @@ fn token_transition(word: &LyricWord, tokens: &[&str], start: usize, end: usize)
         return true;
     }
     let actual = tokens[start..end].concat().to_lowercase();
-    word_readings(&word.text).contains(&actual)
+    readings.contains(&actual)
 }
 
 fn word_readings(text: &str) -> Vec<String> {

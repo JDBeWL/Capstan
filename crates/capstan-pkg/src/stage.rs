@@ -235,7 +235,7 @@ pub fn stage_dir(
     let result = (|| {
         copy_tree(&package_root, &content, &ExtractLimits::for_kind(kind))?;
         let summary = inspect_root(&content, kind, host_api, host_capstan)?;
-        let sha256 = sha256_tree(&package_root)?;
+        let sha256 = sha256_tree(&content)?;
         Ok(StagedPackage {
             staging_dir: staging_dir.clone(),
             root: content,

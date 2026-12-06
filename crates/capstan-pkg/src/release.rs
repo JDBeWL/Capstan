@@ -3,7 +3,6 @@
 //! 取 Release `.capstan-theme`，若无 Release 则由调用方回退到分支源码归档。
 
 use std::io::Read;
-use std::time::Duration;
 
 use serde_json::Value;
 
@@ -39,7 +38,11 @@ pub fn fetch_expected_sha256(
     asset_name: &str,
 ) -> Result<Option<String>, PkgError> {
     let text = fetch_text(checksum_url, MAX_METADATA_BYTES)?;
-    Ok(extract_expected_sha256(&text, asset_name))
+    // 清单存在却找不到目标资产时必须 fail-closed：否则发布方（或被篡改的响应）
+    // 只要删掉一行，安装就会静默降级为「无校验」。
+    extract_expected_sha256(&text, asset_name)
+        .map(Some)
+        .ok_or_else(|| PkgError::Network(format!("校验清单中没有 {asset_name} 的 SHA-256 条目")))
 }
 
 #[must_use]
@@ -162,9 +165,7 @@ fn missing_release_error(kind: PackageKind) -> PkgError {
 }
 
 fn fetch_text(url: &str, max_bytes: u64) -> Result<String, PkgError> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .user_agent("Capstan/PackageInstaller")
+    let client = crate::http_client()
         .build()
         .map_err(|error| PkgError::Network(error.to_string()))?;
     let mut response = client

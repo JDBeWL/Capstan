@@ -27,3 +27,89 @@ pub use safe_zip::{ExtractLimits, ExtractOutcome, ExtractedFile, extract_zip, fi
 pub use source::SourceRecord;
 pub use stage::{PackageSummary, StagedPackage, commit, stage_zip};
 pub use url::{PackageKind, ParsedSource, Provider, RepoRef, parse_source};
+
+/// 安装器统一的 HTTP 客户端。生产构建强制 HTTPS、限制重定向次数，并拒绝跳向
+/// 回环/私网/链路本地地址；测试构建放宽为允许 `wiremock` 的本地 HTTP。
+pub(crate) fn http_client() -> reqwest::blocking::ClientBuilder {
+    let builder = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .user_agent("Capstan/PackageInstaller")
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.stop();
+            }
+            let scheme_ok = cfg!(test) || attempt.url().scheme() == "https";
+            if !scheme_ok || host_is_private(attempt.url()) {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }));
+    if cfg!(test) {
+        builder
+    } else {
+        builder.https_only(true)
+    }
+}
+
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
+fn host_is_private(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+                    || v4.is_documentation()
+                    || v4.octets()[0] == 0
+                    || v4.octets()[0] >= 240
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    let host = host.to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local")
+}
+
+/// 从包文件名提取 `(major, minor, patch)`，用于多版本归档中挑选最新版本。
+pub(crate) fn version_key(path: &std::path::Path) -> (u64, u64, u64) {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let mut numbers: Vec<u64> = Vec::new();
+    let mut current = 0u64;
+    let mut in_number = false;
+    for character in stem.chars() {
+        if let Some(digit) = character.to_digit(10) {
+            current = current.saturating_mul(10).saturating_add(u64::from(digit));
+            in_number = true;
+        } else if in_number {
+            numbers.push(current);
+            current = 0;
+            in_number = false;
+            if numbers.len() == 3 {
+                break;
+            }
+        }
+    }
+    if in_number && numbers.len() < 3 {
+        numbers.push(current);
+    }
+    (
+        numbers.first().copied().unwrap_or(0),
+        numbers.get(1).copied().unwrap_or(0),
+        numbers.get(2).copied().unwrap_or(0),
+    )
+}

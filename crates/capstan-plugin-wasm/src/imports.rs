@@ -25,6 +25,12 @@ const MAX_PLUGIN_LOG_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_STORAGE_VALUE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STORAGE_KEYS: usize = 512;
 const MAX_STORAGE_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+/// 单条日志与内存日志总量上限。插件可以把 `log()` 当内存分配原语，必须设内存上限。
+const MAX_LOG_LINE_BYTES: usize = 8 * 1024;
+const MAX_LOG_TOTAL_BYTES: usize = 512 * 1024;
+/// 凭据键与值的上限，防止插件把密钥库当成大对象存储。
+const MAX_SECRET_KEY_BYTES: usize = 128;
+const MAX_SECRET_VALUE_BYTES: usize = 64 * 1024;
 
 /// 一次插件实例的宿主数据。`Store<HostState>` 持有它，插件无法绕过权限门控直接拿资源。
 pub struct HostState {
@@ -36,6 +42,7 @@ pub struct HostState {
     secrets: Arc<dyn SecretVault>,
     log_path: Option<PathBuf>,
     logs: Vec<String>,
+    logs_bytes: usize,
     /// 线性内存/表增长上限，由 `Store::limiter` 读取，防止插件把宿主打到 OOM。
     pub(crate) limits: wasmtime::StoreLimits,
 }
@@ -60,6 +67,7 @@ impl HostState {
             secrets,
             log_path,
             logs: Vec::new(),
+            logs_bytes: 0,
             limits: wasmtime::StoreLimits::default(),
         }
     }
@@ -81,7 +89,8 @@ impl HostState {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let truncate = fs::metadata(path).is_ok_and(|meta| meta.len() >= MAX_PLUGIN_LOG_BYTES);
+        let truncate = fs::metadata(path)
+            .is_ok_and(|meta| meta.len().saturating_add(line.len() as u64) > MAX_PLUGIN_LOG_BYTES);
         let mut options = OpenOptions::new();
         options.create(true).write(true);
         if truncate {
@@ -206,6 +215,17 @@ impl SecretsHost for HostState {
         self.gate
             .require(Permission::Secrets)
             .map_err(|error| error.to_string())?;
+        let key_valid = !key.is_empty()
+            && key.len() <= MAX_SECRET_KEY_BYTES
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
+        if !key_valid {
+            return Err("凭据键名非法或过长".to_owned());
+        }
+        if value.len() > MAX_SECRET_VALUE_BYTES {
+            return Err(format!("凭据值超过 {MAX_SECRET_VALUE_BYTES} 字节上限"));
+        }
         self.secrets.set(&key, &value)?;
         // 记录实际使用过的键，卸载时据此清理凭据库；索引写入失败不影响本次设置。
         if let Some(data_dir) = self.storage.root().parent()
@@ -226,11 +246,46 @@ impl SecretsHost for HostState {
 
 impl LogHost for HostState {
     fn log(&mut self, level: String, message: String) {
+        // 换行会把一条日志伪装成多条；先转义再把长度压到单行上限。
+        let message = escape_log(&message);
+        let level = escape_log(&level);
         let line = format!("[{level}] {message}");
-        if self.logs.len() >= 4096 {
+        if line.len() > MAX_LOG_LINE_BYTES {
+            return;
+        }
+        while self.logs_bytes.saturating_add(line.len()) > MAX_LOG_TOTAL_BYTES {
+            let Some(dropped) = self.logs.first() else {
+                break;
+            };
+            self.logs_bytes = self.logs_bytes.saturating_sub(dropped.len());
             self.logs.remove(0);
         }
+        self.logs_bytes = self.logs_bytes.saturating_add(line.len());
         self.append_log_file(&line);
         self.logs.push(line);
     }
+}
+
+/// 截断到 `MAX_LOG_LINE_BYTES`，并保证不切断 UTF-8 字符边界。
+fn escape_log(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len().min(MAX_LOG_LINE_BYTES));
+    for character in text.chars() {
+        let piece = match character {
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            other => {
+                if escaped.len() + other.len_utf8() > MAX_LOG_LINE_BYTES {
+                    break;
+                }
+                escaped.push(other);
+                continue;
+            }
+        };
+        if escaped.len() + piece.len() > MAX_LOG_LINE_BYTES {
+            break;
+        }
+        escaped.push_str(piece);
+    }
+    escaped
 }

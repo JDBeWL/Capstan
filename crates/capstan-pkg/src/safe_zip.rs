@@ -95,8 +95,11 @@ pub fn extract_zip(
             .map_err(|error| PkgError::Zip(error.to_string()))?;
         let raw_name = entry.name().to_owned();
         let relative = normalize_entry_name(&raw_name, limits.max_depth)?;
-        if !seen.insert(relative.clone()) {
-            return Err(PkgError::UnsafeEntry(format!("ZIP 含重复条目 {relative}")));
+        // Windows 文件系统不区分大小写，`Foo.txt` 与 `foo.txt` 会互相覆盖。
+        if !seen.insert(relative.to_ascii_lowercase()) {
+            return Err(PkgError::UnsafeEntry(format!(
+                "ZIP 含大小写不敏感的重复条目 {relative}"
+            )));
         }
         let target = dest.join(&relative);
         if entry.is_dir() {
@@ -108,16 +111,11 @@ pub fn extract_zip(
         }
         ensure_regular_file(&entry, &relative)?;
         let declared = entry.size();
-        if declared > limits.max_file_bytes {
+        let remaining = limits.max_total_bytes.saturating_sub(outcome.total_bytes);
+        let file_cap = limits.max_file_bytes.min(remaining);
+        if declared > file_cap {
             return Err(PkgError::ZipLimit(format!(
-                "{relative} 声明体积 {declared} 超过单文件上限 {}",
-                limits.max_file_bytes
-            )));
-        }
-        if outcome.total_bytes.saturating_add(declared) > limits.max_total_bytes {
-            return Err(PkgError::ZipLimit(format!(
-                "累计解压体积将超过上限 {} 字节",
-                limits.max_total_bytes
+                "{relative} 声明体积 {declared} 超过当前可用上限 {file_cap}"
             )));
         }
         if outcome.files.len() >= limits.max_files {
@@ -133,19 +131,18 @@ pub fn extract_zip(
             path: target.clone(),
             source,
         })?;
-        // 头部声明可能撒谎：最多多读 1 字节，用实际写入量兜底。
-        let written = io::copy(
-            &mut (&mut entry).take(limits.max_file_bytes + 1),
-            &mut output,
-        )
-        .map_err(|source| PkgError::Io {
-            path: target.clone(),
-            source,
-        })?;
-        if written > limits.max_file_bytes {
+        // 头部声明可能撒谎：按「剩余总配额」与「单文件上限」的较小值再兜底，
+        // 避免每文件都按 max_file_bytes 放开导致总解压量超限。
+        let written =
+            io::copy(&mut (&mut entry).take(file_cap + 1), &mut output).map_err(|source| {
+                PkgError::Io {
+                    path: target.clone(),
+                    source,
+                }
+            })?;
+        if written > file_cap {
             return Err(PkgError::ZipLimit(format!(
-                "{relative} 实际体积超过单文件上限 {}",
-                limits.max_file_bytes
+                "{relative} 实际体积超过当前可用上限 {file_cap}"
             )));
         }
         outcome.total_bytes += written;
@@ -218,8 +215,30 @@ fn normalize_entry_name(raw: &str, max_depth: usize) -> Result<String, PkgError>
                 "ZIP 条目 {raw:?} 含非法路径分段 {segment:?}"
             )));
         }
+        if is_windows_device_name(segment) {
+            return Err(PkgError::UnsafeEntry(format!(
+                "ZIP 条目 {raw:?} 使用 Windows 保留设备名 {segment:?}"
+            )));
+        }
     }
     Ok(segments.join("/"))
+}
+
+/// `CON`、`NUL`、`COM1` 等设备名在 Windows 上不能作为普通文件创建，
+/// 且带扩展名（`CON.txt`）同样会被解析成设备。
+fn is_windows_device_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let Some(rest) = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+    else {
+        return false;
+    };
+    rest.len() == 1 && matches!(rest.as_bytes()[0], b'1'..=b'9')
 }
 
 /// 在解压目录里定位包根，即包含 `manifest`（`theme.toml` 或 `manifest.toml`）的目录。
@@ -403,6 +422,44 @@ mod tests {
             );
             assert!(result.is_err(), "{name:?} 必须被拒绝");
         }
+    }
+
+    #[test]
+    fn rejects_case_insensitive_duplicates_and_device_names() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let zip_path = temp.path().join("dup.zip");
+        write_zip(&zip_path, &[("A.txt", b"1"), ("a.txt", b"2")]);
+        let error = extract_zip(
+            &zip_path,
+            &temp.path().join("out"),
+            &ExtractLimits::for_kind(PackageKind::Theme),
+        )
+        .expect_err("大小写不同的同名条目必须拒绝");
+        assert!(error.to_string().contains("重复"), "{error}");
+
+        let device_zip = temp.path().join("device.zip");
+        write_zip(&device_zip, &[("CON.txt", b"x")]);
+        assert!(
+            extract_zip(
+                &device_zip,
+                &temp.path().join("out2"),
+                &ExtractLimits::for_kind(PackageKind::Theme),
+            )
+            .is_err(),
+            "Windows 保留设备名必须拒绝"
+        );
+    }
+
+    #[test]
+    fn per_file_cap_is_reduced_by_remaining_total_quota() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let zip_path = temp.path().join("quota.zip");
+        write_zip(&zip_path, &[("a.bin", &[0u8; 60]), ("b.bin", &[0u8; 60])]);
+        // 单文件上限 100，但总配额只有 100：第二个文件只能用剩余的 40 字节。
+        let limits = ExtractLimits::new(10, 100, 100, 8);
+        let error = extract_zip(&zip_path, &temp.path().join("out"), &limits)
+            .expect_err("累计体积必须受限");
+        assert!(error.to_string().contains("上限"), "{error}");
     }
 
     #[test]

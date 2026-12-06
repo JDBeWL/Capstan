@@ -4,7 +4,8 @@ use std::{
     cell::Cell,
     collections::HashMap,
     ffi::c_void,
-    mem::{size_of, transmute},
+    mem::size_of,
+    panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
 };
@@ -29,15 +30,15 @@ use windows::{
         UI::{
             HiDpi::GetDpiForWindow,
             Shell::{
-                ITaskbarList3, THB_FLAGS, THB_ICON, THB_TOOLTIP, THBF_DISABLED, THBF_ENABLED,
-                THUMBBUTTON, TaskbarList,
+                DefSubclassProc, ITaskbarList3, RemoveWindowSubclass, SetWindowSubclass, THB_FLAGS,
+                THB_ICON, THB_TOOLTIP, THBF_DISABLED, THBF_ENABLED, THBN_CLICKED, THUMBBUTTON,
+                TaskbarList,
             },
             WindowsAndMessaging::{
-                CallWindowProcW, CreateIconIndirect, DefWindowProcW, DestroyIcon, GWLP_WNDPROC,
-                GetClientRect, HICON, HTMINBUTTON, ICONINFO, IsIconic, SC_MINIMIZE,
-                SetWindowLongPtrW, SetWindowTextW, WA_INACTIVE, WM_ACTIVATE, WM_COMMAND,
+                CreateIconIndirect, DestroyIcon, GetClientRect, HICON, HTMINBUTTON, ICONINFO,
+                IsIconic, SC_MINIMIZE, SetWindowTextW, WA_INACTIVE, WM_ACTIVATE, WM_COMMAND,
                 WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL, WM_NCDESTROY,
-                WM_NCLBUTTONDOWN, WM_SIZE, WM_SYSCOMMAND, WNDPROC,
+                WM_NCLBUTTONDOWN, WM_SIZE, WM_SYSCOMMAND,
             },
         },
     },
@@ -50,6 +51,10 @@ const ID_PREV: u32 = 0x4A11;
 const ID_PLAY: u32 = 0x4A12;
 const ID_NEXT: u32 = 0x4A13;
 const ID_LIKE: u32 = 0x4A14;
+
+/// `SetWindowSubclass` 的实例标识。同一窗口只允许一次挂载，重复挂载会让回调链自我
+/// 递归并最终栈溢出。
+const SUBCLASS_ID: usize = 0xCAB5_7A11;
 
 /// 缩略图留白，BGRA。深色在浅色任务栏上同样可读。
 const BACKGROUND: [u8; 4] = [0x0D, 0x0D, 0x0D, 0xFF];
@@ -109,24 +114,29 @@ impl Taskbar {
             last_client: Mutex::new(initial_client),
             snapshot: Mutex::new(None),
         });
-        let old_proc = unsafe {
-            SetWindowLongPtrW(
-                hwnd,
-                GWLP_WNDPROC,
-                (taskbar_proc as *const () as usize).cast_signed(),
-            )
-        };
-        if old_proc == 0 {
-            log::warn!("任务栏集成：替换窗口过程失败");
+        // 先登记再安装子类化：窗口过程一旦可达，任何一步失败都必须能通过 `Drop` 撤销。
+        let key = hwnd.0 as isize;
+        {
+            let mut classes = lock(subclasses());
+            if classes.contains_key(&key) {
+                log::warn!("任务栏集成：窗口已挂载，忽略重复 attach");
+                return None;
+            }
+            classes.insert(
+                key,
+                Subclass {
+                    shared: Arc::clone(&shared),
+                },
+            );
+        }
+        // SAFETY: `hwnd` 已校验有效；`taskbar_proc` 是 `extern "system"` 回调，签名与
+        // `SUBCLASSPROC` 一致；`SUBCLASS_ID` 在进程内唯一，重复挂载已在上面拦截。
+        let installed = unsafe { SetWindowSubclass(hwnd, Some(taskbar_proc), SUBCLASS_ID, 0) };
+        if !installed.as_bool() {
+            lock(subclasses()).remove(&key);
+            log::warn!("任务栏集成：安装窗口子类化失败");
             return None;
         }
-        lock(subclasses()).insert(
-            hwnd.0 as isize,
-            Subclass {
-                old_proc: old_proc as usize,
-                shared: Arc::clone(&shared),
-            },
-        );
 
         let taskbar = Self {
             hwnd,
@@ -245,8 +255,12 @@ impl Drop for Taskbar {
     fn drop(&mut self) {
         // 窗口先销毁时子类化表已被 WM_NCDESTROY 清掉，这里只恢复还活着的窗口。
         let subclass = lock(subclasses()).remove(&(self.hwnd.0 as isize));
-        if let Some(subclass) = subclass {
-            unsafe { SetWindowLongPtrW(self.hwnd, GWLP_WNDPROC, subclass.old_proc.cast_signed()) };
+        if subclass.is_some() {
+            // SAFETY: `hwnd` 由 `attach` 保存且仍存活；使用与安装时相同的回调与 ID，
+            // 仅移除本实例的链节点，不会覆写第三方子类化。
+            unsafe {
+                let _ = RemoveWindowSubclass(self.hwnd, Some(taskbar_proc), SUBCLASS_ID);
+            }
         }
     }
 }
@@ -268,7 +282,6 @@ struct Shared {
 }
 
 struct Subclass {
-    old_proc: usize,
     shared: Arc<Shared>,
 }
 
@@ -305,19 +318,40 @@ unsafe extern "system" fn taskbar_proc(
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
+    _id: usize,
+    _ref_data: usize,
 ) -> LRESULT {
-    let key = hwnd.0 as isize;
-    let (old_proc, shared) = {
-        let classes = lock(subclasses());
-        match classes.get(&key) {
-            Some(subclass) => (subclass.old_proc, Arc::clone(&subclass.shared)),
-            None => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    // 回调跨 FFI 展开 panic 是未定义行为；任何分支都必须先收住再交给 `DefSubclassProc`。
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        handle_message(hwnd, msg, wparam, lparam)
+    }));
+    match result {
+        Ok(Some(result)) => result,
+        Ok(None) | Err(_) => {
+            // SAFETY: 只是把消息转发给子类化链上的下一个窗口过程。
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
+    }
+}
+
+/// 处理任务栏关心的消息。返回 `Some` 表示已消费，`None` 表示继续交给默认链。
+fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    let key = hwnd.0 as isize;
+    let shared = {
+        let classes = lock(subclasses());
+        Arc::clone(&classes.get(&key)?.shared)
     };
 
     match msg {
         WM_COMMAND => {
-            let action = match (wparam.0 as u32) & 0xFFFF {
+            // 缩略图按钮命令的低字是按钮 ID，高字必须是 `THBN_CLICKED`；否则菜单、
+            // 加速键等同 ID 命令会被误当成播放控制。
+            let id = (wparam.0 as u32) & 0xFFFF;
+            let notification = ((wparam.0 as u32) >> 16) & 0xFFFF;
+            if notification != THBN_CLICKED {
+                return None;
+            }
+            let action = match id {
                 ID_PREV => Some(TaskbarAction::Prev),
                 ID_PLAY => Some(TaskbarAction::TogglePlay),
                 ID_NEXT => Some(TaskbarAction::Next),
@@ -326,8 +360,9 @@ unsafe extern "system" fn taskbar_proc(
             };
             if let Some(action) = action {
                 let _ = shared.actions.try_send(action);
-                return LRESULT(0);
+                return Some(LRESULT(0));
             }
+            None
         }
         WM_DWMSENDICONICTHUMBNAIL => {
             let raw = lparam.0 as u32;
@@ -339,14 +374,16 @@ unsafe extern "system" fn taskbar_proc(
             if let Some(art) = art
                 && let Some(bitmap) = compose_bitmap(&art, side, side)
             {
+                // SAFETY: `bitmap` 是本函数刚创建、尚未移交的 DIB；DWM 只在调用期间读取它。
                 unsafe {
                     let _ = DwmSetIconicThumbnail(hwnd, bitmap, 0);
                     let _ = DeleteObject(bitmap.into());
                 }
             }
-            return LRESULT(0);
+            Some(LRESULT(0))
         }
         WM_DWMSENDICONICLIVEPREVIEWBITMAP => {
+            // SAFETY: `hwnd` 是当前回调收到的有效窗口句柄。
             let iconic = unsafe { IsIconic(hwnd) }.as_bool();
             let snapshot = lock(&shared.snapshot).is_some();
             log::debug!("任务栏速览：iconic={iconic} snapshot={snapshot}");
@@ -367,27 +404,31 @@ unsafe extern "system" fn taskbar_proc(
                     .or_else(|| fallback_preview(&shared, width, height))
             };
             if let Some(bitmap) = bitmap {
+                // SAFETY: 同上；`bitmap` 在调用返回后立即释放。
                 unsafe {
                     let _ = DwmSetIconicLivePreviewBitmap(hwnd, bitmap, None, 0);
                     let _ = DeleteObject(bitmap.into());
                 }
             }
-            return LRESULT(0);
+            Some(LRESULT(0))
         }
         WM_NCLBUTTONDOWN => {
             if (wparam.0 as u32) & 0xFFFF == HTMINBUTTON {
                 remember_snapshot(hwnd, &shared);
             }
+            None
         }
         WM_SYSCOMMAND => {
             if (wparam.0 as u32) & 0xFFF0 == SC_MINIMIZE {
                 remember_snapshot(hwnd, &shared);
             }
+            None
         }
         WM_ACTIVATE => {
             if (wparam.0 as u32) & 0xFFFF == WA_INACTIVE {
                 remember_snapshot(hwnd, &shared);
             }
+            None
         }
         WM_SIZE => {
             let width = (lparam.0 as u32) & 0xFFFF;
@@ -395,15 +436,16 @@ unsafe extern "system" fn taskbar_proc(
             if width > 0 && height > 0 {
                 *lock(&shared.last_client) = (width, height);
             }
+            None
         }
         WM_NCDESTROY => {
             lock(subclasses()).remove(&key);
+            // 文档要求子类化过程在 `WM_NCDESTROY` 时自行摘链；窗口销毁后子类化记录
+            // 由 ComCtl32 回收，不需要（也不能）再调用 `RemoveWindowSubclass`。
+            None
         }
-        _ => {}
+        _ => None,
     }
-
-    let old: WNDPROC = unsafe { transmute(old_proc) };
-    unsafe { CallWindowProcW(old, hwnd, msg, wparam, lparam) }
 }
 
 fn clamp_request(width: u32, height: u32) -> (u32, u32) {
@@ -569,6 +611,13 @@ fn bitmap_info(width: u32, height: u32) -> BITMAPINFO {
 }
 
 fn create_dib(width: u32, height: u32, pixels: &[u8]) -> Option<HBITMAP> {
+    // DIB 一行是 `width * 4` 字节，32 位像素无需额外对齐；用 `checked_mul` 避免
+    // 大尺寸或 32 位平台上的长度回绕。只拷贝 DIB 实际需要的字节数，调用方传入
+    // 带 padding 的超长切片也不会写穿 GDI 缓冲区。
+    let expected = dib_len(width, height)?;
+    if pixels.len() < expected {
+        return None;
+    }
     unsafe {
         let info = bitmap_info(width, height);
         let mut bits: *mut c_void = ptr::null_mut();
@@ -581,11 +630,13 @@ fn create_dib(width: u32, height: u32, pixels: &[u8]) -> Option<HBITMAP> {
             0,
         )
         .ok()?;
-        if bits.is_null() || pixels.len() < width as usize * height as usize * 4 {
+        if bits.is_null() {
             let _ = DeleteObject(bitmap.into());
             return None;
         }
-        ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), pixels.len());
+        // SAFETY: `CreateDIBSection` 已按 `width * height * 4` 分配像素，`expected`
+        // 用 `checked_mul` 验证且不超过分配长度，源切片也至少有 `expected` 字节。
+        ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), expected);
         Some(bitmap)
     }
 }
@@ -672,17 +723,30 @@ impl Drop for Icons {
     }
 }
 
+/// 单色位图（1 bpp）的行步长。`CreateBitmap` 要求每行按 16 位 WORD 对齐，
+/// 即 `ceil(px / 16) * 2` 字节；用 `ceil(px / 8)` 会少分配最多一半，导致 GDI 越界读。
+fn mono_bitmap_stride(px: u32) -> usize {
+    (px as usize).div_ceil(16) * 2
+}
+
+/// 32 位 DIB 的像素字节数。超出 `usize` 时返回 `None`，调用方按失败处理。
+fn dib_len(width: u32, height: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
+}
+
 fn icon_from_png(bytes: &[u8], px: u32) -> Option<HICON> {
     let source = image::load_from_memory(bytes).ok()?.to_rgba8();
     let source = image::imageops::resize(&source, px, px, image::imageops::FilterType::Lanczos3);
     // 白色按 alpha 预乘；任务栏会给按钮画底色，图标只需保留 alpha 形状。
-    let mut pixels = vec![0u8; (px * px * 4) as usize];
+    let mut pixels = vec![0u8; px as usize * px as usize * 4];
     for (index, pixel) in source.pixels().enumerate() {
         let alpha = pixel[3];
         pixels[index * 4..index * 4 + 4].copy_from_slice(&[alpha, alpha, alpha, alpha]);
     }
     let color = create_dib(px, px, &pixels)?;
-    let mask_bytes = vec![0u8; (px as usize).div_ceil(8) * px as usize];
+    let mask_bytes = vec![0u8; mono_bitmap_stride(px) * px as usize];
 
     unsafe {
         let mask = CreateBitmap(

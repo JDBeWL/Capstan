@@ -11,6 +11,9 @@ use capstan_core::lyrics::Lyrics;
 use serde_json::Value;
 use std::time::Duration;
 
+/// KRC 加密载荷的输入上限，防止压缩炸弹。
+const MAX_ENCRYPTED_KRC_BYTES: usize = 512 * 1024;
+
 pub(crate) struct KugouCandidate {
     pub candidate: LyricCandidate,
     pub accesskey: String,
@@ -327,6 +330,11 @@ fn download(
 }
 
 fn decode_krc(content: &str) -> Result<Lyrics, LyricsError> {
+    if content.len() > MAX_ENCRYPTED_KRC_BYTES {
+        return Err(LyricsError::InvalidPayload(
+            "KRC payload exceeds size limit".into(),
+        ));
+    }
     let text = lyrics_helper::decrypt_krc(content)
         .ok_or_else(|| LyricsError::InvalidPayload("cannot decrypt KRC payload".into()))?;
     let lyrics = parse_helper(&text, lyrics_helper::LyricsRawTypes::Krc)?;

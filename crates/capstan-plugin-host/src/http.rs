@@ -2,13 +2,14 @@
 //! 禁止自动重定向，防止 30x 绕过白名单。
 
 use std::io::Read;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::error::HostError;
-use crate::gate::PermissionGate;
+use crate::gate::{PermissionGate, PublicOnlyResolver};
 
 #[derive(Clone, Debug)]
 pub struct HttpLimits {
@@ -54,6 +55,11 @@ impl HttpProxy {
         let client = Client::builder()
             .timeout(limits.timeout)
             .redirect(reqwest::redirect::Policy::none())
+            // 系统代理会让 reqwest 把域名交给代理再解析，完全绕过下面的 IP 过滤；
+            // 插件请求必须直连，否则 SSRF 防线对代理用户失效。
+            .no_proxy()
+            // 连接阶段再次过滤解析结果，堵住「预检时公网、建连时内网」的 DNS Rebinding。
+            .dns_resolver(Arc::new(PublicOnlyResolver))
             .user_agent("Capstan-Plugin-Host/0.1")
             .build()
             .map_err(|error| HostError::Network(error.to_string()))?;
@@ -80,6 +86,9 @@ impl HttpProxy {
             .map_err(|error| HostError::Network(error.to_string()))?;
         let mut headers = HeaderMap::new();
         for (name, value) in &request.headers {
+            if is_forbidden_header(name) {
+                continue;
+            }
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|error| HostError::Network(error.to_string()))?;
             let value = HeaderValue::from_str(value)
@@ -122,6 +131,26 @@ impl HttpProxy {
             body,
         })
     }
+}
+
+/// 插件不能覆写的逐跳/路由头。`Host` 会绕过虚拟主机与 SNI 判定，
+/// `Proxy-Authorization` 会泄露宿主代理凭据，`Content-Length`/`Transfer-Encoding`
+/// 与 reqwest 自己算出的长度冲突时可能造成请求阱歧义。
+fn is_forbidden_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "transfer-encoding"
+            | "content-length"
+            | "connection"
+            | "upgrade"
+            | "te"
+            | "trailer"
+            | "expect"
+            | "range"
+    )
 }
 
 #[cfg(test)]

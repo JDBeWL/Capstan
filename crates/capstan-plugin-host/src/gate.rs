@@ -2,11 +2,12 @@
 //! 不允许插件直接拿到 `reqwest::Client` 或文件句柄。
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use capstan_plugin_api::{Permission, PermissionSet};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use url::Url;
 
 use crate::error::HostError;
@@ -17,6 +18,7 @@ const DNS_CACHE_LIMIT: usize = 256;
 
 struct DnsEntry {
     checked_at: Instant,
+    /// 只缓存「解析成功且结论明确」的结果；解析失败不能当成公网地址缓存。
     private: bool,
 }
 
@@ -64,7 +66,9 @@ impl PermissionGate {
     pub fn authorize_url(&self, raw: &str) -> Result<Url, HostError> {
         let url = parse_http_url(&self.plugin, raw)?;
         let host = extract_host(&self.plugin, raw, &url)?;
-        if is_blocked_host(host) {
+        // 顺序很重要：IP 字面量判定是纯字符串运算，不需要解析；权限与白名单必须
+        // 在任何 DNS 查询之前完成，否则零权限插件就能用子域名编码把数据外泄出去。
+        if is_private_or_local_host(host) {
             self.require(Permission::PrivateNetwork)?;
             return Ok(url);
         }
@@ -75,6 +79,10 @@ impl PermissionGate {
                 url: raw.to_owned(),
             });
         }
+        // 已获授权的域名再做一次解析结果复核，拦截公网域名 A 记录指向内网的写法。
+        if resolves_to_private_or_local(host) {
+            self.require(Permission::PrivateNetwork)?;
+        }
         Ok(url)
     }
 
@@ -84,7 +92,7 @@ impl PermissionGate {
     pub fn authorize_media_url(&self, raw: &str) -> Result<Url, HostError> {
         let url = parse_http_url(&self.plugin, raw)?;
         let host = extract_host(&self.plugin, raw, &url)?;
-        if is_blocked_host(host) {
+        if is_private_or_local_host(host) {
             if self.permissions.allows_private_network() {
                 return Ok(url);
             }
@@ -93,7 +101,14 @@ impl PermissionGate {
                 url: raw.to_owned(),
             });
         }
+        // 域名白名单同样先于 DNS，只有被授权的媒体域名才允许解析。
         if !self.permissions.allows_media_host(host) {
+            return Err(HostError::NetworkDenied {
+                plugin: self.plugin.clone(),
+                url: raw.to_owned(),
+            });
+        }
+        if resolves_to_private_or_local(host) && !self.permissions.allows_private_network() {
             return Err(HostError::NetworkDenied {
                 plugin: self.plugin.clone(),
                 url: raw.to_owned(),
@@ -146,10 +161,8 @@ pub fn is_private_or_local_host(host: &str) -> bool {
 
 /// 在字面量判定之外再做一次 DNS 解析：插件把自己的公网域名 A 记录指向回环/内网时，
 /// 仅比对字符串无法发现，必须在放行前检查解析结果。
-fn is_blocked_host(host: &str) -> bool {
-    is_private_or_local_host(host) || resolves_to_private_or_local(host)
-}
-
+///
+/// 只应由已通过权限与白名单校验的调用方使用，否则会变成零权限 DNS 外泄通道。
 fn resolves_to_private_or_local(host: &str) -> bool {
     let normalized = normalize_host(host);
     // 已是 IP 字面量时上面的判定已经覆盖，无需再走一次解析。
@@ -163,10 +176,24 @@ fn resolves_to_private_or_local(host: &str) -> bool {
     {
         return entry.private;
     }
-    // 解析失败交给真正的连接阶段报错，这里不额外拦截，避免离线时误伤全部公网域名。
-    let private = (normalized.as_str(), 0u16)
-        .to_socket_addrs()
-        .is_ok_and(|addrs| addrs.map(|addr| addr.ip()).any(is_private_or_local_ip));
+    // 解析失败交给真正的连接阶段报错，这里不额外拦截，避免离线时误伤全部公网域名；
+    // 关键是不能把“失败”当作“公网”缓存 60 秒，后续连接期还有 [`PublicOnlyResolver`]
+    // 对每个实际连接地址做二次过滤。
+    let Ok(addrs) = (normalized.as_str(), 0u16).to_socket_addrs() else {
+        return false;
+    };
+    let mut private = false;
+    let mut any = false;
+    for addr in addrs {
+        any = true;
+        if is_private_or_local_ip(addr.ip()) {
+            private = true;
+            break;
+        }
+    }
+    if !any {
+        return false;
+    }
     if let Ok(mut entries) = cache.lock() {
         if entries.len() >= DNS_CACHE_LIMIT {
             entries.clear();
@@ -203,6 +230,12 @@ fn is_private_or_local_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
     let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
     let is_benchmark = octets[0] == 198 && matches!(octets[1], 18 | 19);
+    // 0.0.0.0/8 整段都是“本网络”，不只是 0.0.0.0 本身。
+    let is_this_network = octets[0] == 0;
+    // 192.0.0.0/24 是 IETF 协议专用段，常被内网设备误用。
+    let is_ietf_protocol = octets[0] == 192 && octets[1] == 0 && octets[2] == 0;
+    // 240.0.0.0/4（含 255.255.255.255）永远不是可路由公网地址。
+    let is_reserved = octets[0] >= 240;
     ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
@@ -212,16 +245,99 @@ fn is_private_or_local_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_documentation()
         || is_cgnat
         || is_benchmark
+        || is_this_network
+        || is_ietf_protocol
+        || is_reserved
 }
 
 fn is_private_or_local_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return is_private_or_local_ipv4(mapped);
+    // `to_ipv4` 同时覆盖 IPv4-mapped（::ffff:a.b.c.d）与已废弃的 IPv4-compatible
+    // 形式（::a.b.c.d）；后者可被用来绕过只检查 mapped 前缀的实现。
+    if let Some(v4) = ip.to_ipv4() {
+        return is_private_or_local_ipv4(v4);
     }
     let segments = ip.segments();
     let is_unique_local = (segments[0] & 0xfe00) == 0xfc00;
     let is_link_local = (segments[0] & 0xffc0) == 0xfe80;
-    ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || is_unique_local || is_link_local
+    let is_site_local = (segments[0] & 0xffc0) == 0xfec0;
+    let is_documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
+    // NAT64 64:ff9b::/96 内嵌一个 IPv4 地址。
+    let nat64_v4 = (segments[0] == 0x0064
+        && segments[1] == 0xff9b
+        && segments[2] == 0
+        && segments[3] == 0
+        && segments[4] == 0
+        && segments[5] == 0)
+        .then(|| {
+            Ipv4Addr::new(
+                (segments[6] >> 8) as u8,
+                segments[6] as u8,
+                (segments[7] >> 8) as u8,
+                segments[7] as u8,
+            )
+        });
+    if let Some(v4) = nat64_v4 {
+        return is_private_or_local_ipv4(v4);
+    }
+    // 6to4 2002::/16 把 IPv4 放在第 2、3 段。
+    if segments[0] == 0x2002 {
+        let v4 = Ipv4Addr::new(
+            (segments[1] >> 8) as u8,
+            segments[1] as u8,
+            (segments[2] >> 8) as u8,
+            segments[2] as u8,
+        );
+        if is_private_or_local_ipv4(v4) {
+            return true;
+        }
+    }
+    // Teredo 2001:0000::/32 的客户端地址通常映射到私有 IPv4，整段按非公网处理。
+    let is_teredo = segments[0] == 0x2001 && segments[1] == 0;
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_unique_local
+        || is_link_local
+        || is_site_local
+        || is_documentation
+        || is_teredo
+}
+
+/// 只有可路由的公网单播地址才返回 `true`。连接期 DNS 解析器与预检共用这一判定。
+#[must_use]
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    !is_private_or_local_ip(ip)
+}
+
+/// 连接阶段的 DNS 解析器：在真正建立 TCP 连接前过滤所有非公网地址。
+///
+/// 仅靠请求前的字符串/DNS 预检无法防住 DNS Rebinding：预检时域名指向公网，
+/// `reqwest` 建连时再解析一次可能已变回 `127.0.0.1`。把过滤放在 `Resolve`
+/// 内部，预检与建连使用同一套判定，攻击窗口随之消失。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PublicOnlyResolver;
+
+impl Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let resolved = tokio_blocking_resolve(&host)
+                .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?;
+            if resolved.is_empty() {
+                return Err("域名没有解析到任何地址".into());
+            }
+            if resolved.iter().any(|addr| !is_public_ip(addr.ip())) {
+                return Err(format!("域名 {host} 解析到非公网地址，已拦截").into());
+            }
+            Ok(Box::new(resolved.into_iter()) as Addrs)
+        })
+    }
+}
+
+fn tokio_blocking_resolve(host: &str) -> std::io::Result<Vec<SocketAddr>> {
+    // `reqwest::blocking` 在自己的运行时线程上轮询该 future；这里同步解析一次，
+    // 与预检行为一致，避免额外引入异步 DNS 依赖。
+    (host, 0u16).to_socket_addrs().map(Iterator::collect)
 }
 
 #[cfg(test)]

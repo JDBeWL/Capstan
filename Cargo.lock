@@ -878,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-audio"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "ape-decoder",
  "async-channel",
@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-lyrics"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "capstan-core",
@@ -954,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-pkg"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "capstan-plugin-api",
  "capstan-theme",
@@ -983,7 +983,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-plugin-host"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "capstan-pkg",
  "capstan-plugin-api",
@@ -1001,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-plugin-wasm"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "capstan-plugin-api",
  "capstan-plugin-host",
@@ -1028,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-taskbar"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-channel",
  "image",
