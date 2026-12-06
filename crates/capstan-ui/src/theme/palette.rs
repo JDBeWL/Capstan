@@ -2,6 +2,7 @@ use super::runtime;
 use std::cell::RefCell;
 
 use super::*;
+use crate::platform::Rgba;
 use capstan_theme::{Rgba8, ThemeTokens};
 
 /// 主题能力族。由主题包的几何与槽位推导，不再是主题名。

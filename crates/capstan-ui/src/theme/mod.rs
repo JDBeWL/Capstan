@@ -16,5 +16,12 @@ use serde::{Deserialize, Serialize};
 use crate::platform::*;
 
 pub use palette::*;
+
+/// 输入框、搜索框的底色。`theme` 模块同时 glob 引入平台与调色板，
+/// 这里显式定义同名入口，避免 macOS 上解析到 GPUI 的 `surface`。
+pub fn surface() -> Rgba {
+    palette::surface()
+}
+
 pub use surface::SurfaceRenderer;
 pub use tokens::*;

@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use gpui::Context;
+use crate::platform::Context;
 
 use crate::components::sidebar::Listing;
 use crate::entities::RepeatState;
