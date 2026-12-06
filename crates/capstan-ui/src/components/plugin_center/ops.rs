@@ -193,10 +193,15 @@ impl PluginCenterView {
                                 && let Some((image, _)) =
                                     crate::common::qrcode::render_qr_image(&data, 200)
                             {
-                                draft.account_qr_cache = Some((data, image));
+                                // 新二维码就位时把旧图交还图集，不能只依赖 Arc 释放。
+                                if let Some((_, old)) =
+                                    draft.account_qr_cache.replace((data, image))
+                                {
+                                    cx.drop_image(old, None);
+                                }
                             }
-                        } else {
-                            draft.account_qr_cache = None;
+                        } else if let Some((_, old)) = draft.account_qr_cache.take() {
+                            cx.drop_image(old, None);
                         }
                         let has_qr_now = poll_ms.is_some();
                         draft.account_blocks = blocks;

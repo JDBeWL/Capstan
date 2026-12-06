@@ -6,6 +6,9 @@ mod backend;
 mod device;
 mod error;
 mod render;
+// 仅这个模块需要 Win32 FFI；crate 其余部分仍受 `unsafe_code = "deny"` 约束。
+#[allow(unsafe_code)]
+mod rt;
 
 pub use backend::ExclusiveBackend;
 pub use capstan_audio::{

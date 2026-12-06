@@ -59,6 +59,41 @@ fn control(controls: &Controls, index: usize) -> Arc<FakeControl> {
     Arc::clone(&controls.lock().expect("controls lock")[index])
 }
 
+#[test]
+fn end_of_track_silence_is_not_counted_as_underrun() {
+    let (mut renderer, _responses, _controls) = configured();
+    let generation = renderer.shared.begin_producer();
+    renderer
+        .shared
+        .done_flag()
+        .store(generation, Ordering::Release);
+
+    renderer.pump();
+
+    assert_eq!(
+        renderer.underrun.samples, 0,
+        "推送线程已完工后的静音是曲尾补齐，不该记成欠载"
+    );
+    assert_eq!(
+        renderer.shared.starved.load(Ordering::Acquire),
+        0,
+        "曲尾静音也不该计入 starved"
+    );
+}
+
+#[test]
+fn missing_samples_before_producer_done_are_counted() {
+    let (mut renderer, _responses, _controls) = configured();
+
+    renderer.pump();
+
+    assert!(
+        renderer.underrun.samples > 0,
+        "推送线程还在写却读不到数据，才是真正的欠载"
+    );
+    assert!(renderer.shared.starved.load(Ordering::Acquire) > 0);
+}
+
 /// 5ms 等不到设备事件是正常轮询，不能把流打断。
 #[test]
 fn a_wait_timeout_is_not_treated_as_a_device_failure() {

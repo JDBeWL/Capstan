@@ -1,6 +1,6 @@
 [package]
 name = "capstan-audio-exclusive"
-version = "0.4.1"
+version = "0.4.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -15,6 +15,10 @@ capstan-audio-simd = { path = "../capstan-audio-simd" }
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.26"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+] }
 
 # 同 capstan-audio-simd 的说明：本 crate 用的是 wasapi 的安全封装，全程零 unsafe，
 # 所以可以和 workspace 共用同一套规则（含 `unsafe_code = "forbid"`）。
@@ -22,6 +26,35 @@ wasapi = "0.26"
 cpal = "0.18"
 tempfile = "3"
 
-[lints]
-workspace = true
+# 本 crate 需要一小块 Win32 FFI 来注册 MMCSS（Pro Audio）。整体仍禁止 unsafe，
+# 只对 `rt` 模块局部放行，并由该模块集中写 SAFETY 注释。
+[lints.rust]
+unsafe_code = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+elided_lifetimes_in_paths = "allow"
+unused_lifetimes = "warn"
+
+# 与根 `Cargo.toml` 保持一致，避免实时线程成为 lint 盲区。
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+clone_on_ref_ptr = "warn"
+needless_pass_by_value = "warn"
+too_many_arguments = "allow"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+float_cmp = "allow"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+unreadable_literal = "allow"
+wildcard_imports = "allow"
+too_many_lines = "allow"
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+assert_is_empty = "allow"
+struct_excessive_bools = "allow"
 

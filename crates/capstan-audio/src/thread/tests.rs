@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,6 +11,8 @@ use crate::command::PlayerCommand;
 use crate::device::AudioDeviceInfo;
 use crate::error::{AudioError, Result};
 use crate::event::{OutputMode, PlaybackState, PlayerEvent};
+use crate::net::{ByteStreamSource, CustomSourceFactory, MediaInput};
+use crate::pipeline::PreparedTrack;
 use crate::snapshot::Snapshot;
 
 struct NullBackend;
@@ -111,6 +114,137 @@ fn thread(open: OpenFn) -> (AudioThread, crate::EventReceiver, Arc<Snapshot>) {
         pending_load: None,
     };
     (thread, events_rx, snapshot)
+}
+
+#[test]
+fn a_lost_remote_stream_is_rebuilt_from_media_input() {
+    let opens = Arc::new(AtomicUsize::new(0));
+    let opened = Arc::clone(&opens);
+    let (mut thread, _events, snapshot) = thread(Box::new(move |_| {
+        opened.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(RecoveringBackend))
+    }));
+
+    let input = remote_wav_input();
+    thread.current = Some(input.clone());
+    snapshot.set_state(PlaybackState::Playing);
+    snapshot.set_position(Duration::from_millis(250));
+    snapshot.set_duration(Duration::from_secs(1));
+
+    let notices = Arc::new(Mutex::new(VecDeque::new()));
+    notices
+        .lock()
+        .expect("notices lock")
+        .push_back(BackendNotice::Lost(AudioError::Exclusive(
+            "远程流中断".to_owned(),
+        )));
+    thread.backend = Some(Box::new(NoticeBackend {
+        notices: Arc::clone(&notices),
+        finished: false,
+    }));
+
+    thread.tick();
+
+    assert_eq!(
+        opens.load(Ordering::Relaxed),
+        1,
+        "远程流失联后应重新打开一条输出流"
+    );
+    assert!(thread.backend.is_some(), "恢复后应有可用的新后端");
+    assert_eq!(snapshot.state(), PlaybackState::Playing);
+    assert_eq!(
+        thread.current.as_ref().map(MediaInput::display_path),
+        Some(input.display_path()),
+        "恢复不能把远程输入降级成本地路径"
+    );
+}
+
+/// 远程输入测试桩：每次打开都返回同一段 1 秒静音 WAV。
+fn remote_wav_input() -> MediaInput {
+    struct MemSource(std::io::Cursor<Vec<u8>>);
+    impl Read for MemSource {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    impl Seek for MemSource {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+    impl ByteStreamSource for MemSource {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.0.get_ref().len() as u64)
+        }
+    }
+
+    let sample_rate: u32 = 44_100;
+    let channels: u16 = 2;
+    let frames = sample_rate as usize;
+    let block_align = channels * 2;
+    let data_len = (frames * usize::from(block_align)) as u32;
+    let mut bytes = Vec::with_capacity(44 + data_len as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&channels.to_le_bytes());
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
+    bytes.extend_from_slice(&block_align.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    bytes.resize(44 + data_len as usize, 0);
+
+    let factory = CustomSourceFactory::new(move || {
+        Ok(Box::new(MemSource(std::io::Cursor::new(bytes.clone()))))
+    });
+    MediaInput::custom(
+        "plugin://test/remote-track",
+        Some("wav".to_owned()),
+        false,
+        factory,
+    )
+}
+
+struct RecoveringBackend;
+
+impl AudioBackend for RecoveringBackend {
+    fn load(&mut self, _path: &Path, _autoplay: bool) -> Result<Duration> {
+        Ok(Duration::from_secs(1))
+    }
+
+    fn load_prepared(&mut self, _prepared: PreparedTrack, _autoplay: bool) -> Result<Duration> {
+        Ok(Duration::from_secs(1))
+    }
+
+    fn play(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn pause(&mut self) {}
+
+    fn stop(&mut self) {}
+
+    fn seek(&mut self, _position: Duration) -> Result<()> {
+        Ok(())
+    }
+
+    fn set_volume(&mut self, _volume: f32) {}
+
+    fn position(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    fn is_finished(&self) -> bool {
+        false
+    }
 }
 
 #[test]

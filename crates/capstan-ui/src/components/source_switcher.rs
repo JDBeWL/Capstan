@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::common::thousands;
 use crate::components::SettingsEntity;
@@ -24,22 +24,40 @@ struct CachedIcon {
     modified: Option<SystemTime>,
     len: u64,
     image: Option<Arc<RenderImage>>,
+    /// 上次校验磁盘指纹的时刻。图标在会话内几乎不变，没有必要每帧 stat。
+    checked: Instant,
 }
 
 static PLUGIN_ICON_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedIcon>>> = OnceLock::new();
 
+/// 图标文件最多每 2 秒复核一次，避免渲染线程每帧对每个插件做一次 `metadata`。
+const ICON_RECHECK: Duration = Duration::from_secs(2);
+
 /// 解码并缓存插件包内的品牌图标（PNG、WebP 或 JPEG），按文件长度与修改时间失效旧图。
 pub(crate) fn cached_plugin_icon(path: &Path) -> Option<Arc<RenderImage>> {
-    let meta = std::fs::metadata(path).ok()?;
-    let len = meta.len();
-    let modified = meta.modified().ok();
     let cache = PLUGIN_ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     {
         let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = guard.get(path)
+            && entry.checked.elapsed() < ICON_RECHECK
+        {
+            return entry.image.clone();
+        }
+    }
+    let Ok(meta) = std::fs::metadata(path) else {
+        // 文件暂时读不到时保留上一次成功解码的图，不要因为一次 stat 失败让图标闪没。
+        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        return guard.get(path).and_then(|entry| entry.image.clone());
+    };
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    {
+        let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(path)
             && entry.len == len
             && entry.modified == modified
         {
+            entry.checked = Instant::now();
             return entry.image.clone();
         }
     }
@@ -54,9 +72,19 @@ pub(crate) fn cached_plugin_icon(path: &Path) -> Option<Arc<RenderImage>> {
             modified,
             len,
             image: decoded.clone(),
+            checked: Instant::now(),
         },
     );
     decoded
+}
+
+/// 插件安装/卸载/升级后取走整张图标表，由持有 `cx` 的调用方归还显存。
+pub(crate) fn take_plugin_icon_cache() -> Vec<Arc<RenderImage>> {
+    let Some(cache) = PLUGIN_ICON_CACHE.get() else {
+        return Vec::new();
+    };
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.drain().filter_map(|(_, entry)| entry.image).collect()
 }
 
 fn decode_icon_file(path: &Path) -> Option<Arc<RenderImage>> {

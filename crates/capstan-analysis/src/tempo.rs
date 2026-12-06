@@ -199,13 +199,15 @@ fn estimate_stability(signal: &[f32], global_bpm: f32, fallback: f32) -> f32 {
 
     let max_lag = ((60.0 * FRAME_RATE / MIN_BPM) * 4.5).ceil() as usize;
     let mut local_bpms = Vec::new();
+    // 同一个 FftPlanner 复用窗口长度相同的 plan，避免每个 4 秒窗口重建 FFT 计划。
+    let mut planner = FftPlanner::<f32>::new();
 
     let mut start = 0;
     while start + win <= signal.len() {
         let slice = &signal[start..start + win];
         let energy: f32 = slice.iter().map(|v| v * v).sum::<f32>() / slice.len() as f32;
         if energy > 1e-4 {
-            let acf = autocorrelation(slice, max_lag.min(slice.len() / 2));
+            let acf = autocorrelation_with(&mut planner, slice, max_lag.min(slice.len() / 2));
             let (cands, _, _) = search_candidates(&acf, None);
             if let Some(&(mut bpm, _)) = cands.first() {
                 // 折算到与全局速度最接近的八度，避免单个窗口八度跳变误伤稳定性。
@@ -236,6 +238,11 @@ fn estimate_stability(signal: &[f32], global_bpm: f32, fallback: f32) -> f32 {
 
 /// 经 FFT 计算去均值后的归一化自相关，返回 `0..=max_lag`。
 fn autocorrelation(signal: &[f32], max_lag: usize) -> Vec<f32> {
+    let mut planner = FftPlanner::<f32>::new();
+    autocorrelation_with(&mut planner, signal, max_lag)
+}
+
+fn autocorrelation_with(planner: &mut FftPlanner<f32>, signal: &[f32], max_lag: usize) -> Vec<f32> {
     let n = signal.len();
     if n < 4 || max_lag == 0 {
         return vec![0.0; max_lag + 1];
@@ -249,7 +256,6 @@ fn autocorrelation(signal: &[f32], max_lag: usize) -> Vec<f32> {
     }
     buf.resize(fft_len, Complex::new(0.0, 0.0));
 
-    let mut planner = FftPlanner::<f32>::new();
     let forward = planner.plan_fft_forward(fft_len);
     let inverse = planner.plan_fft_inverse(fft_len);
     forward.process(&mut buf);

@@ -181,12 +181,25 @@ impl TrackAnalysis {
 
     /// 指定时刻所在的小节序号。早于第一个小节线返回 `None`。
     pub fn bar_at(&self, time: f32) -> Option<usize> {
-        let downbeats = self.downbeats();
-        if downbeats.is_empty() || time < downbeats[0] {
+        let phase = usize::from(self.downbeat_phase % 4);
+        if phase >= self.beats.len() {
             return None;
         }
-        let pos = downbeats.partition_point(|&t| t <= time);
-        pos.checked_sub(1)
+        if time < self.beats[phase] {
+            return None;
+        }
+        // 直接在 beats 上按 4 拍步长二分，避免每次调用 `downbeats()` 分配整条 Vec。
+        let bars = (self.beats.len() - phase).div_ceil(4);
+        let (mut low, mut high) = (0usize, bars);
+        while low < high {
+            let mid = low.midpoint(high);
+            if self.beats[phase + mid * 4] <= time {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        low.checked_sub(1)
     }
 
     /// 全部乐句边界时刻，单位秒。

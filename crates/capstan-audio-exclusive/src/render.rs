@@ -146,6 +146,10 @@ pub fn run(
         responses: responses.clone(),
     };
 
+    crate::rt::init_logging();
+    // 守卫必须活到线程结束，`Drop` 时才会归还 MMCSS 凭据。
+    let _priority = crate::rt::AudioPriority::promote();
+
     log::info!("独占输出渲染线程已启动");
 
     loop {
@@ -406,13 +410,13 @@ impl Renderer {
         if filled < needed {
             // 环内暂无数据。其余部分保持静音，即欠载状态；此处不得阻塞实时线程。
             let missing = needed - filled;
-            // 曲尾推送线程已结束，该段静音为有意补齐，不计入欠载。
+            // 曲尾推送线程已结束，该段静音为有意补齐，不计入欠载，也不写日志。
             if !self.shared.producer_done() {
                 self.shared
                     .starved
                     .fetch_add(missing as u64, Ordering::Relaxed);
+                self.underrun.record(missing);
             }
-            self.underrun.record(missing);
         }
 
         let gain = self.volume * self.fade.factor;
@@ -578,7 +582,8 @@ impl Underrun {
     fn record(&mut self, missing: usize) {
         self.samples += missing as u64;
         if self.since.elapsed() >= UNDERRUN_REPORT {
-            log::warn!("独占输出欠载：丢失 {} 采样", self.samples);
+            // 实时线程不能直接拿日志锁或写盘；交给独立线程处理。
+            crate::rt::report_underrun(self.samples);
             self.reset();
         }
     }

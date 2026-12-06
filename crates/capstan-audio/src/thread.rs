@@ -612,13 +612,14 @@ impl AudioThread {
     }
 
     /// 换完输出流之后把当前曲目接回原来的位置与播放状态。
-    fn restore_after_switch(&mut self) {
+    /// 返回是否成功接回；远程流失联时也复用它按 `MediaInput` 重建。
+    fn restore_after_switch(&mut self) -> bool {
         let Some(input) = self.current.clone() else {
-            return;
+            return false;
         };
         let state = self.snapshot.state();
         if matches!(state, PlaybackState::Idle | PlaybackState::Stopped) {
-            return;
+            return false;
         }
 
         let position = if input.is_live() {
@@ -669,13 +670,15 @@ impl AudioThread {
                 });
                 self.emit_state();
                 self.announce_output();
+                true
             }
             Some(Err(err)) => {
                 self.snapshot.set_state(PlaybackState::Idle);
                 let _ = self.events.send(PlayerEvent::Error(err.to_string()));
                 self.emit_state();
+                false
             }
-            None => {}
+            None => false,
         }
     }
 
@@ -1270,6 +1273,30 @@ impl AudioThread {
         for notice in notices {
             match notice {
                 BackendNotice::Lost(err) => {
+                    // 远程流的后端只认 `display_path`，自己重开会把 https 当本地文件。
+                    // 控制线程手上还有原始 `MediaInput`（含请求头、续签回调），直接按它
+                    // 重建一条新流并恢复到快照位置，比等后端退避重试更彻底。
+                    if self.current.as_ref().is_some_and(MediaInput::is_remote)
+                        && !matches!(
+                            self.snapshot.state(),
+                            PlaybackState::Idle | PlaybackState::Stopped
+                        )
+                    {
+                        if let Some(mut backend) = self.backend.take() {
+                            backend.stop();
+                        }
+                        self.open_failed = false;
+                        if self.restore_after_switch() {
+                            self.seen_content = false;
+                            self.ended_reported = false;
+                            continue;
+                        }
+                        // 恢复失败时 `restore_after_switch` 已发过 Error 并把状态置 Idle。
+                        self.seen_content = false;
+                        self.ended_reported = true;
+                        self.emit_state();
+                        continue;
+                    }
                     let _ = self.events.send(PlayerEvent::Error(err.to_string()));
                     if self.snapshot.state().is_playing() {
                         self.snapshot.set_state(PlaybackState::Paused);
@@ -1314,6 +1341,20 @@ impl AudioThread {
                 }
             }
         }
+
+        // 远程流失联时上面可能已经换了一条新后端；进度必须从新流重新取，
+        // 否则会把旧流的 0/末位置写回快照。
+        let (position, finished, mixing, mix_progress) =
+            self.backend
+                .as_deref()
+                .map_or((position, finished, mixing, mix_progress), |backend| {
+                    (
+                        backend.position(),
+                        backend.is_finished(),
+                        backend.is_mixing(),
+                        backend.mix_progress(),
+                    )
+                });
 
         self.snapshot.update_frame(position, mixing, mix_progress);
 

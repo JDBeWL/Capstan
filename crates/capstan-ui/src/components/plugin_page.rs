@@ -25,6 +25,9 @@ const MIN_POLL_MS: u64 = 500;
 const MAX_POLL_MS: u64 = 60_000;
 const QR_DISPLAY_PX: f32 = 196.0;
 const MAX_IMAGE_DIM: u32 = 1024;
+/// 页面可能长时间轮询二维码/图片；缓存必须有上限，否则每张 `RenderImage` 都会长期占着图集。
+const QR_CACHE_CAP: usize = 8;
+const IMAGE_CACHE_CAP: usize = 24;
 
 /// 把宿主侧 [`CustomByteStreamReader`] 适配为 `capstan-audio` 的 [`ByteStreamSource`]。
 struct HostCustomByteSource(Box<dyn CustomByteStreamReader>);
@@ -953,7 +956,7 @@ pub struct PluginPageView {
     search_input: Entity<InputState>,
     search_query: Option<String>,
     search_action_id: String,
-    blocks: Vec<Block>,
+    blocks: Arc<[Block]>,
     page_cache: HashMap<(String, String), Vec<Block>>,
     last_catalog_revision: u64,
     loaded_key: Option<(String, String)>,
@@ -1008,7 +1011,7 @@ impl PluginPageView {
             search_input,
             search_query: None,
             search_action_id: String::new(),
-            blocks: Vec::new(),
+            blocks: Arc::from([]),
             page_cache: HashMap::new(),
             last_catalog_revision,
             loaded_key: None,
@@ -1066,7 +1069,7 @@ impl PluginPageView {
             self.loading = false;
             self.error = None;
             self.update_search_action(&cached);
-            self.blocks = cached;
+            self.blocks = Arc::from(cached);
             self.schedule_poll_if_needed(cx);
             return;
         }
@@ -1126,7 +1129,7 @@ impl PluginPageView {
                         if cacheable && active_poll_interval_ms(&blocks).is_none() {
                             this.page_cache.insert(expected_key.clone(), blocks.clone());
                         }
-                        this.blocks = blocks;
+                        this.blocks = Arc::from(blocks);
                         this.error = None;
                         this.schedule_poll_if_needed(cx);
                         if force_refresh {
@@ -1136,7 +1139,7 @@ impl PluginPageView {
                     }
                     Err(error) => {
                         if show_loading {
-                            this.blocks.clear();
+                            this.blocks = Arc::from([]);
                         }
                         this.poll_task = None;
                         this.error = Some(error.to_string());
@@ -1425,18 +1428,37 @@ impl PluginPageView {
         .detach();
     }
 
-    fn cached_qr(&mut self, data: &str) -> Option<(Arc<RenderImage>, u32)> {
+    fn cached_qr(&mut self, data: &str, cx: &mut Context<Self>) -> Option<(Arc<RenderImage>, u32)> {
         let key = fnv1a_bytes(data.as_bytes());
         if let Some(entry) = self.qr_cache.get(&key) {
             return Some((Arc::clone(&entry.0), entry.1));
         }
         let rendered = crate::common::qrcode::render_qr_image(data, QR_DISPLAY_PX as u32)?;
+        let evicted: Vec<_> = if self.qr_cache.len() >= QR_CACHE_CAP {
+            self.qr_cache
+                .keys()
+                .next()
+                .copied()
+                .and_then(|key| self.qr_cache.remove(&key))
+                .map(|(image, _)| image)
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.qr_cache
             .insert(key, (Arc::clone(&rendered.0), rendered.1));
+        for image in evicted {
+            cx.drop_image(image, None);
+        }
         Some(rendered)
     }
 
-    fn cached_image(&mut self, bytes: &[u8]) -> Option<(Arc<RenderImage>, u32, u32)> {
+    fn cached_image(
+        &mut self,
+        bytes: &[u8],
+        cx: &mut Context<Self>,
+    ) -> Option<(Arc<RenderImage>, u32, u32)> {
         if bytes.is_empty() {
             return None;
         }
@@ -1445,8 +1467,23 @@ impl PluginPageView {
             return Some((Arc::clone(&entry.0), entry.1, entry.2));
         }
         let decoded = decode_plugin_image(bytes)?;
+        let evicted: Vec<_> = if self.image_cache.len() >= IMAGE_CACHE_CAP {
+            self.image_cache
+                .keys()
+                .next()
+                .copied()
+                .and_then(|key| self.image_cache.remove(&key))
+                .map(|(image, _, _)| image)
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.image_cache
             .insert(key, (Arc::clone(&decoded.0), decoded.1, decoded.2));
+        for image in evicted {
+            cx.drop_image(image, None);
+        }
         Some(decoded)
     }
 }
@@ -1707,7 +1744,7 @@ impl Render for PluginPageView {
                     .child("插件没有返回任何内容。"),
             );
         } else {
-            let blocks = self.blocks.clone();
+            let blocks = Arc::clone(&self.blocks);
             let plugin_id = page
                 .as_ref()
                 .map_or_else(String::new, |entry| entry.plugin_id.clone());
@@ -1926,7 +1963,7 @@ impl PluginPageView {
                 alt,
                 poll_interval_ms,
                 ..
-            } => self.render_image_block(bytes, alt.as_deref(), *poll_interval_ms),
+            } => self.render_image_block(bytes, alt.as_deref(), *poll_interval_ms, cx),
         }
     }
 
@@ -1938,7 +1975,7 @@ impl PluginPageView {
         poll_interval_ms: Option<u32>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let qr = self.cached_qr(data);
+        let qr = self.cached_qr(data, cx);
         let copy_data = data.to_owned();
         let mut card = div()
             .flex()
@@ -2074,8 +2111,9 @@ impl PluginPageView {
         bytes: &[u8],
         alt: Option<&str>,
         poll_interval_ms: Option<u32>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
-        let decoded = self.cached_image(bytes);
+        let decoded = self.cached_image(bytes, cx);
         let mut card = div()
             .flex()
             .flex_col()

@@ -447,7 +447,25 @@ fn decode_and_bake(asset: AssetId, bake: BakeMode) -> Option<Arc<RenderImage>> {
 }
 
 fn get_image(window: &mut Window, asset: AssetId, bake: BakeMode) -> Option<Arc<RenderImage>> {
-    let key = (crate::theme::runtime::generation(), asset, bake);
+    let generation = crate::theme::runtime::generation();
+    // 主题换代会换掉整套贴图；旧代次的图集条目如果不主动释放，会一直留在显存里。
+    let stale = ASSET_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let mut stale = Vec::new();
+        cache.retain(|(k, image)| {
+            if k.0 == generation {
+                true
+            } else {
+                stale.push(Arc::clone(image));
+                false
+            }
+        });
+        stale
+    });
+    for old in stale {
+        window.drop_image(old).ok();
+    }
+    let key = (generation, asset, bake);
     let hit = ASSET_CACHE.with(|cache| {
         cache
             .borrow()
@@ -485,6 +503,8 @@ thread_local! {
 
 /// 高倍放大上限（物理像素），避免小图标按极端窗口尺寸无限扩张。
 const MAX_UPSCALE_PX: u32 = 1024;
+/// 拖窗口时目标尺寸每帧都在变；量化后同一档内复用同一张烘好的贴图。
+const TARGET_STEP_PX: u32 = 32;
 
 /// 在预乘 alpha 空间使用 `Lanczos3` 放大位图，避免直通 alpha 插值产生暗边，
 /// 同时显著缓解低分辨率贴图直接交由 GPU 双线性拉伸造成的发糊。
@@ -558,13 +578,35 @@ fn get_theme_image_scaled(
     borders: [u32; 4],
     target_size: Option<(u32, u32)>,
 ) -> Option<(Arc<RenderImage>, u32, u32)> {
-    let key = (
-        crate::theme::runtime::generation(),
-        asset.to_owned(),
-        bake,
-        borders,
-        target_size,
-    );
+    let target_size = target_size.map(|(width, height)| {
+        let snap = |value: u32| {
+            value
+                .max(1)
+                .div_ceil(TARGET_STEP_PX)
+                .saturating_mul(TARGET_STEP_PX)
+                .min(MAX_UPSCALE_PX)
+        };
+        (snap(width), snap(height))
+    });
+    let generation = crate::theme::runtime::generation();
+    // 与 `ASSET_CACHE` 同理：旧代次的缩放/切片结果在换主题后不会再被命中。
+    let stale = THEME_ASSET_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let mut stale = Vec::new();
+        cache.retain(|(k, image)| {
+            if k.0 == generation {
+                true
+            } else {
+                stale.push(Arc::clone(&image.0));
+                false
+            }
+        });
+        stale
+    });
+    for old in stale {
+        window.drop_image(old).ok();
+    }
+    let key = (generation, asset.to_owned(), bake, borders, target_size);
     let hit = THEME_ASSET_CACHE.with(|cache| {
         cache
             .borrow()

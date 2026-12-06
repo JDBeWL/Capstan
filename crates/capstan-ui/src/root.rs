@@ -457,6 +457,10 @@ impl RootView {
 
     /// 插件安装、启停、登录或客制化变更后的统一刷新入口。
     fn on_plugins_changed(&mut self, cx: &mut Context<Self>) {
+        // 插件包可能换了图标；旧图先交还 GPUI 图集，再清空缓存。
+        for image in crate::components::source_switcher::take_plugin_icon_cache() {
+            cx.drop_image(image, None);
+        }
         self.refresh_plugin_pages(cx);
         self.plugin_page
             .update(cx, PluginPageView::invalidate_cache);
