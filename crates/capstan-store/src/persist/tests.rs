@@ -219,12 +219,14 @@ fn clear_cover_index_removes_only_cover_index_rows() {
     handle.save_likes(vec![id]);
     handle.flush();
     handle.cover_index_record(id, Some(100), Some(200), 0xdead_beef);
+    handle.flush();
     assert_eq!(
         handle.cover_index_lookup(id, Some(100), Some(200)),
         Some(0xdead_beef)
     );
 
     handle.clear_cover_index();
+    handle.flush();
 
     assert_eq!(handle.cover_index_lookup(id, Some(100), Some(200)), None);
     assert_eq!(

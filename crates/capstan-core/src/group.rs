@@ -310,10 +310,17 @@ pub fn artist_keys_str(artist: Option<&str>) -> Vec<&str> {
         .map(str::trim)
         .filter(|part| !part.is_empty())
         .collect();
-    if keys.is_empty() {
-        keys.push(UNKNOWN_ARTIST);
+    // 同一首曲目里重复写同一个艺术家（`A / A`）时不能双倍计数。
+    let mut unique: Vec<&str> = Vec::with_capacity(keys.len());
+    for key in keys.drain(..) {
+        if !unique.contains(&key) {
+            unique.push(key);
+        }
     }
-    keys
+    if unique.is_empty() {
+        unique.push(UNKNOWN_ARTIST);
+    }
+    unique
 }
 
 /// 某个艺术家字段是否包含 `key`，不分配 `Vec`。作用域筛选每帧都要过整库，

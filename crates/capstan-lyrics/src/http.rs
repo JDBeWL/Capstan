@@ -173,21 +173,28 @@ impl Semaphore {
     }
 
     fn acquire(&self, control: &RequestControl) -> Result<SemaphorePermit<'_>, LyricsError> {
-        control.check()?;
-        let mut permits = self
-            .permits
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while *permits == 0 {
-            control.wait(POLL_INTERVAL)?;
-            permits = self
+        loop {
+            // 取消检查与等待都不能在持锁时做：旧实现持着 `permits` 互斥锁
+            // `thread::sleep(20ms)`，归还许可的线程也会被同一把锁堵住。
+            control.check()?;
+            let mut permits = self
+                .permits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *permits > 0 {
+                *permits -= 1;
+                return Ok(SemaphorePermit { semaphore: self });
+            }
+            drop(permits);
+            let permits = self
+                .permits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = self
                 .available
                 .wait_timeout(permits, POLL_INTERVAL)
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        *permits -= 1;
-        Ok(SemaphorePermit { semaphore: self })
     }
 }
 

@@ -123,7 +123,7 @@ pub fn auto_candidates<'a>(
         });
         if let Some(existing) = existing {
             let (_, old_score, _) = unique[existing];
-            if candidate_score < old_score {
+            if candidate_score > old_score {
                 unique[existing] = (candidate, candidate_score, index);
             }
         } else {

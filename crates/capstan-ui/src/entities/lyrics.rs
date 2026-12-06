@@ -904,7 +904,12 @@ impl LyricsEntity {
         let service_error = self.service_error.clone();
         let plugin_host = self.plugin_host.clone();
         let write_lock = Arc::clone(&self.write_lock);
-        let cancel = Arc::new(AtomicBool::new(false));
+        // 复用 `begin_track` 创建的取消标志：预算超时定时器持有的是同一个 Arc，
+        // 这里重建一个新实例会让超时后的取消永远传不到后台请求。
+        let cancel = self
+            .auto_cancel
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         self.auto_cancel = Some(Arc::clone(&cancel));
         self.auto_network_active = true;
         let worker_cancel = Arc::clone(&cancel);

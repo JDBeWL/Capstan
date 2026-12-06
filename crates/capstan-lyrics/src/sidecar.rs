@@ -75,7 +75,7 @@ fn replace_sidecars_with_rename(
     rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), LyricsError> {
     if mode == ReplaceMode::Overwrite {
-        return overwrite_sidecars(temporary, target, existing, rename);
+        return overwrite_sidecars(temporary, target, existing, allocate, rename);
     }
     let backups = match existing
         .iter()
@@ -112,32 +112,73 @@ fn replace_sidecars_with_rename(
     Ok(())
 }
 
-/// 不留备份的替换：先删掉旧侧文件，再把临时文件改名就位。
-/// 留着备份必须先把旧文件改名走，而 Windows 上 `rename` 的目标存在就会失败，
-/// 所以「不备份」只能选择删除。旧内容就此消失，调用方必须在界面上问过用户。
+/// 不留备份的替换：旧侧文件先改名到临时备份，新文件就位成功后再删备份；
+/// 任何一步失败都能把旧文件恢复回来，不会出现「旧的删了、新的没装上」的双丢。
 fn overwrite_sidecars(
     temporary: &Path,
     target: &Path,
     existing: &[PathBuf],
+    allocate: &dyn Fn(&Path) -> Result<PathBuf, LyricsError>,
     rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), LyricsError> {
-    for old in existing {
-        if let Err(error) = std::fs::remove_file(old) {
+    let backups = match existing
+        .iter()
+        .map(|old| allocate(old).map(|backup| (old.clone(), backup)))
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(backups) => backups,
+        Err(error) => {
+            let _ = std::fs::remove_file(temporary);
+            return Err(error);
+        }
+    };
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (old, backup) in backups {
+        if let Err(error) = rename(&old, &backup) {
+            let rollback = restore(&moved);
             let _ = std::fs::remove_file(temporary);
             return Err(write_error(format!(
-                "could not remove {}: {error}",
+                "could not back up {}: {error}{rollback}",
                 old.display()
             )));
         }
+        moved.push((old, backup));
     }
-    // `sidecar_candidates` 漏掉的写法在这里兜一次底，免得 rename 因目标存在而失败。
-    let _ = std::fs::remove_file(target);
+    // `existing_sidecars` 可能漏掉目标本身，这里补一次，避免 Windows 上 rename 因目标存在而失败。
+    if target.exists() && !moved.iter().any(|(old, _)| old == target) {
+        match allocate(target) {
+            Ok(backup) => match rename(target, &backup) {
+                Ok(()) => moved.push((target.to_path_buf(), backup)),
+                Err(error) => {
+                    let rollback = restore(&moved);
+                    let _ = std::fs::remove_file(temporary);
+                    return Err(write_error(format!(
+                        "could not back up {}: {error}{rollback}",
+                        target.display()
+                    )));
+                }
+            },
+            Err(error) => {
+                let rollback = restore(&moved);
+                let _ = std::fs::remove_file(temporary);
+                return Err(write_error(format!(
+                    "could not allocate backup for {}: {error}{rollback}",
+                    target.display()
+                )));
+            }
+        }
+    }
     if let Err(error) = rename(temporary, target) {
+        let rollback = restore(&moved);
         let _ = std::fs::remove_file(temporary);
         return Err(write_error(format!(
-            "could not install {}: {error}",
+            "could not install {}: {error}{rollback}",
             target.display()
         )));
+    }
+    // 新文件已就位，备份不再需要。
+    for (_, backup) in moved {
+        let _ = std::fs::remove_file(backup);
     }
     Ok(())
 }

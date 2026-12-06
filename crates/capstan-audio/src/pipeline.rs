@@ -418,12 +418,16 @@ impl MixPipeline {
         }
         self.advance_if_needed(written, notices);
 
-        let Some(current) = self.current.as_ref() else {
-            return Ok(());
-        };
-        if current.path != after || self.stopped || finished {
+        let after_current = self
+            .current
+            .as_ref()
+            .is_some_and(|current| current.path == after);
+        if !after_current || self.stopped || finished {
             return Ok(());
         }
+        // 旧槽位里的 B 可能已被推送线程取走；先把它的元数据归档，再安装 C，
+        // 否则下一次 capture 会把 C 的元数据配到 B 的边界上。
+        self.capture_consumed_next();
         let Some(chain) = self.chain.as_ref() else {
             return Ok(());
         };
@@ -441,7 +445,7 @@ impl MixPipeline {
             return Ok(());
         }
 
-        let current_base = current.base;
+        let current_base = self.current.as_ref().map_or(Duration::ZERO, |c| c.base);
         let current_pos = self.position(Some(format), written);
         let slot = Arc::clone(&chain.next);
 
@@ -486,12 +490,23 @@ impl MixPipeline {
     }
 
     pub fn clear_next(&mut self) {
-        if let Some(chain) = self.chain.as_ref()
-            && let Ok(mut guard) = chain.next.lock()
-        {
-            *guard = None;
+        // 先把已经被消费、但尚未上报的段元数据落进 `in_flight`。否则槽位已空时
+        // 直接清 `queued_next`，边界到来时会找不到对应曲目，`Advanced` 永久丢失。
+        self.capture_consumed_next();
+        let Some(chain) = self.chain.as_ref() else {
+            self.queued_next = None;
+            return;
+        };
+        if let Ok(mut guard) = chain.next.lock() {
+            if guard.is_some() {
+                // 仍未被消费：取消这次预载。
+                *guard = None;
+                self.queued_next = None;
+            }
+            // `None` 表示推送线程已取走，元数据已由上面的 capture 接管，不能再抹掉。
+        } else {
+            self.queued_next = None;
         }
-        self.queued_next = None;
     }
 
     pub fn stop_push(&mut self) {

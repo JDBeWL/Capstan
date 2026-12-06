@@ -906,7 +906,7 @@ pub fn plate_bake() -> BakeMode {
 pub fn available(asset: AssetId) -> bool {
     asset
         .slot_name()
-        .is_some_and(|slot| crate::theme::SurfaceRenderer::has(slot))
+        .is_some_and(crate::theme::SurfaceRenderer::has)
         || crate::theme::runtime::asset_bytes(&format!("assets/{}", asset.file_name())).is_some()
 }
 

@@ -264,8 +264,14 @@ fn arrange_bucketed(items: &[&ArrangeItem], fixed_head: bool, seed: u64) -> Vec<
     let mut route = Vec::with_capacity(count);
     visited[start] = true;
     route.push(start);
-
-    let bucket_keys: Vec<i32> = buckets.keys().copied().collect();
+    // 桶内只保留未访问索引：每次选中后立即移除，扫描量随剩余量下降，
+    // 避免单个超大桶每步都从头扫一遍（原来的 O(N²) 退化）。
+    let start_bucket = bpm_bucket(items[start].bpm);
+    if let Some(list) = buckets.get_mut(&start_bucket)
+        && let Some(position) = list.iter().position(|&index| index == start)
+    {
+        list.remove(position);
+    }
 
     for step in 1..count {
         let prev = route[step - 1];
@@ -304,7 +310,8 @@ fn arrange_bucketed(items: &[&ArrangeItem], fixed_head: bool, seed: u64) -> Vec<
 
         if best_idx.is_none() {
             // 按与当前桶的距离升序探测，找到第一个仍含未访问曲目的桶即止。
-            let mut by_dist = bucket_keys.clone();
+            // 空桶会在选中后移除，这里临时取键，避免使用过期快照。
+            let mut by_dist: Vec<i32> = buckets.keys().copied().collect();
             by_dist.sort_by_key(|key| (key - prev_bucket).abs());
             for key in by_dist {
                 if let Some(list) = buckets.get(&key) {
@@ -328,6 +335,16 @@ fn arrange_bucketed(items: &[&ArrangeItem], fixed_head: bool, seed: u64) -> Vec<
             best_idx.unwrap_or_else(|| visited.iter().position(|&used| !used).unwrap_or(0));
         visited[chosen] = true;
         route.push(chosen);
+        // 从所属桶中移除已选索引，空桶直接删掉。
+        let chosen_bucket = bpm_bucket(items[chosen].bpm);
+        if let Some(list) = buckets.get_mut(&chosen_bucket) {
+            if let Some(position) = list.iter().position(|&index| index == chosen) {
+                list.remove(position);
+            }
+            if list.is_empty() {
+                buckets.remove(&chosen_bucket);
+            }
+        }
     }
 
     improve_two_opt(&mut route, items, LARGE_TWO_OPT_WINDOW, 2);
@@ -440,7 +457,11 @@ fn symmetric_tempo_delta(bpm_a: f32, bpm_b: f32) -> (f32, f32) {
 }
 
 fn bpm_bucket(bpm: Option<f32>) -> i32 {
-    (bpm.unwrap_or(120.0) / 4.0).round() as i32
+    // NaN / Inf / 0 会让桶号与分数全部污染，统一退回默认 120 BPM。
+    let bpm = bpm
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(120.0);
+    (bpm / 4.0).round() as i32
 }
 
 fn mean_energy(analysis: &TrackAnalysis) -> Option<f32> {

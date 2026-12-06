@@ -453,6 +453,14 @@ impl SharedBackend {
         {
             self.previous = None;
         }
+
+        // 回调错误之前只写标志、无人读取；在这里消费并发一次 Lost，让上层重建输出流。
+        if self.sink.stream_error.swap(false, Ordering::AcqRel) {
+            self.notices
+                .push_back(BackendNotice::Lost(AudioError::DeviceOpen(
+                    "共享输出流回调错误".to_owned(),
+                )));
+        }
     }
 
     fn apply_handoff(&mut self, action: Handoff) -> Result<()> {
@@ -778,6 +786,16 @@ impl AudioBackend for SharedBackend {
 
     fn play(&mut self) -> Result<()> {
         self.sweep();
+        // 50ms 淡出窗口内的 stop→play：取消挂起的 Stop 并淡回 1.0，否则会真的停在静音。
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| matches!(pending.action, Handoff::Stop))
+        {
+            self.pending = None;
+            self.sink.set_fade_target(1.0);
+            return Ok(());
+        }
         self.aim_pending_at(true);
 
         if self.pending.is_some() {
@@ -881,7 +899,8 @@ impl AudioBackend for SharedBackend {
     }
 
     fn is_finished(&self) -> bool {
-        self.sink.finished.load(Ordering::Acquire)
+        // 淡出/交接进行中不能算“播完”，否则上层会提前进入 Ended→Play 分支。
+        self.pending.is_none() && self.sink.finished.load(Ordering::Acquire)
     }
 
     fn has_pending_work(&self) -> bool {

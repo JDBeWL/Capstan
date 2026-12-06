@@ -8,6 +8,14 @@ pub(crate) fn write_track_delta(
     deletes: &[TrackId],
 ) -> Result<usize, StoreError> {
     let mut bytes = 0usize;
+    // 先删后写：`tracks.path` 有 UNIQUE 约束，同一路径换了 TrackId（远程曲目身份升级、
+    // 文件改名后重新导入）时，先 upsert 会撞上旧行的 path，导致整批写入失败。
+    if !deletes.is_empty() {
+        let mut delete = conn.prepare("DELETE FROM tracks WHERE id = ?1")?;
+        for id in deletes {
+            delete.execute([id_to_sql(*id)])?;
+        }
+    }
     if !upserts.is_empty() {
         let mut insert = conn.prepare(
             "INSERT INTO tracks
@@ -50,16 +58,13 @@ pub(crate) fn write_track_delta(
             bytes += payload.len();
         }
     }
-    if !deletes.is_empty() {
-        let mut delete = conn.prepare("DELETE FROM tracks WHERE id = ?1")?;
-        for id in deletes {
-            delete.execute([id_to_sql(*id)])?;
-        }
-    }
     Ok(bytes)
 }
 
 /// 尚未发版：旧测试库缺少结构化列时就地补齐，并从 JSON 回填。
+///
+/// 只有真正新增了列才回填。之前每次 `Store::open` 都无条件全表反序列化并逐行
+/// `UPDATE`，一次封面缓存落盘就会重写整张曲库表。
 pub(crate) fn ensure_track_columns(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let result = (|| {
@@ -83,10 +88,21 @@ pub(crate) fn ensure_track_columns(conn: &Connection) -> Result<(), StoreError> 
             ("source_url", "source_url TEXT"),
             ("is_live", "is_live INTEGER NOT NULL DEFAULT 0"),
         ];
+        let mut added_any = false;
         for (name, ddl) in columns {
             if !names.contains(name) {
                 conn.execute(&format!("ALTER TABLE tracks ADD COLUMN {ddl}"), [])?;
+                added_any = true;
             }
+        }
+
+        // 新库建表时已带全部列，或旧库已补过列：不需要读取/回写任何曲目。
+        if !added_any {
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS tracks_artist_idx ON tracks(artist);
+                 CREATE INDEX IF NOT EXISTS tracks_album_idx ON tracks(album);",
+            )?;
+            return Ok(());
         }
 
         let mut rows: Vec<(i64, String)> = Vec::new();
@@ -166,6 +182,21 @@ pub(crate) fn write_tracks(
         }
     }
 
+    // 先删除不再存在的行，再 upsert；否则同一路径换了 TrackId 时会撞上 `path` 唯一约束。
+    {
+        let keep: HashSet<TrackId> = import_seq
+            .iter()
+            .copied()
+            .filter(|id| by_id.contains_key(id))
+            .collect();
+        let mut delete = conn.prepare("DELETE FROM tracks WHERE id = ?1")?;
+        for id in existing.keys() {
+            if !keep.contains(id) {
+                delete.execute([id_to_sql(*id)])?;
+            }
+        }
+    }
+
     let mut bytes = 0usize;
     {
         let mut insert = conn.prepare(
@@ -222,17 +253,6 @@ pub(crate) fn write_tracks(
         }
     }
 
-    let keep: HashSet<TrackId> = import_seq
-        .iter()
-        .copied()
-        .filter(|id| by_id.contains_key(id))
-        .collect();
-    let mut delete = conn.prepare("DELETE FROM tracks WHERE id = ?1")?;
-    for id in existing.keys() {
-        if !keep.contains(id) {
-            delete.execute([id_to_sql(*id)])?;
-        }
-    }
     Ok(bytes)
 }
 

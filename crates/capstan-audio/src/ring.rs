@@ -2,7 +2,7 @@
 //! 独占 WASAPI 渲染线程）读，底层基于 `rtrb` SPSC 环。写世代用于拦截切歌或 seek 时
 //! 旧推送线程醒来后写入的上一段样本；生产者半环只在控制线程与推送线程之间交接。
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -15,10 +15,11 @@ pub struct SampleRing {
     producer: Mutex<Producer<f32>>,
     /// 世代号，[`SampleRing::invalidate`] 每调用一次加一。
     epoch: AtomicU64,
-    /// 最近一次作废时环里的存量样本数，它们全部属于被作废的那一代。
-    /// 写入端先写 `stale` 再 release 发布 `epoch`，读取端先 acquire 读 `epoch` 再读 `stale`。
-    /// 顺序相反会把新写入的样本一起丢掉。
-    stale: AtomicUsize,
+    /// 累计写入的样本数（绝对游标）。作废时用它算出“读端还欠多少样本”。
+    total_pushed: AtomicU64,
+    /// 作废时刻的绝对写入位置：读端需要丢弃到该位置为止。
+    /// 不能用“相对积压量”，否则会与实时消费线程的并发弹出重复扣减。
+    discard_until: AtomicU64,
 }
 
 /// 推送线程持有的写入端。
@@ -31,6 +32,8 @@ pub struct RingWriter {
 pub struct RingReader {
     consumer: Consumer<f32>,
     epoch: u64,
+    /// 已被本读端消费（含丢弃）的绝对样本数。
+    total_read: u64,
     ring: Arc<SampleRing>,
 }
 
@@ -41,13 +44,15 @@ impl SampleRing {
         let ring = Arc::new(Self {
             producer: Mutex::new(producer),
             epoch: AtomicU64::new(0),
-            stale: AtomicUsize::new(0),
+            total_pushed: AtomicU64::new(0),
+            discard_until: AtomicU64::new(0),
         });
 
         let writer = Self::writer(&ring);
         let reader = RingReader {
             consumer,
             epoch: 0,
+            total_read: 0,
             ring: Arc::clone(&ring),
         };
         (ring, writer, reader)
@@ -64,11 +69,10 @@ impl SampleRing {
     /// 作废当前世代。作废那一刻，环里的样本会被读取端丢弃，还持着旧世代的写入端从此写不进东西。
     /// 作废之后写进来的属于新世代，照常交付。
     pub fn invalidate(&self) {
-        let producer = self.lock();
-        self.stale.store(
-            producer.buffer().capacity() - producer.slots(),
-            Ordering::Relaxed,
-        );
+        let _producer = self.lock();
+        // 与写入端共用同一把生产者锁：拿到的 `total_pushed` 与环内实际样本严格对应。
+        let total = self.total_pushed.load(Ordering::Acquire);
+        self.discard_until.store(total, Ordering::Release);
         self.epoch.fetch_add(1, Ordering::Release);
     }
 
@@ -80,10 +84,6 @@ impl SampleRing {
 
     fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
-    }
-
-    fn stale(&self) -> usize {
-        self.stale.load(Ordering::Relaxed)
     }
 
     /// 锁中毒仅表示某个持有者 panic 过，环本身仍可正常使用。
@@ -113,6 +113,10 @@ impl RingWriter {
         if producer.push_entire_slice(&samples[..take]).is_err() {
             return 0;
         }
+        // 与 push 同处生产者锁内，`invalidate` 读到的绝对值不会跳过或重复。
+        self.ring
+            .total_pushed
+            .fetch_add(take as u64, Ordering::Release);
         take
     }
 }
@@ -128,7 +132,12 @@ impl RingReader {
         let epoch = self.ring.epoch();
         if epoch != self.epoch {
             self.epoch = epoch;
-            self.discard(self.ring.stale());
+            // 绝对游标：只丢弃“作废点 - 已消费量”，不会重复丢弃上一轮已经丢过的样本，
+            // 也不会把作废后新写入的新世代样本吞掉。
+            let until = self.ring.discard_until.load(Ordering::Acquire);
+            let stale =
+                usize::try_from(until.saturating_sub(self.total_read)).unwrap_or(usize::MAX);
+            self.discard(stale);
         }
 
         let take = self.consumer.slots().min(out.len());
@@ -138,22 +147,26 @@ impl RingReader {
         if self.consumer.pop_entire_slice(&mut out[..take]).is_err() {
             return 0;
         }
+        self.total_read = self.total_read.saturating_add(take as u64);
         take
     }
 
     /// 丢掉 `count` 个样本（不足就只丢环里现有的）。只推进读索引，不拷贝样本。
     fn discard(&mut self, mut count: usize) {
+        let mut discarded = 0usize;
         while count > 0 {
             let take = self.consumer.slots().min(count);
             if take == 0 {
-                return;
+                break;
             }
             let Ok(chunk) = self.consumer.read_chunk(take) else {
-                return;
+                break;
             };
             chunk.commit_all();
             count -= take;
+            discarded = discarded.saturating_add(take);
         }
+        self.total_read = self.total_read.saturating_add(discarded as u64);
     }
 }
 

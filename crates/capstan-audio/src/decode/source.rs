@@ -172,6 +172,9 @@ pub struct LockFreeSource {
     chunk_pos: usize,
     /// 是否处于欠载态。
     stalled: bool,
+    /// 欠载补静音时本帧剩余待输出的采样数。补静音必须凑满一整帧，
+    /// 否则一次卡顿就会让后续左右声道永久互换。
+    silence_left: usize,
     when_empty: WhenEmpty,
 }
 
@@ -212,6 +215,7 @@ impl LockFreeSource {
             chunk: Vec::new(),
             chunk_pos: 0,
             stalled: false,
+            silence_left: 0,
             when_empty,
         })
     }
@@ -231,6 +235,10 @@ impl Iterator for LockFreeSource {
 
     #[inline]
     fn next(&mut self) -> Option<f32> {
+        if self.silence_left > 0 {
+            self.silence_left -= 1;
+            return Some(0.0);
+        }
         if self.chunk_pos < self.chunk.len() {
             let sample = self.chunk[self.chunk_pos];
             self.chunk_pos += 1;
@@ -245,6 +253,8 @@ impl Iterator for LockFreeSource {
             Fetched::Done => return None,
             Fetched::Starved => {
                 self.stalled = true;
+                // 一次欠载补一整帧（`channels` 个采样），保持声道交错对齐。
+                self.silence_left = self.channels.saturating_sub(1) as usize;
                 return Some(0.0);
             }
         }
@@ -386,6 +396,7 @@ mod tests {
             chunk: Vec::new(),
             chunk_pos: 0,
             stalled: false,
+            silence_left: 0,
             when_empty,
         }
     }

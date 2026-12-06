@@ -168,10 +168,28 @@ fn clear_dir_contents(dir: &Path, report: &mut ClearReport) {
 /// 「先复制、核对大小、再删源」，中途失败时源文件都还在，重跑一次即可接着搬。
 pub fn migrate(from: &Path, to: &Path) -> io::Result<Migration> {
     let mut report = Migration::default();
-    if from == to {
+    fs::create_dir_all(to)?;
+    // `from == to` 只比较字面量：Windows 盘符大小写、尾部分隔符或符号链接指向同一
+    // 目录时，旧实现会把 `index.log` 追加给自己，再删光所有缓存。
+    let from_c = match fs::canonicalize(from) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(report),
+        Err(error) => return Err(error),
+    };
+    let to_c = fs::canonicalize(to)?;
+    let from_key = path_key(&from_c);
+    let to_key = path_key(&to_c);
+    if from_key == to_key {
         return Ok(report);
     }
-    fs::create_dir_all(to)?;
+    if to_key.starts_with(&format!("{from_key}{}", separator()))
+        || from_key.starts_with(&format!("{to_key}{}", separator()))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "缓存源目录与目标目录不能互为父子目录",
+        ));
+    }
     for name in CACHE_SUBDIRS {
         let src = from.join(name);
         if !src.is_dir() {
@@ -201,19 +219,41 @@ fn measure(dir: &Path) -> (u64, u64) {
         return (0, 0);
     };
     for entry in entries.flatten() {
-        let Ok(metadata) = entry.metadata() else {
+        // 用 `file_type` 而不是 `metadata`：后者会跟随符号链接，环会无限递归。
+        let Ok(kind) = entry.file_type() else {
             continue;
         };
-        if metadata.is_dir() {
+        if kind.is_dir() {
             let (sub_files, sub_bytes) = measure(&entry.path());
             files += sub_files;
             bytes += sub_bytes;
-        } else if metadata.is_file() {
+        } else if kind.is_file() {
+            let size = entry.metadata().map_or(0, |meta| meta.len());
             files += 1;
-            bytes += metadata.len();
+            bytes += size;
         }
     }
     (files, bytes)
+}
+
+/// 规范化后的路径键：Windows 上大小写与 `/`、`\\` 都不敏感。
+fn path_key(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('/', "\\");
+    if cfg!(windows) {
+        text.to_ascii_lowercase()
+    } else {
+        text
+    }
+}
+
+#[cfg(windows)]
+const fn separator() -> &'static str {
+    "\\"
+}
+
+#[cfg(not(windows))]
+const fn separator() -> &'static str {
+    "/"
 }
 
 fn move_files(src: &Path, dst: &Path, report: &mut Migration) -> io::Result<()> {

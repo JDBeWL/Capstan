@@ -297,18 +297,10 @@ pub fn plan(
             (TempoMode::Off, 1.0, Duration::ZERO)
         } else if diff <= VARISPEED_MAX_DELTA {
             let release = (diff * 60.0).clamp(1.5, 4.0);
-            (
-                TempoMode::Varispeed,
-                ratio,
-                Duration::from_secs_f32(release),
-            )
+            (TempoMode::Varispeed, ratio, seconds(release))
         } else {
             let release = (diff * 60.0).clamp(2.0, 5.0);
-            (
-                TempoMode::PitchPreserving,
-                ratio,
-                Duration::from_secs_f32(release),
-            )
+            (TempoMode::PitchPreserving, ratio, seconds(release))
         }
     } else {
         (TempoMode::Off, 1.0, Duration::ZERO)
@@ -355,7 +347,7 @@ pub fn plan(
             let diff = (a.loudness_lufs - b.loudness_lufs)
                 .clamp(-MAX_LOUDNESS_TRIM_DB, MAX_LOUDNESS_TRIM_DB);
             let release_secs = (a.bar_period() * 2.0).clamp(2.0, 8.0);
-            (diff, Duration::from_secs_f32(release_secs))
+            (diff, seconds(release_secs))
         } else {
             (0.0, Duration::ZERO)
         };
@@ -375,9 +367,9 @@ pub fn plan(
     let mut built = MixPlan {
         kind,
         style,
-        out_start: Duration::from_secs_f32(out_start),
-        out_end: Duration::from_secs_f32(out_end),
-        in_start: Duration::from_secs_f32(in_start),
+        out_start: seconds(out_start),
+        out_end: seconds(out_end),
+        in_start: seconds(in_start),
         tempo_mode,
         b_tempo_ratio,
         b_tempo_release,
@@ -386,10 +378,33 @@ pub fn plan(
         ..MixPlan::default()
     };
     apply_style_recipe(&mut built, style, a, b, prefs);
+    // `resolve_style` 可能把 Auto 解析为 Wash：此时必须把重叠限制在 5 秒内，
+    // 否则长拍曲目会出现 15~30 秒的异常长混音。
+    if style == MixStyle::Wash {
+        let beat = a.beat_period();
+        let cap = if beat.is_finite() {
+            (beat * 8.0).clamp(2.4, 5.0)
+        } else {
+            4.0
+        };
+        let wash_end = built.out_start + seconds(cap);
+        if built.out_end > wash_end {
+            built.out_end = wash_end;
+        }
+    }
     built
 }
 
 /// 根据曲目能量走势、速度差、调性兼容度与人声冲突度，决定本次过渡的风格配方。
+/// 把秒数夹成合法 `Duration`：NaN/±Inf/负数一律视为 0，避免 `from_secs_f32` panic。
+fn seconds(value: f32) -> Duration {
+    if value.is_finite() && value > 0.0 {
+        Duration::from_secs_f32(value)
+    } else {
+        Duration::ZERO
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_style(
     a: &TrackAnalysis,
@@ -832,8 +847,8 @@ fn clamp_override(
     if custom.kind != MixKind::Gapless && custom.out_start < min_lead {
         return gapless_plan(a);
     }
-    let dur_a = Duration::from_secs_f32(a.duration.max(0.0));
-    let dur_b = Duration::from_secs_f32(b.duration.max(0.0));
+    let dur_a = seconds(a.duration.max(0.0));
+    let dur_b = seconds(b.duration.max(0.0));
     let mut out = custom.clone();
     out.out_start = out.out_start.min(dur_a);
     out.out_end = out.out_end.clamp(out.out_start, dur_a);
@@ -843,7 +858,7 @@ fn clamp_override(
 
 /// 构造无重叠的无缝直连计划，音频层据此保持零修改衔接。
 pub fn gapless_plan(a: &TrackAnalysis) -> MixPlan {
-    let end = Duration::from_secs_f32(a.duration.max(0.0));
+    let end = seconds(a.duration.max(0.0));
     MixPlan {
         kind: MixKind::Gapless,
         style: MixStyle::Fade,

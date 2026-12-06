@@ -516,16 +516,27 @@ impl SymphoniaDecoder {
         samples.resize(frames * expected.max(actual), 0.0);
 
         let mut aligned = vec![0.0f32; expected];
-        let mut write = 0usize;
-        for frame in 0..frames {
+        let mut convert = |samples: &mut Vec<f32>, frame: usize| {
             {
                 let source = &samples[frame * actual..(frame + 1) * actual];
                 dsp::convert_frame(source, &mut aligned, None, LfeConfig::default());
             }
+            let write = frame * expected;
             samples[write..write + expected].copy_from_slice(&aligned);
-            write += expected;
+        };
+        // 方向取决于升/降声道：
+        // - 升声道（expected > actual）目标区间更长，正序会覆盖尚未读取的下一帧，必须倒序；
+        // - 降声道（expected < actual）倒序时后一帧的写入落进前一帧的源区域，必须正序。
+        if expected > actual {
+            for frame in (0..frames).rev() {
+                convert(samples, frame);
+            }
+        } else {
+            for frame in 0..frames {
+                convert(samples, frame);
+            }
         }
-        samples.truncate(write);
+        samples.truncate(frames * expected);
     }
 }
 
@@ -580,7 +591,9 @@ mod tests {
 
         assert_eq!(samples.len(), 12, "两帧六声道");
         assert_eq!(&samples[..2], &[0.5, -0.5], "前置两路留在原位");
-        assert!(samples[2..].iter().all(|sample| *sample == 0.0));
+        assert_eq!(&samples[6..8], &[0.25, -0.25], "第二帧不能被第一帧覆盖");
+        assert!(samples[2..6].iter().all(|sample| *sample == 0.0));
+        assert!(samples[8..].iter().all(|sample| *sample == 0.0));
     }
 
     /// 反向。声明 2 声道、包里是 6 声道，按 ITU 系数下混。

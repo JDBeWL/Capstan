@@ -53,7 +53,9 @@ impl Roots {
     pub fn remove(&mut self, path: &Path) -> bool {
         let path = normalise(path);
         let before = self.items.len();
-        self.items.retain(|known| *known != path);
+        // Windows 路径大小写不敏感：`D:\\Music` 与 `d:\\music` 是同一根，
+        // 旧实现只做 `!=`，从这里删不掉但 `add`/`root_of` 又能命中。
+        self.items.retain(|known| !paths_equal(known, &path));
         self.items.len() != before
     }
 
@@ -71,6 +73,16 @@ impl Roots {
 /// 折成绝对且词法规范的路径。根要落盘，相对路径换个工作目录启动就指到别处去了。
 fn normalise(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// 路径相等：Windows 上盘符与目录名大小写不敏感。
+fn paths_equal(left: &Path, right: &Path) -> bool {
+    if cfg!(windows) {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    } else {
+        left == right
+    }
 }
 
 /// `child` 是否为 `parent` 本身或其子目录。

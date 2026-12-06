@@ -252,6 +252,7 @@ pub fn activate_from_dir(
 
 /// 从已加载的包激活。变体失效与明暗不支持都在这里收口，保证落进 `ActiveTheme`
 /// 的模式就是 UI 实际使用的模式。
+#[allow(clippy::needless_pass_by_value)] // 保持与运行时装配层一致的拥有式调用，不在此处改 API。
 fn activate_package(
     package: ThemePackage,
     variant: Option<&str>,

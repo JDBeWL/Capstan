@@ -282,6 +282,10 @@ impl Renderer {
         // 新曲目到来，宽限作废，该曲接在仍开着的那条流上，此时上一首刚放完而流尚未释放。
         self.release_deadline = None;
         if self.playing {
+            // 30ms 淡出窗口内的 pause→play：取消 FadeThen::Pause/Stop 并淡回 1.0。
+            if matches!(self.fade.then, FadeThen::Pause | FadeThen::Stop) {
+                self.fade.to(1.0, FadeThen::Nothing);
+            }
             return;
         }
         let Some(stream) = self.stream.as_ref() else {

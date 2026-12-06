@@ -67,6 +67,7 @@ fn compare_by(
 /// 曲目目录：只负责曲目存储、`TrackId` 索引、导入顺序、排序键与离线分析 BPM。
 /// 播放顺序与游标由 [`super::PlaybackQueue`] 持有，两边通过 `TrackId` 关联，不互相打乱。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(from = "TrackCatalogWire")]
 pub struct TrackCatalog {
     /// 以 `Arc` 持有，落盘时可以直接把快照交给写线程，不必在 UI 线程逐首克隆。
     /// 有写线程持有旧快照时 `Arc::make_mut` 会写时复制，旧版本仍可安全序列化。
@@ -87,7 +88,44 @@ pub struct TrackCatalog {
     ephemeral: HashMap<TrackId, Track>,
 }
 
+/// `index` / `analyzed_bpm` / `ephemeral` 均为 `serde(skip)`，读盘时只恢复持久字段。
+#[derive(Deserialize)]
+struct TrackCatalogWire {
+    #[serde(default)]
+    tracks: Arc<Vec<Track>>,
+    #[serde(default)]
+    import_seq: Vec<TrackId>,
+    #[serde(default)]
+    sort: SortKey,
+}
+
+impl From<TrackCatalogWire> for TrackCatalog {
+    fn from(wire: TrackCatalogWire) -> Self {
+        let mut catalog = Self {
+            tracks: wire.tracks,
+            index: HashMap::new(),
+            import_seq: wire.import_seq,
+            sort: wire.sort,
+            analyzed_bpm: HashMap::new(),
+            ephemeral: HashMap::new(),
+        };
+        catalog.rebuild_index();
+        catalog
+    }
+}
+
 impl TrackCatalog {
+    /// 反序列化后按曲目表重建 `TrackId -> 下标` 索引。`index` 是 `serde(skip)` 的，
+    /// 不重建的话，读盘后的目录所有按 ID 的查询都会失败。
+    fn rebuild_index(&mut self) {
+        self.index = self
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(position, track)| (track.id, position))
+            .collect();
+    }
+
     pub fn tracks(&self) -> &[Track] {
         self.tracks.as_slice()
     }

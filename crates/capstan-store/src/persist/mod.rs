@@ -6,7 +6,7 @@ mod error;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -108,12 +108,33 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
 /// 先写同名 `.tmp` 再 `rename` 覆盖。`fs::write` 是原地截断，写到一半崩溃会留下半份 JSON，
 /// 而加载器把读不懂的文件当空状态，下一次落盘就会覆盖原有数据。
 pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
-    let tmp = path.with_file_name(format!("{}.tmp", name.to_string_lossy()));
-    fs::write(&tmp, text)?;
-    fs::rename(&tmp, path)
+    // 唯一临时名：多个进程/线程同时写同一文件时不会互相覆盖半个文件。
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        ".{}.{}.{seq}.tmp",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let result = (|| -> io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        // 不清稿就 rename，掉电后会得到长度正确但内容为零的 JSON。
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// 数据目录下的 `file`；没有可用数据目录时返回 `None`。
@@ -460,32 +481,25 @@ impl PersistenceHandle {
         size: Option<u64>,
         hash: u64,
     ) {
-        match store::Store::open(&self.db_path()) {
-            Ok(store) => {
-                if let Err(err) =
-                    store::cover_index_record_in(store.connection(), id, modified, size, hash)
-                {
-                    log::warn!("写入封面索引失败：{err}");
-                }
-            }
-            Err(err) => log::warn!("打开数据库写入封面索引失败：{err}"),
-        }
+        // 走写线程而不是每次 `Store::open`：后者会补列/建索引，一次封面 miss 就变成
+        // 一次完整建库流程，也是全表重写的放大器。
+        self.writer.enqueue_db(
+            DbKey::CoverIndex(id),
+            Box::new(move |conn| {
+                store::cover_index_record_in(conn, id, modified, size, hash).map(|()| 0)
+            }),
+        );
     }
 
     /// 清空 SQLite 封面内容哈希索引，供主动清理封面缓存时同步失效旧映射。
     pub fn clear_cover_index(&self) {
-        let path = self.db_path();
-        if !path.is_file() {
-            return;
-        }
-        match store::Store::open(&path) {
-            Ok(store) => {
-                if let Err(err) = store::clear_cover_index_in(store.connection()) {
-                    log::warn!("清空封面索引失败：{err}");
-                }
-            }
-            Err(err) => log::warn!("打开数据库清空封面索引失败：{err}"),
-        }
+        // 先排空前面的逐条记录，避免队列里“新记录 + 清空”无序执行后留下旧行。
+        // 这是用户主动清缓存的低频路径，短暂阻塞可以接受。
+        self.writer.flush();
+        self.writer.enqueue_db(
+            DbKey::CoverIndexClear,
+            Box::new(store::clear_cover_index_in),
+        );
     }
 }
 
@@ -519,6 +533,8 @@ enum DbKey {
     Collections,
     Recents,
     PruneAnalysis,
+    CoverIndex(TrackId),
+    CoverIndexClear,
 }
 
 type DbTask = Box<dyn FnOnce(&Connection) -> Result<usize, StoreError> + Send>;
@@ -526,6 +542,8 @@ type DbTask = Box<dyn FnOnce(&Connection) -> Result<usize, StoreError> + Send>;
 struct DbJob {
     key: DbKey,
     apply: DbTask,
+    /// 事务提交成功后才执行；用于把内存快照推进到与磁盘一致的状态。
+    on_commit: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Writer {
@@ -557,11 +575,14 @@ impl Writer {
     /// 曲库快照入 SQLite。写线程保留上一份快照，只对变化、新增与删除的曲目落库。
     fn save_library(&self, tracks: Arc<Vec<Track>>, import_seq: Vec<TrackId>) {
         let cache = Arc::clone(&self.library_cache);
-        self.enqueue_db(
+        let commit_cache = Arc::clone(&self.library_cache);
+        let committed_tracks = Arc::clone(&tracks);
+        let committed_seq = import_seq.clone();
+        self.enqueue_db_with_commit(
             DbKey::Tracks,
             Box::new(move |conn| {
-                let mut previous = cache.lock().unwrap_or_else(PoisonError::into_inner);
-                let result = match previous.as_ref() {
+                let previous = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                match previous.as_ref() {
                     // 首次写入（本次运行还没写过曲库）走完整路径：它本身会与库内行比对，未变则不写。
                     None => store::write_tracks(conn, &tracks, &import_seq),
                     Some((old_tracks, old_seq)) => {
@@ -569,11 +590,13 @@ impl Writer {
                             track_delta(old_tracks, old_seq, &tracks, &import_seq);
                         store::write_track_delta(conn, &upserts, &deletes)
                     }
-                };
-                if result.is_ok() {
-                    *previous = Some((Arc::clone(&tracks), import_seq));
                 }
-                result
+            }),
+            // 只有 COMMIT 成功才能推进快照；否则下一次增量 diff 会以未提交的状态为基线，
+            // 回滚后的变更将永久丢失。
+            Box::new(move || {
+                *commit_cache.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some((committed_tracks, committed_seq));
             }),
         );
     }
@@ -616,7 +639,20 @@ impl Writer {
     }
 
     fn enqueue_db(&self, key: DbKey, apply: DbTask) {
-        let job = DbJob { key, apply };
+        self.enqueue_db_with_commit(key, apply, Box::new(|| {}));
+    }
+
+    fn enqueue_db_with_commit(
+        &self,
+        key: DbKey,
+        apply: DbTask,
+        on_commit: Box<dyn FnOnce() + Send>,
+    ) {
+        let mut job = DbJob {
+            key,
+            apply,
+            on_commit: Some(on_commit),
+        };
         if let Some(tx) = &self.tx {
             let _ = tx.send(Command::Db(job));
         } else {
@@ -629,6 +665,10 @@ impl Writer {
                     Ok(bytes) => {
                         self.stats.writes.fetch_add(1, Ordering::Relaxed);
                         self.stats.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+                        // 同步回退路径没有事务，但写入已直接落盘，可视为已提交。
+                        if let Some(on_commit) = job.on_commit.take() {
+                            on_commit();
+                        }
                     }
                     Err(err) => log::warn!("写入数据库失败：{err}"),
                 },
@@ -764,28 +804,71 @@ fn apply_pending_db(
         return;
     };
     if let Err(err) = db.connection().execute_batch("BEGIN IMMEDIATE") {
-        log::warn!("数据库事务开启失败：{err}");
-        pending.clear();
+        // 瞬态 SQLITE_BUSY 不应丢掉整批写入；保留队列，下一轮合并窗口重试。
+        log::warn!("数据库事务开启失败，保留队列重试：{err}");
         return;
     }
 
     let mut writes = 0u64;
     let mut bytes = 0u64;
-    for (key, job) in pending.drain() {
+    let mut committed: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+    for (index, (key, job)) in pending.drain().enumerate() {
+        let savepoint = format!("capstan_job_{index}");
+        if let Err(err) = db
+            .connection()
+            .execute_batch(&format!("SAVEPOINT {savepoint}"))
+        {
+            log::warn!("数据库保存点创建失败 {key:?}：{err}");
+            continue;
+        }
         match (job.apply)(db.connection()) {
             Ok(size) => {
+                // 释放保存点失败意味着该 job 无法确认落盘，不能推进内存快照。
+                if let Err(err) = db
+                    .connection()
+                    .execute_batch(&format!("RELEASE {savepoint}"))
+                {
+                    log::warn!("数据库保存点释放失败 {key:?}：{err}");
+                    let _ = db
+                        .connection()
+                        .execute_batch(&format!("ROLLBACK TO {savepoint}"));
+                    let _ = db
+                        .connection()
+                        .execute_batch(&format!("RELEASE {savepoint}"));
+                    continue;
+                }
                 writes += 1;
                 bytes += size as u64;
+                if let Some(on_commit) = job.on_commit {
+                    committed.push(on_commit);
+                }
             }
-            Err(err) => log::warn!("写入数据库 {key:?} 失败：{err}"),
+            Err(err) => {
+                // 局部失败只回滚该 job：`write_likes` 之类先 DELETE 再 INSERT 的写法
+                // 不会把清空后的半截数据提交进库。
+                log::warn!("写入数据库 {key:?} 失败，已回滚该任务：{err}");
+                let _ = db
+                    .connection()
+                    .execute_batch(&format!("ROLLBACK TO {savepoint}"));
+                let _ = db
+                    .connection()
+                    .execute_batch(&format!("RELEASE {savepoint}"));
+            }
         }
     }
-    if let Err(err) = db.connection().execute_batch("COMMIT") {
-        log::warn!("数据库事务提交失败，已回滚：{err}");
-        let _ = db.connection().execute_batch("ROLLBACK");
-    } else {
-        stats.writes.fetch_add(writes, Ordering::Relaxed);
-        stats.bytes.fetch_add(bytes, Ordering::Relaxed);
+    match db.connection().execute_batch("COMMIT") {
+        Ok(()) => {
+            stats.writes.fetch_add(writes, Ordering::Relaxed);
+            stats.bytes.fetch_add(bytes, Ordering::Relaxed);
+            // 快照只在事务真正提交后推进。
+            for on_commit in committed {
+                on_commit();
+            }
+        }
+        Err(err) => {
+            log::warn!("数据库事务提交失败，已回滚：{err}");
+            let _ = db.connection().execute_batch("ROLLBACK");
+        }
     }
 }
 

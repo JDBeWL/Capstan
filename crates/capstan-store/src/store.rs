@@ -139,17 +139,24 @@ impl Store {
         // 对「重新导入即可恢复」的曲库缓存足够，比 FULL 少一次 fsync。
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        // 高版本库可能含当前代码不认识的约束/列，继续写会把新结构降级覆盖。
+        if found > SCHEMA_VERSION {
+            return Err(StoreError::SchemaVersion {
+                found,
+                expected: SCHEMA_VERSION,
+            });
+        }
         conn.execute_batch(SCHEMA)?;
 
         // 旧库可能缺少后加的结构化列；先补列，再建依赖这些列的索引。
+        // 只有真正补了列才会回填，重复 `open` 不再触发全表重写。
         ensure_track_columns(&conn)?;
         conn.execute_batch(INDEXES)?;
         migrate_legacy_analysis(&conn)?;
-        let found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if found != 0 && found != SCHEMA_VERSION {
-            log::warn!("测试库结构版本 {found} 与当前 {SCHEMA_VERSION} 不同，按当前结构继续");
+        if found < SCHEMA_VERSION {
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(Self { conn })
     }
 

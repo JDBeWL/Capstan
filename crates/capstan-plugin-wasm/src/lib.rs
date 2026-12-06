@@ -1,6 +1,6 @@
-//! WASM �������ʱ�߽磬�ṩ Component Model ������У�顢���� WIT �󶨵����Լ�
-//! epoch ��ʱ�жϡ�����ʵ������һ�� epoch ticker��ʵ������ÿ�ε�������ǰ��������
-//! deadline����ѭ����ʱ��ռ�ûᱻ trap�����Ῠס UI ����Ƶ�̡߳��� crate ������ GPUI��
+//! WASM 插件运行时边界，提供 Component Model 编译与校验、完整 WIT 绑定调用以及
+//! epoch 超时中断。所有实例共享一个 epoch ticker，实例化与每次导出调用前都会设置
+//! deadline，死循环或长时间占用会被 trap，不会卡住 UI 或音频线程。本 crate 不依赖 GPUI。
 
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -35,7 +35,7 @@ pub mod bindings {
     });
 }
 
-// ������ world �İ󶨣����������ʵ�ʵ���������أ�δ�������������� unsupported��
+// 单能力 world 的绑定：宿主按组件实际导出逐个加载，未导出的能力返回 unsupported。
 #[allow(unsafe_code, clippy::all, clippy::pedantic, unused_variables)]
 mod media_bindings {
     wasmtime::component::bindgen!({
@@ -111,27 +111,27 @@ use bindings::exports::capstan::plugin::ui_contribution::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
-    #[error("WASM �ļ���ȡʧ�ܣ�{0}")]
+    #[error("WASM 文件读取失败：{0}")]
     Io(#[from] std::io::Error),
-    #[error("WASM ����ʧ�ܣ�{0}")]
+    #[error("WASM 编译失败：{0}")]
     Compile(String),
-    #[error("WASM ʵ����ʧ�ܣ�{0}")]
+    #[error("WASM 实例化失败：{0}")]
     Instantiate(String),
-    #[error("WASM ִ��ʧ�ܣ�{0}")]
+    #[error("WASM 执行失败：{0}")]
     Trap(String),
     #[error("{0}")]
     Plugin(String),
-    #[error("������� {0:?} ��ִ��Ԥ��")]
+    #[error("插件超过 {0:?} 的执行预算")]
     Timeout(Duration),
-    #[error("������û�е��� run ����")]
+    #[error("插件入口没有导出 run 函数")]
     MissingEntrypoint,
-    #[error("��������� {0} �ֽ�����")]
+    #[error("插件包超过 {0} 字节上限")]
     TooLarge(u64),
 }
 
-/// �� WASM �����ڴ���ӳ��������۶�����ʶ��ķ��ֻࣺ�� trap/��ʱ/ʵ����ʧ�ܼ����۶ϣ�
-/// ���ҵ����󣨰��������� HTTP ״̬ʧ�ܣ��������Զ�ͣ�á�
-#[allow(clippy::needless_pass_by_value)] // `?`/`map_err` ֱ�ӳ��д���ֵ����ֵ���ձ�������¡���õ㡣
+/// 把 WASM 运行期错误映射成宿主熔断器可识别的分类：只有 trap/超时/实例化失败计入熔断，
+/// 插件业务错误（包含网络与 HTTP 状态失败）不触发自动停用。
+#[allow(clippy::needless_pass_by_value)] // `?`/`map_err` 直接持有错误值，按值接收避免额外克隆调用点。
 fn call_error(error: RuntimeError) -> CallError {
     let kind = match &error {
         RuntimeError::Trap(_) => CallErrorKind::Trap,
@@ -146,8 +146,8 @@ fn call_error(error: RuntimeError) -> CallError {
     CallError::new(kind, error.to_string())
 }
 
-/// �������ʵ���������ڴ����ޣ�256 MiB�������ÿ�ε��ö����½�ʵ����
-/// �������ޣ�������������� 4 GiB �����ڴ������ֱ�Ӵ� OOM��
+/// 单个插件实例的线性内存上限（256 MiB）。插件每次调用都会新建实例，
+/// 若不设限，恶意组件可申请 4 GiB 线性内存把宿主直接打到 OOM。
 const MAX_INSTANCE_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const MAX_INSTANCE_TABLE_ELEMENTS: usize = 1_000_000;
 /// 合集一次最多返回的条目数。
@@ -175,15 +175,15 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
-            // �� `HttpLimits::default().timeout`��15s�����벢��������/����������
-            // ���Կ���ʽ�� 50ms ��֤��ѭ�� epoch �жϡ�
+            // 与 `HttpLimits::default().timeout`（15s）对齐并留出解密/解析余量；
+            // 测试可显式传 50ms 验证死循环 epoch 中断。
             timeout: Duration::from_secs(18),
             max_bytes: 64 * 1024 * 1024,
         }
     }
 }
 
-/// �ѱ��롢ֻ���Ĳ������ʱ��`Engine` �� `Linker` ���ɿ��̹߳�����ÿ��ʵ�����Լ��� `Store`��
+/// 已编译、只读的插件运行时。`Engine` 与 `Linker` 均可跨线程共享；每个实例有自己的 `Store`。
 pub struct PluginRuntime {
     engine: Engine,
     linker: Linker<HostState>,
@@ -220,7 +220,7 @@ impl PluginRuntime {
         engine_config.consume_fuel(false);
         let engine = Engine::new(&engine_config)
             .map_err(|error| RuntimeError::Compile(error.to_string()))?;
-        // Linker ֻ���� Engine ����������ʵ�֣���ȫ�ָ��ã�ÿ�� Store ʵ����ʱֱ�ӽ��á�
+        // Linker 只依赖 Engine 与宿主导入实现，可全局复用；每个 Store 实例化时直接借用。
         let mut linker = Linker::new(&engine);
         PluginBindings::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
             .map_err(|error| RuntimeError::Instantiate(error.to_string()))?;
@@ -246,7 +246,7 @@ impl PluginRuntime {
         })
     }
 
-    /// У�鲢���� Component Model �������ʵ��������ִ�в�����롣
+    /// 校验并编译 Component Model 组件，不实例化、不执行插件代码。
     pub fn validate_component(&self, path: &Path) -> Result<Component, RuntimeError> {
         let metadata = std::fs::metadata(path)?;
         if metadata.len() > self.max_bytes {
@@ -256,7 +256,7 @@ impl PluginRuntime {
             .map_err(|error| RuntimeError::Compile(error.to_string()))
     }
 
-    /// ���ڴ��ֽڱ��� Component����Ҫ�����Լо�������������ʹ�á�
+    /// 从内存字节编译 Component，主要给测试夹具与后续缓存加载使用。
     pub fn validate_component_bytes(&self, bytes: &[u8]) -> Result<Component, RuntimeError> {
         if bytes.len() as u64 > self.max_bytes {
             return Err(RuntimeError::TooLarge(bytes.len() as u64));
@@ -265,9 +265,9 @@ impl PluginRuntime {
             .map_err(|error| RuntimeError::Compile(error.to_string()))
     }
 
-    /// ��ͬһ�� epoch Ԥ��ִ��һ����С����ģ��� `run` ����������������̽������ͨ��
-    /// �����ڣ�Ҳ������֤ trap ���룻���ҵ��ӿ��� Component �󶨣�����ֱ�ӵ���
-    /// �������ģ�顣
+    /// 用同一套 epoch 预算执行一个最小核心模块的 `run` 导出。这是宿主的探针与连通性
+    /// 检查入口，也用于验证 trap 隔离；插件业务接口走 Component 绑定，不会直接调用
+    /// 任意核心模块。
     pub fn probe_core(&self, wasm: &[u8]) -> Result<(), RuntimeError> {
         let module = Module::new(&self.engine, wasm)
             .map_err(|error| RuntimeError::Compile(error.to_string()))?;
@@ -296,7 +296,7 @@ impl PluginRuntime {
         self.timeout
     }
 
-    /// �� WIT ��ʵ����һ�� Component������������ HTTP/����/�洢/ƾ��/��־��
+    /// 用 WIT 绑定实例化一个 Component，并挂上宿主 HTTP/设置/存储/凭据/日志。
     pub fn instantiate_component(
         &self,
         component: &Component,
@@ -314,7 +314,7 @@ impl PluginRuntime {
         let instance = pre
             .instantiate(&mut store)
             .map_err(|error| RuntimeError::Instantiate(error.to_string()))?;
-        // ÿ�������������أ����δ�����ýӿ�ʱ��Ӧ���Ϊ None������Ҫ�󵼳�ȫ�� 7 ���ӿڡ�
+        // 每个能力独立加载：组件未导出该接口时对应句柄为 None，不再要求导出全部 7 个接口。
         let media = media_bindings::MediaSourcePlugin::new(&mut store, &instance).ok();
         let decoder = decoder_bindings::AudioDecoderPlugin::new(&mut store, &instance).ok();
         let dsp = dsp_bindings::DspPlugin::new(&mut store, &instance).ok();
@@ -331,7 +331,7 @@ impl PluginRuntime {
             && events.is_none()
         {
             return Err(RuntimeError::Instantiate(
-                "���û�е����κ���֧�ֵĲ���ӿ�".to_owned(),
+                "组件没有导出任何受支持的插件接口".to_owned(),
             ));
         }
         Ok(PluginInstance {
@@ -362,8 +362,8 @@ struct CachedComponent {
     component: Component,
 }
 
-/// �����ʵ���������ޡ�ʵ�����������ڴ����ʼ��״̬������ÿ�ε�������ʵ������
-/// ����ͬʱԼ����פ�ڴ棨ÿʵ����� 256 MiB������������̭��������ʵ����
+/// 单插件实例缓存上限。实例保留线性内存与初始化状态，避免每次调用重新实例化；
+/// 上限同时约束常驻内存（每实例最多 256 MiB），超出后淘汰最早插入的实例。
 const MAX_CACHED_INSTANCES: usize = 4;
 
 struct CachedInstance {
@@ -374,8 +374,8 @@ struct CachedInstance {
     instance: Arc<Mutex<PluginInstance>>,
 }
 
-/// ���� [`capstan_plugin_host::PluginHostManager`] �� WASM ������������� `capstan-app` ע�롣
-/// �ڲ������ѱ��� [`Component`] ����ʵ�����Ĳ�� `Store`�������ظ����롢ʵ��������������ڴ�״̬��
+/// 面向 [`capstan_plugin_host::PluginHostManager`] 的 WASM 后端适配器，由 `capstan-app` 注入。
+/// 内部缓存已编译 [`Component`] 与已实例化的插件 `Store`，避免重复编译、实例化并保留插件内存状态。
 pub struct WasmRuntimeBackend {
     runtime: PluginRuntime,
     cache: Mutex<HashMap<PathBuf, CachedComponent>>,
@@ -404,7 +404,7 @@ impl WasmRuntimeBackend {
         &self.runtime
     }
 
-    /// ��ȡ����� Component������ `(len, modified)` ָ��ʧЧ�ɻ��档
+    /// 读取或编译 Component，并按 `(len, modified)` 指纹失效旧缓存。
     fn load_component(&self, path: &Path) -> Result<Component, RuntimeError> {
         let meta = std::fs::metadata(path)?;
         let len = meta.len();
@@ -459,7 +459,7 @@ impl WasmRuntimeBackend {
             .map_err(call_error)
     }
 
-    /// ȡ�ÿɸ��õĲ��ʵ������������ļ�������/Ȩ�ޱ仯ʱ�ؽ�����������������ڴ�״̬��
+    /// 取得可复用的插件实例。仅在组件文件或配置/权限变化时重建，保留插件的线性内存状态。
     fn instance(&self, call: &PluginCall<'_>) -> Result<Arc<Mutex<PluginInstance>>, CallError> {
         let plugin_id = call.plugin.id().as_str().to_owned();
         let meta = std::fs::metadata(&call.plugin.entrypoint)
@@ -515,8 +515,8 @@ impl WasmRuntimeBackend {
     }
 }
 
-/// ���д�� WASM ʵ�����Զ����ֽ�����ȡ������ `read-stream` / `seek-stream` / `close-stream`
-/// ���������ԭ�� `Read + Seek`��
+/// 持有存活 WASM 实例的自定义字节流读取器，把 `read-stream` / `seek-stream` / `close-stream`
+/// 适配成宿主原生 `Read + Seek`。
 struct PluginCustomStream {
     instance: PluginInstance,
     handle: u64,
@@ -684,14 +684,17 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
             query: request.query.clone(),
         };
         self.with_instance(call, "ui_render", |instance| {
-            // ��ҳ����һ����Ԥ�㣬����ÿ�� item �� get_* �������� 18 �롣
+            // 整页共享一份总预算，避免每个 item 的 get_* 各自重置 18 秒。
             instance.begin_budget();
             let result = (|| {
                 let blocks = instance.ui_render(&request).map_err(call_error)?;
                 let mut rendered = Vec::with_capacity(blocks.len());
                 for block in blocks {
                     if instance.budget_exhausted() {
-                        return Err(CallError::new(CallErrorKind::Timeout, "ҳ����Ⱦ������ִ��Ԥ��"));
+                        return Err(CallError::new(
+                            CallErrorKind::Timeout,
+                            "页面渲染超过总执行预算",
+                        ));
                     }
                     rendered.push(block_to_api(instance, block)?);
                 }
@@ -743,7 +746,7 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
                     .map_err(call_error)
             });
         }
-        // `limit == 0` ��ʾ��ȡ�����ϼ������α��ҳ��ҳ���� WASM epoch Ԥ�㡣
+        // `limit == 0` 表示拉取完整合集，按游标分页逐页重置 WASM epoch 预算。
         self.with_instance(call, "browse", |instance| {
             instance.begin_budget();
             let result = (|| {
@@ -934,7 +937,7 @@ impl WasmRuntimeBackend {
             let mut guard = instance.lock().unwrap_or_else(PoisonError::into_inner);
             invoke(&mut guard)
         };
-        // trap / ��ʱ��� Store ���ܴ��ڲ�һ��״̬���������棬�´ε�������ʵ������
+        // trap / 超时后的 Store 可能处于不一致状态，丢弃缓存，下次调用重新实例化。
         if let Err(error) = &result
             && matches!(
                 error.kind,
@@ -1026,7 +1029,7 @@ fn api_stream(stream: WitStream) -> ApiStream {
 type ItemLookup = fn(&mut PluginInstance, &str) -> Result<Option<WitItem>, RuntimeError>;
 
 fn unsupported_capability(name: &str) -> RuntimeError {
-    RuntimeError::Plugin(format!("���δ���� {name} �ӿ�"))
+    RuntimeError::Plugin(format!("插件未导出 {name} 接口"))
 }
 
 fn media_item_from(item: media_bindings::capstan::plugin::types::MediaItem) -> WitItem {
@@ -1273,11 +1276,11 @@ fn resolve_media_item(
     for lookup in lookups {
         match lookup(instance, item_id) {
             Ok(Some(wit)) => return Ok(api_media_item(wit)),
-            // ��ʱ/��Ԥ��ľ��������������ף����ܱ�����һ���������ԡ��̵���
+            // 超时/总预算耗尽必须立刻向上抛，不能被“换一种类型再试”吞掉。
             Err(error @ (RuntimeError::Timeout(_) | RuntimeError::Trap(_))) => {
                 return Err(call_error(error));
             }
-            // �ս���� ID ���Ͳ�ƥ�䣺����������һ���ӿڡ�
+            // 空结果或 ID 类型不匹配：继续尝试下一个接口。
             Ok(None) | Err(_) => {}
         }
     }
@@ -1410,8 +1413,8 @@ fn block_to_api(instance: &mut PluginInstance, block: WitBlock) -> Result<Block,
     })
 }
 
-/// һ����ʵ�����Ĳ�������е������þ����� epoch ��ʱ���������ӳ�䡣
-/// ������������ʵ�ʵ�����ѡ���أ�ȱʧ�������� unsupported��
+/// 一次已实例化的插件。所有导出调用均附带 epoch 超时守卫与错误映射。
+/// 能力句柄按组件实际导出可选加载，缺失能力返回 unsupported。
 pub struct PluginInstance {
     pub store: Store<HostState>,
     media: Option<media_bindings::MediaSourcePlugin>,
@@ -1422,7 +1425,7 @@ pub struct PluginInstance {
     ui: Option<ui_bindings::UiContributionPlugin>,
     events: Option<events_bindings::EventsPlugin>,
     timeout: Duration,
-    /// ���θ��ϲ�������ҳ����Ⱦ�����ܽ�ֹʱ�䣻`None` ʱÿ�ε�������һ������Ԥ�㡣
+    /// 整次复合操作（如页面渲染）的总截止时间；`None` 时每次导出各用一份完整预算。
     deadline: Option<Instant>,
 }
 
@@ -1901,7 +1904,7 @@ impl PluginInstance {
         self.store.data().logs()
     }
 
-    /// Ϊһ�θ��ϲ���������Ԥ�㣬�ڼ����е������ù���ͬһ��ֹʱ�䡣
+    /// 为一次复合操作开启总预算，期间所有导出调用共享同一截止时间。
     pub fn begin_budget(&mut self) {
         self.deadline = Some(Instant::now() + self.timeout);
     }
@@ -1964,7 +1967,7 @@ mod tests {
             timeout: Duration::from_millis(timeout_ms),
             max_bytes: 1024 * 1024,
         })
-        .expect("����ʱ")
+        .expect("运行时")
     }
 
     #[test]
@@ -1972,7 +1975,7 @@ mod tests {
         let runtime = runtime(50);
         let error = runtime
             .probe_core(b"(module (func (export \"run\") (loop br 0)))")
-            .expect_err("��ѭ�����뱻 epoch �ж�");
+            .expect_err("死循环必须被 epoch 中断");
         assert!(matches!(error, RuntimeError::Timeout(_)), "{error}");
     }
 
@@ -1981,39 +1984,39 @@ mod tests {
         let runtime = runtime(100);
         runtime
             .probe_core(b"(module (func (export \"run\")))")
-            .expect("����ģ��Ӧִ��");
+            .expect("正常模块应执行");
         assert!(runtime.probe_core(b"not wasm").is_err());
     }
 
     #[test]
     fn rejects_modules_exceeding_the_memory_limit() {
         let runtime = runtime(100);
-        // 8000 ҳ �� 500 MiB��������ʵ�� 256 MiB ���ޣ�ʵ��������ʧ�ܡ�
+        // 8000 页 ≈ 500 MiB，超过单实例 256 MiB 上限，实例化必须失败。
         let error = runtime
             .probe_core(b"(module (memory 8000) (func (export \"run\")))")
-            .expect_err("�����ڴ����޵�ģ�����ܾ�ʵ����");
+            .expect_err("超过内存上限的模块必须拒绝实例化");
         assert!(matches!(error, RuntimeError::Instantiate(_)), "{error}");
     }
 
     #[test]
     fn rejects_oversized_component_files_before_compilation() {
-        let temp = tempfile::tempdir().expect("��ʱĿ¼");
+        let temp = tempfile::tempdir().expect("临时目录");
         let path = temp.path().join("plugin.wasm");
-        std::fs::write(&path, vec![0u8; 2048]).expect("д�ļ�");
+        std::fs::write(&path, vec![0u8; 2048]).expect("写文件");
         let runtime = PluginRuntime::new(&RuntimeConfig {
             timeout: Duration::from_millis(50),
             max_bytes: 1024,
         })
-        .expect("����ʱ");
+        .expect("运行时");
         assert!(matches!(
             runtime.validate_component(&path),
             Err(RuntimeError::TooLarge(_))
         ));
     }
 
-    /// ����ʽ WIT ����һ������ world �� dummy Component��
-    /// ����ʵ�����߸��ӿڣ�������Ϊ `unreachable`��������֤�������ӡ�
-    /// ���������� typed call ·����ͬʱ�����󱨳ɹ������
+    /// 用正式 WIT 生成一个完整 world 的 dummy Component：
+    /// 它真实导出七个接口，函数体为 `unreachable`，足以验证导入链接、
+    /// 导出索引与 typed call 路径，同时不会误报成功结果。
     fn fixture_component(
         runtime: &PluginRuntime,
         world_name: &str,
@@ -2021,10 +2024,10 @@ mod tests {
         let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../capstan-plugin-api/wit/capstan-plugin.wit");
         let mut resolve = wit_parser::Resolve::default();
-        let (package, _) = resolve.push_path(&wit).expect("���� WIT");
+        let (package, _) = resolve.push_path(&wit).expect("解析 WIT");
         let world = resolve
             .select_world(&[package], Some(world_name))
-            .expect("ѡ�� world");
+            .expect("选择 world");
         let mut module = wit_component::dummy_module(&resolve, world, ManglingAndAbi::Standard32);
         wit_component::embed_component_metadata(
             &mut module,
@@ -2033,21 +2036,21 @@ mod tests {
             wit_component::StringEncoding::UTF8,
             true,
         )
-        .expect("Ƕ�����Ԫ����");
+        .expect("嵌入组件元数据");
         let bytes = wit_component::ComponentEncoder::default()
             .module(&module)
-            .expect("���غ���ģ��")
+            .expect("加载核心模块")
             .validate(true)
             .encode()
-            .expect("���� Component");
+            .expect("编码 Component");
         runtime
             .validate_component_bytes(&bytes)
-            .expect("У�� Component")
+            .expect("校验 Component")
     }
 
     #[test]
     fn instantiates_the_full_wit_fixture_and_links_host_imports() {
-        let temp = tempfile::tempdir().expect("��ʱĿ¼");
+        let temp = tempfile::tempdir().expect("临时目录");
         let runtime = runtime(200);
         let component = fixture_component(&runtime, "plugin");
         let spec = PermissionSpec {
@@ -2057,72 +2060,72 @@ mod tests {
         };
         let gate = PermissionGate::new(
             "com.example.fixture",
-            PermissionSet::from_spec(&spec).expect("Ȩ��"),
+            PermissionSet::from_spec(&spec).expect("权限"),
         );
         let state = HostState::new(
             "com.example.fixture",
             gate.clone(),
-            HttpProxy::new(gate, HttpLimits::default()).expect("HTTP ����"),
+            HttpProxy::new(gate, HttpLimits::default()).expect("HTTP 代理"),
             PluginConfig::new(),
-            PluginStorage::open(temp.path().join("storage")).expect("�洢"),
+            PluginStorage::open(temp.path().join("storage")).expect("存储"),
             Arc::new(MemoryVault::default()),
             Some(temp.path().join("logs").join("com.example.fixture.log")),
         );
         let mut instance = runtime
             .instantiate_component(&component, state)
-            .expect("���� world Ӧ��ʵ������������������");
+            .expect("完整 world 应能实例化并链接宿主导入");
         let error = instance
             .list_roots()
-            .expect_err("dummy ����������� unreachable������Ӧ trap");
+            .expect_err("dummy 组件函数体是 unreachable，调用应 trap");
         assert!(matches!(error, RuntimeError::Trap(_)), "{error}");
         assert!(
             matches!(instance.read_stream(1, 1024), Err(RuntimeError::Trap(_))),
-            "custom-byte-stream ��д����Ӧ������"
+            "custom-byte-stream 读写导出应已链接"
         );
         assert!(instance.logs().is_empty());
     }
 
     #[test]
     fn lyrics_only_component_needs_no_stubs_for_other_capabilities() {
-        let temp = tempfile::tempdir().expect("��ʱĿ¼");
+        let temp = tempfile::tempdir().expect("临时目录");
         let runtime = runtime(200);
         let component = fixture_component(&runtime, "lyrics-provider-plugin");
         let gate = PermissionGate::new(
             "com.example.lyrics",
-            PermissionSet::from_spec(&PermissionSpec::default()).expect("Ȩ��"),
+            PermissionSet::from_spec(&PermissionSpec::default()).expect("权限"),
         );
         let state = HostState::new(
             "com.example.lyrics",
             gate.clone(),
-            HttpProxy::new(gate, HttpLimits::default()).expect("HTTP ����"),
+            HttpProxy::new(gate, HttpLimits::default()).expect("HTTP 代理"),
             PluginConfig::new(),
-            PluginStorage::open(temp.path().join("storage")).expect("�洢"),
+            PluginStorage::open(temp.path().join("storage")).expect("存储"),
             Arc::new(MemoryVault::default()),
             None,
         );
         let mut instance = runtime
             .instantiate_component(&component, state)
-            .expect("������������Ҫʵ�� media-source �Ƚӿ�");
+            .expect("纯歌词组件不需要实现 media-source 等接口");
         assert!(
             matches!(instance.list_roots(), Err(RuntimeError::Plugin(_))),
-            "δ���� media-source ʱӦ���� unsupported��������ʵ����ʧ��"
+            "未导出 media-source 时应返回 unsupported，而不是实例化失败"
         );
         assert!(
             matches!(
                 instance.fetch_lyrics("candidate"),
                 Err(RuntimeError::Trap(_))
             ),
-            "lyrics-provider ����Ӧ�ѳɹ�����"
+            "lyrics-provider 导出应已成功加载"
         );
     }
 
     #[test]
     fn enforces_storage_and_secrets_permissions_and_exposes_settings_and_log_file() {
-        let temp = tempfile::tempdir().expect("��ʱĿ¼");
+        let temp = tempfile::tempdir().expect("临时目录");
         let log_path = temp.path().join("logs").join("com.example.denied.log");
         let gate = PermissionGate::new(
             "com.example.denied",
-            PermissionSet::from_spec(&PermissionSpec::default()).expect("��Ȩ��"),
+            PermissionSet::from_spec(&PermissionSpec::default()).expect("空权限"),
         );
         let manifest = PluginManifest::parse(
             r#"
@@ -2133,35 +2136,35 @@ version = "1.0.0"
 
 [[settings]]
 key = "quality"
-label = "����"
+label = "音质"
 type = "text"
 default = "lossless"
 "#,
         )
-        .expect("�嵥");
+        .expect("清单");
         let mut config = PluginConfig::new();
         config.apply_defaults(&manifest.settings);
         config
             .set(&manifest.settings[0], SettingValue::Text("high".to_owned()))
-            .expect("����");
+            .expect("设置");
 
         let mut state = HostState::new(
             "com.example.denied",
             gate.clone(),
-            HttpProxy::new(gate, HttpLimits::default()).expect("HTTP ����"),
+            HttpProxy::new(gate, HttpLimits::default()).expect("HTTP 代理"),
             config,
-            PluginStorage::open(temp.path().join("storage")).expect("�洢"),
+            PluginStorage::open(temp.path().join("storage")).expect("存储"),
             Arc::new(MemoryVault::default()),
             Some(log_path.clone()),
         );
 
         assert!(
             StorageHost::write(&mut state, "k".to_owned(), b"v".to_vec()).is_err(),
-            "δ��Ȩ storage ���뱻�ܾ�"
+            "未授权 storage 必须被拒绝"
         );
         assert!(
             SecretsHost::set(&mut state, "token".to_owned(), "abc".to_owned()).is_err(),
-            "δ��Ȩ secrets ���뱻�ܾ�"
+            "未授权 secrets 必须被拒绝"
         );
         assert_eq!(
             SettingsHost::get(&mut state, "quality".to_owned()).as_deref(),
@@ -2170,28 +2173,28 @@ default = "lossless"
         assert_eq!(SettingsHost::list_keys(&mut state), vec!["quality"]);
 
         LogHost::log(&mut state, "info".to_owned(), "hello plugin".to_owned());
-        let written = std::fs::read_to_string(&log_path).expect("�����־�ļ�Ӧ����");
+        let written = std::fs::read_to_string(&log_path).expect("插件日志文件应落盘");
         assert!(written.contains("[info] hello plugin"));
     }
 
     #[test]
     fn enforces_plugin_storage_quota() {
-        let temp = tempfile::tempdir().expect("��ʱĿ¼");
+        let temp = tempfile::tempdir().expect("临时目录");
         let spec = PermissionSpec {
             storage: true,
             ..PermissionSpec::default()
         };
         let gate = PermissionGate::new(
             "com.example.quota",
-            PermissionSet::from_spec(&spec).expect("Ȩ��"),
+            PermissionSet::from_spec(&spec).expect("权限"),
         );
-        let http = HttpProxy::new(gate.clone(), HttpLimits::default()).expect("HTTP ����");
+        let http = HttpProxy::new(gate.clone(), HttpLimits::default()).expect("HTTP 代理");
         let mut state = HostState::new(
             "com.example.quota",
             gate,
             http,
             PluginConfig::new(),
-            PluginStorage::open(temp.path().join("storage")).expect("�洢"),
+            PluginStorage::open(temp.path().join("storage")).expect("存储"),
             Arc::new(MemoryVault::default()),
             None,
         );
@@ -2199,21 +2202,24 @@ default = "lossless"
         let oversized = vec![0u8; 4 * 1024 * 1024 + 1];
         assert!(
             StorageHost::write(&mut state, "big".to_owned(), oversized).is_err(),
-            "��ֵ�������ޱ���ܾ�"
+            "单值超过上限必须拒绝"
         );
         assert!(StorageHost::write(&mut state, "ok".to_owned(), vec![0u8; 1024]).is_ok());
-        assert_eq!(StorageHost::list_keys(&mut state).expect("�б�"), vec!["ok"]);
+        assert_eq!(
+            StorageHost::list_keys(&mut state).expect("列表"),
+            vec!["ok"]
+        );
     }
 
-    /// ��ȡ workspace �� `Cargo.toml` �Ĳ�Ʒ�汾�����������Ӳ���������汾����ʵ�����ѽڡ�
+    /// 读取 workspace 根 `Cargo.toml` 的产品版本，避免测试里硬编码宿主版本与真实产物脱节。
     fn product_version() -> String {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
         let text = std::fs::read_to_string(&manifest)
-            .unwrap_or_else(|error| panic!("��ȡ {} ʧ�ܣ�{error}", manifest.display()));
-        let doc: toml::Value = toml::from_str(&text).expect("���� workspace Cargo.toml");
+            .unwrap_or_else(|error| panic!("读取 {} 失败：{error}", manifest.display()));
+        let doc: toml::Value = toml::from_str(&text).expect("解析 workspace Cargo.toml");
         doc["workspace"]["metadata"]["product"]["version"]
             .as_str()
-            .expect("ȱ�� [workspace.metadata.product] version")
+            .expect("缺少 [workspace.metadata.product] version")
             .to_owned()
     }
 
@@ -2224,22 +2230,23 @@ default = "lossless"
         if !unpacked.join("plugin.wasm").is_file() {
             return;
         }
-        let temp = tempfile::tempdir().expect("��ʱĿ¼");
+        let temp = tempfile::tempdir().expect("临时目录");
         let plugin_dir = temp.path().join("plugins").join("community.netease");
-        std::fs::create_dir_all(&plugin_dir).expect("�������Ŀ¼");
+        std::fs::create_dir_all(&plugin_dir).expect("创建插件目录");
         std::fs::copy(
             unpacked.join("manifest.toml"),
             plugin_dir.join("manifest.toml"),
         )
-        .expect("�����嵥");
+        .expect("复制清单");
         std::fs::copy(unpacked.join("plugin.wasm"), plugin_dir.join("plugin.wasm"))
-            .expect("�������");
+            .expect("复制组件");
         if unpacked.join("icon.png").is_file() {
-            std::fs::copy(unpacked.join("icon.png"), plugin_dir.join("icon.png")).expect("����ͼ��");
+            std::fs::copy(unpacked.join("icon.png"), plugin_dir.join("icon.png"))
+                .expect("复制图标");
         }
 
         let backend =
-            Arc::new(super::WasmRuntimeBackend::new(&RuntimeConfig::default()).expect("WASM ���"));
+            Arc::new(super::WasmRuntimeBackend::new(&RuntimeConfig::default()).expect("WASM 后端"));
         let manager = capstan_plugin_host::PluginHostManager::open(
             temp.path(),
             capstan_plugin_api::API_VERSION,
@@ -2247,13 +2254,13 @@ default = "lossless"
             capstan_plugin_host::SafeMode::default(),
             Some(backend),
         )
-        .expect("������������");
+        .expect("打开宿主管理器");
 
         let id = capstan_plugin_api::PluginId::parse("community.netease").expect("ID");
         manager
             .set_enabled(&id, true)
-            .expect("��ʵ����������� WASM �������ͨ��������ʵ����̽��");
-        manager.refresh_ui_pages().expect("ˢ�²���ҳ��������Դ");
+            .expect("真实编译的网易云 WASM 组件必须通过链接与实例化探针");
+        manager.refresh_ui_pages().expect("刷新侧栏页与音乐来源");
         let pages = manager.ui_pages();
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[0].page.id, "home");
@@ -2267,10 +2274,10 @@ default = "lossless"
 
         let blocks = manager
             .render_page("community.netease", "home", None, None)
-            .expect("��Ⱦ��������ҳ");
-        assert!(!blocks.is_empty(), "��������ҳӦ��������һ�����ݿ�");
+            .expect("渲染网易云首页");
+        assert!(!blocks.is_empty(), "网易云首页应返回至少一个内容块");
         manager
             .invoke_ui_action("community.netease", "refresh_cache", "")
-            .expect("ִ�� UI ����");
+            .expect("执行 UI 动作");
     }
 }

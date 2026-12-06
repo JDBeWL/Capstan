@@ -1492,6 +1492,9 @@ impl WindowsWindowInner {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        // 先应用待处理的尺寸再请求帧：反过来的话，本帧仍按上一拍的 SwapChain
+        // 尺寸绘制，拖边缩放期间会持续闪一帧。
+        self.apply_pending_size();
         request_frame(RequestFrameOptions {
             require_presentation: false,
             force_render,
@@ -1499,7 +1502,6 @@ impl WindowsWindowInner {
             signal_source,
         });
 
-        self.apply_pending_size();
         self.state.last_draw.set(Some(std::time::Instant::now()));
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);

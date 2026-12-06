@@ -150,7 +150,6 @@ pub(crate) fn rgba8(color: Rgba8) -> Rgba {
 }
 
 /// 内置 Default 的静态色板已移除：内置令牌与主题包统一走 `capstan_theme::default_tokens()`。
-
 pub(super) fn c(value: u32) -> Rgba {
     rgb(value)
 }

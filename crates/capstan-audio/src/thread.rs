@@ -1113,6 +1113,15 @@ impl AudioThread {
                     pending.autoplay = true;
                     return;
                 }
+                // 远程曲目的后端只保留 display_path（`https://` / `plugin://`），Stop→Play
+                // 与自然播完后的 Ended→Play 不能交给 `TrackDecoder::open` 当本地文件重开。
+                if self.current.as_ref().is_some_and(MediaInput::is_remote)
+                    && (self.snapshot.state() == PlaybackState::Stopped || self.ended_reported)
+                    && let Some(input) = self.current.clone()
+                {
+                    self.load_media_input(input, true);
+                    return;
+                }
                 // 显式播放是用户对「设备现在能用了」的重试机会。
                 self.open_failed = false;
                 match self.backend().map(AudioBackend::play) {
@@ -1123,6 +1132,11 @@ impl AudioThread {
                         self.emit_state();
                     }
                     Some(Err(err)) => {
+                        // 远程流可能因缓存被清理/后端换代而无法就地重开，退回异步装载。
+                        if let Some(input) = self.current.clone().filter(MediaInput::is_remote) {
+                            self.load_media_input(input, true);
+                            return;
+                        }
                         self.snapshot.set_state(PlaybackState::Idle);
                         let _ = self.events.send(PlayerEvent::Error(err.to_string()));
                         self.emit_state();
@@ -1281,7 +1295,14 @@ impl AudioThread {
                 } => {
                     // 音频已经连续过渡，此处只更换元信息。播放或暂停状态保持不变，
                     // 因为用户恰在边界按下暂停时，下一段并未真正开始出声。
-                    self.current = Some(MediaInput::local(path.clone()));
+                    // 远程流的 path 就是其 display_path，保留原 `MediaInput` 以免丢掉续签/请求头。
+                    if self
+                        .current
+                        .as_ref()
+                        .is_none_or(|current| current.display_path() != path)
+                    {
+                        self.current = Some(MediaInput::local(path.clone()));
+                    }
                     self.ended_reported = false;
                     let state = self.snapshot.state();
                     self.snapshot.begin_track(start, duration, state);

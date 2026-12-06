@@ -655,6 +655,12 @@ impl AudioBackend for ExclusiveBackend {
         }
 
         let Some(current) = self.pipeline.current() else {
+            if wanted != self.device_id {
+                // 还没有曲目：旧流仍开着但已经不指向目标设备，必须标记失效，
+                // 否则下一首会继续从旧设备出声。
+                self.stream_alive = false;
+                self.format = None;
+            }
             self.device_id = wanted;
             return Ok(());
         };
