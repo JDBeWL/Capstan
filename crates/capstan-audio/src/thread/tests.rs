@@ -159,6 +159,84 @@ fn a_lost_remote_stream_is_rebuilt_from_media_input() {
     );
 }
 
+#[test]
+fn restoring_a_remote_stream_hands_the_download_to_the_background_loader() {
+    // 远程流重开要下载、解析容器。控制线程上同步做会把暂停/音量/退出命令一起堵住，
+    // 所以这里只发一个装载请求，真正打开交给后台 loader 线程。
+    struct AsyncBackend {
+        loads: Arc<AtomicUsize>,
+    }
+
+    impl AudioBackend for AsyncBackend {
+        fn prefers_async_prepare(&self) -> bool {
+            true
+        }
+
+        fn load(&mut self, _path: &Path, _autoplay: bool) -> Result<Duration> {
+            self.loads.fetch_add(1, Ordering::Relaxed);
+            Ok(Duration::from_secs(1))
+        }
+
+        fn play(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn pause(&mut self) {}
+
+        fn stop(&mut self) {}
+
+        fn seek(&mut self, _position: Duration) -> Result<()> {
+            Ok(())
+        }
+
+        fn set_volume(&mut self, _volume: f32) {}
+
+        fn position(&self) -> Duration {
+            Duration::ZERO
+        }
+
+        fn is_finished(&self) -> bool {
+            false
+        }
+
+        fn set_device(&mut self, _device: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let loads = Arc::new(AtomicUsize::new(0));
+    let (mut thread, _events, snapshot) = thread(Box::new(|_| {
+        Ok(Box::new(AsyncBackend {
+            loads: Arc::new(AtomicUsize::new(0)),
+        }))
+    }));
+    thread.backend = Some(Box::new(AsyncBackend {
+        loads: Arc::clone(&loads),
+    }));
+    thread.current = Some(remote_wav_input());
+    snapshot.set_state(PlaybackState::Playing);
+    snapshot.set_position(Duration::from_millis(250));
+    snapshot.set_duration(Duration::from_secs(1));
+
+    assert!(thread.restore_after_switch(), "应先给出「已接回」的答复");
+    assert_eq!(
+        loads.load(Ordering::Relaxed),
+        0,
+        "控制线程不得同步装载远程流"
+    );
+    assert!(thread.pending_load.is_some(), "装载请求应交给后台 loader");
+
+    // 后台装载完成后由既有的代次校验回写；这里等它落地即可。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while loads.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+        thread.drain_loader_responses();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(loads.load(Ordering::Relaxed), 1, "后台必须真的装载一次");
+    assert_eq!(snapshot.state(), PlaybackState::Playing);
+    assert_eq!(snapshot.position(), Duration::from_millis(250));
+}
+
 /// 远程输入测试桩：每次打开都返回同一段 1 秒静音 WAV。
 fn remote_wav_input() -> MediaInput {
     struct MemSource(std::io::Cursor<Vec<u8>>);

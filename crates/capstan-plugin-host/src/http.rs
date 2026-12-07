@@ -52,15 +52,20 @@ pub struct HttpProxy {
 
 impl HttpProxy {
     pub fn new(gate: PermissionGate, limits: HttpLimits) -> Result<Self, HostError> {
-        let client = Client::builder()
+        let mut builder = Client::builder()
             .timeout(limits.timeout)
             .redirect(reqwest::redirect::Policy::none())
             // 系统代理会让 reqwest 把域名交给代理再解析，完全绕过下面的 IP 过滤；
             // 插件请求必须直连，否则 SSRF 防线对代理用户失效。
             .no_proxy()
-            // 连接阶段再次过滤解析结果，堵住「预检时公网、建连时内网」的 DNS Rebinding。
-            .dns_resolver(Arc::new(PublicOnlyResolver))
-            .user_agent("Capstan-Plugin-Host/0.1")
+            .user_agent("Capstan-Plugin-Host/0.1");
+        // 只有拿到 `network.private` 的插件才允许访问局域网服务。未授权时仍挂
+        // 仅公网解析器，在连接阶段再拦一次 DNS Rebinding；已授权时不能再挂，
+        // 否则 `nas.local` / `navidrome.lan` 这类域名会在建连解析期被无条件拒绝。
+        if !gate.permissions().allows_private_network() {
+            builder = builder.dns_resolver(Arc::new(PublicOnlyResolver));
+        }
+        let client = builder
             .build()
             .map_err(|error| HostError::Network(error.to_string()))?;
         Ok(Self {
@@ -194,6 +199,48 @@ mod tests {
             })
             .expect_err("应拒绝");
         assert!(matches!(error, HostError::NetworkDenied { .. }));
+    }
+
+    #[test]
+    fn private_network_permission_can_reach_lan_domains_by_name() {
+        let runtime = tokio::runtime::Runtime::new().expect("运行时");
+        let server = runtime.block_on(wiremock::MockServer::start());
+        runtime.block_on(async {
+            wiremock::Mock::given(wiremock::matchers::path("/ping"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(b"pong"))
+                .mount(&server)
+                .await;
+        });
+        let port = server.address().port();
+
+        let spec = PermissionSpec {
+            allow_private_network: true,
+            ..PermissionSpec::default()
+        };
+        let proxy = HttpProxy::new(
+            PermissionGate::new(
+                "com.example.test",
+                PermissionSet::from_spec(&spec).expect("权限"),
+            ),
+            HttpLimits {
+                timeout: Duration::from_secs(5),
+                max_request_bytes: 1024,
+                max_response_bytes: 1024,
+            },
+        )
+        .expect("代理");
+
+        let response = proxy
+            .fetch(HostRequest {
+                method: "GET".to_owned(),
+                // 旧实现无条件挂 PublicOnlyResolver，`localhost` 会在建连解析期被拦下。
+                url: format!("http://localhost:{port}/ping"),
+                headers: Vec::new(),
+                body: None,
+            })
+            .expect("拿到 network.private 后应能访问局域网域名");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"pong");
     }
 
     #[test]

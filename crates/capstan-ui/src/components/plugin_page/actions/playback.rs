@@ -30,14 +30,17 @@ pub(crate) fn build_plugin_playback(
     let live_hint = item.is_live;
 
     // 播放线程上复核 HLS 变体/分片与续签地址，避免播放列表文本里的内网地址绕过权限门控。
+    // 插件拿到局域网授权时同步放行抓取客户端的 DNS 解析，否则内网域名永远连不上。
     let url_guard = {
         let guard_host = Arc::clone(host);
         let guard_plugin = plugin_id.to_owned();
+        let allows_private = host.plugin_allows_private_network(plugin_id);
         UrlGuard::new(move |url: &str| {
             guard_host
                 .authorize_plugin_media_url(&guard_plugin, url)
                 .map_err(|error| error.to_string())
         })
+        .allowing_private_network(allows_private)
     };
 
     let (url, live, duration_ms, input) = match opened {
@@ -268,24 +271,33 @@ pub(crate) fn resolve_and_play_plugin_track_app(
         is_live: base_track.is_live(),
         extra: std::collections::BTreeMap::new(),
     };
+    // 领取本次后台解析的代次。后续任何一次装载都会推进代次，使旧结果失效。
+    let ticket = playback.update(cx, |playback, _| playback.begin_async_load());
     cx.spawn(async move |cx| {
         let result = executor
             .spawn(async move { host_for_open.open_stream(&plugin_for_open, &item_for_open, true) })
             .await;
-        cx.update(|cx| match result {
-            Ok(opened) => {
-                let (mut track, input) =
-                    build_plugin_playback(&host, &plugin_id, &synthetic, opened);
-                track.id = base_id;
-                track = track.with_plugin_nav(base_album_id, base_artist_links);
-                playback.update(cx, |playback, cx| {
-                    playback.load_with_input(track, input, true, cx);
-                });
+        cx.update(|cx| {
+            // 用户已经切到别的曲目（或又点了别的歌），这次慢返回的解析结果直接丢弃，
+            // 不得覆盖正在播放的 B，也不弹过期错误提示。
+            if !playback.read(cx).is_current_async_load(ticket) {
+                return;
             }
-            Err(error) => {
-                toast.update(cx, |toast, cx| {
-                    toast.show_plain(format!("解析播放地址失败：{error}"), cx);
-                });
+            match result {
+                Ok(opened) => {
+                    let (mut track, input) =
+                        build_plugin_playback(&host, &plugin_id, &synthetic, opened);
+                    track.id = base_id;
+                    track = track.with_plugin_nav(base_album_id, base_artist_links);
+                    playback.update(cx, |playback, cx| {
+                        playback.load_with_input(track, input, true, cx);
+                    });
+                }
+                Err(error) => {
+                    toast.update(cx, |toast, cx| {
+                        toast.show_plain(format!("解析播放地址失败：{error}"), cx);
+                    });
+                }
             }
         });
     })

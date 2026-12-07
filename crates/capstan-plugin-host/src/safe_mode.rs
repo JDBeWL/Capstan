@@ -82,7 +82,7 @@ fn save_marker(path: &Path, marker: &StartupMarker) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let tmp = path.with_extension(format!("{}.tmp", crate::temp_suffix()));
     let json = serde_json::to_vec(marker).unwrap_or_default();
     fs::write(&tmp, json)?;
     // rename 覆盖是原子的；不先删目标，避免崩溃窗口把标记文件删掉而漏记异常启动。

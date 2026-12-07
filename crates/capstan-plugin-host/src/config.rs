@@ -37,7 +37,13 @@ impl PluginConfig {
         fs::create_dir_all(parent).map_err(|source| HostError::io(parent, source))?;
         let json = serde_json::to_vec_pretty(self)
             .map_err(|error| HostError::Config(error.to_string()))?;
-        let tmp = parent.join(format!(".{}.tmp", std::process::id()));
+        let name = path.file_name().map_or_else(
+            || "config".to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        // 临时文件名必须带目标文件名与进程内序号：只用 PID 时，同一父目录下并发保存
+        // 两份配置会写同一个 `.tmp`，互相 rename 后产生 ENOENT 或半截文件。
+        let tmp = parent.join(format!(".{name}.{}.tmp", crate::temp_suffix()));
         fs::write(&tmp, json).map_err(|source| HostError::io(&tmp, source))?;
         // 直接 rename 原子替换旧配置，避免先删后改名在崩溃时丢失原文件。
         fs::rename(&tmp, path).map_err(|source| {

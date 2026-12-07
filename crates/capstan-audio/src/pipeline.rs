@@ -450,10 +450,17 @@ impl MixPipeline {
         let slot = Arc::clone(&chain.next);
 
         // 先清旧槽位再构建下一段，防止推送线程在构建期间消费过期曲目。
-        if let Ok(mut guard) = slot.lock() {
-            *guard = None;
+        // 锁内必须先看旧槽位是否仍为 Some：若推送线程已取走 B，B 的元数据已由
+        // 上面的 capture 转入 `in_flight`，不能再抹掉，否则 C 的元数据会错配到 B 的边界。
+        match slot.lock() {
+            Ok(mut guard) => {
+                if guard.is_some() {
+                    *guard = None;
+                    self.queued_next = None;
+                }
+            }
+            Err(_) => self.queued_next = None,
         }
-        self.queued_next = None;
 
         let effective =
             resolve_effective_plan(next_track.mix.as_ref(), current_pos, Some(self.min_lead));

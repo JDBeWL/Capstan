@@ -836,6 +836,20 @@ impl PluginHostManager {
             .map(|_| ())
     }
 
+    /// 插件是否显式获得 `network.private`。媒体抓取据此决定是否启用仅公网 DNS 解析器，
+    /// 否则拿到局域网授权的插件仍会在建连解析期被拦下。
+    #[must_use]
+    pub fn plugin_allows_private_network(&self, plugin_id: &str) -> bool {
+        let Ok(id) = PluginId::parse(plugin_id) else {
+            return false;
+        };
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .registry
+            .get(&id)
+            .is_some_and(|plugin| plugin.permissions.allows_private_network())
+    }
+
     /// 解析远端流，并在放行给宿主音频引擎前强制执行 `authorize_media_url`（防 SSRF）。
     pub fn resolve_stream(
         &self,
@@ -1191,7 +1205,7 @@ impl PluginHostManager {
                 .registry
                 .get(id)
                 .cloned()
-                .ok_or_else(|| HostError::NotFound(id.to_string()))?
+                .ok_or_else(|| guard.registry.missing_error(id))?
         };
         let path = self.config_path_for(id.as_str());
         let mut config = PluginConfig::load(&path)?;
@@ -1230,7 +1244,7 @@ impl PluginHostManager {
                 .registry
                 .get(id)
                 .cloned()
-                .ok_or_else(|| HostError::NotFound(id.to_string()))?
+                .ok_or_else(|| guard.registry.missing_error(id))?
         };
 
         if enabled && let Some(backend) = &self.backend {
@@ -1626,6 +1640,39 @@ provider = true
             rows[0].enabled,
             "熔断只应打开冷却窗口，不应把插件持久化停用"
         );
+    }
+
+    #[test]
+    fn enabling_a_plugin_that_failed_to_load_reports_the_load_error() {
+        // 目录在、清单与宿主不兼容：管理器不能把它简化成 NotFound，否则界面只会说「插件不存在」。
+        let temp = tempfile::tempdir().expect("临时目录");
+        let dir = temp.path().join("plugins").join("com.example.future");
+        fs::create_dir_all(&dir).expect("目录");
+        fs::write(
+            dir.join("manifest.toml"),
+            r#"
+schema_version = 1
+id = "com.example.future"
+name = "Future"
+version = "1.0.0"
+min_capstan_version = "9.0.0"
+entrypoint = "plugin.wasm"
+"#,
+        )
+        .expect("清单");
+        fs::write(dir.join("plugin.wasm"), b"\0asm").expect("入口");
+
+        let manager =
+            PluginHostManager::open(temp.path(), "0.1.0", "0.9.0", SafeMode::default(), None)
+                .expect("管理器");
+        let id = PluginId::parse("com.example.future").expect("ID");
+        match manager.set_enabled(&id, true) {
+            Err(HostError::LoadFailed { plugin, reason }) => {
+                assert_eq!(plugin, "com.example.future");
+                assert!(reason.contains("9.0.0"), "应保留真实原因：{reason}");
+            }
+            other => panic!("应返回加载失败而非 NotFound：{other:?}"),
+        }
     }
 
     #[test]

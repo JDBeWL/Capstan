@@ -53,7 +53,9 @@ impl PluginStorage {
 
     pub fn write(&self, key: &str, value: &[u8]) -> Result<(), HostError> {
         let path = self.path_for(key)?;
-        let tmp = self.root.join(format!(".{key}.{}.tmp", std::process::id()));
+        let tmp = self
+            .root
+            .join(format!(".{key}.{}.tmp", crate::temp_suffix()));
         fs::write(&tmp, value).map_err(|source| HostError::io(&tmp, source))?;
         // `fs::rename` 在 Windows/Unix 上都会原子覆盖目标文件，先删目标反而制造丢数据窗口。
         fs::rename(&tmp, &path).map_err(|source| {

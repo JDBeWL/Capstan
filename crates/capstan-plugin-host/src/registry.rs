@@ -101,16 +101,22 @@ impl PluginRegistry {
         self.plugins.contains_key(id) && !self.disabled.contains(id)
     }
 
+    /// 取不到插件时该报什么错。目录存在但加载失败时带出真实原因，
+    /// 避免统一报 `NotFound` 掩盖版本不符、清单损坏等问题。
+    #[must_use]
+    pub fn missing_error(&self, id: &PluginId) -> HostError {
+        match self.load_errors.get(id.as_str()) {
+            Some(reason) => HostError::LoadFailed {
+                plugin: id.to_string(),
+                reason: reason.clone(),
+            },
+            None => HostError::NotFound(id.to_string()),
+        }
+    }
+
     pub fn set_enabled(&mut self, id: &PluginId, enabled: bool) -> Result<(), HostError> {
         if !self.plugins.contains_key(id) {
-            // 目录存在但加载失败时，把真实原因带出去，避免统一报 NotFound 掩盖版本不符等问题。
-            if let Some(reason) = self.load_errors.get(id.as_str()) {
-                return Err(HostError::LoadFailed {
-                    plugin: id.to_string(),
-                    reason: reason.clone(),
-                });
-            }
-            return Err(HostError::NotFound(id.to_string()));
+            return Err(self.missing_error(id));
         }
         if enabled {
             self.disabled.remove(id);
@@ -200,7 +206,7 @@ impl PluginRegistry {
             .map_err(|error| HostError::Config(error.to_string()))?;
         let tmp = self
             .root
-            .join(format!(".disabled.{}.tmp", std::process::id()));
+            .join(format!(".disabled.{}.tmp", crate::temp_suffix()));
         fs::write(&tmp, json).map_err(|source| HostError::io(&tmp, source))?;
         fs::rename(&tmp, &path).map_err(|source| {
             let _ = fs::remove_file(&tmp);

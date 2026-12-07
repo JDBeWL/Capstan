@@ -115,14 +115,19 @@ where
     let handle = thread::Builder::new()
         .name("capstan-audio-push".to_owned())
         .spawn(move || {
-            let per_second = sample_rate as usize * usize::from(channels.max(1));
+            let channels = usize::from(channels.max(1));
+            let per_second = sample_rate as usize * channels;
             let target_secs = watermark_seconds.max(1);
+            // 一次搬运的样本数必须对齐到整帧。`ChannelConvertSource::read_interleaved`
+            // 会把请求长度向下取整到声道帧，请求 16_384 个采样、输出 6 声道时首轮只回
+            // 16_380 个；若把短读当成 EOF，多声道独占直通会立刻提前结束。
+            let chunk_samples = (CHUNK_SAMPLES / channels).max(1) * channels;
             // 水位不得取到环容量的上限，否则门控恰好落在「无剩余空间」处，写块将永远无法插入。
             let watermark = (per_second * target_secs)
-                .min(RING_SAMPLES.saturating_sub(CHUNK_SAMPLES * 2))
-                .max(CHUNK_SAMPLES);
+                .min(RING_SAMPLES.saturating_sub(chunk_samples * 2))
+                .max(chunk_samples);
 
-            let mut buffer: Vec<f32> = vec![0.0; CHUNK_SAMPLES];
+            let mut buffer: Vec<f32> = vec![0.0; chunk_samples];
             let mut exhausted = false;
 
             loop {
@@ -138,11 +143,12 @@ where
                 }
 
                 let got = read_chunk(&mut buffer);
+                // 只有真的读到 0 才算播完。欠载、声道对齐与网络抖动都会返回短读，
+                // 把短读等同于 EOF 会让多声道与远程流提前结束。
                 if got == 0 {
                     exhausted = true;
                     break;
                 }
-                let short = got < CHUNK_SAMPLES;
 
                 let written = writer.write(&buffer[..got]);
                 if written < got {
@@ -152,11 +158,6 @@ where
                         log::warn!("音频推送：只写进 {written}/{got} 个采样，水位门控失效");
                     }
                     return;
-                }
-
-                if short {
-                    exhausted = true;
-                    break;
                 }
             }
 
@@ -274,6 +275,81 @@ mod tests {
         let mut out = vec![0.0f32; 100];
         assert_eq!(reader.read(&mut out), 100);
         assert!(out.iter().all(|sample| *sample == 0.5));
+    }
+
+    #[test]
+    fn short_reads_are_not_mistaken_for_end_of_stream() {
+        let (_ring, writer, _reader) = SampleRing::new();
+        let done = Arc::new(AtomicU64::new(0));
+        let mut remaining = vec![0.75f32; 30];
+
+        let push = spawn_with_reader(
+            move |buf: &mut [f32]| {
+                let take = remaining.len().min(7).min(buf.len());
+                for slot in &mut buf[..take] {
+                    *slot = remaining.pop().unwrap_or(0.0);
+                }
+                take
+            },
+            writer,
+            48_000,
+            2,
+            DEFAULT_WATERMARK_SECONDS,
+            Arc::clone(&done),
+            GENERATION,
+        )
+        .expect("推送线程应当起得来");
+
+        for _ in 0..200 {
+            if done.load(Ordering::Acquire) == GENERATION {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        push.join();
+
+        assert_eq!(done.load(Ordering::Acquire), GENERATION, "读到 0 才算完成");
+    }
+
+    /// 6 声道下 `16_384 % 6 == 4`，旧实现会在首块 `16_380` 个采样后被当成播完。
+    #[test]
+    fn a_six_channel_stream_longer_than_one_chunk_is_not_cut_short() {
+        const TOTAL: usize = 40_000;
+
+        let (ring, writer, mut reader) = SampleRing::new();
+        let done = Arc::new(AtomicU64::new(0));
+        let push = spawn(
+            (0..TOTAL).map(|_| 0.25f32),
+            writer,
+            48_000,
+            6,
+            Arc::clone(&done),
+            GENERATION,
+        )
+        .expect("推送线程应当起得来");
+
+        for _ in 0..400 {
+            if done.load(Ordering::Acquire) == GENERATION {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        push.join();
+
+        assert_eq!(done.load(Ordering::Acquire), GENERATION, "读完了就该报完成");
+        assert_eq!(ring.backlog(), TOTAL, "6 声道流不应在首块后被截断");
+
+        let mut out = vec![0.0f32; TOTAL];
+        let mut got = 0;
+        while got < TOTAL {
+            let read = reader.read(&mut out[got..]);
+            if read == 0 {
+                break;
+            }
+            got += read;
+        }
+        assert_eq!(got, TOTAL, "多声道样本数不对，说明首块后提前 EOF 了");
+        assert!(out.iter().all(|sample| *sample == 0.25));
     }
 
     #[test]

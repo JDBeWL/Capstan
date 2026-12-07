@@ -96,6 +96,8 @@ pub struct PlaybackEntity {
     previous_track: Option<Track>,
     /// 换曲代次。UI 的切歌过渡拿它当动画键，连点快切时新键直接顶掉上一段。
     track_seq: u64,
+    /// 后台异步解析代次。每次点击/切曲都推进，慢返回的旧请求不得写回播放状态。
+    load_epoch: u64,
     /// 已经下发给音频线程的独占开关。
     exclusive_wanted: bool,
     /// 实际生效的输出模式。
@@ -191,6 +193,7 @@ impl PlaybackEntity {
             auto_mix: false,
             previous_track: None,
             track_seq: 0,
+            load_epoch: 0,
             exclusive_wanted: false,
             output_mode: OutputMode::Shared,
             output_detail: String::new(),
@@ -287,6 +290,20 @@ impl PlaybackEntity {
     /// 换曲代次。每装载一首新曲加一，动画以它为键。
     pub const fn track_seq(&self) -> u64 {
         self.track_seq
+    }
+
+    /// 为一次后台流解析领取代次。只有最新一次请求允许写回播放状态：
+    /// 任何显式装载（本地曲、插件曲、续播、混音接管）都会推进代次，
+    /// 使仍在路上的旧解析结果失效。
+    pub fn begin_async_load(&mut self) -> u64 {
+        self.load_epoch = self.load_epoch.wrapping_add(1);
+        self.load_epoch
+    }
+
+    /// 后台结果写回前核对代次，防止慢返回的旧曲覆盖用户刚点的歌。
+    #[must_use]
+    pub const fn is_current_async_load(&self, ticket: u64) -> bool {
+        self.load_epoch == ticket
     }
 
     pub fn duration(&self) -> Duration {
@@ -416,6 +433,7 @@ impl PlaybackEntity {
         self.send(command);
         self.current = Some(track);
 
+        self.load_epoch = self.load_epoch.wrapping_add(1);
         self.track_seq = self.track_seq.wrapping_add(1);
         cx.emit(PlaybackEvent::TrackChanged);
         cx.emit(PlaybackEvent::BufferingChanged);
@@ -440,6 +458,7 @@ impl PlaybackEntity {
             self.send(PlayerCommand::Seek(position));
         }
         self.current = Some(track);
+        self.load_epoch = self.load_epoch.wrapping_add(1);
         self.track_seq = self.track_seq.wrapping_add(1);
         cx.emit(PlaybackEvent::Restored);
         cx.notify();
@@ -509,6 +528,7 @@ impl PlaybackEntity {
             plan,
         });
         self.current = Some(from);
+        self.load_epoch = self.load_epoch.wrapping_add(1);
         self.track_seq = self.track_seq.wrapping_add(1);
         cx.emit(PlaybackEvent::TrackChanged);
         cx.notify();
@@ -522,6 +542,7 @@ impl PlaybackEntity {
         }
         self.previous_track = self.current.take();
         self.current = Some(track);
+        self.load_epoch = self.load_epoch.wrapping_add(1);
         self.track_seq = self.track_seq.wrapping_add(1);
         // 播放与暂停状态沿用音频线程上报的值，用户恰在边界按下暂停时不得显示为播放中。
         cx.emit(PlaybackEvent::TrackChanged);
@@ -698,10 +719,16 @@ fn load_command_for(
             if let (Some(host), Some((plugin_id, _))) = (plugin_host, track.plugin_origin()) {
                 let host = Arc::clone(host);
                 let plugin_id = plugin_id.to_owned();
-                input = input.with_url_guard(UrlGuard::new(move |target: &str| {
-                    host.authorize_plugin_media_url(&plugin_id, target)
-                        .map_err(|error| error.to_string())
-                }));
+                // 与首次播放路径保持一致：插件拿到 network.private 时，媒体抓取
+                // 不能再用公网-only 解析器，否则局域网串流在重建/续播时会被拦下。
+                let allows_private = host.plugin_allows_private_network(&plugin_id);
+                input = input.with_url_guard(
+                    UrlGuard::new(move |target: &str| {
+                        host.authorize_plugin_media_url(&plugin_id, target)
+                            .map_err(|error| error.to_string())
+                    })
+                    .allowing_private_network(allows_private),
+                );
             }
             PlayerCommand::LoadInput { input, autoplay }
         }
@@ -726,6 +753,7 @@ impl PlaybackEntity {
             auto_mix: false,
             previous_track: None,
             track_seq: 0,
+            load_epoch: 0,
             exclusive_wanted: false,
             output_mode: OutputMode::Shared,
             output_detail: String::new(),

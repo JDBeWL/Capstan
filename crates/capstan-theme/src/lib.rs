@@ -28,8 +28,9 @@ pub use tokens::{
 pub const BUILTIN_THEME_ID: &str = "builtin.default";
 
 /// 主题包宿主兼容基线。安装器与运行时共用同一条基线，保证同一份包在两处
-/// 得到一致结论；正式产品版本追上后改这一处即可。
-pub const THEME_HOST_COMPAT: &str = "0.9.0";
+/// 得到一致结论。它必须等于 workspace 的 `[workspace.metadata.product] version`
+/// （CI 会比对），否则主题会以为自己跑在更高的宿主上，`min_capstan_version` 形同虚设。
+pub const THEME_HOST_COMPAT: &str = "0.8.15";
 
 /// 内置主题的显示名。
 pub const BUILTIN_THEME_NAME: &str = "Default";

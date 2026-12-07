@@ -25,7 +25,7 @@ url = { workspace = true }
 [dev-dependencies]
 tempfile = "3"
 wiremock = "0.6"
-tokio = { version = "1", features = ["rt", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [lints]
 workspace = true

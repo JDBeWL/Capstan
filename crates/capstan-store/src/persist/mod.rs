@@ -37,6 +37,8 @@ const LEGACY_DIR: &str = "Lyre";
 const COALESCE_WINDOW: Duration = Duration::from_millis(150);
 /// 退出前等待后台刷盘的耐心上限；正常情况下一个 rename 就结束。
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+/// `SQLITE_BUSY` 后的退避重试间隔。不能回到阻塞 `recv()` 等新写入，否则重试永不触发。
+const DB_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 /// 各平台用户数据目录的父目录；环境变量缺失时返回 `None`。
 fn base_dir() -> Option<PathBuf> {
@@ -717,12 +719,32 @@ fn run_writer(rx: &Receiver<Command>, root: Option<&Path>, stats: &Stats) {
     let mut pending: HashMap<&'static str, SaveJob> = HashMap::new();
     let mut pending_db: HashMap<DbKey, DbJob> = HashMap::new();
     let mut db: Option<store::Store> = None;
+    let mut retry_at: Option<Instant> = None;
 
     'writer: loop {
-        let Ok(first) = rx.recv() else {
-            apply_pending(&mut pending, root, stats);
-            apply_pending_db(&mut db, root, &mut pending_db, stats);
-            return;
+        let first = if let Some(deadline) = retry_at.take() {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(command) => command,
+                Err(RecvTimeoutError::Timeout) => {
+                    // 事务仍被其他连接占用：按退避定时重试，不能阻塞等新写入。
+                    if apply_pending_db(&mut db, root, &mut pending_db, stats) {
+                        retry_at = Some(Instant::now() + DB_RETRY_BACKOFF);
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    apply_pending(&mut pending, root, stats);
+                    let _ = apply_pending_db(&mut db, root, &mut pending_db, stats);
+                    return;
+                }
+            }
+        } else {
+            let Ok(command) = rx.recv() else {
+                apply_pending(&mut pending, root, stats);
+                let _ = apply_pending_db(&mut db, root, &mut pending_db, stats);
+                return;
+            };
+            command
         };
         match first {
             Command::Save(job) => {
@@ -737,7 +759,7 @@ fn run_writer(rx: &Receiver<Command>, root: Option<&Path>, stats: &Stats) {
             }
             Command::Flush(done) => {
                 apply_pending(&mut pending, root, stats);
-                apply_pending_db(&mut db, root, &mut pending_db, stats);
+                flush_pending_db(&mut db, root, &mut pending_db, stats);
                 let _ = done.send(());
                 continue;
             }
@@ -762,21 +784,41 @@ fn run_writer(rx: &Receiver<Command>, root: Option<&Path>, stats: &Stats) {
                 }
                 Ok(Command::Flush(done)) => {
                     apply_pending(&mut pending, root, stats);
-                    apply_pending_db(&mut db, root, &mut pending_db, stats);
+                    flush_pending_db(&mut db, root, &mut pending_db, stats);
                     let _ = done.send(());
                     continue 'writer;
                 }
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => {
                     apply_pending(&mut pending, root, stats);
-                    apply_pending_db(&mut db, root, &mut pending_db, stats);
+                    let _ = apply_pending_db(&mut db, root, &mut pending_db, stats);
                     return;
                 }
             }
         }
         apply_pending(&mut pending, root, stats);
-        apply_pending_db(&mut db, root, &mut pending_db, stats);
+        if apply_pending_db(&mut db, root, &mut pending_db, stats) {
+            retry_at = Some(Instant::now() + DB_RETRY_BACKOFF);
+        }
     }
+}
+
+/// 退出/显式 flush 时的有界重试。仍失败时留下明确日志，不静默丢写。
+fn flush_pending_db(
+    slot: &mut Option<store::Store>,
+    root: Option<&Path>,
+    pending: &mut HashMap<DbKey, DbJob>,
+    stats: &Stats,
+) {
+    for attempt in 0..3 {
+        if !apply_pending_db(slot, root, pending, stats) {
+            return;
+        }
+        if attempt < 2 {
+            std::thread::sleep(DB_RETRY_BACKOFF);
+        }
+    }
+    log::error!("数据库持续被占用，仍有 {} 项写入未能落盘", pending.len());
 }
 
 fn apply_pending(pending: &mut HashMap<&'static str, SaveJob>, root: Option<&Path>, stats: &Stats) {
@@ -796,38 +838,43 @@ fn apply_pending_db(
     root: Option<&Path>,
     pending: &mut HashMap<DbKey, DbJob>,
     stats: &Stats,
-) {
+) -> bool {
     if pending.is_empty() {
-        return;
+        return false;
     }
     if slot.is_none() {
         let Some(path) = db_path_for(root) else {
             log::warn!("没有可用的数据目录，数据库写入被丢弃");
             pending.clear();
-            return;
+            return false;
         };
         match store::Store::open(&path) {
             Ok(store) => *slot = Some(store),
             Err(err) => {
                 log::warn!("打开数据库失败，本次数据库写入被丢弃：{err}");
                 pending.clear();
-                return;
+                return false;
             }
         }
     }
     let Some(db) = slot.as_ref() else {
-        return;
+        return false;
     };
     if let Err(err) = db.connection().execute_batch("BEGIN IMMEDIATE") {
-        // 瞬态 SQLITE_BUSY 不应丢掉整批写入；保留队列，下一轮合并窗口重试。
+        // 瞬态 SQLITE_BUSY 不应丢掉整批写入；保留队列，由退避定时器重试。
         log::warn!("数据库事务开启失败，保留队列重试：{err}");
-        return;
+        return true;
     }
+
+    // 先清表/裁剪，再增量 Upsert。HashMap 的随机顺序会让同一合并窗口内的
+    // CoverIndexClear 排在新 CoverIndex 之后，把刚写入的行抹掉。
+    let mut jobs: Vec<(DbKey, DbJob)> = pending.drain().collect();
+    jobs.sort_by_key(|(key, _)| (db_key_phase(key), format!("{key:?}")));
 
     let mut writes = 0u64;
     let mut bytes = 0u64;
     let mut committed: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
-    for (index, (key, job)) in pending.drain().enumerate() {
+    for (index, (key, job)) in jobs.into_iter().enumerate() {
         let savepoint = format!("capstan_job_{index}");
         if let Err(err) = db
             .connection()
@@ -884,6 +931,15 @@ fn apply_pending_db(
             log::warn!("数据库事务提交失败，已回滚：{err}");
             let _ = db.connection().execute_batch("ROLLBACK");
         }
+    }
+    false
+}
+
+/// 清表/裁剪类任务必须先于增量写入执行。
+fn db_key_phase(key: &DbKey) -> u8 {
+    match key {
+        DbKey::CoverIndexClear | DbKey::PruneAnalysis => 0,
+        _ => 1,
     }
 }
 

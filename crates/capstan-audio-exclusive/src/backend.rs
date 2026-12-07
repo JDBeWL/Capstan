@@ -41,6 +41,8 @@ pub struct ExclusiveBackend {
     device_name: String,
     /// 用户选定的设备稳定标识；`None` 跟随系统默认。
     device_id: Option<String>,
+    /// Configure 请求号。超时后迟到的回执带旧号，必须丢弃而不是配给下一轮。
+    configure_seq: u64,
     /// 当前是否有一条能用的流。失联或协商失败时置假，`load` 会据此重新协商。
     stream_alive: bool,
     /// 当前曲目的声源口径，失联重建时按它重新协商。
@@ -91,6 +93,7 @@ impl ExclusiveBackend {
             opened_endpoint: None,
             device_name: String::new(),
             device_id: device_id.map(str::to_owned),
+            configure_seq: 0,
             stream_alive: false,
             preferred: None,
             loss: None,
@@ -133,25 +136,32 @@ impl ExclusiveBackend {
 
     /// 让渲染线程协商一次。`preferred` 是声源口径，设备能接受就是位完美直出。
     fn configure(&mut self, device: Option<String>, preferred: Option<(u32, u16)>) -> Result<()> {
+        self.configure_seq = self.configure_seq.wrapping_add(1);
+        let request_id = self.configure_seq;
         self.commands
-            .send(RenderCommand::Configure { device, preferred })
+            .send(RenderCommand::Configure {
+                request_id,
+                device,
+                preferred,
+            })
             .map_err(|_| ExclusiveError::Cancelled)?;
 
         let deadline = Instant::now() + CONFIGURE_TIMEOUT;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                while self.responses.try_recv().is_ok() {}
+                self.drain_responses();
                 self.stream_alive = false;
                 return Err(ExclusiveError::Initialize("独占初始化超时".to_owned()));
             }
 
             match self.responses.recv_timeout(remaining) {
                 Ok(RenderResponse::Configured {
+                    request_id: id,
                     format,
                     device_name,
                     device_endpoint,
-                }) => {
+                }) if id == request_id => {
                     log::info!(
                         "独占输出：{} @ {} Hz / {} ch / {}",
                         device_name,
@@ -165,13 +175,18 @@ impl ExclusiveBackend {
                     self.stream_alive = true;
                     return Ok(());
                 }
-                Ok(RenderResponse::Failed(message)) => {
+                Ok(RenderResponse::Failed {
+                    request_id: id,
+                    message,
+                }) if id == request_id => {
                     self.stream_alive = false;
                     return Err(ExclusiveError::Unsupported(message));
                 }
+                // 已超时那一轮的迟到回执：丢弃，继续等本轮结果，不能错配给本轮。
+                Ok(RenderResponse::Configured { .. } | RenderResponse::Failed { .. }) => {}
                 Ok(RenderResponse::DeviceLost { message }) => self.note_lost(message),
                 Err(RecvTimeoutError::Timeout) => {
-                    while self.responses.try_recv().is_ok() {}
+                    self.drain_responses();
                     self.stream_alive = false;
                     return Err(ExclusiveError::Initialize("独占初始化超时".to_owned()));
                 }
@@ -259,18 +274,22 @@ impl ExclusiveBackend {
     }
 
     fn shutdown(&mut self) {
+        // 渲染线程用阻塞 `send` 发回执；通道满时它会卡在发送上，永远读不到 Shutdown。
+        // 先排空再 join，避免关窗/退出时死等。
+        self.drain_responses();
         let _ = self.commands.send(RenderCommand::Shutdown);
         self.pipeline.stop_push();
         if let Some(thread) = self.render_thread.take() {
             let _ = thread.join();
         }
+        self.drain_responses();
     }
 
     fn drain_responses(&mut self) {
         while let Ok(response) = self.responses.try_recv() {
             match response {
                 RenderResponse::DeviceLost { message } => self.note_lost(message),
-                RenderResponse::Configured { .. } | RenderResponse::Failed(_) => {}
+                RenderResponse::Configured { .. } | RenderResponse::Failed { .. } => {}
             }
         }
     }
@@ -655,9 +674,10 @@ impl AudioBackend for ExclusiveBackend {
         }
 
         let Some(current) = self.pipeline.current() else {
-            if wanted != self.device_id {
-                // 还没有曲目：旧流仍开着但已经不指向目标设备，必须标记失效，
-                // 否则下一首会继续从旧设备出声。
+            // 空载时也要核对「流是否仍在目标设备上」。系统默认设备刚变过时
+            // `wanted` 与 `device_id` 可能都是 `None`，只比这两个会直接放过旧流，
+            // 下一首同格式曲目就会继续从旧设备出声。
+            if !self.stream_is_on(wanted.as_deref()) {
                 self.stream_alive = false;
                 self.format = None;
             }

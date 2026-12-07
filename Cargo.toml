@@ -100,8 +100,12 @@ opt-level = 1
 [profile.release]
 lto = "fat"
 codegen-units = 1
+# 崩溃日志（`logs/crash.log`）依赖 `Backtrace::force_capture()`；剥离符号后整段堆栈
+# 只剩地址，用户报上来的崩溃无从定位。这里保留符号与行号表，产物略大但崩溃可读。
+# Windows 上行号在 exe 同目录的 `capstan.pdb` 里，分发时必须一并带上，否则仍只有函数名。
+debug = "line-tables-only"
+strip = "none"
 panic = "abort"
-strip = true
 
 # vendor 的 gpui-pre-windows 补齐无标题栏窗口四边四角的缩放热区；改动与重做步骤见 `vendor/gpui-pre-windows/PATCH.md`。
 [patch.crates-io]

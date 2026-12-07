@@ -465,3 +465,30 @@ fn production_endpoints_are_https_and_test_endpoints_are_injectable() {
         "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg"
     );
 }
+
+/// `host_str()` 对 IPv6 返回 `[::1]`，旧实现 `parse::<IpAddr>()` 必然失败，
+/// 使整段 IPv6 重定向过滤从未生效。
+#[test]
+fn bracketed_ipv6_and_embedded_ipv4_targets_are_private() {
+    for raw in [
+        "https://[::1]/x",
+        "https://[fe80::1]/x",
+        "https://[fc00::1]/x",
+        "https://[::ffff:127.0.0.1]/x",
+        "https://[::ffff:10.0.0.5]/x",
+        "https://[64:ff9b::7f00:1]/x",
+        "https://[2002:7f00:1::]/x",
+    ] {
+        let url = reqwest::Url::parse(raw).expect("测试 URL");
+        assert!(is_private_host(&url), "{raw} 必须判为非公网");
+    }
+    assert!(!is_private_host(
+        &reqwest::Url::parse("https://[2606:4700:4700::1111]/x").expect("公网 IPv6")
+    ));
+    assert!(!is_private_host(
+        &reqwest::Url::parse("https://1.1.1.1/x").expect("公网 IPv4")
+    ));
+    assert!(is_private_host(
+        &reqwest::Url::parse("https://100.64.0.1/x").expect("CGNAT")
+    ));
+}

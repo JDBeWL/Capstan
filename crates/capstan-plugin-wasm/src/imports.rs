@@ -27,6 +27,8 @@ const MAX_STORAGE_KEYS: usize = 512;
 const MAX_STORAGE_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 /// 单条日志与内存日志总量上限。插件可以把 `log()` 当内存分配原语，必须设内存上限。
 const MAX_LOG_LINE_BYTES: usize = 8 * 1024;
+/// 日志层级名（`[level] `）的预算，其余字节全部留给消息体。
+const MAX_LOG_LEVEL_BYTES: usize = 64;
 const MAX_LOG_TOTAL_BYTES: usize = 512 * 1024;
 /// 凭据键与值的上限，防止插件把密钥库当成大对象存储。
 const MAX_SECRET_KEY_BYTES: usize = 128;
@@ -246,13 +248,14 @@ impl SecretsHost for HostState {
 
 impl LogHost for HostState {
     fn log(&mut self, level: String, message: String) {
-        // 换行会把一条日志伪装成多条；先转义再把长度压到单行上限。
-        let message = escape_log(&message);
-        let level = escape_log(&level);
-        let line = format!("[{level}] {message}");
-        if line.len() > MAX_LOG_LINE_BYTES {
-            return;
-        }
+        // 前缀也占单行上限：先把消息截到「上限减前缀」，否则截到 8192 再拼前缀必然超限，
+        // 整条日志会被下面的长度检查静默丢掉。层级名本身的长度也先压住。
+        let level = escape_log(&level, MAX_LOG_LEVEL_BYTES);
+        let prefix = format!("[{level}] ");
+        let budget = MAX_LOG_LINE_BYTES.saturating_sub(prefix.len());
+        let message = escape_log(&message, budget);
+        let line = format!("{prefix}{message}");
+        debug_assert!(line.len() <= MAX_LOG_LINE_BYTES, "日志行必须落在单行上限内");
         while self.logs_bytes.saturating_add(line.len()) > MAX_LOG_TOTAL_BYTES {
             let Some(dropped) = self.logs.first() else {
                 break;
@@ -266,23 +269,24 @@ impl LogHost for HostState {
     }
 }
 
-/// 截断到 `MAX_LOG_LINE_BYTES`，并保证不切断 UTF-8 字符边界。
-fn escape_log(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len().min(MAX_LOG_LINE_BYTES));
+/// 截断到 `budget` 字节，并保证不切断 UTF-8 字符边界。`\n` `\r` `\t`
+/// 会被转义，否则一条日志能伪装成多条。
+fn escape_log(text: &str, budget: usize) -> String {
+    let mut escaped = String::with_capacity(text.len().min(budget));
     for character in text.chars() {
         let piece = match character {
             '\n' => "\\n",
             '\r' => "\\r",
             '\t' => "\\t",
             other => {
-                if escaped.len() + other.len_utf8() > MAX_LOG_LINE_BYTES {
+                if escaped.len() + other.len_utf8() > budget {
                     break;
                 }
                 escaped.push(other);
                 continue;
             }
         };
-        if escaped.len() + piece.len() > MAX_LOG_LINE_BYTES {
+        if escaped.len() + piece.len() > budget {
             break;
         }
         escaped.push_str(piece);

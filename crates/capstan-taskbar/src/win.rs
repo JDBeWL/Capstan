@@ -414,19 +414,20 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
         }
         WM_NCLBUTTONDOWN => {
             if (wparam.0 as u32) & 0xFFFF == HTMINBUTTON {
-                remember_snapshot(hwnd, &shared);
+                remember_snapshot(hwnd, &shared, true);
             }
             None
         }
         WM_SYSCOMMAND => {
             if (wparam.0 as u32) & 0xFFF0 == SC_MINIMIZE {
-                remember_snapshot(hwnd, &shared);
+                remember_snapshot(hwnd, &shared, true);
             }
             None
         }
         WM_ACTIVATE => {
             if (wparam.0 as u32) & 0xFFFF == WA_INACTIVE {
-                remember_snapshot(hwnd, &shared);
+                // 只是兜底：还没有任何快照时抓一张，有就不再为每次 Alt-Tab 付整窗拷贝。
+                remember_snapshot(hwnd, &shared, false);
             }
             None
         }
@@ -479,8 +480,15 @@ fn fallback_preview(shared: &Shared, width: u32, height: u32) -> Option<HBITMAP>
 
 /// 失焦或最小化前留一帧。窗口一旦最小化，PrintWindow 就抓不到画面了；
 /// 抓不到时保留上一张，不能拿空白覆盖。
-fn remember_snapshot(hwnd: HWND, shared: &Shared) {
+///
+/// `force` 区分两种入口：最小化前必须刷新那一帧，而 Alt-Tab 失焦只是兜底。
+/// 兜底时不重复抓图——快照只在「窗口已最小化」时才被回放，而最小化走的是强制刷新，
+/// 每次切窗都在 UI 线程同步 `PrintWindow` 并拷贝整窗 DIB（4K 下一张约 33 MiB）纯属白烧。
+fn remember_snapshot(hwnd: HWND, shared: &Shared, force: bool) {
     if unsafe { IsIconic(hwnd) }.as_bool() {
+        return;
+    }
+    if !force && lock(&shared.snapshot).is_some() {
         return;
     }
     let (width, height) = preview_size(hwnd, shared);

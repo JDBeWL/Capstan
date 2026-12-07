@@ -31,12 +31,34 @@ impl PluginCenterView {
     }
 
     pub(super) fn reload_catalog(&mut self, cx: &mut Context<Self>) {
-        if let Some(host) = &self.host {
-            let _ = host.refresh();
+        if self.busy {
+            return;
         }
-        self.rows = load_rows(self.host.as_deref());
-        self.status = Some("已刷新插件列表".to_owned());
-        cx.emit(PluginCenterEvent::PluginsChanged);
+        let Some(host) = self.host.clone() else {
+            self.rows = load_rows(None);
+            self.status = Some("已刷新插件列表".to_owned());
+            cx.emit(PluginCenterEvent::PluginsChanged);
+            cx.notify();
+            return;
+        };
+        // `refresh()` 会扫描目录并加载清单，不能阻塞渲染帧。
+        self.busy = true;
+        self.status = Some("正在刷新插件列表…".to_owned());
+        let executor = cx.background_executor().clone();
+        self.plugin_task = Some(cx.spawn(async move |this, cx| {
+            executor
+                .spawn(async move {
+                    let _ = host.refresh();
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy = false;
+                view.rows = load_rows(view.host.as_deref());
+                view.status = Some("已刷新插件列表".to_owned());
+                cx.emit(PluginCenterEvent::PluginsChanged);
+                cx.notify();
+            });
+        }));
         cx.notify();
     }
 
@@ -581,6 +603,9 @@ impl PluginCenterView {
     }
 
     pub(super) fn confirm_pending_plugin(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(pending) = self.pending.take() else {
             return;
         };
@@ -588,30 +613,49 @@ impl PluginCenterView {
             return;
         };
         let is_upgrade = pending.is_upgrade();
-        match capstan_pkg::commit_prepared_plugin(pending, &root) {
-            Ok(installed) => {
-                if let Some(host) = &self.host {
-                    let _ = host.refresh();
-                    if !is_upgrade && let Ok(id) = PluginId::parse(installed.id.clone()) {
-                        let _ = host.mark_disabled(&id);
+        // 提交会写盘并重建插件索引，必须离开 UI 线程。
+        self.busy = true;
+        self.status = Some("正在提交安装…".to_owned());
+        let executor = cx.background_executor().clone();
+        let host = self.host.clone();
+        self.plugin_task = Some(cx.spawn(async move |this, cx| {
+            let result = executor
+                .spawn(async move {
+                    let installed = capstan_pkg::commit_prepared_plugin(pending, &root);
+                    if let (Ok(installed), Some(host)) = (&installed, host.as_ref()) {
+                        // 先标停用再 refresh：反过来会有一个极短的默认启用窗口，
+                        // 宿主会实例化尚未获得用户授权的 WASM。
+                        if !is_upgrade && let Ok(id) = PluginId::parse(installed.id.clone()) {
+                            let _ = host.mark_disabled(&id);
+                        }
+                        let _ = host.refresh();
+                    }
+                    installed
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy = false;
+                match result {
+                    Ok(installed) => {
+                        view.rows = load_rows(view.host.as_deref());
+                        view.draft_dirty = true;
+                        view.status = Some(if is_upgrade {
+                            format!("已升级插件：{} v{}", installed.name, installed.version)
+                        } else {
+                            format!(
+                                "已安装插件：{} v{}（默认停用，请点击「确认并启用」激活）",
+                                installed.name, installed.version
+                            )
+                        });
+                        cx.emit(PluginCenterEvent::PluginsChanged);
+                    }
+                    Err(error) => {
+                        view.status = Some(format!("提交安装失败（已回滚）：{error}"));
                     }
                 }
-                self.rows = load_rows(self.host.as_deref());
-                self.draft_dirty = true;
-                self.status = Some(if is_upgrade {
-                    format!("已升级插件：{} v{}", installed.name, installed.version)
-                } else {
-                    format!(
-                        "已安装插件：{} v{}（默认停用，请点击「确认并启用」激活）",
-                        installed.name, installed.version
-                    )
-                });
-                cx.emit(PluginCenterEvent::PluginsChanged);
-            }
-            Err(error) => {
-                self.status = Some(format!("提交安装失败（已回滚）：{error}"));
-            }
-        }
+                cx.notify();
+            });
+        }));
         cx.notify();
     }
 
@@ -622,6 +666,10 @@ impl PluginCenterView {
     }
 
     pub(super) fn set_plugin_enabled(&mut self, id: &str, enabled: bool, cx: &mut Context<Self>) {
+        // 已有任务在跑时不得替换并丢弃上一个 UI 回调，也不能并发操作宿主。
+        if self.busy {
+            return;
+        }
         let Some(host) = self.host.clone() else {
             return;
         };
@@ -692,6 +740,9 @@ impl PluginCenterView {
     }
 
     pub(super) fn uninstall_plugin(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(host) = self.host.clone() else {
             return;
         };

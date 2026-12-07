@@ -554,8 +554,16 @@ impl SharedBackend {
         self.wanted_next = None;
         self.pending = None;
 
-        let resume_at = self.pipeline.current().map(|_| self.position());
-        let current_snapshot = self.pipeline.current().map(|c| (c.path.clone(), c.playing));
+        // 先把续播要用的解码器开好再动输出流：`TrackDecoder::open` 会碰磁盘，
+        // 失败时必须停在旧设备上接着播，否则就违背了 `set_device` 的回滚承诺。
+        let current_track = self.pipeline.current().map(|c| (c.path.clone(), c.playing));
+        let position = self.pipeline.current().map(|_| self.position());
+        let reopen = match (current_track, position) {
+            (Some((path, playing)), Some(start)) if path.is_file() => {
+                Some((TrackDecoder::open(&path)?, path, start, playing))
+            }
+            _ => None,
+        };
 
         let (new_ring, _writer, reader) = SampleRing::new();
         let new_sync = ProducerSync::new();
@@ -582,10 +590,7 @@ impl SharedBackend {
             drop(old_stream);
         }
 
-        if let (Some((path, playing)), Some(start)) = (current_snapshot, resume_at)
-            && path.is_file()
-        {
-            let decoder = TrackDecoder::open(&path)?;
+        if let Some((decoder, path, start, playing)) = reopen {
             let sink = Arc::clone(&self.sink);
             self.pipeline.rebuild_with_next(
                 self.format,
