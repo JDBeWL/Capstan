@@ -157,7 +157,10 @@ impl CallbackRender {
         };
 
         // 完全静默且增益已归零时直接输出静音，不消费采样环，暂停位置精确不动。
+        // 但仍要丢弃上一世代的残留样本：seek/切歌时暂停态不会读环，残留会一直占着
+        // 水位，让新推送线程误判环已满而停止推送，恢复播放瞬间出现 underrun。
         if target_gain == 0.0 && self.gain == 0.0 {
+            self.reader.discard_stale();
             let zero = T::from_sample(0.0);
             output.fill(zero);
             return;
@@ -338,8 +341,9 @@ where
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
                 renderer.fill(data);
             },
-            move |err| {
-                log::warn!("共享输出流回调错误：{err}");
+            move |_err| {
+                // 回调运行在实时音频线程上，不能在这里抢全局日志锁做同步写盘，
+                // 只置标志，由控制线程在下一次 `service` 里统一记录并上报。
                 err_state.stream_error.store(true, Ordering::Release);
             },
             None,
@@ -454,8 +458,9 @@ impl SharedBackend {
             self.previous = None;
         }
 
-        // 回调错误之前只写标志、无人读取；在这里消费并发一次 Lost，让上层重建输出流。
+        // 回调错误之前只写标志、无人读取；在这里消费、记录并发一次 Lost，让上层重建输出流。
         if self.sink.stream_error.swap(false, Ordering::AcqRel) {
+            log::warn!("共享输出流回调错误");
             self.notices
                 .push_back(BackendNotice::Lost(AudioError::DeviceOpen(
                     "共享输出流回调错误".to_owned(),
@@ -791,14 +796,20 @@ impl AudioBackend for SharedBackend {
 
     fn play(&mut self) -> Result<()> {
         self.sweep();
-        // 50ms 淡出窗口内的 stop→play：取消挂起的 Stop 并淡回 1.0，否则会真的停在静音。
+        // 50ms 淡出窗口内的 stop→play：取消挂起的 Stop 并恢复播放状态，否则会真的停在静音。
+        // `stop()` 已经提前把 `playing`/`stopped` 置为停止态，这里必须一并恢复；
+        // `current.base` 在 Stop 真正落地前不被清零，因此无需重开就能接着原位置播放。
         if self
             .pending
             .as_ref()
             .is_some_and(|pending| matches!(pending.action, Handoff::Stop))
         {
             self.pending = None;
-            self.sink.set_fade_target(1.0);
+            self.sink.set_playing(true);
+            self.pipeline.set_stopped(false);
+            if let Some(current) = self.pipeline.current_mut() {
+                current.playing = true;
+            }
             return Ok(());
         }
         self.aim_pending_at(true);
@@ -850,7 +861,8 @@ impl AudioBackend for SharedBackend {
         self.wanted_next = None;
         let _ = self.hand_off(Handoff::Stop);
         if let Some(current) = self.pipeline.current_mut() {
-            current.base = Duration::ZERO;
+            // 位置清零留到 Stop 淡出真正落地时（`reset_after_stop`）。提前清零会让
+            // 50ms 内取消 Stop 的 `play()` 找不到原位置，进度与声音错位。
             current.playing = false;
         }
         self.pipeline.set_stopped(true);

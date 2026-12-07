@@ -402,6 +402,7 @@ impl PluginPageView {
             let play_id = card.id.clone();
             let cover = remote_cover_thumb(
                 &self.covers,
+                Some(plugin_id),
                 card.cover_url.as_deref(),
                 104.0,
                 theme::radius_md(),
@@ -531,6 +532,7 @@ impl PluginPageView {
             let play_id = card.id.clone();
             let cover = remote_cover_thumb(
                 &self.covers,
+                Some(plugin_id),
                 card.cover_url.as_deref(),
                 48.0,
                 theme::radius_sm(),
@@ -656,6 +658,7 @@ impl PluginPageView {
                     .unwrap_or_else(|| "open_card".to_owned());
                 let cover = remote_cover_fill(
                     &self.covers,
+                    Some(plugin_id.as_str()),
                     card.cover_url.as_deref(),
                     cover_h,
                     theme::radius_md(),

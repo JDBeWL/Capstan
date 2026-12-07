@@ -1052,14 +1052,14 @@ impl WindowsWindowInner {
         let dpi = unsafe { GetDpiForWindow(handle) };
         // We do not use the OS title bar, so the default `DefWindowProcW` will only register a 1px edge for resizes
         // We need to calculate the frame thickness ourselves and do the hit test manually.
-        let frame_y = get_frame_thicknessx(dpi);
-        let frame_x = get_frame_thicknessy(dpi);
-        let mut cursor_point = POINT {
+        // [PATCH by Capstan] 轴向修正：水平边框用 CX 厚度，垂直边框用 CY 厚度。
+        let frame_x = get_frame_thicknessx(dpi);
+        let frame_y = get_frame_thicknessy(dpi);
+        // `WM_NCHITTEST` 的 lparam 是屏幕坐标。
+        let point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
         };
-
-        unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
 
         if !self.is_resizable || self.state.is_maximized() {
             return drag_area;
@@ -1073,22 +1073,26 @@ impl WindowsWindowInner {
         // right and bottom bounds of RECT are exclusive, thus `-1`
         let right = rect.right - rect.left - 1;
         let bottom = rect.bottom - rect.top - 1;
+        // 命中测试统一用窗口坐标（屏幕坐标减窗口原点），与 `GetWindowRect` 的宽高同坐标系。
+        // 之前用 `ScreenToClient` 的客户区坐标去比窗口宽高，右侧被客户区左缘的缩进抵消，
+        // 结果只有最外侧 1px 的不可见阴影能命中，可见右边框抓不到。
+        let x = point.x - rect.left;
+        let y = point.y - rect.top;
 
-        // `cursor_point` 相对客户区，左边框内为负，右边框内大于客户区宽度。
         // 角比边放宽 `CORNER_GRAB_SCALE` 倍，否则对角热区仅 8×8，偏移数像素即退化为单向边缩放。
         const CORNER_GRAB_SCALE: i32 = 2;
         let corner_x = frame_x * CORNER_GRAB_SCALE;
         let corner_y = frame_y * CORNER_GRAB_SCALE;
 
-        let near_left = cursor_point.x <= corner_x;
-        let near_right = right - corner_x <= cursor_point.x;
-        let near_top = cursor_point.y <= corner_y;
-        let near_bottom = bottom - corner_y <= cursor_point.y;
+        let near_left = x <= corner_x;
+        let near_right = right - corner_x <= x;
+        let near_top = y <= corner_y;
+        let near_bottom = bottom - corner_y <= y;
 
-        let on_left = cursor_point.x <= frame_x;
-        let on_right = right - frame_x <= cursor_point.x;
-        let on_top = cursor_point.y <= frame_y;
-        let on_bottom = bottom - frame_y <= cursor_point.y;
+        let on_left = x <= frame_x;
+        let on_right = right - frame_x <= x;
+        let on_top = y <= frame_y;
+        let on_bottom = bottom - frame_y <= y;
 
         // 角优先于边，因为角的热区已放宽，而边仍按原边框厚度判定。
         let frame_hit = match (near_left, near_right, near_top, near_bottom) {

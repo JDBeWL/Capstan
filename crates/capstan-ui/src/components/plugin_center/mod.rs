@@ -141,7 +141,7 @@ impl PluginCenterView {
                 this.stop_account_poll();
             } else if target.is_none() {
                 this.stop_account_poll();
-                this.draft = None;
+                this.take_draft_checked(cx);
                 this.draft_dirty = false;
             }
             cx.notify();

@@ -101,7 +101,10 @@ pub fn parse_document(text: &str) -> Lyrics {
         end -= 1;
     }
     let head = text[..end].to_ascii_lowercase();
-    if head.contains("[script info]") || head.contains("[v4+ styles]") {
+    if head.contains("[script info]")
+        || head.contains("[v4+ styles]")
+        || head.contains("[v4 styles]")
+    {
         return parse_ass(text);
     }
     parse(text)
@@ -490,14 +493,21 @@ fn karaoke_words(segment: &str, cursor: &mut Duration) -> (String, Vec<LyricWord
 }
 
 /// `\kf30` / `\k30` / `\ko+30` / `\k-30` → 毫秒。
+/// 负值是 ASS 里表示「瞬时」逐字的写法，不推进时间轴，按 0 处理。
 fn karaoke_duration(tag: &str) -> Option<u64> {
     let tag = tag.trim_start();
     let rest = tag.strip_prefix(['k', 'K'])?;
     let rest = rest.strip_prefix(['f', 'F']).unwrap_or(rest);
     let rest = rest.strip_prefix(['o', 'O']).unwrap_or(rest);
-    let digits = rest.trim_start_matches(['+', '-']);
+    let (negative, digits) = match rest.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, rest.strip_prefix('+').unwrap_or(rest)),
+    };
     if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
         return None;
+    }
+    if negative {
+        return Some(0);
     }
     digits.parse::<u64>().ok()?.checked_mul(10)
 }
@@ -701,9 +711,16 @@ pub fn load_for_audio(audio: &Path) -> Option<Lyrics> {
     load_for_audio_with_path(audio).map(|loaded| loaded.lyrics)
 }
 
+/// 侧文件是纯文本歌词，正常远小于此值；超限视为损坏，避免误读到超大文件占满内存。
+const MAX_SIDECAR_BYTES: u64 = 8 * 1024 * 1024;
+
 /// 与 [`load_for_audio`] 相同，但保留实际读取的侧文件路径。
 pub fn load_for_audio_with_path(audio: &Path) -> Option<LoadedSidecar> {
     let path = sidecar_path(audio)?;
+    let meta = std::fs::metadata(&path).ok()?;
+    if meta.len() > MAX_SIDECAR_BYTES {
+        return None;
+    }
     let text = decode_text(&std::fs::read(&path).ok()?);
     let lyrics = parse_document(&text);
     (!lyrics.is_empty()).then_some(LoadedSidecar { path, lyrics })

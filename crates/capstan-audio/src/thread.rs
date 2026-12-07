@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -283,7 +283,7 @@ impl AudioThread {
             self.backend().map(|backend| backend.load(local, autoplay))
         } else {
             self.set_buffering(true, None);
-            let prepared = loader::prepare_input(&input, Duration::ZERO);
+            let prepared = loader::prepare_input(&input, Duration::ZERO, None);
             self.set_buffering(false, None);
             match prepared {
                 Ok(track) => self
@@ -497,6 +497,25 @@ impl AudioThread {
         }
     }
 
+    /// 无缝换段只上报 `display_path`。远程曲目的 URL 不能回退成本地文件，
+    /// 沿用原输入的缓存目录重建远程入口，保住后续 Seek 与重开能力。
+    fn advanced_input(&self, path: &Path) -> MediaInput {
+        let raw = path.to_string_lossy();
+        let remote_url = raw.starts_with("http://") || raw.starts_with("https://");
+        if remote_url {
+            match self.current.as_ref() {
+                Some(MediaInput::Http { cache_dir, .. }) => {
+                    return MediaInput::http(raw.into_owned(), cache_dir.clone());
+                }
+                Some(MediaInput::Hls { cache_dir, .. }) => {
+                    return MediaInput::hls(raw.into_owned(), cache_dir.clone());
+                }
+                _ => {}
+            }
+        }
+        MediaInput::local(path.to_path_buf())
+    }
+
     fn use_async_loader(&mut self) -> bool {
         self.loader.is_available()
             && self
@@ -632,7 +651,7 @@ impl AudioThread {
 
         // 远程流重开要下载、解析容器，同步做会占着控制线程，暂停/音量/退出全部被卡住。
         // 交给后台 loader，控制线程只负责发请求与更新状态，结果走既有的代次校验回写。
-        // 独占后端要先拿到声源口径才能开流，`prefers_async_prepare` 为假，仍走下面的同步路径。
+        // 独占后端同样支持 `load_prepared`，因此 `prefers_async_prepare` 为真时不走下面的同步路径。
         if !matches!(input, MediaInput::Local(_)) && self.use_async_loader() {
             let generation = self.loader.next_load_gen();
             self.loader.cancel_preload();
@@ -669,7 +688,7 @@ impl AudioThread {
                     }
                 })
             }),
-            _ => match loader::prepare_input(&input, position) {
+            _ => match loader::prepare_input(&input, position, None) {
                 Ok(prepared) => self
                     .backend()
                     .map(|backend| backend.load_prepared(prepared, false).map(|_| ())),
@@ -1363,7 +1382,7 @@ impl AudioThread {
                         .as_ref()
                         .is_none_or(|current| current.display_path() != path)
                     {
-                        self.current = Some(MediaInput::local(path.clone()));
+                        self.current = Some(self.advanced_input(&path));
                     }
                     self.ended_reported = false;
                     let state = self.snapshot.state();

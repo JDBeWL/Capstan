@@ -257,7 +257,8 @@ pub fn parse_source(input: &str) -> Result<ParsedSource, PkgError> {
 fn parse_shortcut(provider: Provider, rest: &str) -> Result<ParsedSource, PkgError> {
     // `owner/repo/sub/dir@v1.2.0`
     let (path, git_ref) = match rest.rsplit_once('@') {
-        Some((path, git_ref)) if !git_ref.is_empty() => (path, Some(git_ref.to_owned())),
+        // 版本号同样要过规范化校验，否则 `?`/`#`/`..` 会被原样拼进归档与原始文件地址。
+        Some((path, git_ref)) if !git_ref.is_empty() => (path, Some(normalize_ref(git_ref)?)),
         Some((_, _)) => {
             return Err(PkgError::InvalidUrl(format!("简写 {rest:?} 的版本号为空")));
         }
@@ -288,19 +289,36 @@ fn parse_shortcut(provider: Provider, rest: &str) -> Result<ParsedSource, PkgErr
 }
 
 fn parse_http(raw: &str) -> Result<ParsedSource, PkgError> {
-    let without_scheme = raw
-        .strip_prefix("https://")
-        .or_else(|| raw.strip_prefix("http://"))
-        .ok_or_else(|| PkgError::InvalidUrl(raw.to_owned()))?;
-    let path_end = without_scheme
-        .find(['?', '#'])
-        .unwrap_or(without_scheme.len());
-    let direct_path = &without_scheme[..path_end];
-    let (host, path) = direct_path.split_once('/').unwrap_or((direct_path, ""));
-    if host.is_empty() {
+    // 用标准 URL 解析而不是手切字符串：手切会把 `https://gitea.evil.com@attacker.com`
+    // 里的 userinfo 当成主机，既误判平台，又让后续拼出的地址实际指向 attacker.com。
+    let url =
+        ::url::Url::parse(raw).map_err(|error| PkgError::InvalidUrl(format!("{raw}: {error}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
         return Err(PkgError::InvalidUrl(raw.to_owned()));
     }
-    let host = host.to_ascii_lowercase();
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(PkgError::InvalidUrl(
+            "链接不允许包含 userinfo（user@host 形式）".to_owned(),
+        ));
+    }
+    // `Url::parse` 会把 `..` 归一化掉，原始链接里的路径穿越必须在归一化前拦下，
+    // 否则 `.../tree/main/../escape` 会被悄悄折叠成一个看似合法的路径。
+    let raw_path = raw
+        .split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|index| &rest[index..]))
+        .unwrap_or("");
+    let raw_path = raw_path.split(['?', '#']).next().unwrap_or("");
+    if raw_path
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+    {
+        return Err(PkgError::InvalidUrl(format!("{raw} 含路径穿越分段")));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| PkgError::InvalidUrl(raw.to_owned()))?
+        .to_ascii_lowercase();
+    let path = url.path();
 
     if let Some(kind) = PackageKind::from_path(path) {
         return Ok(ParsedSource::Direct {
@@ -401,14 +419,8 @@ fn parse_gitlab(host: &str, segments: &[&str]) -> Result<ParsedSource, PkgError>
             "GitLab 链接缺少 group/repo".to_owned(),
         ));
     }
-    for segment in &repo_segments {
-        if !valid_repo_segment(segment) {
-            return Err(PkgError::InvalidUrl(format!(
-                "GitLab 仓库路径含非法分段 {segment:?}"
-            )));
-        }
-    }
-    let repo = repo_segments.join("/");
+    // 统一走 normalize_repo：逐段校验并剥离仓库名末尾的 `.git`（clone 链接常见）。
+    let repo = normalize_repo(&repo_segments)?;
 
     let rest_segments: Vec<&str> = rest
         .split('/')
@@ -510,7 +522,14 @@ fn normalize_repo(segments: &[&str]) -> Result<String, PkgError> {
                 "仓库路径含非法分段 {segment:?}"
             )));
         }
-        out.push(segment.trim_end_matches(".git"));
+        // `.git` 本身是合法字符组合，剥掉后缀后可能变成空串，必须在这里拦下。
+        let trimmed = segment.trim_end_matches(".git");
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            return Err(PkgError::InvalidUrl(format!(
+                "仓库分段 {segment:?} 去掉 `.git` 后为空"
+            )));
+        }
+        out.push(trimmed);
     }
     Ok(out.join("/"))
 }
@@ -535,6 +554,16 @@ fn normalize_ref(raw: &str) -> Result<String, PkgError> {
         .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\'))
     {
         return Err(PkgError::InvalidUrl(format!("版本引用 {raw:?} 含非法字符")));
+    }
+    // 分支名本身可以带 `/`，但不能出现空段、`.` 或 `..`，否则 `archive/<ref>.zip`
+    // 之类拼出的地址会发生路径穿越。
+    if raw
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(PkgError::InvalidUrl(format!(
+            "版本引用 {raw:?} 含路径穿越分段"
+        )));
     }
     Ok(raw.to_owned())
 }

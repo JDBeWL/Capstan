@@ -5,6 +5,7 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::digest::verify_sha256;
@@ -14,8 +15,21 @@ use crate::release::{fetch_expected_sha256, fetch_release_assets};
 use crate::safe_zip::{ExtractLimits, extract_zip, find_package_root};
 use crate::source::SourceRecord;
 use crate::stage::{StagedPackage, commit_with_source, stage_dir, stage_zip};
-use crate::url::{PackageKind, ParsedSource, Provider, RepoRef, parse_source};
+#[cfg(test)]
+use crate::url::RepoRef;
+use crate::url::{PackageKind, ParsedSource, Provider, parse_source};
 use capstan_plugin_api::{PermissionDelta, PermissionSet, PluginManifest};
+
+/// 进程内递增序号，与 PID 一起拼进临时目录/文件名，避免同一纳秒内的并发安装互相覆盖。
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_suffix() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
 
 /// 主题包下载体积上限。
 pub const MAX_THEME_DOWNLOAD_BYTES: u64 = 32 * 1024 * 1024;
@@ -146,7 +160,7 @@ pub fn install_theme_from_link(
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
-    let zip_path = staging_root.join(format!("download-{stamp}.zip"));
+    let zip_path = staging_root.join(format!("download-{stamp}-{}.zip", unique_suffix()));
 
     let mut last_error = None;
     for url in download_urls {
@@ -294,7 +308,7 @@ fn prepare_plugin_from_download(
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
-    let zip_path = staging_root.join(format!("plugin-{}-{stamp}.zip", std::process::id()));
+    let zip_path = staging_root.join(format!("plugin-{stamp}-{}.zip", unique_suffix()));
     if let Err(error) = download(download_url, &zip_path, MAX_PLUGIN_DOWNLOAD_BYTES) {
         let _ = fs::remove_file(&zip_path);
         return Err(error);
@@ -625,6 +639,8 @@ fn plugin_summary(
 }
 
 /// 仓库归档里没有 `capstan-repo.toml` 时按单插件安装：在解压树里找包根并提交。
+/// 仅测试使用：生产安装必须走 [`prepare_plugin_from_link`] 的两阶段权限确认。
+#[cfg(test)]
 fn install_single_plugin_from_tree(
     extracted: &Path,
     plugins_root: &Path,
@@ -652,7 +668,8 @@ fn install_single_plugin_from_tree(
 }
 
 /// 把已验收的暂存插件提交进 `plugins/<id>/` 并写入来源信息。
-/// 批量安装的单条与单插件回退共用这一处，保证两边写出的 `source.json` 一致。
+/// 仅测试使用：生产安装统一走 [`commit_prepared_plugin`] 的两阶段流程。
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn commit_staged_plugin(
     staged: &crate::stage::StagedPackage,
@@ -728,110 +745,6 @@ fn finish_plugin_install(
     }
 }
 
-/// 从仓库链接安装仓库内声明的全部插件包。根目录有 `capstan-repo.toml` 时，
-/// 按索引里的 `kind = "plugin"` 条目逐个暂存安装；没有索引时退回单插件安装。
-pub fn install_plugins_from_link(
-    input: &str,
-    plugins_root: &Path,
-    host_api: &str,
-    host_capstan: &str,
-) -> Result<Vec<InstalledPlugin>, PkgError> {
-    let parsed = parse_source(input)?;
-    let ParsedSource::Repo(repo) = &parsed else {
-        return install_plugin_from_link(input, plugins_root, host_api, host_capstan)
-            .map(|plugin| vec![plugin]);
-    };
-    let refs: Vec<String> = match (&repo.git_ref, &repo.release_tag) {
-        (Some(reference), _) | (_, Some(reference)) => vec![reference.clone()],
-        _ => vec!["main".to_owned(), "master".to_owned()],
-    };
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    let work = std::env::temp_dir().join(format!("capstan-plugin-repo-{stamp}"));
-    fs::create_dir_all(&work).map_err(|source| PkgError::Io {
-        path: work.clone(),
-        source,
-    })?;
-    let zip_path = work.join("repo.zip");
-    let mut last_error = None;
-    for reference in refs {
-        match download(
-            &repo.archive_url(&reference),
-            &zip_path,
-            MAX_PLUGIN_DOWNLOAD_BYTES,
-        ) {
-            Ok(()) => {
-                last_error = None;
-                break;
-            }
-            Err(error) => last_error = Some(error),
-        }
-    }
-    if let Some(error) = last_error {
-        let _ = fs::remove_dir_all(&work);
-        return Err(error);
-    }
-    let extracted = work.join("repo");
-    let result = (|| {
-        extract_zip(
-            &zip_path,
-            &extracted,
-            &ExtractLimits::for_kind(PackageKind::Plugin),
-        )?;
-        let reference = repo.git_ref.clone().or_else(|| repo.release_tag.clone());
-        let Some(index_path) = find_named(&extracted, "capstan-repo.toml", 0) else {
-            // 没有仓库索引：独立插件仓库本来就不会放 `capstan-repo.toml`，
-            // 按文档承诺退回单插件安装，而不是直接报缺少索引。
-            return install_single_plugin_from_tree(
-                &extracted,
-                plugins_root,
-                repo,
-                input,
-                reference,
-                host_api,
-                host_capstan,
-            )
-            .map(|plugin| vec![plugin]);
-        };
-        let source = fs::read_to_string(&index_path).map_err(|source| PkgError::Io {
-            path: index_path.clone(),
-            source,
-        })?;
-        let index = RepoIndex::parse(&source)?;
-        let mut installed = Vec::new();
-        for entry in index
-            .packages
-            .iter()
-            .filter(|entry| entry.kind == PackageKind::Plugin)
-        {
-            let root = find_package_root(&extracted, Some(&entry.path), "manifest.toml")?;
-            let staged = stage_dir(
-                &root,
-                &plugins_root.join(".staging"),
-                PackageKind::Plugin,
-                None,
-                host_api,
-                host_capstan,
-            )?;
-            installed.push(commit_staged_plugin(
-                &staged,
-                plugins_root,
-                repo.provider,
-                input,
-                reference.clone(),
-                Some(entry.path.clone()),
-            )?);
-        }
-        if installed.is_empty() {
-            return Err(PkgError::MissingRoot("仓库索引里没有插件包".to_owned()));
-        }
-        Ok(installed)
-    })();
-    let _ = fs::remove_dir_all(&work);
-    result
-}
-
 /// 从仓库链接安装仓库内声明的全部主题包。根目录有 `capstan-repo.toml` 时，
 /// 按索引批量安装 `kind = "theme"` 条目；没有索引时退回单包安装，
 /// 行为与 [`install_theme_from_link`] 一致。
@@ -851,7 +764,7 @@ pub fn install_themes_from_link(
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
-    let work = std::env::temp_dir().join(format!("capstan-repo-{stamp}"));
+    let work = std::env::temp_dir().join(format!("capstan-repo-{stamp}-{}", unique_suffix()));
     fs::create_dir_all(&work).map_err(|source| PkgError::Io {
         path: work.clone(),
         source,

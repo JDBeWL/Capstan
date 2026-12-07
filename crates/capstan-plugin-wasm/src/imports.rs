@@ -228,13 +228,18 @@ impl SecretsHost for HostState {
         if value.len() > MAX_SECRET_VALUE_BYTES {
             return Err(format!("凭据值超过 {MAX_SECRET_VALUE_BYTES} 字节上限"));
         }
-        self.secrets.set(&key, &value)?;
-        // 记录实际使用过的键，卸载时据此清理凭据库；索引写入失败不影响本次设置。
-        if let Some(data_dir) = self.storage.root().parent()
-            && let Err(error) = capstan_plugin_host::record_secret_key(data_dir, &key)
-        {
-            self.append_log_file(&format!("[warn] 记录凭据键 {key} 失败：{error}"));
+        // 先记录键（写索引会串行化并强制单插件键数上限），再写入系统凭据库。
+        // 反过来的顺序会在索引写失败时留下无法被卸载清理的孤儿凭据。
+        let data_dir = self
+            .storage
+            .root()
+            .parent()
+            .map(std::path::Path::to_path_buf);
+        if let Some(data_dir) = &data_dir {
+            capstan_plugin_host::record_secret_key(data_dir, &key)
+                .map_err(|error| format!("记录凭据键 {key} 失败：{error}"))?;
         }
+        self.secrets.set(&key, &value)?;
         Ok(())
     }
 

@@ -17,6 +17,8 @@ use crate::shell::{MusicSource, MusicSourceInfo, ShellEntity};
 use crate::theme;
 
 const ICON_DECODE_MAX: u32 = 128;
+/// 插件图标是包内小图，正常远小于此值；给读盘解码一个硬上限，避免异常文件在 UI 线程吃掉内存。
+const MAX_ICON_BYTES: u64 = 4 * 1024 * 1024;
 const POPOVER_W: f32 = 286.0;
 
 #[derive(Clone)]
@@ -29,6 +31,30 @@ struct CachedIcon {
 }
 
 static PLUGIN_ICON_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedIcon>>> = OnceLock::new();
+
+/// 缓存淘汰/覆盖时被换下的位图。渲染线程拿不到 `&mut App`，先攒在这里，
+/// 由根视图在下一帧统一 `cx.drop_image` 归还 GPUI 图集。
+static PENDING_ICON_DROPS: OnceLock<Mutex<Vec<Arc<RenderImage>>>> = OnceLock::new();
+
+fn pending_icon_drops() -> &'static Mutex<Vec<Arc<RenderImage>>> {
+    PENDING_ICON_DROPS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn push_pending_drops(images: impl IntoIterator<Item = Arc<RenderImage>>) {
+    pending_icon_drops()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(images);
+}
+
+/// 取出待归还的图标位图，调用方需调用 `cx.drop_image`。
+pub(crate) fn drain_plugin_icon_evictions() -> Vec<Arc<RenderImage>> {
+    let Some(slot) = PENDING_ICON_DROPS.get() else {
+        return Vec::new();
+    };
+    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    std::mem::take(&mut *guard)
+}
 
 /// 图标文件最多每 2 秒复核一次，避免渲染线程每帧对每个插件做一次 `metadata`。
 const ICON_RECHECK: Duration = Duration::from_secs(2);
@@ -64,9 +90,12 @@ pub(crate) fn cached_plugin_icon(path: &Path) -> Option<Arc<RenderImage>> {
     let decoded = decode_icon_file(path);
     let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
     if guard.len() >= 64 && !guard.contains_key(path) {
-        guard.clear();
+        // 清空前把位图攒进待归还队列，不能只靠 `Arc` 释放，否则图集里的纹理一直占着显存。
+        let evicted: Vec<Arc<RenderImage>> =
+            guard.drain().filter_map(|(_, entry)| entry.image).collect();
+        push_pending_drops(evicted);
     }
-    guard.insert(
+    let previous = guard.insert(
         path.to_path_buf(),
         CachedIcon {
             modified,
@@ -75,19 +104,29 @@ pub(crate) fn cached_plugin_icon(path: &Path) -> Option<Arc<RenderImage>> {
             checked: Instant::now(),
         },
     );
+    // 图标文件更新时旧图被新图覆盖，同样要归还。
+    if let Some(image) = previous.and_then(|entry| entry.image) {
+        push_pending_drops(std::iter::once(image));
+    }
     decoded
 }
 
 /// 插件安装/卸载/升级后取走整张图标表，由持有 `cx` 的调用方归还显存。
 pub(crate) fn take_plugin_icon_cache() -> Vec<Arc<RenderImage>> {
-    let Some(cache) = PLUGIN_ICON_CACHE.get() else {
-        return Vec::new();
-    };
-    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.drain().filter_map(|(_, entry)| entry.image).collect()
+    let mut out = Vec::new();
+    if let Some(cache) = PLUGIN_ICON_CACHE.get() {
+        let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        out.extend(guard.drain().filter_map(|(_, entry)| entry.image));
+    }
+    out.extend(drain_plugin_icon_evictions());
+    out
 }
 
 fn decode_icon_file(path: &Path) -> Option<Arc<RenderImage>> {
+    // 给读盘一个硬上限：异常/超大文件不应在 UI 渲染线程一次性读进内存。
+    if std::fs::metadata(path).ok()?.len() > MAX_ICON_BYTES {
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
     let dynamic = image::load_from_memory(&bytes).ok()?;
     let (w, h) = (dynamic.width(), dynamic.height());

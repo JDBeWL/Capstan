@@ -93,8 +93,7 @@ impl PluginPageView {
         self.loaded_key = Some(key.clone());
         self.search_query = None;
         self.search_action_id.clear();
-        self.qr_cache.clear();
-        self.image_cache.clear();
+        self.clear_image_caches(cx);
         self.scroll.set_offset(point(px(0.), px(0.)));
         self.poll_task = None;
         if let Some(cached) = self.page_cache.get(&key).cloned() {
@@ -226,12 +225,25 @@ impl PluginPageView {
         }));
     }
 
+    /// 清空二维码/图片缓存并把位图归还 GPUI 图集。只 `clear()` 不够：
+    /// `RenderImage` 上传到图集后必须显式 `drop_image` 才会释放显存。
+    pub(super) fn clear_image_caches(&mut self, cx: &mut Context<Self>) {
+        let dropped: Vec<Arc<RenderImage>> = self
+            .qr_cache
+            .drain()
+            .map(|(_, (image, _))| image)
+            .chain(self.image_cache.drain().map(|(_, (image, _, _))| image))
+            .collect();
+        for image in dropped {
+            cx.drop_image(image, None);
+        }
+    }
+
     /// 插件启停、登录或退出账号后作废页面缓存，下次进入或仍在页内时自动重新拉取。
     pub fn invalidate_cache(&mut self, cx: &mut Context<Self>) {
         self.loaded_key = None;
         self.page_cache.clear();
-        self.qr_cache.clear();
-        self.image_cache.clear();
+        self.clear_image_caches(cx);
         self.scroll.set_offset(point(px(0.), px(0.)));
         self.poll_task = None;
         if self.shell.read(cx).nav_section() == NavSection::PluginPage {

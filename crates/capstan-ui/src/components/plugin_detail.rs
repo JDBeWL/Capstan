@@ -607,6 +607,7 @@ fn render_page_head(
     };
     let cover_inner = remote_cover_thumb(
         covers,
+        Some(detail.plugin_id.as_str()),
         cover_url,
         cover_px,
         cover_radius,

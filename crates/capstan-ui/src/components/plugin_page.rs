@@ -39,6 +39,7 @@ const IMAGE_CACHE_CAP: usize = 24;
 /// 宽格自适应列封面：宽度 `w_full()`、高度 `height`，内部请求固定档位缩略图避免缩放时重复解码。
 fn remote_cover_fill(
     covers: &Entity<CoverCache>,
+    plugin_id: Option<&str>,
     cover_url: Option<&str>,
     height: f32,
     radius: f32,
@@ -76,7 +77,7 @@ fn remote_cover_fill(
     if !covers.read(cx).is_remote_missing(url, bucket) {
         let url_owned = url.to_owned();
         covers.update(cx, |covers, cx| {
-            covers.request_remote(url_owned, bucket, cx);
+            covers.request_remote(plugin_id, url_owned, bucket, cx);
         });
     }
     if let Some(image) = covers.read(cx).fallback_ready_remote(url, bucket) {
@@ -101,6 +102,7 @@ fn remote_cover_fill(
 /// 把任意远程封面按需渲染为圆角缩略图；加载中或缺失时显示简洁占位。
 pub(crate) fn remote_cover_thumb(
     covers: &Entity<CoverCache>,
+    plugin_id: Option<&str>,
     cover_url: Option<&str>,
     size: f32,
     radius: f32,
@@ -136,7 +138,7 @@ pub(crate) fn remote_cover_thumb(
     if !covers.read(cx).is_remote_missing(url, size) {
         let url_owned = url.to_owned();
         covers.update(cx, |covers, cx| {
-            covers.request_remote(url_owned, size, cx);
+            covers.request_remote(plugin_id, url_owned, size, cx);
         });
     }
     if let Some(image) = covers.read(cx).fallback_ready_remote(url, size) {

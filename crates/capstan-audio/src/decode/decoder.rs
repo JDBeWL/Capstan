@@ -180,7 +180,15 @@ impl SymphoniaDecoder {
     /// 从本地路径、HTTP 或 HLS 输入建立解码器。整段链路只打开媒体源一次，
     /// 探测得到的 `FormatReader` 直接留待 `initialize` 复用。
     pub fn new_with_input(input: &MediaInput) -> Result<Self> {
-        let mut source = input.open()?;
+        Self::new_with_input_cancel(input, None)
+    }
+
+    /// 同 [`Self::new_with_input`]，额外支持在远程下载过程中检查取消。
+    pub fn new_with_input_cancel(
+        input: &MediaInput,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<Self> {
+        let mut source = input.open_with_cancel(cancel)?;
         let seekable = source.is_seekable();
 
         // 可识别魔数的文件在格式探测前拦截。改名后的 APE、WavPack 与 Ogg-Opus

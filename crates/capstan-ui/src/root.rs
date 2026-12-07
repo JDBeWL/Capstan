@@ -190,7 +190,8 @@ impl RootView {
         let shell = cx.new(|cx| ShellEntity::new(window, cx));
         // 封面 L2 放在独立目录，与用户自建歌单封面（covers/）隔离，可随时清空重建。
         let cover_dir = crate::persist::cover_dir();
-        let covers = cx.new(|_| CoverCache::new(cover_dir, Some(persistence.clone())));
+        let covers =
+            cx.new(|_| CoverCache::new(cover_dir, Some(persistence.clone()), plugin_host.clone()));
         let settings = cx.new(|cx| {
             let mut entity = SettingsEntity::new(stored.clone(), cx);
             entity.set_system_appearance_silent(sys_appearance);
@@ -442,18 +443,23 @@ impl RootView {
                     }
                 })
                 .collect();
-            let avatar_urls: Vec<String> = sources
+            let avatar_urls: Vec<(String, String)> = sources
                 .iter()
                 .filter(|source| source.connected)
-                .filter_map(|source| source.avatar_url.clone())
+                .filter_map(|source| {
+                    source
+                        .avatar_url
+                        .clone()
+                        .map(|url| (source.plugin_id.clone(), url))
+                })
                 .collect();
             shell.update(cx, |shell, cx| {
                 shell.set_plugin_catalog(pages, sources, cx);
             });
             if !avatar_urls.is_empty() {
                 covers.update(cx, |covers, cx| {
-                    for url in avatar_urls {
-                        covers.request_remote(url, 36.0, cx);
+                    for (plugin_id, url) in avatar_urls {
+                        covers.request_remote(Some(plugin_id.as_str()), url, 36.0, cx);
                     }
                 });
             }

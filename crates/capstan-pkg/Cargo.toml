@@ -1,6 +1,6 @@
 [package]
 name = "capstan-pkg"
-version = "0.3.5"
+version = "0.3.6"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -16,6 +16,8 @@ toml = { workspace = true }
 url = { workspace = true }
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# 仅用 `spawn_blocking` 把阻塞 DNS 解析移出 reqwest::blocking 的单线程运行时。
+tokio = { version = "1", features = ["rt"] }
 reqwest = { version = "0.12", default-features = false, features = [
     "blocking",
     "rustls-tls-native-roots",

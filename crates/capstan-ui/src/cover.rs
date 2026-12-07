@@ -8,9 +8,11 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use capstan_audio::UrlGuard;
 use capstan_core::TrackId;
+use capstan_plugin_host::PluginHostManager;
 
 use crate::platform::*;
 
@@ -67,6 +69,17 @@ enum Slot {
     /// 确认没有内嵌封面，或解码失败。
     Missing,
 }
+
+/// 一次封面加载的结果。必须区分「确定没有/坏图」与「网络等暂时失败」：
+/// 后者若写成 `Slot::Missing` 会被永久钉死，网络恢复后也不再重试。
+pub(in crate::cover) enum LoadResult {
+    Ready(Decoded),
+    Missing,
+    Transient,
+}
+
+/// 远程封面暂时失败后的重试冷却，避免每帧都重新发起请求。
+const REMOTE_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// 缓存槽位的键。曲目内嵌封面按 `TrackId`，歌单封面按图片路径的哈希（借 `TrackId::from_path`）。
 /// 两者必须是不同变体，否则给歌单设封面可能命中某首曲目的图。档位也是键的一部分。
@@ -132,20 +145,27 @@ pub struct CoverCache {
     index: Arc<CoverIndex>,
     /// 缓存清空代次；清空前发出的异步解码完成后若代次不匹配则丢弃，避免旧图回写。
     generation: u64,
+    /// 远程封面暂时失败后的重试时刻。到点前不再发起请求，也不会被写成 `Missing`。
+    retry_after: HashMap<CoverKey, Instant>,
+    /// 插件宿主。远程封面若来自插件，必须经它的媒体权限门控再拉取，
+    /// 否则任意插件都能用 `cover_url` 向白名单外的地址发请求外泄数据。
+    plugin_host: Option<Arc<PluginHostManager>>,
 }
 
 impl Default for CoverCache {
     fn default() -> Self {
-        Self::new(None, None)
+        Self::new(None, None, None)
     }
 }
 
 impl CoverCache {
     /// 建立缓存。`cache_dir` 指向独立目录（如数据目录下的 `cover-cache/`），
     /// 与用户自建歌单封面所在的 `covers/` 隔离，可随时安全清空。
+    /// `plugin_host` 用于给插件来源的远程封面套上媒体权限门控。
     pub fn new(
         cache_dir: Option<PathBuf>,
         persistence: Option<crate::persist::PersistenceHandle>,
+        plugin_host: Option<Arc<PluginHostManager>>,
     ) -> Self {
         let index = Arc::new(match &cache_dir {
             Some(dir) => CoverIndex::load(dir, persistence),
@@ -170,6 +190,8 @@ impl CoverCache {
             cache_dir: cache_dir.map(Arc::new),
             index,
             generation: 0,
+            retry_after: HashMap::new(),
+            plugin_host,
         }
     }
     /// 窗口缩放因子。根视图每帧调用；只写一个 `Cell`，不触发重绘。
@@ -231,6 +253,7 @@ impl CoverCache {
             .collect();
         self.slots.clear();
         self.holders.clear();
+        self.retry_after.clear();
         self.bytes = 0;
         self.registry
             .lock()
@@ -263,6 +286,34 @@ impl CoverCache {
     /// 逻辑尺寸到档位的换算。缓存内所有查询与请求都经它计算，键与档位因此始终一致。
     fn bucket(&self, size: f32) -> u32 {
         bucket_for(size, self.scale.get())
+    }
+
+    /// 远程封面瞬态失败后进入冷却；到点前不再发起请求，避免每帧重试。
+    fn cooling_down(&mut self, key: &CoverKey) -> bool {
+        match self.retry_after.get(key) {
+            Some(deadline) if Instant::now() < *deadline => true,
+            Some(_) => {
+                self.retry_after.remove(key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// 插件来源的远程封面门控。非插件来源返回 `None`，沿用默认公网 SSRF 策略。
+    /// 插件授权了 `network.private` 时同步放行局域网解析，否则 Navidrome/Jellyfin
+    /// 这类局域网插件的封面会全部加载失败。
+    fn plugin_guard(&self, plugin_id: Option<&str>) -> Option<UrlGuard> {
+        let plugin_id = plugin_id?.to_owned();
+        let host = Arc::clone(self.plugin_host.as_ref()?);
+        let allows_private = host.plugin_allows_private_network(&plugin_id);
+        Some(
+            UrlGuard::new(move |url: &str| {
+                host.authorize_plugin_media_url(&plugin_id, url)
+                    .map_err(|error| error.to_string())
+            })
+            .allowing_private_network(allows_private),
+        )
     }
 
     /// 远程 URL 封面是否已就绪。
@@ -310,19 +361,32 @@ impl CoverCache {
         cx: &mut Context<Self>,
     ) {
         if let Some(url) = track.cover_url() {
-            self.request_track_remote_bucket(track.id, url.to_owned(), bucket, cx);
+            let plugin_id = track.plugin_origin().map(|(id, _)| id.to_owned());
+            self.request_track_remote_bucket(
+                plugin_id.as_deref(),
+                track.id,
+                url.to_owned(),
+                bucket,
+                cx,
+            );
         } else if track.has_cover && !track.path.as_os_str().is_empty() {
             self.request_local_bucket(track.id, track.path.clone(), bucket, cx);
         }
     }
 
-    /// 按需下载并缓存一张远程封面图（按 URL 归档）。
-    pub fn request_remote(&mut self, url: String, size: f32, cx: &mut Context<Self>) {
+    /// 按需下载并缓存一张远程封面图（按 URL 归档）。`plugin_id` 非空时走插件的媒体权限门控。
+    pub fn request_remote(
+        &mut self,
+        plugin_id: Option<&str>,
+        url: String,
+        size: f32,
+        cx: &mut Context<Self>,
+    ) {
         if url.trim().is_empty() {
             return;
         }
         let key = CoverKey::remote(&url, self.bucket(size));
-        if self.slots.contains_key(&key) {
+        if self.cooling_down(&key) || self.slots.contains_key(&key) {
             return;
         }
         self.slots.insert(key, Slot::Loading);
@@ -333,13 +397,16 @@ impl CoverCache {
         let registry = Arc::clone(&self.registry);
         let index = Arc::clone(&self.index);
         let cache_dir = self.cache_dir.clone();
+        let guard = self.plugin_guard(plugin_id);
         Self::decode_later(
             key,
             generation,
             registry,
             index,
             cache_dir,
-            move |registry, index, dir| load_remote(&url, bucket, registry, index, dir),
+            move |registry, index, dir| {
+                load_remote(&url, bucket, registry, index, dir, guard.as_ref())
+            },
             cx,
         );
     }
@@ -347,16 +414,18 @@ impl CoverCache {
     /// 按曲目槽位拉取远程封面，便于所有按 `TrackId` 查封面的视图透明复用。
     pub fn request_track_remote(
         &mut self,
+        plugin_id: Option<&str>,
         id: TrackId,
         url: String,
         size: f32,
         cx: &mut Context<Self>,
     ) {
-        self.request_track_remote_bucket(id, url, self.bucket(size), cx);
+        self.request_track_remote_bucket(plugin_id, id, url, self.bucket(size), cx);
     }
 
     fn request_track_remote_bucket(
         &mut self,
+        plugin_id: Option<&str>,
         id: TrackId,
         url: String,
         bucket: u32,
@@ -366,7 +435,7 @@ impl CoverCache {
             return;
         }
         let key = CoverKey::Track(id, bucket);
-        if self.slots.contains_key(&key) {
+        if self.cooling_down(&key) || self.slots.contains_key(&key) {
             return;
         }
         self.slots.insert(key, Slot::Loading);
@@ -376,13 +445,16 @@ impl CoverCache {
         let registry = Arc::clone(&self.registry);
         let index = Arc::clone(&self.index);
         let cache_dir = self.cache_dir.clone();
+        let guard = self.plugin_guard(plugin_id);
         Self::decode_later(
             key,
             generation,
             registry,
             index,
             cache_dir,
-            move |registry, index, dir| load_remote(&url, bucket, registry, index, dir),
+            move |registry, index, dir| {
+                load_remote(&url, bucket, registry, index, dir, guard.as_ref())
+            },
             cx,
         );
     }
@@ -449,7 +521,10 @@ impl CoverCache {
             registry,
             index,
             cache_dir,
-            move |registry, index, dir| load_file(&path, bucket, registry, index, dir),
+            move |registry, index, dir| {
+                load_file(&path, bucket, registry, index, dir)
+                    .map_or(LoadResult::Missing, LoadResult::Ready)
+            },
             cx,
         );
     }
@@ -512,7 +587,10 @@ impl CoverCache {
             registry,
             index,
             cache_dir,
-            move |registry, index, dir| load(&path, bucket, registry, index, dir),
+            move |registry, index, dir| {
+                load(&path, bucket, registry, index, dir)
+                    .map_or(LoadResult::Missing, LoadResult::Ready)
+            },
             cx,
         );
     }
@@ -524,16 +602,14 @@ impl CoverCache {
         registry: SharedImages,
         index: Arc<CoverIndex>,
         cache_dir: Option<Arc<PathBuf>>,
-        decode: impl FnOnce(&SharedImages, &CoverIndex, Option<&Path>) -> Option<Decoded>
-        + Send
-        + 'static,
+        decode: impl FnOnce(&SharedImages, &CoverIndex, Option<&Path>) -> LoadResult + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         // `App::background_executor()` 返回引用，必须 clone 出所有权值才能带进 `'static` 任务。
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             let slot = DecodeSlot::acquire().await;
-            let decoded = executor
+            let result = executor
                 .spawn(async move {
                     decode(
                         &registry,
@@ -549,7 +625,15 @@ impl CoverCache {
                 }
                 // 淘汰要一路做到显存。gpui 按 `ImageId` 把上传过的图固定在图集里，
                 // 不调 `drop_image` 就不释放。
-                let evicted = cache.store_key(key, decoded);
+                let evicted = match result {
+                    LoadResult::Ready(decoded) => cache.store_key(key, Some(decoded)),
+                    LoadResult::Missing => cache.store_key(key, None),
+                    // 网络等暂时失败：不写死成 Missing，冷却后再重试。
+                    LoadResult::Transient => {
+                        cache.note_transient(key);
+                        Vec::new()
+                    }
+                };
                 let evicted_any = !evicted.is_empty();
                 for image in evicted {
                     cx.drop_image(image, None);
@@ -564,6 +648,13 @@ impl CoverCache {
             .ok();
         })
         .detach();
+    }
+
+    /// 远程封面暂时失败：移除 Loading 槽并设置冷却，避免永久钉死或每帧重试。
+    fn note_transient(&mut self, key: CoverKey) {
+        self.slots.remove(&key);
+        self.retry_after
+            .insert(key, Instant::now() + REMOTE_RETRY_BACKOFF);
     }
 
     /// 存一张解码产物，返回被淘汰的位图供调用方归还显存。`App::drop_image` 要 `&mut App`。

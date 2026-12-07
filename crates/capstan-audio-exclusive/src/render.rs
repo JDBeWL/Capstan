@@ -253,8 +253,9 @@ impl Renderer {
                         let device_endpoint = stream.device_endpoint().to_owned();
                         self.format = Some(format);
                         self.stream = Some(stream);
-                        // 新设备上重新起播时从头淡入，不要沿用上一设备的增益。
-                        self.fade = Fade::idle();
+                        // 新设备上从静音起播：起播时 `start()` 会从当前增益淡入到 1.0，
+                        // 这里若留在 1.0 就成了 `1.0 -> 1.0`，完全没有淡入，容易爆音。
+                        self.fade = Fade::silent();
                         self.playing = false;
                         RenderResponse::Configured {
                             request_id,
@@ -288,7 +289,11 @@ impl Renderer {
             RenderCommand::Flush => {
                 self.shared.written.store(0, Ordering::SeqCst);
                 self.shared.finished.store(false, Ordering::SeqCst);
-                self.fade = Fade::idle();
+                // 跳转/切歌后从静音起，随后的 `Start` 才会真正淡入，而不是停在 1.0。
+                self.fade = Fade::silent();
+                // 暂停态不 pump，上一世代的残留会一直占着水位，让新推送线程误判环已满。
+                // 在 Flush 时直接丢弃旧世代样本，新世代样本不受影响。
+                self.reader.discard_stale();
                 self.drain_deadline = None;
                 self.release_deadline = None;
                 self.underrun.reset();
@@ -355,7 +360,8 @@ impl Renderer {
             FadeThen::Stop => {
                 self.stop_stream();
                 self.shared.written.store(0, Ordering::SeqCst);
-                self.fade.jump(1.0);
+                // 停播后回到静音起点，下一次 `Start` 才能重新淡入。
+                self.fade.jump(0.0);
             }
         }
     }
@@ -433,10 +439,23 @@ impl Renderer {
             }
         }
 
-        let gain = self.volume * self.fade.factor;
-        if gain != 1.0 {
-            for sample in &mut self.samples {
-                *sample *= gain;
+        // 淡入淡出逐帧插值，而不是整块乘同一个增益：固定增益会让 30ms 包络变成
+        // 每缓冲一跳的台阶，听感上是拉链噪声。
+        let block = if format.sample_rate > 0 {
+            Duration::from_secs_f32(frames as f32 / format.sample_rate as f32)
+        } else {
+            Duration::ZERO
+        };
+        let gain_start = self.volume * self.fade.factor;
+        let gain_end = self.volume * self.fade.factor_after(block);
+        if (gain_start - 1.0).abs() > f32::EPSILON || (gain_end - 1.0).abs() > f32::EPSILON {
+            let last = frames.saturating_sub(1).max(1) as f32;
+            for (index, frame) in self.samples.chunks_mut(channels).enumerate() {
+                let progress = if frames > 1 { index as f32 / last } else { 0.0 };
+                let gain = gain_start + (gain_end - gain_start) * progress;
+                for sample in frame {
+                    *sample *= gain;
+                }
             }
         }
 
@@ -530,6 +549,36 @@ impl Fade {
             then: FadeThen::Nothing,
             start: Instant::now(),
             duration: Duration::ZERO,
+        }
+    }
+
+    /// 静音起点。设备起播、Flush 与停播之后回到这里，让下一次 `to(1.0)` 真正从 0 淡入。
+    fn silent() -> Self {
+        Self {
+            from: 0.0,
+            factor: 0.0,
+            target: 0.0,
+            then: FadeThen::Nothing,
+            start: Instant::now(),
+            duration: Duration::ZERO,
+        }
+    }
+
+    /// 若再前进 `delta`，增益会到多少。用于在写入一整块缓冲时做逐帧插值，
+    /// 避免整块乘同一个固定增益造成的台阶噪声。
+    fn factor_after(&self, delta: Duration) -> f32 {
+        if self.factor == self.target {
+            return self.target;
+        }
+        let elapsed = self.start.elapsed() + delta;
+        if elapsed >= self.duration {
+            self.target
+        } else {
+            ease(
+                self.from,
+                self.target,
+                elapsed.as_secs_f32() / self.duration.as_secs_f32(),
+            )
         }
     }
 

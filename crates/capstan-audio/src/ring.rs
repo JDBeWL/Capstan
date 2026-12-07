@@ -129,16 +129,7 @@ impl RingReader {
     /// 读一批采样，返回读到的个数；不足的部分由调用方补静音。
     /// 本方法全程无锁、无堆分配，可直接在实时音频回调线程调用。
     pub fn read(&mut self, out: &mut [f32]) -> usize {
-        let epoch = self.ring.epoch();
-        if epoch != self.epoch {
-            self.epoch = epoch;
-            // 绝对游标：只丢弃“作废点 - 已消费量”，不会重复丢弃上一轮已经丢过的样本，
-            // 也不会把作废后新写入的新世代样本吞掉。
-            let until = self.ring.discard_until.load(Ordering::Acquire);
-            let stale =
-                usize::try_from(until.saturating_sub(self.total_read)).unwrap_or(usize::MAX);
-            self.discard(stale);
-        }
+        self.discard_stale();
 
         let take = self.consumer.slots().min(out.len());
         if take == 0 {
@@ -149,6 +140,23 @@ impl RingReader {
         }
         self.total_read = self.total_read.saturating_add(take as u64);
         take
+    }
+
+    /// 只丢弃当前世代之前的残留样本，不消费新世代样本。
+    /// 暂停/静音时实时回调不再从环里取样本，若不作废旧世代，残留会一直占着水位，
+    /// 让新推送线程误以为环已满而停止推送，恢复播放瞬间就会 underrun。
+    /// 本方法同样无锁、无堆分配，可在实时回调线程调用。
+    pub fn discard_stale(&mut self) {
+        let epoch = self.ring.epoch();
+        if epoch == self.epoch {
+            return;
+        }
+        self.epoch = epoch;
+        // 绝对游标：只丢弃“作废点 - 已消费量”，不会重复丢弃上一轮已经丢过的样本，
+        // 也不会把作废后新写入的新世代样本吞掉。
+        let until = self.ring.discard_until.load(Ordering::Acquire);
+        let stale = usize::try_from(until.saturating_sub(self.total_read)).unwrap_or(usize::MAX);
+        self.discard(stale);
     }
 
     /// 丢掉 `count` 个样本（不足就只丢环里现有的）。只推进读索引，不拷贝样本。

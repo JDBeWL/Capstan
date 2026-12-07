@@ -7,9 +7,24 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 const SECRET_KEY_INDEX: &str = ".secret-keys.json";
+/// 单插件允许记录的凭据键上限。恶意插件不能向系统凭据库无限灌入条目。
+const MAX_SECRET_KEYS: usize = 64;
 /// 索引是共享文件的读-改-写，必须串行；否则两个线程各读到旧集合，
 /// 后写者会静静覆盖掉另一个刚记录的键。
 static SECRET_INDEX_LOCK: Mutex<()> = Mutex::new(());
+
+/// 在已持有索引锁的前提下读取索引。文件不存在视为空集合；读取或解析失败必须报错，
+/// 由调用方决定是否中止，绝不能把「读失败」当成「空索引」再覆盖写回。
+fn read_index_locked(plugin_data_dir: &Path) -> Result<BTreeSet<String>, String> {
+    let path = plugin_data_dir.join(SECRET_KEY_INDEX);
+    match fs::read_to_string(&path) {
+        Ok(source) => {
+            serde_json::from_str(&source).map_err(|error| format!("凭据索引解析失败：{error}"))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(error) => Err(format!("凭据索引读取失败：{error}")),
+    }
+}
 
 /// 记录插件实际写入过的凭据键。插件可用任意键名调用 `host-secrets.set`，
 /// 卸载时必须依据这份索引清理系统凭据库，避免产生孤儿凭据。
@@ -18,13 +33,15 @@ pub fn record_secret_key(plugin_data_dir: &Path, key: &str) -> Result<(), String
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let path = plugin_data_dir.join(SECRET_KEY_INDEX);
-    let mut keys: BTreeSet<String> = fs::read_to_string(&path)
-        .ok()
-        .and_then(|source| serde_json::from_str(&source).ok())
-        .unwrap_or_default();
-    if !keys.insert(key.to_owned()) {
+    // 读失败必须上抛：旧实现会从空集合开始重写，把此前记录的所有键悄悄抹掉。
+    let mut keys = read_index_locked(plugin_data_dir)?;
+    if keys.contains(key) {
         return Ok(());
     }
+    if keys.len() >= MAX_SECRET_KEYS {
+        return Err(format!("单插件凭据键数已达上限 {MAX_SECRET_KEYS}"));
+    }
+    keys.insert(key.to_owned());
     fs::create_dir_all(plugin_data_dir).map_err(|error| error.to_string())?;
     let tmp = plugin_data_dir.join(format!("{SECRET_KEY_INDEX}.{}.tmp", crate::temp_suffix()));
     fs::write(
@@ -41,11 +58,18 @@ pub fn record_secret_key(plugin_data_dir: &Path, key: &str) -> Result<(), String
 /// 读取插件写入过的凭据键索引；索引不存在时返回空列表。
 #[must_use]
 pub fn recorded_secret_keys(plugin_data_dir: &Path) -> Vec<String> {
-    fs::read_to_string(plugin_data_dir.join(SECRET_KEY_INDEX))
-        .ok()
-        .and_then(|source| serde_json::from_str::<BTreeSet<String>>(&source).ok())
-        .map(|keys| keys.into_iter().collect())
-        .unwrap_or_default()
+    // 与写入共用一把锁，避免读到写一半的临时状态。
+    let _guard = SECRET_INDEX_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    match read_index_locked(plugin_data_dir) {
+        Ok(keys) => keys.into_iter().collect(),
+        Err(error) => {
+            // 读取失败时明确留痕，而不是静默当成「没有记录任何键」。
+            log::warn!("读取凭据索引失败（可能残留系统凭据）：{error}");
+            Vec::new()
+        }
+    }
 }
 
 pub trait SecretVault: Send + Sync {

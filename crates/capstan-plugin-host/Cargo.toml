@@ -1,6 +1,6 @@
 [package]
 name = "capstan-plugin-host"
-version = "0.2.5"
+version = "0.2.6"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -21,6 +21,8 @@ reqwest = { version = "0.12", default-features = false, features = [
     "system-proxy",
 ] }
 url = { workspace = true }
+# 仅用 `spawn_blocking` 把阻塞 DNS 解析移出 reqwest::blocking 的单线程运行时。
+tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]
 tempfile = "3"

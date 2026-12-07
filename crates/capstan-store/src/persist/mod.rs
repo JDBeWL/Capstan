@@ -477,6 +477,20 @@ impl PersistenceHandle {
         }
     }
 
+    /// 冷启动一次性把封面索引全部读进内存，避免每次 miss 都重新打开一次数据库。
+    pub fn cover_index_entries(&self) -> Vec<store::CoverIndexRow> {
+        let Some(store) = self.open_reader() else {
+            return Vec::new();
+        };
+        match store::cover_index_load_all_in(store.connection()) {
+            Ok(entries) => entries,
+            Err(err) => {
+                log::warn!("读取 SQLite 封面索引失败：{err}");
+                Vec::new()
+            }
+        }
+    }
+
     pub fn cover_index_lookup(
         &self,
         id: TrackId,
@@ -554,7 +568,8 @@ enum DbKey {
     CoverIndexClear,
 }
 
-type DbTask = Box<dyn FnOnce(&Connection) -> Result<usize, StoreError> + Send>;
+/// `FnMut` 而非 `FnOnce`：任务在事务提交成功前不能被消耗掉，失败时还要重试。
+type DbTask = Box<dyn FnMut(&Connection) -> Result<usize, StoreError> + Send>;
 
 struct DbJob {
     key: DbKey,
@@ -866,16 +881,20 @@ fn apply_pending_db(
         return true;
     }
 
-    // 先清表/裁剪，再增量 Upsert。HashMap 的随机顺序会让同一合并窗口内的
-    // CoverIndexClear 排在新 CoverIndex 之后，把刚写入的行抹掉。
-    let mut jobs: Vec<(DbKey, DbJob)> = pending.drain().collect();
-    jobs.sort_by_key(|(key, _)| (db_key_phase(key), format!("{key:?}")));
+    // 不先 `drain`：任务只有在事务真正提交成功后才从队列移除。否则单个 job 的
+    // 瞬态失败或 COMMIT 失败会让已经取出的写入永久丢失，内存与磁盘彻底分叉。
+    let mut keys: Vec<DbKey> = pending.keys().copied().collect();
+    keys.sort_by_key(|key| (db_key_phase(key), format!("{key:?}")));
 
     let mut writes = 0u64;
     let mut bytes = 0u64;
-    let mut committed: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
-    for (index, (key, job)) in jobs.into_iter().enumerate() {
+    // 本事务内成功写入、等待 COMMIT 确认的任务。提交成功后才移除并执行 `on_commit`。
+    let mut applied: Vec<DbKey> = Vec::new();
+    for (index, key) in keys.into_iter().enumerate() {
         let savepoint = format!("capstan_job_{index}");
+        let Some(job) = pending.get_mut(&key) else {
+            continue;
+        };
         if let Err(err) = db
             .connection()
             .execute_batch(&format!("SAVEPOINT {savepoint}"))
@@ -901,13 +920,11 @@ fn apply_pending_db(
                 }
                 writes += 1;
                 bytes += size as u64;
-                if let Some(on_commit) = job.on_commit {
-                    committed.push(on_commit);
-                }
+                applied.push(key);
             }
             Err(err) => {
                 // 局部失败只回滚该 job：`write_likes` 之类先 DELETE 再 INSERT 的写法
-                // 不会把清空后的半截数据提交进库。
+                // 不会把清空后的半截数据提交进库。任务留在队列里等下一轮重试。
                 log::warn!("写入数据库 {key:?} 失败，已回滚该任务：{err}");
                 let _ = db
                     .connection()
@@ -922,17 +939,23 @@ fn apply_pending_db(
         Ok(()) => {
             stats.writes.fetch_add(writes, Ordering::Relaxed);
             stats.bytes.fetch_add(bytes, Ordering::Relaxed);
-            // 快照只在事务真正提交后推进。
-            for on_commit in committed {
-                on_commit();
+            // 提交成功才移除已落盘的任务，并推进内存快照。
+            for key in applied {
+                if let Some(job) = pending.remove(&key)
+                    && let Some(on_commit) = job.on_commit
+                {
+                    on_commit();
+                }
             }
         }
         Err(err) => {
-            log::warn!("数据库事务提交失败，已回滚：{err}");
+            log::warn!("数据库事务提交失败，已回滚（任务保留重试）：{err}");
             let _ = db.connection().execute_batch("ROLLBACK");
+            // 整批回滚，`applied` 里的任务同样没有落盘，保留在队列里。
         }
     }
-    false
+    // 还有没成功的任务就让调用方退避重试。
+    !pending.is_empty()
 }
 
 /// 清表/裁剪类任务必须先于增量写入执行。

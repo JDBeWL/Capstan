@@ -2,7 +2,7 @@
 //! 不允许插件直接拿到 `reqwest::Client` 或文件句柄。
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -285,17 +285,9 @@ fn is_private_or_local_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = nat64_v4 {
         return is_private_or_local_ipv4(v4);
     }
-    // 6to4 2002::/16 把 IPv4 放在第 2、3 段。
+    // 6to4 2002::/16 已废弃，且可嵌入内网 IPv4；与其余守护实现保持一致，整段按非公网处理。
     if segments[0] == 0x2002 {
-        let v4 = Ipv4Addr::new(
-            (segments[1] >> 8) as u8,
-            segments[1] as u8,
-            (segments[2] >> 8) as u8,
-            segments[2] as u8,
-        );
-        if is_private_or_local_ipv4(v4) {
-            return true;
-        }
+        return true;
     }
     // Teredo 2001:0000::/32 的客户端地址通常映射到私有 IPv4，整段按非公网处理。
     let is_teredo = segments[0] == 0x2001 && segments[1] == 0;
@@ -356,8 +348,17 @@ impl Resolve for PublicOnlyResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_owned();
         Box::pin(async move {
-            let resolved = tokio_blocking_resolve(&host)
-                .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?;
+            // `reqwest::blocking` 的运行时是单线程的，future 内同步解析会阻塞同一客户端上
+            // 的所有并发请求，也让连接/总超时无法在 DNS 阶段生效。解析放到阻塞线程池执行。
+            let resolve_host = host.clone();
+            let resolved = tokio::task::spawn_blocking(move || {
+                (resolve_host.as_str(), 0u16)
+                    .to_socket_addrs()
+                    .map(std::iter::Iterator::collect::<Vec<_>>)
+            })
+            .await
+            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?
+            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?;
             if resolved.is_empty() {
                 return Err("域名没有解析到任何地址".into());
             }
@@ -374,12 +375,6 @@ impl Resolve for PublicOnlyResolver {
             Ok(Box::new(resolved.into_iter()) as Addrs)
         })
     }
-}
-
-fn tokio_blocking_resolve(host: &str) -> std::io::Result<Vec<SocketAddr>> {
-    // `reqwest::blocking` 在自己的运行时线程上轮询该 future；这里同步解析一次，
-    // 与预检行为一致，避免额外引入异步 DNS 依赖。
-    (host, 0u16).to_socket_addrs().map(Iterator::collect)
 }
 
 #[cfg(test)]

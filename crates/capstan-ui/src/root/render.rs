@@ -73,6 +73,10 @@ impl Frame {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 插件图标缓存在渲染线程里淘汰/覆盖时无法直接归还图集，攒到这里统一释放。
+        for image in crate::components::source_switcher::drain_plugin_icon_evictions() {
+            cx.drop_image(image, None);
+        }
         // 封面按真实缩放因子取档，100% 缩放下不再按 1.5 倍预留，位图与显存都小一档。
         // 只写缓存里的一个 Cell，不触发重绘，子视图随后读到的是本帧的值。
         let scale = window.scale_factor();

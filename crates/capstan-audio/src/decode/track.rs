@@ -40,10 +40,20 @@ impl TrackDecoder {
     /// 从统一媒体入口打开。APE/WavPack/Opus 专用解码器仍只支持本地文件；
     /// HTTP/HLS 交给 Symphonia，网络内容不猜容器。
     pub fn open_input(input: &crate::net::MediaInput) -> Result<Self> {
+        Self::open_input_cancel(input, None)
+    }
+
+    /// 同 [`Self::open_input`]，远程下载过程中周期性检查 `cancel`。
+    pub fn open_input_cancel(
+        input: &crate::net::MediaInput,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<Self> {
         if let crate::net::MediaInput::Local(path) = input {
             return Self::open(path);
         }
-        Ok(Self::Symphonia(SymphoniaDecoder::new_with_input(input)?))
+        Ok(Self::Symphonia(SymphoniaDecoder::new_with_input_cancel(
+            input, cancel,
+        )?))
     }
 
     /// 解码器名，只用于日志。

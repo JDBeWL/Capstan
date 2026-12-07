@@ -13,6 +13,10 @@ use crate::persist::data_dir;
 /// 单个日志文件的上限。超过后滚动到 `app.1.log`，最多保留三份历史。
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const LOG_BACKUPS: usize = 3;
+/// `crash.log` 体积上限，超过后滚动到 `crash.1.log`，避免反复崩溃把磁盘写满。
+const MAX_CRASH_LOG_BYTES: u64 = 1024 * 1024;
+/// 多线程同时 panic 时串行写崩溃日志。
+static CRASH_LOCK: Mutex<()> = Mutex::new(());
 
 struct RotatingFile {
     path: PathBuf,
@@ -47,7 +51,8 @@ impl RotatingFile {
             return false;
         }
         self.written = self.written.saturating_add(line.len() as u64);
-        let _ = file.flush();
+        // `File` 的写入直达内核缓冲区，`flush()` 本身是空操作；不再每条日志都在
+        // 全局锁内调用一次。
         true
     }
 
@@ -77,15 +82,24 @@ impl RotatingFile {
         if first.exists() {
             let _ = fs::remove_file(&first);
         }
-        let _ = fs::rename(&self.path, &first);
-
-        self.file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&self.path)
-            .ok();
-        self.written = 0;
+        // Windows 上当前日志可能被杀毒/索引程序短暂占用，改名会失败。此时绝不能
+        // 用 truncate 清空当前文件，否则整段历史日志直接丢失；退回继续追加。
+        if fs::rename(&self.path, &first).is_ok() {
+            self.file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&self.path)
+                .ok();
+            self.written = 0;
+        } else {
+            self.file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+                .ok();
+            self.written = fs::metadata(&self.path).map_or(0, |meta| meta.len());
+        }
     }
 }
 
@@ -202,12 +216,22 @@ fn append_crash_log(report: &str) {
     let Some(path) = crash_log_path() else {
         return;
     };
+    // 多线程同时 panic 时串行落盘，避免两段报告交错写坏。
+    let _guard = CRASH_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    // 反复崩溃时崩溃日志会无限增长，超过上限先滚动到 `crash.1.log`。
+    let incoming = u64::try_from(report.len()).unwrap_or(u64::MAX);
+    if fs::metadata(&path)
+        .is_ok_and(|meta| meta.len().saturating_add(incoming) > MAX_CRASH_LOG_BYTES)
+    {
+        let backup = path.with_file_name("crash.1.log");
+        let _ = fs::remove_file(&backup);
+        let _ = fs::rename(&path, &backup);
+    }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = file.write_all(report.as_bytes());
-        let _ = file.flush();
     }
 }
 

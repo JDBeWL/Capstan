@@ -114,6 +114,7 @@ pub(crate) fn render(row: RemoteTrackRow<'_>, cx: &mut App) -> AnyElement {
 
     let thumb = remote_cover_thumb(
         covers,
+        Some(plugin_id),
         item_cover.as_deref(),
         thumb_size,
         theme::radius_sm(),

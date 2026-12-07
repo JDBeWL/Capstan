@@ -435,7 +435,11 @@ impl RootView {
                     return;
                 }
                 if root.update(cx, Self::shutdown_and_flush).is_err() {
-                    log::warn!("关窗时根视图已销毁，跳过保存续播位置与窗口几何");
+                    // 根视图已销毁时仍要把后台写队列刷完，否则已入队的数据库写会丢失。
+                    crate::persist::flush();
+                    log::warn!(
+                        "关窗时根视图已销毁，已直接刷写持久化队列，但跳过保存续播位置与窗口几何"
+                    );
                 }
                 // 正常路径交给 GPUI 退出；仅保留超时保险丝，避免调试态清理卡死。
                 // 音频与分析线程已收到显式停止信号，任务栏也已反注册。

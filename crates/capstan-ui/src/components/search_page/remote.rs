@@ -305,6 +305,7 @@ impl SearchPage {
         };
         let cover = plugin_page::remote_cover_thumb(
             &self.covers,
+            Some(plugin_id),
             item.cover_url.as_deref(),
             TOP_COVER,
             cover_radius,
@@ -533,6 +534,7 @@ impl SearchPage {
         };
         let cover = plugin_page::remote_cover_thumb(
             &self.covers,
+            Some(plugin_id),
             item.cover_url.as_deref(),
             ROW_THUMB,
             radius,
@@ -874,6 +876,7 @@ impl SearchPage {
                     };
                     let cover = plugin_page::remote_cover_thumb(
                         &self.covers,
+                        Some(group.plugin_id.as_str()),
                         item.cover_url.as_deref(),
                         26.0,
                         radius,

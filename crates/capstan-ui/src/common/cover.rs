@@ -78,7 +78,10 @@ pub fn cover_state(
 ) -> Cover {
     enum CoverSource {
         Local(std::path::PathBuf),
-        Remote(String),
+        Remote {
+            url: String,
+            plugin_id: Option<String>,
+        },
     }
 
     let cached = covers.read(cx).ready(id, size);
@@ -97,7 +100,12 @@ pub fn cover_state(
     let source = App::update_entity(cx, library, |library, _| {
         let track = library.playlist().by_id(id)?;
         if let Some(url) = track.cover_url() {
-            Some(CoverSource::Remote(url.to_owned()))
+            Some(CoverSource::Remote {
+                url: url.to_owned(),
+                plugin_id: track
+                    .plugin_origin()
+                    .map(|(plugin_id, _)| plugin_id.to_owned()),
+            })
         } else if !track.path.as_os_str().is_empty() {
             Some(CoverSource::Local(track.path.clone()))
         } else {
@@ -112,9 +120,9 @@ pub fn cover_state(
                 None => Cover::Pending,
             }
         }
-        Some(CoverSource::Remote(url)) => {
+        Some(CoverSource::Remote { url, plugin_id }) => {
             covers.update(cx, |covers, cx| {
-                covers.request_track_remote(id, url, size, cx);
+                covers.request_track_remote(plugin_id.as_deref(), id, url, size, cx);
             });
             match covers.read(cx).fallback_ready(id, size) {
                 Some(image) => Cover::Ready(image),
@@ -145,8 +153,11 @@ pub fn cover_state_for_track(
     if let Some(url) = track.cover_url() {
         let url = url.to_owned();
         let id = track.id;
+        let plugin_id = track
+            .plugin_origin()
+            .map(|(plugin_id, _)| plugin_id.to_owned());
         covers.update(cx, |covers, cx| {
-            covers.request_track_remote(id, url, size, cx);
+            covers.request_track_remote(plugin_id.as_deref(), id, url, size, cx);
         });
         match covers.read(cx).fallback_ready(id, size) {
             Some(image) => Cover::Ready(image),

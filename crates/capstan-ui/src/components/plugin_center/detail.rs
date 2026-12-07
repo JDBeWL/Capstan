@@ -731,8 +731,8 @@ fn render_settings_groups(draft: &PluginDraft, entity: &Entity<PluginCenterView>
             card = card.child(
                 div().pt(px(theme::GAP_XS)).flex().justify_end().child(
                     button_shell(format!("pc-save-group-{group_idx}"), ButtonKind::Primary)
-                        .on_click(move |_, _, cx| {
-                            save_view.update(cx, PluginCenterView::save_settings);
+                        .on_click(move |_, window, cx| {
+                            save_view.update(cx, |view, cx| view.save_settings(window, cx));
                         })
                         .child("保存配置"),
                 ),

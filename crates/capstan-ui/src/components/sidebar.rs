@@ -116,14 +116,14 @@ impl Render for Sidebar {
                     if source.connected
                         && let Some(url) = &source.avatar_url
                     {
-                        pending.push(url.clone());
+                        pending.push((source.plugin_id.clone(), url.clone()));
                     }
                 }
             } else if let Some(source) = &source_info
                 && source.connected
                 && let Some(url) = &source.avatar_url
             {
-                pending.push(url.clone());
+                pending.push((source.plugin_id.clone(), url.clone()));
             }
             (
                 shell.sidebar(),
@@ -136,11 +136,11 @@ impl Render for Sidebar {
             )
         };
 
-        let missing: Vec<String> = {
+        let missing: Vec<(String, String)> = {
             let covers = self.covers.read(cx);
             pending_avatars
                 .into_iter()
-                .filter(|url| {
+                .filter(|(_, url)| {
                     covers.ready_remote(url, 36.0).is_none()
                         && !covers.is_remote_loading(url, 36.0)
                         && !covers.is_remote_missing(url, 36.0)
@@ -149,8 +149,8 @@ impl Render for Sidebar {
         };
         if !missing.is_empty() {
             self.covers.update(cx, |covers, cx| {
-                for url in missing {
-                    covers.request_remote(url, 36.0, cx);
+                for (plugin_id, url) in missing {
+                    covers.request_remote(Some(plugin_id.as_str()), url, 36.0, cx);
                 }
             });
         }

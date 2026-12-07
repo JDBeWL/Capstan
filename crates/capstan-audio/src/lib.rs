@@ -35,7 +35,8 @@ pub use mix::{
 pub use net::{
     BufferedHttpMediaSource, ByteStreamSource, CustomSourceFactory, HlsMediaSource,
     LiveHttpMediaSource, MediaInput, STREAM_CACHE_BUDGET, UrlGuard, UrlRefresher,
-    fetch_remote_bytes, prune_stream_cache, set_stream_cache_budget, stream_cache_budget,
+    fetch_remote_bytes, fetch_remote_bytes_guarded, prune_stream_cache, set_stream_cache_budget,
+    stream_cache_budget,
 };
 pub use pipeline::{
     LoadedTrack, MixPipeline, OutputFormat, PreparedNext, PreparedTrack, ProducerSync,

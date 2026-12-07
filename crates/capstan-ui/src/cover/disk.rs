@@ -98,16 +98,6 @@ impl Decoded {
     }
 }
 
-/// 曲目指纹 → 封面内容哈希的轻量索引。冷启动命中时可直接读磁盘缩略图，
-/// 不必打开音频容器、解内嵌大图。索引用追加日志保存，写入是 O(1)。
-#[derive(Default)]
-pub(super) struct CoverIndex {
-    path: Option<PathBuf>,
-    entries: Mutex<HashMap<TrackId, IndexEntry>>,
-    /// 真实数据目录下同步写 SQLite `cover_index`；临时目录/测试为 `None`，只走日志。
-    persistence: Option<crate::persist::PersistenceHandle>,
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct IndexEntry {
     modified: Option<u64>,
@@ -115,39 +105,75 @@ pub(super) struct IndexEntry {
     hash: u64,
 }
 
+/// 曲目指纹 → 封面内容哈希的轻量索引。冷启动命中时可直接读磁盘缩略图，
+/// 不必打开音频容器、解内嵌大图。生产环境以 SQLite 为源，启动时一次性载入内存；
+/// `index.log` 仅作为无数据库场景（临时目录/测试）的旧格式兜底。
+#[derive(Default)]
+pub(super) struct CoverIndex {
+    /// 无数据库场景（临时目录/测试）下的旧格式追加日志。生产环境为 `None`，只写 SQLite。
+    path: Option<PathBuf>,
+    entries: Mutex<HashMap<TrackId, IndexEntry>>,
+    /// 真实数据目录下同步写 SQLite `cover_index`；临时目录/测试为 `None`。
+    persistence: Option<crate::persist::PersistenceHandle>,
+}
+
 impl CoverIndex {
     pub(super) fn load(dir: &Path, persistence: Option<crate::persist::PersistenceHandle>) -> Self {
         if std::fs::create_dir_all(dir).is_err() {
             return Self::default();
         }
-        let path = dir.join("index.log");
         let mut entries = HashMap::new();
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            for line in text.lines() {
-                let mut parts = line.split_whitespace();
-                let (Some(id), Some(modified), Some(size), Some(hash)) =
-                    (parts.next(), parts.next(), parts.next(), parts.next())
-                else {
-                    continue;
-                };
-                let Ok(id) = u64::from_str_radix(id, 16) else {
-                    continue;
-                };
-                let Ok(hash) = u64::from_str_radix(hash, 16) else {
-                    continue;
-                };
-                entries.insert(
-                    TrackId(id),
-                    IndexEntry {
-                        modified: modified.parse().ok(),
-                        size: size.parse().ok(),
-                        hash,
-                    },
-                );
+        let mut loaded_from_db = false;
+        if let Some(persistence) = &persistence {
+            // 冷启动一次性载入，之后 `lookup` 只查内存，不再每次打开数据库。
+            let rows = persistence.cover_index_entries();
+            if !rows.is_empty() {
+                loaded_from_db = true;
+                for (id, modified, size, hash) in rows {
+                    entries.insert(
+                        id,
+                        IndexEntry {
+                            modified,
+                            size,
+                            hash,
+                        },
+                    );
+                }
             }
         }
+        // 有数据库时（即便当前为空）也不再读取遗留日志，避免旧哈希把已失效的图钉住。
+        // 无数据库时才回退到追加日志，并继续维护它作为该场景下的唯一持久化。
+        let path = if loaded_from_db || persistence.is_some() {
+            None
+        } else {
+            if let Ok(text) = std::fs::read_to_string(dir.join("index.log")) {
+                for line in text.lines() {
+                    let mut parts = line.split_whitespace();
+                    let (Some(id), Some(modified), Some(size), Some(hash)) =
+                        (parts.next(), parts.next(), parts.next(), parts.next())
+                    else {
+                        continue;
+                    };
+                    let Ok(id) = u64::from_str_radix(id, 16) else {
+                        continue;
+                    };
+                    let Ok(hash) = u64::from_str_radix(hash, 16) else {
+                        continue;
+                    };
+                    entries.insert(
+                        TrackId(id),
+                        IndexEntry {
+                            modified: modified.parse().ok(),
+                            size: size.parse().ok(),
+                            hash,
+                        },
+                    );
+                }
+            }
+            Some(dir.join("index.log"))
+        };
         Self {
-            path: Some(path),
+            path,
             entries: Mutex::new(entries),
             persistence,
         }
@@ -159,11 +185,7 @@ impl CoverIndex {
         modified: Option<u64>,
         size: Option<u64>,
     ) -> Option<u64> {
-        if let Some(persistence) = &self.persistence
-            && let Some(hash) = persistence.cover_index_lookup(id, modified, size)
-        {
-            return Some(hash);
-        }
+        // 索引已在启动时完整载入内存，热路径不再触碰 SQLite。
         let entry = *self
             .entries
             .lock()
@@ -188,10 +210,10 @@ impl CoverIndex {
                 },
             );
         }
+        // 仅无数据库场景维护追加日志；生产环境以 SQLite 为唯一持久化，停止双写。
         let Some(path) = &self.path else {
             return;
         };
-        // 追加一行，不重写整份索引。旧行留在文件里，加载时后者覆盖前者。
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -334,13 +356,15 @@ pub(super) fn canonical_remote_cover_url(url: &str) -> Cow<'_, str> {
 }
 
 /// 拉取远程封面原图一次并缓存原图与各档位缩略图；后续切换其他显示档位直接由本地原图缩放，不重复请求网络。
+/// `guard` 为插件来源时携带媒体权限门控，避免无权限插件借 `cover_url` 向白名单外地址外泄。
 pub(super) fn load_remote(
     url: &str,
     bucket: u32,
     registry: &SharedImages,
     index: &CoverIndex,
     cache_dir: Option<&Path>,
-) -> Option<Decoded> {
+    guard: Option<&capstan_audio::UrlGuard>,
+) -> LoadResult {
     const MAX_REMOTE_COVER_BYTES: usize = 16 * 1024 * 1024;
     let fetch_url = canonical_remote_cover_url(url);
     let id = TrackId::from_remote(&fetch_url);
@@ -348,7 +372,7 @@ pub(super) fn load_remote(
         && let Some(hash) = index.lookup(id, None, None)
     {
         if let Some(decoded) = load_thumb(dir, hash, bucket, registry) {
-            return Some(decoded);
+            return LoadResult::Ready(decoded);
         }
         if let Ok(source_bytes) = std::fs::read(source_path(dir, hash))
             && let Some(decoded) = load_bytes(&source_bytes, bucket, registry)
@@ -356,18 +380,28 @@ pub(super) fn load_remote(
             if let Decoded::Fresh { frame, .. } = &decoded {
                 write_thumb(dir, hash, bucket, frame);
             }
-            return Some(decoded);
+            return LoadResult::Ready(decoded);
         }
     }
 
-    let bytes = capstan_audio::fetch_remote_bytes(&fetch_url, &[], MAX_REMOTE_COVER_BYTES)
-        .ok()
-        .or_else(|| {
-            (fetch_url.as_ref() != url)
-                .then(|| capstan_audio::fetch_remote_bytes(url, &[], MAX_REMOTE_COVER_BYTES).ok())
-                .flatten()
-        })?;
-    let decoded = load_bytes(&bytes, bucket, registry)?;
+    let fetch = |target: &str| match guard {
+        Some(guard) => {
+            capstan_audio::fetch_remote_bytes_guarded(target, &[], MAX_REMOTE_COVER_BYTES, guard)
+        }
+        None => capstan_audio::fetch_remote_bytes(target, &[], MAX_REMOTE_COVER_BYTES),
+    };
+    // 拉取失败多为网络瞬断/超时，不能当成「确认没有封面」永久缓存。
+    let Some(bytes) = fetch(fetch_url.as_ref()).ok().or_else(|| {
+        (fetch_url.as_ref() != url)
+            .then(|| fetch(url).ok())
+            .flatten()
+    }) else {
+        return LoadResult::Transient;
+    };
+    // 拿到了字节却解不出图，是确定性的坏图，可以标记缺失。
+    let Some(decoded) = load_bytes(&bytes, bucket, registry) else {
+        return LoadResult::Missing;
+    };
     if let Some(dir) = cache_dir {
         let hash = fnv1a(&bytes);
         index.record(id, None, None, hash);
@@ -376,7 +410,7 @@ pub(super) fn load_remote(
             write_thumb(dir, hash, bucket, frame);
         }
     }
-    Some(decoded)
+    LoadResult::Ready(decoded)
 }
 
 /// 远程封面原图缓存文件名，供不同显示档位在本地复用与缩放。

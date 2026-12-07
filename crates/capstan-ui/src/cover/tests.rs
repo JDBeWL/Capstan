@@ -429,14 +429,16 @@ fn cached_remote_source_scales_to_new_bucket_without_refetching() {
     super::write_source(dir.path(), hash, &png);
 
     // 传入带旧缩略参数的同封面地址并请求 512 档：应直接命中本地原图缓存并缩放，不访问网络。
-    let decoded = super::load_remote(
+    let super::LoadResult::Ready(decoded) = super::load_remote(
         "https://p1.music.126.net/demo/cover.jpg?param=300y300",
         512,
         &registry,
         &index,
         Some(dir.path()),
-    )
-    .expect("应从本地原图缓存直接缩放");
+        None,
+    ) else {
+        panic!("应从本地原图缓存直接缩放");
+    };
     let super::Decoded::Fresh { frame, .. } = decoded else {
         panic!("首次解 512 档应当产出新帧");
     };

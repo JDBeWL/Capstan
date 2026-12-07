@@ -259,6 +259,16 @@ impl Drop for Taskbar {
             // SAFETY: `hwnd` 由 `attach` 保存且仍存活；使用与安装时相同的回调与 ID，
             // 仅移除本实例的链节点，不会覆写第三方子类化。
             unsafe {
+                // 恢复 DWM 属性，避免窗口换宿主或重复 attach 时仍强制走标志性表示。
+                let off = BOOL(0);
+                for attribute in [DWMWA_HAS_ICONIC_BITMAP, DWMWA_FORCE_ICONIC_REPRESENTATION] {
+                    let _ = DwmSetWindowAttribute(
+                        self.hwnd,
+                        attribute,
+                        (&raw const off).cast(),
+                        size_of::<BOOL>() as u32,
+                    );
+                }
                 let _ = RemoveWindowSubclass(self.hwnd, Some(taskbar_proc), SUBCLASS_ID);
             }
         }
@@ -371,8 +381,10 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
             // 方形位图才能保持封面区为正方形。取两个上限的短边以符合 DWM 限制。
             let side = max_width.min(max_height).max(1);
             let art = lock(&shared.art).clone();
-            if let Some(art) = art
-                && let Some(bitmap) = compose_bitmap(&art, side, side)
+            // 没有封面也必须回一张纯色底位图：不调用 `DwmSetIconicThumbnail`，
+            // Windows 任务栏悬停预览会一直转圈。
+            if let Some(bitmap) = compose_pixels(art.as_deref(), side, side)
+                .and_then(|pixels| create_dib(side, side, &pixels))
             {
                 // SAFETY: `bitmap` 是本函数刚创建、尚未移交的 DIB；DWM 只在调用期间读取它。
                 unsafe {
@@ -428,6 +440,10 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
             if (wparam.0 as u32) & 0xFFFF == WA_INACTIVE {
                 // 只是兜底：还没有任何快照时抓一张，有就不再为每次 Alt-Tab 付整窗拷贝。
                 remember_snapshot(hwnd, &shared, false);
+            } else {
+                // 窗口重新激活通常意味着已从最小化恢复，速览不再需要那张整窗快照；
+                // 4K 下一张约 33 MiB，及时释放，避免永久常驻。
+                *lock(&shared.snapshot) = None;
             }
             None
         }

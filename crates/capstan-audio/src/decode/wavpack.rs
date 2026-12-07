@@ -51,6 +51,8 @@ struct CachedPackage {
 }
 
 /// 只留一格。正常播放与拖动都在同一首上，切歌后再回来重读一次是可以接受的。
+/// 最后一个音源释放时会清空这一格（见 [`WavPackSource`] 的 `Drop`），
+/// 避免切走后整份压缩数据（可达数百 MiB）常驻内存。
 static CACHE: OnceLock<Mutex<Option<CachedPackage>>> = OnceLock::new();
 
 fn cache() -> MutexGuard<'static, Option<CachedPackage>> {
@@ -232,6 +234,22 @@ impl WavPackSource {
         self.frame = pcm;
         self.pos = 0;
         Ok(true)
+    }
+}
+
+impl Drop for WavPackSource {
+    fn drop(&mut self) {
+        // 缓存只为一首歌内的 seek 复用服务。最后一个音源释放后（`self` 与缓存各持一份
+        // `Arc<Vec<u8>>`，计数为 2）立即清空缓存，避免切歌后上一首的整份压缩数据常驻。
+        if Arc::strong_count(&self.audio) <= 2 {
+            let mut cache = cache();
+            if cache
+                .as_ref()
+                .is_some_and(|cached| Arc::ptr_eq(&cached.package.audio, &self.audio))
+            {
+                *cache = None;
+            }
+        }
     }
 }
 

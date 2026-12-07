@@ -263,6 +263,14 @@ impl TemporaryCache {
         }
     }
 
+    /// 手动写盘后移除临时缓存条目，否则再次切回该曲会继续命中旧的内存歌词，
+    /// 遮蔽用户刚保存到磁盘的侧文件。
+    fn remove(&mut self, id: TrackId) {
+        if self.entries.remove(&id).is_some() {
+            self.order.retain(|item| *item != id);
+        }
+    }
+
     #[cfg(test)]
     fn contains(&self, id: TrackId) -> bool {
         self.entries.contains_key(&id)
@@ -1213,6 +1221,8 @@ impl LyricsEntity {
                     }
                     Ok(ManualWriteOutcome::Written(path)) => {
                         let origin = LyricOrigin::Downloaded { provider, path };
+                        // 磁盘侧文件已更新，清掉可能存在的临时内存缓存，避免下次切回时被旧歌词遮蔽。
+                        this.cache.remove(track_id);
                         if this.current_track_id == Some(track_id) && this.generation == generation
                         {
                             this.state = LyricsState::Ready(Arc::new(ResolvedLyrics {

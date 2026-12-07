@@ -311,8 +311,9 @@ impl LibraryEntity {
             let mut scanned = 0usize;
             let mut added = 0usize;
             let mut refreshed = 0usize;
-            let mut dropped = 0usize;
             let mut to_read: Option<usize> = None;
+            // 收尾是否已经跑过。通道提前判定关闭时会绕过循环内的收尾，循环后据此补跑。
+            let mut finished = false;
             // 目录遍历顺带核对出的幽灵行。比逐条 stat 少一整趟文件系统访问。
             let mut vanished: Vec<TrackId> = Vec::new();
             // 这一轮真正读回来了哪些 id。与 `expected` 对账就知道哪些文件已经不在了。
@@ -389,48 +390,11 @@ impl LibraryEntity {
                             }
                         }
                         if done {
-                            // 与 `expected` 对账：请它读却一首都没读回来的，就是已经改名或删掉的文件。
-                            // 留着它们，重新扫到的新条目会和这些幽灵并排显示成同一首歌的两份。
-                            let missing = vanished_tracks(&expected, &seen);
-                            if !missing.is_empty() {
-                                dropped += this.forget_tracks(&missing, cx).len();
-                            }
-                            // 目录遍历已经确认不存在的行；与 `expected` 的名单合并去重。
-                            if !vanished.is_empty() {
-                                dropped += this.forget_tracks(&vanished, cx).len();
-                            }
-                            // 节流的兜底。结束时必须让分组、检索与派生视图看到最终集合。
-                            if added > 0 || refreshed > 0 || dropped > 0 {
-                                this.invalidate();
-                                if this.queue_state.sort.get() != capstan_core::SortKey::ImportOrder
-                                {
-                                    this.playlist.apply_current_sort();
-                                }
-                            }
-                            // 剔过行就得重算投影，否则可见行号指向的曲目已经错位。
-                            if dropped > 0 && this.is_filtering() {
-                                this.recompute_visible(cx);
-                            }
-                            *this.catalog_state.scanning.borrow_mut() = None;
-                            // 有新增或剔除才写盘。整库重写一遍不便宜，启动补扫天天跑。
-                            if added > 0 || dropped > 0 || !quiet {
-                                this.persist();
-                            }
-                            // 进度条消失是唯一的结束信号，空文件夹时更是全程无反馈，所以这里必须发事件。
-                            if refresh {
-                                // 用户主动点的一次刷新，文案不该说「已在曲库里」
-                                cx.emit(LibraryEvent::Refreshed {
-                                    count: refreshed,
-                                    dropped,
-                                });
-                            } else {
-                                cx.emit(LibraryEvent::Imported {
-                                    scanned,
-                                    added,
-                                    refreshed,
-                                    quiet,
-                                });
-                            }
+                            this.finish_scan(
+                                cx, &expected, &seen, &vanished, scanned, added, refreshed, quiet,
+                                refresh,
+                            );
+                            finished = true;
                         }
                         this.emit_catalog(cx);
                     })
@@ -440,9 +404,80 @@ impl LibraryEntity {
                     break;
                 }
             }
+            // 兜底：最后一批被 `try_recv` 取空时 `done` 还是 false，随后生产者 drop `tx`，
+            // 下一轮 `recv().await` 直接返回 `Err` 提前 break，会把上面的收尾整个跳过。
+            // 这里统一补一次，确保 `scanning` 置空、落盘与通知一定发生。
+            if !finished {
+                this.update(cx, |this, cx| {
+                    this.finish_scan(
+                        cx, &expected, &seen, &vanished, scanned, added, refreshed, quiet, refresh,
+                    );
+                    this.emit_catalog(cx);
+                })
+                .ok();
+            }
         });
 
         *self.catalog_state._scan.borrow_mut() = Some(task);
+    }
+
+    /// 扫描收尾。对账、落盘与通知集中到一处，循环内判定 `done` 时和循环外兜底都走这里。
+    /// 不抽出来的话，通道被 `recv` 提前判定关闭时会绕过收尾，`scanning` 永远置不空。
+    #[allow(clippy::too_many_arguments)]
+    fn finish_scan(
+        &mut self,
+        cx: &mut Context<Self>,
+        expected: &HashSet<TrackId>,
+        seen: &HashSet<TrackId>,
+        vanished: &[TrackId],
+        scanned: usize,
+        added: usize,
+        refreshed: usize,
+        quiet: bool,
+        refresh: bool,
+    ) {
+        let mut dropped = 0usize;
+        // 与 `expected` 对账：请它读却一首都没读回来的，就是已经改名或删掉的文件。
+        // 留着它们，重新扫到的新条目会和这些幽灵并排显示成同一首歌的两份。
+        let missing = vanished_tracks(expected, seen);
+        if !missing.is_empty() {
+            dropped += self.forget_tracks(&missing, cx).len();
+        }
+        // 目录遍历已经确认不存在的行；与 `expected` 的名单合并去重。
+        if !vanished.is_empty() {
+            dropped += self.forget_tracks(vanished, cx).len();
+        }
+        // 节流的兜底。结束时必须让分组、检索与派生视图看到最终集合。
+        if added > 0 || refreshed > 0 || dropped > 0 {
+            self.invalidate();
+            if self.queue_state.sort.get() != capstan_core::SortKey::ImportOrder {
+                self.playlist.apply_current_sort();
+            }
+        }
+        // 剔过行就得重算投影，否则可见行号指向的曲目已经错位。
+        if dropped > 0 && self.is_filtering() {
+            self.recompute_visible(cx);
+        }
+        *self.catalog_state.scanning.borrow_mut() = None;
+        // 有新增或剔除才写盘。整库重写一遍不便宜，启动补扫天天跑。
+        if added > 0 || dropped > 0 || !quiet {
+            self.persist();
+        }
+        // 进度条消失是唯一的结束信号，空文件夹时更是全程无反馈，所以这里必须发事件。
+        if refresh {
+            // 用户主动点的一次刷新，文案不该说「已在曲库里」
+            cx.emit(LibraryEvent::Refreshed {
+                count: refreshed,
+                dropped,
+            });
+        } else {
+            cx.emit(LibraryEvent::Imported {
+                scanned,
+                added,
+                refreshed,
+                quiet,
+            });
+        }
     }
 }
 

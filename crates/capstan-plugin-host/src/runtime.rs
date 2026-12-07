@@ -154,6 +154,11 @@ pub trait PluginRuntimeBackend: Send + Sync {
         limits: &HttpLimits,
     ) -> Result<(), CallError>;
 
+    /// 释放指定插件的驻留实例与编译产物。停用、卸载或仅标记停用时必须调用，
+    /// 否则 WASM `Store`（最高 256 MiB 线性内存）与后台代理线程会一直留在内存里。
+    /// 默认空实现，便于只做校验的测试后端。
+    fn evict(&self, _plugin_id: &str) {}
+
     /// 声明式导航页。默认返回空列表，便于只实现校验的测试后端。
     fn ui_pages(&self, _call: &PluginCall<'_>) -> Result<Vec<NavPage>, CallError> {
         Ok(Vec::new())
@@ -1276,6 +1281,10 @@ impl PluginHostManager {
             guard.registry.set_enabled(id, enabled)
         };
         if result.is_ok() {
+            // 停用后立即释放驻留实例与编译产物，别让 256 MiB 的 WASM 内存长期占着。
+            if !enabled && let Some(backend) = &self.backend {
+                backend.evict(id.as_str());
+            }
             let _ = self.refresh_ui_pages();
         }
         result
@@ -1283,9 +1292,17 @@ impl PluginHostManager {
 
     /// 仅把插件标为停用（例如刚安装完成等待用户授权时调用）。
     pub fn mark_disabled(&self, id: &PluginId) -> Result<(), HostError> {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let _ = guard.registry.reload(id);
-        guard.registry.set_enabled(id, false)
+        let result = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = guard.registry.reload(id);
+            guard.registry.set_enabled(id, false)
+        };
+        if result.is_ok()
+            && let Some(backend) = &self.backend
+        {
+            backend.evict(id.as_str());
+        }
+        result
     }
 
     /// 卸载插件，同时清理 `plugins-data/<id>/` 与清单声明的系统凭据项。
@@ -1297,6 +1314,11 @@ impl PluginHostManager {
                 .registry
                 .uninstall_with_cleanup(id, Some(&self.data_dir), clear_secrets)
         };
+        if result.is_ok()
+            && let Some(backend) = &self.backend
+        {
+            backend.evict(id.as_str());
+        }
         let _ = self.refresh_ui_pages();
         result
     }

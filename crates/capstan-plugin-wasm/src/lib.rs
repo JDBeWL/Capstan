@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -426,6 +426,8 @@ struct CachedInstance {
     config: String,
     permissions: String,
     instance: Arc<Mutex<PluginInstance>>,
+    /// 最近一次命中的单调时刻，用于淘汰真正的 LRU，而不是 HashMap 的随机键顺序。
+    last_used: u64,
 }
 
 /// 面向 [`capstan_plugin_host::PluginHostManager`] 的 WASM 后端适配器，由 `capstan-app` 注入。
@@ -434,6 +436,8 @@ pub struct WasmRuntimeBackend {
     runtime: PluginRuntime,
     cache: Mutex<HashMap<PathBuf, CachedComponent>>,
     instances: Mutex<HashMap<String, CachedInstance>>,
+    /// LRU 时钟，每次命中或插入都推进。
+    clock: AtomicU64,
 }
 
 impl std::fmt::Debug for WasmRuntimeBackend {
@@ -450,6 +454,7 @@ impl WasmRuntimeBackend {
             runtime: PluginRuntime::new(config)?,
             cache: Mutex::new(HashMap::new()),
             instances: Mutex::new(HashMap::new()),
+            clock: AtomicU64::new(0),
         })
     }
 
@@ -522,17 +527,19 @@ impl WasmRuntimeBackend {
         let modified = meta.modified().ok();
         let config = format!("{:?}", call.config);
         let permissions = format!("{:?}", call.plugin.permissions);
+        let tick = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
         {
-            let cache = self
+            let mut cache = self
                 .instances
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = cache.get(&plugin_id)
+            if let Some(entry) = cache.get_mut(&plugin_id)
                 && entry.len == len
                 && entry.modified == modified
                 && entry.config == config
                 && entry.permissions == permissions
             {
+                entry.last_used = tick;
                 return Ok(Arc::clone(&entry.instance));
             }
         }
@@ -542,9 +549,13 @@ impl WasmRuntimeBackend {
             .instances
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        // 淘汰真正最久未用的实例，而不是 `HashMap` 的随机遍历顺序。
         if !cache.contains_key(&plugin_id)
             && cache.len() >= MAX_CACHED_INSTANCES
-            && let Some(evicted) = cache.keys().next().cloned()
+            && let Some(evicted) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
         {
             cache.remove(&evicted);
         }
@@ -556,23 +567,39 @@ impl WasmRuntimeBackend {
                 config,
                 permissions,
                 instance: Arc::clone(&instance),
+                last_used: tick,
             },
         );
         Ok(instance)
     }
 
+    /// 丢弃单个插件的驻留实例（trap/超时后 Store 可能不一致，下次重新实例化）。
     fn evict_instance(&self, plugin_id: &str) {
         self.instances
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(plugin_id);
     }
+
+    /// 释放指定插件的驻留实例与编译产物。停用/卸载后不再调用，但内存（最高 256 MiB
+    /// 线性内存 + `HttpProxy` 后台线程）不能一直留着。
+    fn evict(&self, plugin_id: &str) {
+        self.evict_instance(plugin_id);
+        // 编译缓存按入口路径归档；插件目录通常以插件 ID 命名，按路径分段匹配一并清掉。
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.retain(|path, _| {
+            !path
+                .components()
+                .any(|component| component.as_os_str() == plugin_id)
+        });
+    }
 }
 
 /// 持有存活 WASM 实例的自定义字节流读取器，把 `read-stream` / `seek-stream` / `close-stream`
 /// 适配成宿主原生 `Read + Seek`。
 struct PluginCustomStream {
-    instance: PluginInstance,
+    /// 与后端实例缓存共用同一实例，避免每次切歌都重建整套 WASM 实例与 `HttpProxy` 线程。
+    instance: Arc<Mutex<PluginInstance>>,
     handle: u64,
     total_len: Option<u64>,
     seekable: bool,
@@ -586,7 +613,8 @@ impl Drop for PluginCustomStream {
     fn drop(&mut self) {
         if !self.closed {
             self.closed = true;
-            let _ = self.instance.close_stream(self.handle);
+            let mut instance = self.instance.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = instance.close_stream(self.handle);
         }
     }
 }
@@ -600,6 +628,8 @@ impl Read for PluginCustomStream {
             let ask = out.len().clamp(16 * 1024, 256 * 1024) as u32;
             let chunk = self
                 .instance
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
                 .read_stream(self.handle, ask)
                 .map_err(|error| io::Error::other(error.to_string()))?;
             if chunk.is_empty() {
@@ -656,6 +686,8 @@ impl Seek for PluginCustomStream {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "seek offset out of range"))?;
         let actual = self
             .instance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .seek_stream(self.handle, target)
             .map_err(|error| io::Error::other(error.to_string()))?;
         self.offset = actual;
@@ -692,6 +724,10 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
             limits,
         };
         self.with_instance(&call, "probe", |_instance| Ok(()))
+    }
+
+    fn evict(&self, plugin_id: &str) {
+        Self::evict(self, plugin_id);
     }
 
     fn ui_pages(&self, call: &PluginCall<'_>) -> Result<Vec<ApiNavPage>, CallError> {
@@ -865,19 +901,23 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
         item_id: &str,
         prefer_lossless: bool,
     ) -> Result<OpenedStream, CallError> {
-        let mut instance = self.instantiate(call)?;
-        let stream = instance
-            .resolve_stream(
-                item_id,
-                WitQuality {
-                    max_bitrate_kbps: None,
-                    prefer_lossless,
-                },
-            )
-            .map_err(|error| {
-                let error = call_error(error);
-                CallError::new(error.kind, format!("open_stream: {error}"))
-            })?;
+        // 复用实例缓存：普通 HTTP/HLS 切歌时不再新建整套 WASM 实例与 `HttpProxy` 线程。
+        let instance = self.instance(call)?;
+        let stream = {
+            let mut guard = instance.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .resolve_stream(
+                    item_id,
+                    WitQuality {
+                        max_bitrate_kbps: None,
+                        prefer_lossless,
+                    },
+                )
+                .map_err(|error| {
+                    let error = call_error(error);
+                    CallError::new(error.kind, format!("open_stream: {error}"))
+                })?
+        };
         match api_stream(stream) {
             ApiStream::Http(http) => Ok(OpenedStream::Http(http)),
             ApiStream::Hls(hls) => Ok(OpenedStream::Hls(hls)),

@@ -265,6 +265,7 @@ fn is_private_host(url: &reqwest::Url) -> bool {
                 || host.ends_with(".local")
                 || host.ends_with(".internal")
                 || host.ends_with(".home.arpa")
+                || host.ends_with(".lan")
                 || !host.contains('.')
         }
         None => true,
@@ -358,10 +359,16 @@ impl Resolve for PublicOnlyResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_owned();
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> = (host.as_str(), 0u16)
-                .to_socket_addrs()
-                .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?
-                .collect();
+            // `reqwest::blocking` 的单线程运行时里同步解析会阻塞所有并发请求，改到阻塞池。
+            let resolve_host = host.clone();
+            let addrs: Vec<SocketAddr> = tokio::task::spawn_blocking(move || {
+                (resolve_host.as_str(), 0u16)
+                    .to_socket_addrs()
+                    .map(std::iter::Iterator::collect::<Vec<_>>)
+            })
+            .await
+            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?
+            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?;
             if addrs.is_empty() {
                 return Err("域名没有解析到任何地址".into());
             }
@@ -398,6 +405,8 @@ impl HttpClient {
             .user_agent(USER_AGENT)
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(12))
+            // 禁用系统代理：否则 HTTP 代理会绕过 `PublicOnlyResolver` 直连内网目标。
+            .no_proxy()
             .redirect(Policy::custom(|attempt| {
                 let downgrade = attempt.previous().last().is_some_and(|previous| {
                     previous.scheme() == "https" && attempt.url().scheme() != "https"

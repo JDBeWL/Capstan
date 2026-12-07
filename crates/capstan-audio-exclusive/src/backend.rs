@@ -250,6 +250,7 @@ impl ExclusiveBackend {
     ) -> Result<Duration> {
         let format = self.output_format()?;
         let written = Arc::clone(&self.shared.written);
+        let finished = Arc::clone(&self.shared.finished);
         let commands = self.commands.clone();
 
         let duration = self.pipeline.rebuild_with_next(
@@ -261,8 +262,11 @@ impl ExclusiveBackend {
             autoplay,
             preinstalled,
             move || {
-                // `written` 必须在此同步归零，不能只等渲染线程处理 `Flush`。
+                // `written` 与 `finished` 必须在此同步归零，不能只等渲染线程处理 `Flush`。
+                // 否则刚播完（`finished == true`）就 Seek 时，`tick` 可能先于 `Flush` 读到
+                // 残留的完工标志，误发一次 `Ended` 跳到下一曲。
                 written.store(0, Ordering::SeqCst);
+                finished.store(false, Ordering::SeqCst);
                 let _ = commands.send(RenderCommand::Flush);
             },
         )?;
@@ -526,14 +530,20 @@ impl AudioBackend for ExclusiveBackend {
             return;
         }
         // 已在播单段直出链路时开启自动混音，就地以当前进度重建为带槽位链路，使本首就能混入下一首。
+        // 远程曲目的 path 只是其 display_path（URL），无法当本地文件重开，静默跳过并留痕。
         if !self.pipeline.has_chain()
             && !self.pipeline.is_stopped()
             && let Some(current) = self.pipeline.current()
         {
             let (path, playing) = (current.path.clone(), current.playing);
             let pos = self.position();
-            if let Ok(decoder) = TrackDecoder::open(&path) {
-                let _ = self.rebuild(decoder, false, &path, pos, playing);
+            match TrackDecoder::open(&path) {
+                Ok(decoder) => {
+                    let _ = self.rebuild(decoder, false, &path, pos, playing);
+                }
+                Err(err) => {
+                    log::debug!("自动混音重建跳过非本地曲目 {}：{err}", path.display());
+                }
             }
         }
     }

@@ -1,6 +1,6 @@
 [package]
 name = "capstan-lyrics"
-version = "0.2.4"
+version = "0.2.5"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -24,6 +24,8 @@ reqwest = { version = "0.12", default-features = false, features = [
 ] }
 base64 = "0.22"
 encoding_rs = "0.8"
+# 仅用 `spawn_blocking` 把阻塞 DNS 解析移出 reqwest::blocking 的单线程运行时。
+tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]
 wiremock = "0.6"

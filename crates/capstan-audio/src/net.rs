@@ -77,6 +77,13 @@ impl Eq for UrlRefresher {}
 
 type UrlCheck = dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync;
 
+/// 下载取消检查。返回 `true` 表示这次下载已过期（切歌、新一次加载或退出），应尽快中断。
+type CancelCheck<'a> = Option<&'a dyn Fn() -> bool>;
+
+fn is_cancelled(cancel: CancelCheck<'_>) -> bool {
+    cancel.is_some_and(|check| check())
+}
+
 /// 媒体 URL 门控回调。宿主在播放线程上用它复核 HLS 变体/分片与 403 续签地址，
 /// 把插件权限校验覆盖到播放列表文本派生出的每一个请求地址。
 ///
@@ -398,6 +405,15 @@ impl MediaInput {
 
     /// 打开一个媒体源。点播远程输入落盘缓存并支持 seek；直播流直接边下边播。
     pub fn open(&self) -> Result<Box<dyn MediaSource>> {
+        self.open_with_cancel(None)
+    }
+
+    /// 打开媒体源，并在远程下载过程中周期性检查 `cancel`。
+    /// 返回 `true` 表示这次下载已过期，应立即中断，避免切歌/退出被慢速下载卡住。
+    pub fn open_with_cancel(
+        &self,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<Box<dyn MediaSource>> {
         match self {
             Self::Local(path) => File::open(path)
                 .map(|file| Box::new(file) as Box<dyn MediaSource>)
@@ -421,6 +437,7 @@ impl MediaInput {
                         headers,
                         refresh.as_ref(),
                         guard.as_ref(),
+                        cancel,
                     )
                 }
             }
@@ -430,8 +447,14 @@ impl MediaInput {
                 headers,
                 guard,
                 ..
-            } => HlsMediaSource::with_headers_and_guard(url, cache_dir, headers, guard.as_ref())
-                .map(|source| Box::new(source) as Box<dyn MediaSource>),
+            } => HlsMediaSource::with_headers_and_guard(
+                url,
+                cache_dir,
+                headers,
+                guard.as_ref(),
+                cancel,
+            )
+            .map(|source| Box::new(source) as Box<dyn MediaSource>),
             Self::Custom { factory, .. } => factory
                 .open()
                 .map(|source| Box::new(ByteStreamAdapter::new(source)) as Box<dyn MediaSource>),
@@ -516,7 +539,7 @@ impl BufferedHttpMediaSource {
         headers: &[(String, String)],
         refresh: Option<&UrlRefresher>,
     ) -> Result<Self> {
-        Self::with_options_and_guard(url, cache_dir, headers, refresh, None)
+        Self::with_options_and_guard(url, cache_dir, headers, refresh, None, None)
     }
 
     pub fn with_options_and_guard(
@@ -525,6 +548,7 @@ impl BufferedHttpMediaSource {
         headers: &[(String, String)],
         refresh: Option<&UrlRefresher>,
         guard: Option<&UrlGuard>,
+        cancel: CancelCheck<'_>,
     ) -> Result<Self> {
         guard_url(guard, url)?;
         fs::create_dir_all(cache_dir).map_err(AudioError::FileOpen)?;
@@ -532,8 +556,11 @@ impl BufferedHttpMediaSource {
         if !cache.is_file() {
             let allow_private = guard_allows_private(guard) || cfg!(test);
             let client = media_client(true, allow_private)?;
-            let mut response = send_with_refresh(client, url, headers, true, refresh, guard)?;
-            stream_to_cache(&mut response, &cache, MAX_STREAM_DOWNLOAD_BYTES)?;
+            // 点播首请求不发 `Range: bytes=0-`：部分 CDN/对象存储对开放式 Range 只回
+            // 首个分片（`206` + 部分 `Content-Range`），后续 `stream_to_cache` 会把这一小段
+            // 当成完整文件落盘，造成静默截断。普通 GET 拿到的 `Content-Length` 就足以判断长度。
+            let mut response = send_with_refresh(client, url, headers, false, refresh, guard)?;
+            stream_to_cache(&mut response, &cache, MAX_STREAM_DOWNLOAD_BYTES, cancel)?;
             prune_stream_cache(cache_dir, stream_cache_budget());
         }
         Self::from_cache(&cache)
@@ -546,6 +573,7 @@ impl BufferedHttpMediaSource {
         headers: &[(String, String)],
         refresh: Option<&UrlRefresher>,
         guard: Option<&UrlGuard>,
+        cancel: CancelCheck<'_>,
     ) -> Result<Box<dyn MediaSource>> {
         guard_url(guard, url)?;
         fs::create_dir_all(cache_dir).map_err(AudioError::FileOpen)?;
@@ -554,20 +582,20 @@ impl BufferedHttpMediaSource {
             return Self::from_cache(&cache).map(|source| Box::new(source) as Box<dyn MediaSource>);
         }
         let allow_private = guard_allows_private(guard) || cfg!(test);
-        let client = media_client(true, allow_private)?;
-        let mut response = send_with_refresh(client, url, headers, true, refresh, guard)?;
+        // 探测阶段用无总超时的流客户端：下面可能直接把这次响应当成直播源复用，
+        // 若用带 300s 总超时的下载客户端，长时间播放会被从中切断。
+        let client = media_client(false, allow_private)?;
+        let mut response = send_with_refresh(client, url, headers, false, refresh, guard)?;
         let has_known_length = response.content_length().is_some()
             || response
                 .headers()
                 .contains_key(reqwest::header::CONTENT_RANGE);
         if !has_known_length && response.status() == StatusCode::OK {
-            // 已确定是无限流：丢弃这次带总超时的查询，改用无总超时的客户端重新打开，
-            // 否则电台/直播会在 300 秒后被定时器切断。
-            drop(response);
-            return LiveHttpMediaSource::open(url, headers, refresh, guard)
-                .map(|source| Box::new(source) as Box<dyn MediaSource>);
+            // 分块传输的有限点播与无限直播都无法从头判定。直接复用这次响应，
+            // 不再丢弃后重发：第二次请求会让一次性签名链接作废，也丢失可跳转性。
+            return Ok(Box::new(LiveHttpMediaSource { response }) as Box<dyn MediaSource>);
         }
-        stream_to_cache(&mut response, &cache, MAX_STREAM_DOWNLOAD_BYTES)?;
+        stream_to_cache(&mut response, &cache, MAX_STREAM_DOWNLOAD_BYTES, cancel)?;
         // 缓存预算由设置面板驱动，不能写死默认值，否则设置项对点播路径无效。
         prune_stream_cache(cache_dir, stream_cache_budget());
         Self::from_cache(&cache).map(|source| Box::new(source) as Box<dyn MediaSource>)
@@ -619,7 +647,7 @@ impl HlsMediaSource {
     }
 
     pub fn with_headers(url: &str, cache_dir: &Path, headers: &[(String, String)]) -> Result<Self> {
-        Self::with_headers_and_guard(url, cache_dir, headers, None)
+        Self::with_headers_and_guard(url, cache_dir, headers, None, None)
     }
 
     pub fn with_headers_and_guard(
@@ -627,12 +655,13 @@ impl HlsMediaSource {
         cache_dir: &Path,
         headers: &[(String, String)],
         guard: Option<&UrlGuard>,
+        cancel: CancelCheck<'_>,
     ) -> Result<Self> {
         guard_url(guard, url)?;
         fs::create_dir_all(cache_dir).map_err(AudioError::FileOpen)?;
         let cache = cache_file(cache_dir, &format!("hls:{url}"));
         if !cache.is_file() {
-            materialize_hls(url, &cache, headers, guard)?;
+            materialize_hls(url, &cache, headers, guard, cancel)?;
             prune_stream_cache(cache_dir, stream_cache_budget());
         }
         let source = BufferedHttpMediaSource::from_cache(&cache)?;
@@ -704,38 +733,75 @@ fn fetch_remote_bytes_via(
     max_bytes: usize,
     guard: &UrlGuard,
 ) -> Result<Vec<u8>> {
-    guard.check(url)?;
     let limit = if max_bytes == 0 {
         DEFAULT_MAX_REMOTE_BYTES
     } else {
         max_bytes
     };
-    let mut request = client.get(url);
-    request = apply_headers(request, headers)?;
-    let response = request
-        .send()
-        .map_err(|error| AudioError::Network(error.to_string()))?;
-    if !response.status().is_success() {
-        return Err(AudioError::Network(format!(
-            "{url} 返回 HTTP {}",
-            response.status()
-        )));
+    // 客户端关闭了自动重定向（否则 30x 会绕过门控），但封面/头像的 CDN 直链经常 301/302。
+    // 这里逐跳复核门控后手动跟随，避免任意一次重定向都直接失败。
+    let origin = Url::parse(url).map_err(|error| AudioError::Network(error.to_string()))?;
+    let mut current = origin.clone();
+    for _ in 0..=MAX_REDIRECTS {
+        guard.check(current.as_str())?;
+        let mut request = client.get(current.as_str());
+        request =
+            apply_headers_if_same_origin(request, headers, origin.as_str(), current.as_str())?;
+        let response = request
+            .send()
+            .map_err(|error| AudioError::Network(error.to_string()))?;
+        if matches!(
+            response.status(),
+            StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT
+        ) {
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| {
+                    AudioError::Network(format!(
+                        "{current} 返回 HTTP {} 但缺少 Location",
+                        response.status().as_u16()
+                    ))
+                })?;
+            let next = current.join(location).map_err(|error| {
+                AudioError::Network(format!("无效重定向地址 {location}：{error}"))
+            })?;
+            if current.scheme() == "https" && next.scheme() != "https" {
+                return Err(AudioError::Network(format!(
+                    "拒绝 HTTPS 降级重定向：{next}"
+                )));
+            }
+            current = next;
+            continue;
+        }
+        if !response.status().is_success() {
+            return Err(AudioError::Network(format!(
+                "{current} 返回 HTTP {}",
+                response.status()
+            )));
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len > limit as u64)
+        {
+            return Err(AudioError::Network("远程资源超出大小上限".to_owned()));
+        }
+        let mut out = Vec::new();
+        let mut limited = response.take((limit as u64).saturating_add(1));
+        limited
+            .read_to_end(&mut out)
+            .map_err(|error| AudioError::Network(error.to_string()))?;
+        if out.len() > limit {
+            return Err(AudioError::Network("远程资源超出大小上限".to_owned()));
+        }
+        return Ok(out);
     }
-    if response
-        .content_length()
-        .is_some_and(|len| len > limit as u64)
-    {
-        return Err(AudioError::Network("远程资源超出大小上限".to_owned()));
-    }
-    let mut out = Vec::new();
-    let mut limited = response.take((limit as u64).saturating_add(1));
-    limited
-        .read_to_end(&mut out)
-        .map_err(|error| AudioError::Network(error.to_string()))?;
-    if out.len() > limit {
-        return Err(AudioError::Network("远程资源超出大小上限".to_owned()));
-    }
-    Ok(out)
+    Err(AudioError::Network("HTTP 重定向次数过多".to_owned()))
 }
 
 /// 按最近修改时间淘汰超出 `budget` 的 `.media` 缓存文件。
@@ -819,6 +885,7 @@ fn materialize_hls(
     cache: &Path,
     headers: &[(String, String)],
     guard: Option<&UrlGuard>,
+    cancel: CancelCheck<'_>,
 ) -> Result<()> {
     let allow_private = guard_allows_private(guard) || cfg!(test);
     let client = media_client(true, allow_private)?;
@@ -826,6 +893,9 @@ fn materialize_hls(
     let base = Url::parse(url).map_err(|error| AudioError::Network(error.to_string()))?;
     let mut current = base;
     for _ in 0..2 {
+        if is_cancelled(cancel) {
+            return Err(AudioError::Network("下载已取消".to_owned()));
+        }
         guard_url(guard, current.as_str())?;
         let response = send_with_redirects(
             client,
@@ -879,6 +949,10 @@ fn materialize_hls(
                         if Instant::now() >= deadline {
                             return Err(AudioError::Network("HLS 下载超时".to_owned()));
                         }
+                        // 每个分片之间检查一次：切歌/退出时不必等整份 HLS 拼完。
+                        if is_cancelled(cancel) {
+                            return Err(AudioError::Network("下载已取消".to_owned()));
+                        }
                         // 分片地址来自播放列表文本，必须逐个过权限与 SSRF 门控。
                         let resp = send_with_redirects(
                             client,
@@ -903,9 +977,12 @@ fn materialize_hls(
                             )));
                         }
                         let remaining = MAX_STREAM_DOWNLOAD_BYTES.saturating_sub(written);
-                        let mut reader = DeadlineReader {
-                            inner: resp.take(remaining.saturating_add(1)),
-                            deadline,
+                        let mut reader = CancelReader {
+                            inner: DeadlineReader {
+                                inner: resp.take(remaining.saturating_add(1)),
+                                deadline,
+                            },
+                            cancel,
                         };
                         let copied =
                             std::io::copy(&mut reader, &mut out).map_err(map_stream_error)?;
@@ -1075,32 +1152,69 @@ impl<R: Read> Read for DeadlineReader<R> {
 }
 
 fn map_stream_error(error: std::io::Error) -> AudioError {
-    if error.kind() == std::io::ErrorKind::TimedOut {
-        AudioError::Network("远程媒体下载超时".to_owned())
-    } else {
-        AudioError::FileOpen(error)
+    match error.kind() {
+        std::io::ErrorKind::TimedOut => AudioError::Network("远程媒体下载超时".to_owned()),
+        // 取消检查在每次 read 前触发，用专门的错误类型与真正的 I/O 失败区分开。
+        std::io::ErrorKind::ConnectionAborted => AudioError::Network("下载已取消".to_owned()),
+        _ => AudioError::FileOpen(error),
     }
 }
 
-fn stream_to_cache(response: &mut Response, cache: &Path, limit: u64) -> Result<()> {
+/// 包装读取器，在每次读之前检查下载是否已过期。切歌/退出时能把长下载尽快打断。
+struct CancelReader<'a, R> {
+    inner: R,
+    cancel: CancelCheck<'a>,
+}
+
+impl<R: Read> Read for CancelReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if is_cancelled(self.cancel) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "下载已取消",
+            ));
+        }
+        self.inner.read(buf)
+    }
+}
+
+fn stream_to_cache(
+    response: &mut Response,
+    cache: &Path,
+    limit: u64,
+    cancel: CancelCheck<'_>,
+) -> Result<()> {
     let tmp = temp_cache_path(cache);
     let deadline = Instant::now() + STREAM_DOWNLOAD_DEADLINE;
     let result = (|| -> Result<()> {
-        if response.content_length().is_some_and(|len| len > limit) {
+        let declared = response.content_length();
+        if declared.is_some_and(|len| len > limit) {
             return Err(AudioError::Network(format!(
                 "远程媒体超过 {limit} 字节上限"
             )));
         }
         let mut out = File::create(&tmp).map_err(AudioError::FileOpen)?;
-        let mut reader = DeadlineReader {
-            inner: response.take(limit.saturating_add(1)),
-            deadline,
+        let mut reader = CancelReader {
+            inner: DeadlineReader {
+                inner: response.take(limit.saturating_add(1)),
+                deadline,
+            },
+            cancel,
         };
         let copied = std::io::copy(&mut reader, &mut out).map_err(map_stream_error)?;
         out.flush().map_err(AudioError::FileOpen)?;
         if copied > limit {
             return Err(AudioError::Network(format!(
                 "远程媒体超过 {limit} 字节上限"
+            )));
+        }
+        // 服务端声明了长度就必须收满，否则说明连接提前中断或被分片响应截断。
+        // 不校验会把残缺文件原子重命名成 `.media`，之后一直当作完整缓存复用。
+        if let Some(expected) = declared
+            && copied != expected
+        {
+            return Err(AudioError::Network(format!(
+                "远程媒体传输不完整：期望 {expected} 字节，实际 {copied} 字节"
             )));
         }
         Ok(())
@@ -1195,6 +1309,8 @@ fn remote_client(allows_private_network: bool) -> Result<&'static Client> {
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
+        // 禁用系统代理：否则配置的 HTTP 代理会绕过 `PublicOnlyResolver` 的建连复核直达内网。
+        .no_proxy()
         .user_agent("Capstan/MediaInput");
     if !allows_private_network {
         // 连接期解析结果二次过滤，堵住 DNS Rebinding。
@@ -1246,6 +1362,8 @@ fn host_is_private_literal(host: &str) -> bool {
         || trimmed.ends_with(".localhost")
         || trimmed.ends_with(".local")
         || trimmed.ends_with(".internal")
+        || trimmed.ends_with(".home.arpa")
+        || trimmed.ends_with(".lan")
         || !trimmed.contains('.')
 }
 
@@ -1294,10 +1412,18 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_owned();
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> = (host.as_str(), 0u16)
-                .to_socket_addrs()
-                .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?
-                .collect();
+            // 解析放到阻塞线程池：`reqwest::blocking` 跑在单线程 `current_thread` 运行时上，
+            // 在 future 里直接 `to_socket_addrs` 会卡死整个共享客户端的并发请求，
+            // 也会让连接/总超时在 DNS 阶段失效。
+            let resolve_host = host.clone();
+            let addrs: Vec<SocketAddr> = tokio::task::spawn_blocking(move || {
+                (resolve_host.as_str(), 0u16)
+                    .to_socket_addrs()
+                    .map(std::iter::Iterator::collect::<Vec<_>>)
+            })
+            .await
+            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?
+            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?;
             if addrs.is_empty() {
                 return Err("域名没有解析到任何地址".into());
             }
@@ -1412,6 +1538,8 @@ fn build_media_client(
         .connect_timeout(Duration::from_secs(15))
         // 禁止自动跟随重定向：由 `send_with_redirects` 逐跳复核权限与 SSRF 后手动跟随。
         .redirect(reqwest::redirect::Policy::none())
+        // 禁用系统代理：否则代理会绕过 `PublicOnlyResolver` 直连内网目标。
+        .no_proxy()
         .user_agent("Capstan/MediaInput");
     if let Some(timeout) = total_timeout {
         builder = builder.timeout(timeout);
@@ -1556,6 +1684,7 @@ mod tests {
             temp.path(),
             &[],
             Some(&guard),
+            None,
         );
         let error = result.err().expect("分片地址必须经过门控");
         assert!(error.to_string().contains("内网分片"), "{error}");
@@ -1883,7 +2012,7 @@ mod tests {
         let mut response = client.get(format!("{}/big", server.uri())).send().unwrap();
         let cache = temp.path().join("x.media");
         let error =
-            super::stream_to_cache(&mut response, &cache, 16).expect_err("超过上限必须中止");
+            super::stream_to_cache(&mut response, &cache, 16, None).expect_err("超过上限必须中止");
         assert!(error.to_string().contains("上限"), "{error}");
         assert!(!cache.exists(), "超限不应留下缓存文件");
         assert!(

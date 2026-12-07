@@ -56,7 +56,21 @@ impl PluginRegistry {
             // 一个坏插件不能拖垮整个列表，但保留错误原因供 UI 展示。
             match LoadedPlugin::load(&entry.path(), &host_api, &host_capstan) {
                 Ok(plugin) => {
-                    plugins.insert(plugin.id().clone(), plugin);
+                    let id = plugin.id().clone();
+                    // 目录名必须与清单 ID 一致：reload / uninstall / set_enabled 都按
+                    // `root/<id>` 定位目录，改名后的目录会变成加载得到却管不了的幽灵插件。
+                    if name != id.as_str() {
+                        load_errors.insert(
+                            id.to_string(),
+                            format!("插件目录名 {name} 与清单 ID {id} 不一致"),
+                        );
+                        continue;
+                    }
+                    if plugins.contains_key(&id) {
+                        load_errors.insert(id.to_string(), format!("插件 ID {id} 重复出现"));
+                        continue;
+                    }
+                    plugins.insert(id, plugin);
                 }
                 Err(error) => {
                     // 能解析出插件 ID 时按 ID 记录，保证 reload/set_enabled/uninstall 与
@@ -131,6 +145,16 @@ impl PluginRegistry {
         let root = self.root.join(id.as_str());
         match LoadedPlugin::load(&root, &self.host_api, &self.host_capstan) {
             Ok(plugin) => {
+                // 热挂载同样校验目录名与清单 ID，避免把另一个插件塞进这个 ID 的槽位。
+                if plugin.id() != id {
+                    let error = HostError::LoadFailed {
+                        plugin: id.to_string(),
+                        reason: format!("清单 ID {} 与目录名 {id} 不一致", plugin.id()),
+                    };
+                    self.load_errors
+                        .insert(id.as_str().to_owned(), error.to_string());
+                    return Err(error);
+                }
                 self.load_errors.remove(id.as_str());
                 self.plugins.insert(id.clone(), plugin);
                 Ok(())

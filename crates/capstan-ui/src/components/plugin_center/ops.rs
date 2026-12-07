@@ -62,6 +62,16 @@ impl PluginCenterView {
         cx.notify();
     }
 
+    /// 取下当前草稿并归还其二维码显存。离开目标、替换草稿或卸载插件时都必须走这里，
+    /// 否则 `account_qr_cache` 里的 `RenderImage` 只靠 `Arc` 释放，GPUI 图集不会回收。
+    pub(super) fn take_draft_checked(&mut self, cx: &mut Context<Self>) -> Option<PluginDraft> {
+        let mut draft = self.draft.take()?;
+        if let Some((_, image)) = draft.account_qr_cache.take() {
+            cx.drop_image(image, None);
+        }
+        Some(draft)
+    }
+
     /// 按当前 `plugin_center_target` 同步单插件草稿与输入框；离开目标或切回总览时停止账号轮询。
     pub(super) fn sync_draft_for_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self
@@ -71,7 +81,7 @@ impl PluginCenterView {
             .map(str::to_owned);
         let Some(plugin_id) = target else {
             if self.draft.is_some() {
-                self.draft = None;
+                self.take_draft_checked(cx);
                 self.draft_dirty = false;
                 self.stop_account_poll();
             }
@@ -92,15 +102,15 @@ impl PluginCenterView {
         }
 
         let Some(host) = self.host.clone() else {
-            self.draft = None;
+            self.take_draft_checked(cx);
             return;
         };
         let Ok(parsed_id) = PluginId::parse(&plugin_id) else {
-            self.draft = None;
+            self.take_draft_checked(cx);
             return;
         };
         let Ok((plugin, config)) = host.load_config(&parsed_id) else {
-            self.draft = None;
+            self.take_draft_checked(cx);
             return;
         };
 
@@ -115,15 +125,18 @@ impl PluginCenterView {
                 )
             })
             .map(|schema| {
-                let value = if matches!(schema.kind, SettingKind::Secret) {
+                let secret = matches!(schema.kind, SettingKind::Secret);
+                let value = if secret {
                     String::new()
                 } else {
                     value_text(config.get(&schema.key))
                 };
-                (
-                    schema.key.clone(),
-                    cx.new(|cx| InputState::new(window, cx).default_value(value)),
-                )
+                let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
+                if secret {
+                    // 密钥框必须遮蔽输入，不能让密码/令牌全程明文显示。
+                    input.update(cx, |state, cx| state.set_masked(true, window, cx));
+                }
+                (schema.key.clone(), input)
             })
             .collect();
 
@@ -133,6 +146,8 @@ impl PluginCenterView {
             .find(|row| row.id == plugin_id)
             .is_some_and(|row| row.is_ready() && row.supports_auth());
 
+        // 旧草稿可能还挂着二维码位图，替换前先归还图集。
+        self.take_draft_checked(cx);
         self.draft = Some(PluginDraft {
             id: plugin.id().to_string(),
             has_account_ui,
@@ -360,11 +375,15 @@ impl PluginCenterView {
         cx.notify();
     }
 
-    pub(super) fn save_settings(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(draft) = self.draft.as_ref() else {
             return;
         };
+        let plugin_id = draft.id.clone();
         let mut config = draft.config.clone();
+        // 密钥值先收集起来，稍后放到后台线程写系统凭据库；UI 线程同步调 Keyring 可能卡住。
+        let mut secrets: Vec<(String, String)> = Vec::new();
+        let mut secret_inputs: Vec<Entity<InputState>> = Vec::new();
         for (key, input) in &draft.inputs {
             let Some(schema) = draft.schemas.iter().find(|schema| schema.key == *key) else {
                 continue;
@@ -375,12 +394,8 @@ impl PluginCenterView {
                     if raw.is_empty() {
                         continue;
                     }
-                    let vault = KeyringVault::for_plugin(&draft.id);
-                    if let Err(error) = vault.set(key, &raw) {
-                        self.status = Some(format!("凭据保存失败：{error}"));
-                        cx.notify();
-                        return;
-                    }
+                    secrets.push((key.clone(), raw));
+                    secret_inputs.push(input.clone());
                     continue;
                 }
                 SettingKind::Number { .. } => {
@@ -399,23 +414,53 @@ impl PluginCenterView {
                 return;
             }
         }
-        let Some(config_path) = config_path_for(self.host.as_deref(), &draft.id) else {
+        let Some(config_path) = config_path_for(self.host.as_deref(), &plugin_id) else {
             return;
         };
         if let Err(error) = config.save(&config_path) {
             self.status = Some(format!("设置保存失败：{error}"));
-        } else {
-            if let Some(draft_mut) = self.draft.as_mut() {
-                draft_mut.config = config;
-            }
-            self.status = Some("插件配置已保存".to_owned());
-            self.toast.update(cx, |toast, cx| {
-                toast.show_plain("插件配置已保存".to_owned(), cx);
-            });
-            cx.emit(PluginCenterEvent::PluginsChanged);
+            cx.notify();
+            return;
         }
+        if let Some(draft_mut) = self.draft.as_mut() {
+            draft_mut.config = config;
+        }
+        // 已提交的凭据输入框立即清空，避免明文长期留在界面上。
+        for input in &secret_inputs {
+            input.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        self.status = Some("插件配置已保存".to_owned());
+        self.toast.update(cx, |toast, cx| {
+            toast.show_plain("插件配置已保存".to_owned(), cx);
+        });
+        cx.emit(PluginCenterEvent::PluginsChanged);
         self.rows = load_rows(self.host.as_deref());
         cx.notify();
+
+        if secrets.is_empty() {
+            return;
+        }
+        // 系统凭据库写入放到后台，避免在 UI 线程同步阻塞。
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let result = executor
+                .spawn(async move {
+                    let vault = KeyringVault::for_plugin(&plugin_id);
+                    for (key, value) in &secrets {
+                        vault.set(key, value)?;
+                    }
+                    Ok::<(), String>(())
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.status = Some(match result {
+                    Ok(()) => "插件配置与凭据已保存".to_owned(),
+                    Err(error) => format!("凭据保存失败：{error}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn install_plugin(&mut self, cx: &mut Context<Self>) {
@@ -772,7 +817,7 @@ impl PluginCenterView {
                             view.shell.update(cx, |shell, cx| {
                                 shell.set_plugin_center_target(None, cx);
                             });
-                            view.draft = None;
+                            view.take_draft_checked(cx);
                             view.stop_account_poll();
                         }
                         cx.emit(PluginCenterEvent::PluginsChanged);

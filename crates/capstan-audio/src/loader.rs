@@ -149,8 +149,12 @@ impl Drop for AudioLoader {
     }
 }
 
-pub(crate) fn prepare_input(input: &MediaInput, start: Duration) -> Result<PreparedTrack> {
-    let mut decoder = TrackDecoder::open_input(input)?;
+pub(crate) fn prepare_input(
+    input: &MediaInput,
+    start: Duration,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<PreparedTrack> {
+    let mut decoder = TrackDecoder::open_input_cancel(input, cancel)?;
     let duration = decoder.total_duration().unwrap_or(Duration::ZERO);
     let target = if input.is_live() {
         Duration::ZERO
@@ -172,7 +176,7 @@ pub(crate) fn prepare_input(input: &MediaInput, start: Duration) -> Result<Prepa
 }
 
 fn prepare_track(path: &Path, start: Duration) -> Result<PreparedTrack> {
-    prepare_input(&MediaInput::local(path), start)
+    prepare_input(&MediaInput::local(path), start, None)
 }
 
 fn run_loader(
@@ -192,7 +196,10 @@ fn run_loader(
                 if latest_load.load(Ordering::Acquire) != generation {
                     continue;
                 }
-                let result = prepare_input(&input, start).map(Box::new);
+                // 把世代检查传给下载层：切歌或退出时正在进行的远程缓存下载能立刻中断，
+                // 不必等 300s/600s 超时。
+                let cancel = || latest_load.load(Ordering::Acquire) != generation;
+                let result = prepare_input(&input, start, Some(&cancel)).map(Box::new);
                 if latest_load.load(Ordering::Acquire) != generation {
                     continue;
                 }
@@ -211,7 +218,8 @@ fn run_loader(
                 if latest_load.load(Ordering::Acquire) != generation {
                     continue;
                 }
-                let result = prepare_input(&input, position).map(Box::new);
+                let cancel = || latest_load.load(Ordering::Acquire) != generation;
+                let result = prepare_input(&input, position, Some(&cancel)).map(Box::new);
                 if latest_load.load(Ordering::Acquire) != generation {
                     continue;
                 }

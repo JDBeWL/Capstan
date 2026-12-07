@@ -145,8 +145,8 @@ fn stage_inner(
     let sha256 = sha256_file(zip_path)?;
     let summary = match kind {
         PackageKind::Theme => {
-            let package = ThemePackage::load_dir(&root)?;
-            package.manifest.check_host_version(host_capstan)?;
+            // 用调用方传入的真实宿主版本校验，不能退回 capstan-theme 编译期常量。
+            let package = ThemePackage::load_dir_with_host(&root, host_capstan)?;
             PackageSummary::Theme {
                 id: package.manifest.id.clone(),
                 name: package.manifest.name.clone(),
@@ -258,8 +258,8 @@ fn inspect_root(
 ) -> Result<PackageSummary, PkgError> {
     match kind {
         PackageKind::Theme => {
-            let package = ThemePackage::load_dir(root)?;
-            package.manifest.check_host_version(host_capstan)?;
+            // 用调用方传入的真实宿主版本校验，不能退回 capstan-theme 编译期常量。
+            let package = ThemePackage::load_dir_with_host(root, host_capstan)?;
             Ok(PackageSummary::Theme {
                 id: package.manifest.id.clone(),
                 name: package.manifest.name.clone(),

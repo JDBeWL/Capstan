@@ -423,6 +423,26 @@ pub(crate) fn cover_index_lookup_in(
     Ok(raw.map(|value| u64::from_ne_bytes(value.to_ne_bytes())))
 }
 
+/// 封面索引的一行：曲目、修改时间、文件大小与内容哈希。
+pub(crate) type CoverIndexRow = (TrackId, Option<u64>, Option<u64>, u64);
+
+pub(crate) fn cover_index_load_all_in(conn: &Connection) -> Result<Vec<CoverIndexRow>, StoreError> {
+    let mut statement = conn.prepare("SELECT track_id, modified, size, hash FROM cover_index")?;
+    let rows = statement.query_map([], |row| {
+        let track_id: i64 = row.get(0)?;
+        let modified: Option<i64> = row.get(1)?;
+        let size: Option<i64> = row.get(2)?;
+        let hash: i64 = row.get(3)?;
+        Ok((
+            id_from_sql(track_id),
+            modified.map(|value| u64::from_ne_bytes(value.to_ne_bytes())),
+            size.map(|value| u64::from_ne_bytes(value.to_ne_bytes())),
+            u64::from_ne_bytes(hash.to_ne_bytes()),
+        ))
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 pub(crate) fn cover_index_record_in(
     conn: &Connection,
     track_id: TrackId,

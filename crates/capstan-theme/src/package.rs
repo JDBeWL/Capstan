@@ -32,8 +32,14 @@ pub struct ThemePackage {
 }
 
 impl ThemePackage {
-    /// 加载并验收一个目录形态的主题包。
+    /// 加载并验收一个目录形态的主题包，按本 crate 编译期的宿主兼容版本校验。
     pub fn load_dir(root: &Path) -> Result<Self, ThemeError> {
+        Self::load_dir_with_host(root, crate::THEME_HOST_COMPAT)
+    }
+
+    /// 同 [`Self::load_dir`]，但由调用方给出真实宿主版本。
+    /// 安装流程（`capstan-pkg`）拿到的 `host_capstan` 必须生效，不能被编译期常量覆盖。
+    pub fn load_dir_with_host(root: &Path, host_capstan: &str) -> Result<Self, ThemeError> {
         let root = root.canonicalize().map_err(|source| ThemeError::Io {
             path: root.to_path_buf(),
             source,
@@ -59,16 +65,17 @@ impl ThemePackage {
         })?;
         let manifest = ThemeManifest::parse(&source)?;
         manifest.validate()?;
-        manifest.check_host_version(crate::THEME_HOST_COMPAT)?;
+        manifest.check_host_version(host_capstan)?;
 
         let mut assets = Vec::with_capacity(manifest.asset_paths().len());
         let mut total_bytes = 0u64;
         for relative in manifest.asset_paths() {
             let path = resolve_within(&root, &relative)?;
-            let metadata = fs::symlink_metadata(&path)
-                .map_err(|_| ThemeError::MissingAsset(relative.clone()))?;
-            let file_type = metadata.file_type();
-            if file_type.is_symlink() || !file_type.is_file() {
+            // `resolve_within` 已经 canonicalize 并确认落在包根内，符号链接已被解引用；
+            // 这里只判断最终目标是不是普通文件即可。
+            let metadata =
+                fs::metadata(&path).map_err(|_| ThemeError::MissingAsset(relative.clone()))?;
+            if !metadata.is_file() {
                 return Err(ThemeError::UnsafeAsset(relative));
             }
             total_bytes += metadata.len();

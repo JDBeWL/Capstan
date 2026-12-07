@@ -36,6 +36,8 @@ const WAIT_LIMIT: Duration = Duration::from_millis(200);
 
 /// 解码线程池保留常驻的最小工作线程数（覆盖当前曲 + 预载/混音轨双轨并发）。
 const POOL_CORE_WORKERS: usize = 2;
+/// 临时工作线程并发的硬上限，防止大量同时打开的源把线程数无限撑大。
+const POOL_MAX_WORKERS: usize = 8;
 /// 超出核心数的临时工作线程空闲超过此时长后自动退出。
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -71,8 +73,11 @@ impl DecoderPool {
     }
 
     fn submit(&self, job: DecodeJob) -> Result<()> {
-        // 没有空闲工作线程时按需拉起一条（多为 1–2 条常驻复用；并发测试也不受硬上限死锁）。
-        if self.idle.load(Ordering::Acquire) == 0 {
+        // 没有空闲工作线程时按需拉起一条（多为 1–2 条常驻复用）；但并发数触顶后不再增长，
+        // 超出部分留在队列里等现有线程空闲后处理，避免把线程数撑爆。
+        if self.idle.load(Ordering::Acquire) == 0
+            && self.total.load(Ordering::Acquire) < POOL_MAX_WORKERS
+        {
             self.spawn_worker()?;
         }
         let _ = self.tx.send(job);
@@ -97,16 +102,18 @@ impl DecoderPool {
                     };
                     idle.fetch_sub(1, Ordering::AcqRel);
 
-                    let Some(job) = next else {
-                        // 超出核心数的临时线程空闲超时后退出。
-                        if total.load(Ordering::Acquire) > POOL_CORE_WORKERS {
-                            break;
+                    if let Some(job) = next {
+                        run_decode_job(job);
+                    } else {
+                        // 空闲超时。用一次原子扣减判定是否真的多余：扣减后剩余数仍不少于
+                        // 核心数才退出并保留扣减；否则说明别的临时线程已先退出，把自己加回来常驻，
+                        // 避免并发超时把所有工作线程一起清空。
+                        if total.fetch_sub(1, Ordering::AcqRel) > POOL_CORE_WORKERS {
+                            return;
                         }
-                        continue;
-                    };
-                    run_decode_job(job);
+                        total.fetch_add(1, Ordering::AcqRel);
+                    }
                 }
-                total.fetch_sub(1, Ordering::AcqRel);
             });
         if let Err(err) = spawned {
             self.total.fetch_sub(1, Ordering::AcqRel);

@@ -56,6 +56,7 @@ impl PluginPageView {
             });
             let cover = remote_cover_thumb(
                 &self.covers,
+                Some(plugin_id.as_str()),
                 item.cover_url.as_deref(),
                 36.0,
                 theme::radius_sm(),

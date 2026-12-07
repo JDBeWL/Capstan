@@ -10,7 +10,10 @@
    而它是 `SetWindowPos(.., SWP_NOMOVE)`，原点固定，拖左边时对边移动，表现为反向拉伸。
    改法是把顶边判定扩为四条边与四个角，命中时只返回 `HT*` 码，位置、尺寸、光标形状与 DPI
    全部交给 Windows 处理。角的热区比边放宽 `CORNER_GRAB_SCALE`（2）倍，否则对角仅剩一个
-   8×8 方块，偏移数像素即退化为单向边缩放。
+   8×8 方块，偏移数像素即退化为单向边缩放。命中测试统一使用窗口坐标（屏幕坐标减
+   `GetWindowRect` 原点），与窗口宽高同坐标系；上游混用 `ScreenToClient` 的客户区坐标会
+   让右侧热区被客户区左缘缩进抵消，可见右边框抓不到。同时修正 `frame_x`/`frame_y` 的轴向，
+   水平边框取 `SM_CXSIZEFRAME`、垂直边框取 `SM_CYSIZEFRAME`。
 
 2. **窗口移动的合并上报**，见 `src/events.rs::handle_move_msg` 与 `report_move_settled`。
    上游每收到一条 `WM_MOVE` 就调用一次 `moved` 回调，该回调在 gpui 侧经
