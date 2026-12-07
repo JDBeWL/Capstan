@@ -630,6 +630,35 @@ impl AudioThread {
         let duration = self.snapshot.duration();
         let playing = state.is_playing();
 
+        // 远程流重开要下载、解析容器，同步做会占着控制线程，暂停/音量/退出全部被卡住。
+        // 交给后台 loader，控制线程只负责发请求与更新状态，结果走既有的代次校验回写。
+        // 独占后端要先拿到声源口径才能开流，`prefers_async_prepare` 为假，仍走下面的同步路径。
+        if !matches!(input, MediaInput::Local(_)) && self.use_async_loader() {
+            let generation = self.loader.next_load_gen();
+            self.loader.cancel_preload();
+            self.pending_load = Some(PendingLoad {
+                input: input.clone(),
+                autoplay: playing,
+                deferred_next: DeferredNext::Unset,
+            });
+            self.seen_content = false;
+            self.ended_reported = false;
+            self.snapshot.set_position(position);
+            self.snapshot.set_duration(duration);
+            self.set_buffering(true, None);
+            if self.loader.send(LoadRequest::Load {
+                generation,
+                input: input.clone(),
+                start: position,
+                autoplay: playing,
+            }) {
+                return true;
+            }
+            // 后台线程已退出：退回下面的同步路径，否则曲目会静默消失。
+            self.pending_load = None;
+            self.set_buffering(false, None);
+        }
+
         let outcome = match &input {
             MediaInput::Local(path) => self.backend().map(|backend| {
                 backend.load(path, false).and_then(|_| {
@@ -656,7 +685,13 @@ impl AudioThread {
                 self.snapshot.set_duration(duration);
 
                 if playing && let Some(backend) = self.backend.as_deref_mut() {
-                    let _ = backend.play();
+                    // 起播失败不能顺手报 Playing：界面会显示在播，设备却一声不响。
+                    if let Err(err) = backend.play() {
+                        self.snapshot.set_state(PlaybackState::Paused);
+                        let _ = self.events.send(PlayerEvent::Error(err.to_string()));
+                        self.emit_state();
+                        return true;
+                    }
                 }
                 let volume = self.snapshot.volume();
                 if let Some(backend) = self.backend.as_deref_mut() {

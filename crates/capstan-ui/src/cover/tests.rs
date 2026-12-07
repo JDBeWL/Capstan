@@ -314,6 +314,28 @@ fn a_cold_start_hits_the_disk_thumbnail_without_opening_the_audio_container() {
     );
 }
 
+/// 缩略图头部的宽高来自磁盘文件：损坏到 `u32::MAX` 时 `width * height * 4` 会乘法溢出
+/// （debug 下直接 panic）。必须用 checked 运算挡掉，让调用方回退到重新解码音频。
+#[test]
+fn a_corrupt_thumbnail_header_is_rejected_instead_of_overflowing() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let registry: super::SharedImages =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let hash = 0xdead_beef_u64;
+    let bucket = 256;
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(super::THUMB_MAGIC);
+    bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+    bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+    std::fs::write(super::thumb_path(dir.path(), hash, bucket), bytes).expect("写坏缩略图");
+
+    assert!(
+        super::load_thumb(dir.path(), hash, bucket, &registry).is_none(),
+        "尺寸对不上必须返回 None，而不是溢出"
+    );
+}
+
 #[test]
 fn the_index_invalidates_when_the_file_stamp_changes() {
     let dir = tempfile::tempdir().expect("临时目录");

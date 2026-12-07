@@ -314,32 +314,44 @@ fn push_romaji(row: &mut LyricLine, part: &str) {
     }
 }
 
-/// `h:mm:ss.cc` → 时长；也容忍 `h:mm:ss:cc` 与省略厘秒的写法。
+/// `h:mm:ss.cc` → 时长；也容忍 `h:mm:ss:cc` 与省略小数部分的写法。
 fn ass_time(value: &str) -> Option<Duration> {
     let mut parts = value.trim().split(':');
     let hours: u64 = parts.next()?.parse().ok()?;
     let minutes: u64 = parts.next()?.parse().ok()?;
     let seconds_field = parts.next()?;
     // 规范用 `.` 接厘秒，也有文件再挂一个 `:`。
-    let (seconds, centis) = match seconds_field.split_once('.') {
-        Some((seconds, centis)) => (seconds.parse::<u64>().ok()?, centis.parse::<u64>().ok()?),
+    let (seconds, fraction) = match seconds_field.split_once('.') {
+        Some((seconds, fraction)) => (seconds.parse::<u64>().ok()?, Some(fraction)),
         None => match parts.next() {
-            Some(centis) => (
-                seconds_field.parse::<u64>().ok()?,
-                centis.parse::<u64>().ok()?,
-            ),
-            None => (seconds_field.parse::<u64>().ok()?, 0),
+            Some(fraction) => (seconds_field.parse::<u64>().ok()?, Some(fraction)),
+            None => (seconds_field.parse::<u64>().ok()?, None),
         },
     };
     if minutes >= 60 || seconds >= 60 {
         return None;
     }
+    let millis = match fraction {
+        Some(digits) => ass_fraction_millis(digits)?,
+        None => 0,
+    };
     Some(Duration::from_millis(
         hours
             .checked_mul(3_600_000)?
             .checked_add(minutes * 60_000 + seconds * 1000)?
-            .checked_add(centis.checked_mul(10)?)?,
+            .checked_add(millis)?,
     ))
+}
+
+/// 小数秒 → 毫秒。规范是两位厘秒（`.5` 实为 `.50`），但实际文件里 1 位、3 位都见过，
+/// 按小数位权换算，不能一律乘 10。
+fn ass_fraction_millis(digits: &str) -> Option<u64> {
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value: u64 = digits.parse().ok()?;
+    let scale = 10u64.checked_pow(u32::try_from(digits.len()).ok()?)?;
+    Some(value.checked_mul(1000)? / scale)
 }
 
 /// 解析 ASS 正文，返回原文、译文与逐字区间。`\N` 之后的段落算译文；`{\k}` `{\kf}` `{\ko}`

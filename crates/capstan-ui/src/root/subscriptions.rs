@@ -413,22 +413,14 @@ impl RootView {
         self.sync_resume_watcher(cx);
 
         // 正常关窗走这一支。`Alt+F4` 是 WM_CLOSE，最后一个窗口关闭即 quit。
+        // 两个入口共享一个标志，但都走同一套收尾：关窗先到时要先存窗口几何，
+        // 退出动作先到时要先停音频/分析线程，旧实现按入口分叉会各漏一半。
         let quit_flushed = Rc::new(Cell::new(false));
         let on_quit = {
             let flushed = Rc::clone(&quit_flushed);
             cx.on_app_quit(move |this, cx| {
                 if !flushed.replace(true) {
-                    log::info!("退出中，正在刷写持久化队列");
-                    this.controller.save_resume(cx);
-                    // 窗口一直没被拖动过就不会有防抖写入，关窗前补记一次。
-                    if let Some(rect) = this.window_rect {
-                        let settings = this.settings.clone();
-                        settings.update(cx, |settings, cx| settings.set_window(Some(rect), cx));
-                    }
-                    // 后台写线程是异步的，关窗前同步等它把最后一格落盘。
-                    crate::persist::flush();
-                    let (writes, bytes) = crate::persist::write_stats();
-                    log::info!("持久化写入 {writes} 次（{bytes} B）");
+                    this.shutdown_and_flush(cx);
                 }
                 async {}
             })
@@ -442,22 +434,9 @@ impl RootView {
                 if flushed.replace(true) {
                     return;
                 }
-                if root
-                    .update(cx, |this, cx| {
-                        resume::save_resume(&this.playback, &this.settings, cx);
-                        // 先显式停掉音频与分析线程，再放行进程退出。任务栏对象 drop 会反注册
-                        // 缩略图按钮，避免窗口已销毁还留着悬空回调。
-                        this.playback.update(cx, |playback, _| playback.shutdown());
-                        this.analysis.update(cx, |analysis, _| analysis.shutdown());
-                        this.taskbar = None;
-                    })
-                    .is_err()
-                {
-                    log::warn!("关窗时根视图已销毁，跳过保存续播位置");
+                if root.update(cx, Self::shutdown_and_flush).is_err() {
+                    log::warn!("关窗时根视图已销毁，跳过保存续播位置与窗口几何");
                 }
-                crate::persist::flush();
-                let (writes, bytes) = crate::persist::write_stats();
-                log::info!("关窗持久化写入 {writes} 次（{bytes} B）");
                 // 正常路径交给 GPUI 退出；仅保留超时保险丝，避免调试态清理卡死。
                 // 音频与分析线程已收到显式停止信号，任务栏也已反注册。
                 #[cfg(target_os = "windows")]
@@ -652,6 +631,27 @@ impl RootView {
             on_window_closed,
             appearance_watch,
         ];
+    }
+
+    /// 退出前的统一收尾：保存续播与窗口几何，停掉音频/分析/任务栏，再刷写持久化队列。
+    /// 关窗与退出动作的先后顺序因平台而异，两个入口都只调这里一次，避免各跑一半。
+    fn shutdown_and_flush(&mut self, cx: &mut Context<Self>) {
+        log::info!("退出中，正在刷写持久化队列");
+        resume::save_resume(&self.playback, &self.settings, cx);
+        // 窗口一直没被拖动过就不会有防抖写入，退出前补记一次。
+        if let Some(rect) = self.window_rect {
+            let settings = self.settings.clone();
+            settings.update(cx, |settings, cx| settings.set_window(Some(rect), cx));
+        }
+        // 先显式停掉音频与分析线程，再放行进程退出。任务栏对象 drop 会反注册
+        // 缩略图按钮，避免窗口已销毁还留着悬空回调。
+        self.playback.update(cx, |playback, _| playback.shutdown());
+        self.analysis.update(cx, |analysis, _| analysis.shutdown());
+        self.taskbar = None;
+        // 后台写线程是异步的，退出前同步等它把最后一格落盘。
+        crate::persist::flush();
+        let (writes, bytes) = crate::persist::write_stats();
+        log::info!("持久化写入 {writes} 次（{bytes} B）");
     }
 
     /// 播放中每 15 秒兜底写一次续播位置；非播放态立即取消，空闲时不留周期定时器。

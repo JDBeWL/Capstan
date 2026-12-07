@@ -142,3 +142,43 @@ fn shared_backend_advances_mix_only_after_callback_consumes_boundary() {
         "混音进度应接近 0.5，实测 {progress}"
     );
 }
+
+#[test]
+fn a_device_switch_that_cannot_reopen_the_track_keeps_the_old_output() {
+    let dir = tempfile::tempdir().expect("dir");
+    let sr: u32 = 8_000;
+    let ch: u16 = 2;
+    let data_len = sr * 4;
+    let mut bytes = Vec::with_capacity(44 + data_len as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&ch.to_le_bytes());
+    bytes.extend_from_slice(&sr.to_le_bytes());
+    bytes.extend_from_slice(&(sr * 4).to_le_bytes());
+    bytes.extend_from_slice(&4u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    bytes.resize(44 + data_len as usize, 0);
+    let path = dir.path().join("s.wav");
+    std::fs::write(&path, bytes).expect("wav");
+
+    let (open, _holder) = fake_open(OutputFormat::new(8_000, 2));
+    let mut backend = SharedBackend::open_with(Some("old-device"), open).expect("open");
+    backend.load(&path, true).expect("load");
+    assert_eq!(backend.current_device().as_deref(), Some("old-device"));
+
+    // 曲目文件被破坏后再切设备：解码器打不开，必须留在旧设备上接着播。
+    std::fs::write(&path, b"not a wav").expect("corrupt");
+    let error = backend.set_device(Some("new-device"));
+    assert!(error.is_err(), "重开解码器失败必须回报错误");
+    assert_eq!(
+        backend.current_device().as_deref(),
+        Some("old-device"),
+        "失败的切换不能改写实际设备"
+    );
+}

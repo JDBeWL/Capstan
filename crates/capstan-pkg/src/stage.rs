@@ -313,17 +313,27 @@ fn inspect_root(
 fn copy_tree(from: &Path, to: &Path, limits: &ExtractLimits) -> Result<(), PkgError> {
     let mut files = 0usize;
     let mut total = 0u64;
-    copy_tree_inner(from, from, to, limits, &mut files, &mut total)
+    copy_tree_inner(from, from, to, limits, 1, &mut files, &mut total)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_tree_inner(
     root: &Path,
     from: &Path,
     to: &Path,
     limits: &ExtractLimits,
+    depth: usize,
     files: &mut usize,
     total: &mut u64,
 ) -> Result<(), PkgError> {
+    // 本地目录导入与 ZIP 解压用同一条限深策略：嵌套目录过深时两边结论必须一致。
+    if depth > limits.max_depth {
+        return Err(PkgError::ZipLimit(format!(
+            "{} 的目录深度超过 {}",
+            from.display(),
+            limits.max_depth
+        )));
+    }
     fs::create_dir_all(to).map_err(|source| PkgError::Io {
         path: to.to_path_buf(),
         source,
@@ -362,7 +372,15 @@ fn copy_tree_inner(
             ) {
                 continue;
             }
-            copy_tree_inner(root, &path, &to.join(dir_name), limits, files, total)?;
+            copy_tree_inner(
+                root,
+                &path,
+                &to.join(dir_name),
+                limits,
+                depth + 1,
+                files,
+                total,
+            )?;
         } else if file_type.is_file() {
             *files += 1;
             if *files > limits.max_files {
@@ -429,6 +447,7 @@ pub fn commit_with_source(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::fs::File;
     use std::io::Write;
 
@@ -576,6 +595,32 @@ signal = "#335eea"
             .flatten()
             .collect();
         assert!(leftovers.is_empty(), "失败后不得残留暂存目录");
+    }
+
+    #[test]
+    fn local_directory_copy_enforces_the_same_depth_limit_as_zip_extraction() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let source = temp.path().join("deep-theme");
+        fs::create_dir_all(&source).expect("源目录");
+        fs::write(source.join("theme.toml"), THEME).expect("清单");
+        // 比 ZIP 解压的限深（32）多两层，两边结论必须一致，否则目录导入能绕过限制。
+        let mut nested = source.clone();
+        for index in 0..34 {
+            nested = nested.join(format!("d{index}"));
+        }
+        fs::create_dir_all(&nested).expect("深层目录");
+        fs::write(nested.join("payload.bin"), b"x").expect("深层文件");
+
+        let error = super::stage_dir(
+            &source,
+            &temp.path().join("staging"),
+            PackageKind::Theme,
+            None,
+            "0.1.0",
+            "0.9.0",
+        )
+        .expect_err("目录层级过深必须拒绝");
+        assert!(error.to_string().contains("目录深度"), "{error}");
     }
 
     #[test]

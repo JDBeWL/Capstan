@@ -7,7 +7,7 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::StatusCode;
 use reqwest::blocking::{Client, Response};
@@ -20,6 +20,19 @@ use crate::error::{AudioError, Result};
 /// 默认流媒体磁盘缓存上限（768 MB，占默认 1 GB 统一缓存预算的 75%），超出后按最近修改时间淘汰到 75%。
 pub const STREAM_CACHE_BUDGET: u64 = 768 * 1024 * 1024;
 const DEFAULT_MAX_REMOTE_BYTES: usize = 32 * 1024 * 1024;
+/// 单条远程媒体落盘硬上限（1 GiB）。缓存预算管总量，这里防止单个异常响应或
+/// 无限流在预算核算之前就把磁盘写满。
+pub const MAX_STREAM_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+/// VOD 下载的总时限。直播流走无总超时的客户端，避免长时间播放被切断。
+const STREAM_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+/// 单次下载/拼接的整体截止时间，防止慢速滴流绕过单请求超时。
+const STREAM_DOWNLOAD_DEADLINE: Duration = Duration::from_secs(600);
+/// m3u8 文本上限；正常播放列表远小于此值。
+const MAX_HLS_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
+/// 单个 HLS 播放列表允许的分片数。
+const MAX_HLS_SEGMENTS: usize = 4096;
+/// 手动跟随 30x 的最大跳数。
+const MAX_REDIRECTS: usize = 5;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_STREAM_BUDGET: AtomicU64 = AtomicU64::new(STREAM_CACHE_BUDGET);
 
@@ -66,18 +79,40 @@ type UrlCheck = dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync;
 
 /// 媒体 URL 门控回调。宿主在播放线程上用它复核 HLS 变体/分片与 403 续签地址，
 /// 把插件权限校验覆盖到播放列表文本派生出的每一个请求地址。
+///
+/// `allows_private_network` 必须与构造该门控的权限策略一致：插件拿到
+/// `network.private` 时，抓取客户端不能再挂仅公网 DNS 解析器。
 #[derive(Clone)]
-pub struct UrlGuard(Arc<UrlCheck>);
+pub struct UrlGuard {
+    check: Arc<UrlCheck>,
+    allows_private_network: bool,
+}
 
 impl UrlGuard {
     pub fn new(
         check: impl Fn(&str) -> std::result::Result<(), String> + Send + Sync + 'static,
     ) -> Self {
-        Self(Arc::new(check))
+        Self {
+            check: Arc::new(check),
+            allows_private_network: false,
+        }
+    }
+
+    /// 标记该门控允许访问局域网/回环地址（对应插件权限 `network.private`）。
+    #[must_use]
+    pub const fn allowing_private_network(mut self, allowed: bool) -> Self {
+        self.allows_private_network = allowed;
+        self
+    }
+
+    /// 门控策略是否放行局域网地址。
+    #[must_use]
+    pub const fn allows_private_network(&self) -> bool {
+        self.allows_private_network
     }
 
     fn check(&self, url: &str) -> Result<()> {
-        (self.0)(url).map_err(|reason| AudioError::Network(format!("媒体地址被拒绝：{reason}")))
+        (self.check)(url).map_err(|reason| AudioError::Network(format!("媒体地址被拒绝：{reason}")))
     }
 }
 
@@ -89,7 +124,8 @@ impl std::fmt::Debug for UrlGuard {
 
 impl PartialEq for UrlGuard {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.check, &other.check)
+            && self.allows_private_network == other.allows_private_network
     }
 }
 
@@ -416,8 +452,10 @@ impl LiveHttpMediaSource {
         guard: Option<&UrlGuard>,
     ) -> Result<Self> {
         guard_url(guard, url)?;
-        let client = http_client(None)?;
-        let response = send_with_refresh(&client, url, headers, false, refresh, guard)?;
+        // 直播流不能设总超时，否则长播会被 reqwest 从中间切断。
+        let allow_private = guard_allows_private(guard) || cfg!(test);
+        let client = media_client(false, allow_private)?;
+        let response = send_with_refresh(client, url, headers, false, refresh, guard)?;
         Ok(Self { response })
     }
 }
@@ -492,9 +530,10 @@ impl BufferedHttpMediaSource {
         fs::create_dir_all(cache_dir).map_err(AudioError::FileOpen)?;
         let cache = cache_file(cache_dir, url);
         if !cache.is_file() {
-            let client = http_client(Some(Duration::from_secs(60)))?;
-            let mut response = send_with_refresh(&client, url, headers, true, refresh, guard)?;
-            stream_to_cache(&mut response, &cache)?;
+            let allow_private = guard_allows_private(guard) || cfg!(test);
+            let client = media_client(true, allow_private)?;
+            let mut response = send_with_refresh(client, url, headers, true, refresh, guard)?;
+            stream_to_cache(&mut response, &cache, MAX_STREAM_DOWNLOAD_BYTES)?;
             prune_stream_cache(cache_dir, stream_cache_budget());
         }
         Self::from_cache(&cache)
@@ -514,17 +553,23 @@ impl BufferedHttpMediaSource {
         if cache.is_file() {
             return Self::from_cache(&cache).map(|source| Box::new(source) as Box<dyn MediaSource>);
         }
-        let client = http_client(None)?;
-        let mut response = send_with_refresh(&client, url, headers, true, refresh, guard)?;
+        let allow_private = guard_allows_private(guard) || cfg!(test);
+        let client = media_client(true, allow_private)?;
+        let mut response = send_with_refresh(client, url, headers, true, refresh, guard)?;
         let has_known_length = response.content_length().is_some()
             || response
                 .headers()
                 .contains_key(reqwest::header::CONTENT_RANGE);
         if !has_known_length && response.status() == StatusCode::OK {
-            return Ok(Box::new(LiveHttpMediaSource { response }));
+            // 已确定是无限流：丢弃这次带总超时的查询，改用无总超时的客户端重新打开，
+            // 否则电台/直播会在 300 秒后被定时器切断。
+            drop(response);
+            return LiveHttpMediaSource::open(url, headers, refresh, guard)
+                .map(|source| Box::new(source) as Box<dyn MediaSource>);
         }
-        stream_to_cache(&mut response, &cache)?;
-        prune_stream_cache(cache_dir, STREAM_CACHE_BUDGET);
+        stream_to_cache(&mut response, &cache, MAX_STREAM_DOWNLOAD_BYTES)?;
+        // 缓存预算由设置面板驱动，不能写死默认值，否则设置项对点播路径无效。
+        prune_stream_cache(cache_dir, stream_cache_budget());
         Self::from_cache(&cache).map(|source| Box::new(source) as Box<dyn MediaSource>)
     }
 
@@ -646,7 +691,8 @@ pub fn fetch_remote_bytes_guarded(
     max_bytes: usize,
     guard: &UrlGuard,
 ) -> Result<Vec<u8>> {
-    let client = safe_remote_client()?;
+    // 客户端策略必须与调用方门控一致：已授权局域网的门控不能再被公网解析器拦下。
+    let client = remote_client(guard.allows_private_network())?;
     fetch_remote_bytes_via(client, url, headers, max_bytes, guard)
 }
 
@@ -774,30 +820,41 @@ fn materialize_hls(
     headers: &[(String, String)],
     guard: Option<&UrlGuard>,
 ) -> Result<()> {
-    let client = http_client(Some(Duration::from_secs(60)))?;
+    let allow_private = guard_allows_private(guard) || cfg!(test);
+    let client = media_client(true, allow_private)?;
+    let deadline = Instant::now() + STREAM_DOWNLOAD_DEADLINE;
     let base = Url::parse(url).map_err(|error| AudioError::Network(error.to_string()))?;
     let mut current = base;
     for _ in 0..2 {
         guard_url(guard, current.as_str())?;
-        let request = apply_headers_if_same_origin(
-            client.get(current.as_str()),
-            headers,
+        let response = send_with_redirects(
+            client,
             url,
             current.as_str(),
+            headers,
+            false,
+            guard,
+            allow_private,
         )?;
-        let response = request
-            .send()
-            .map_err(|error| AudioError::Network(error.to_string()))?;
         if !response.status().is_success() {
             return Err(AudioError::Network(format!(
                 "{current} 返回 HTTP {}",
                 response.status()
             )));
         }
-        let text = response
-            .text()
+        // 相对分片地址要以重定向后的最终地址为基准解析。
+        let effective = response.url().clone();
+        let mut text = String::new();
+        response
+            .take(MAX_HLS_PLAYLIST_BYTES as u64 + 1)
+            .read_to_string(&mut text)
             .map_err(|error| AudioError::Network(error.to_string()))?;
-        match parse_playlist(&current, &text)? {
+        if text.len() > MAX_HLS_PLAYLIST_BYTES {
+            return Err(AudioError::Network(format!(
+                "HLS 播放列表超过 {MAX_HLS_PLAYLIST_BYTES} 字节上限"
+            )));
+        }
+        match parse_playlist(&effective, &text)? {
             Playlist::Master(variants) => {
                 current = variants
                     .into_iter()
@@ -808,28 +865,56 @@ fn materialize_hls(
                 if segments.is_empty() {
                     return Err(AudioError::Network("HLS 播放列表没有片段".to_owned()));
                 }
+                if segments.len() > MAX_HLS_SEGMENTS {
+                    return Err(AudioError::Network(format!(
+                        "HLS 分片数 {} 超过 {MAX_HLS_SEGMENTS} 上限",
+                        segments.len()
+                    )));
+                }
                 let tmp = temp_cache_path(cache);
                 let write_result = (|| -> Result<()> {
                     let mut out = File::create(&tmp).map_err(AudioError::FileOpen)?;
+                    let mut written = 0u64;
                     for segment in segments {
+                        if Instant::now() >= deadline {
+                            return Err(AudioError::Network("HLS 下载超时".to_owned()));
+                        }
                         // 分片地址来自播放列表文本，必须逐个过权限与 SSRF 门控。
-                        guard_url(guard, segment.as_str())?;
-                        let req = apply_headers_if_same_origin(
-                            client.get(segment.as_str()),
-                            headers,
+                        let resp = send_with_redirects(
+                            client,
                             url,
                             segment.as_str(),
+                            headers,
+                            false,
+                            guard,
+                            allow_private,
                         )?;
-                        let mut resp = req
-                            .send()
-                            .map_err(|error| AudioError::Network(error.to_string()))?;
                         if !resp.status().is_success() {
                             return Err(AudioError::Network(format!(
                                 "{segment} 返回 HTTP {}",
                                 resp.status()
                             )));
                         }
-                        std::io::copy(&mut resp, &mut out).map_err(AudioError::FileOpen)?;
+                        if resp.content_length().is_some_and(|len| {
+                            written.saturating_add(len) > MAX_STREAM_DOWNLOAD_BYTES
+                        }) {
+                            return Err(AudioError::Network(format!(
+                                "HLS 分片总量超过 {MAX_STREAM_DOWNLOAD_BYTES} 字节上限"
+                            )));
+                        }
+                        let remaining = MAX_STREAM_DOWNLOAD_BYTES.saturating_sub(written);
+                        let mut reader = DeadlineReader {
+                            inner: resp.take(remaining.saturating_add(1)),
+                            deadline,
+                        };
+                        let copied =
+                            std::io::copy(&mut reader, &mut out).map_err(map_stream_error)?;
+                        written = written.saturating_add(copied);
+                        if written > MAX_STREAM_DOWNLOAD_BYTES {
+                            return Err(AudioError::Network(format!(
+                                "HLS 分片总量超过 {MAX_STREAM_DOWNLOAD_BYTES} 字节上限"
+                            )));
+                        }
                     }
                     out.flush().map_err(AudioError::FileOpen)?;
                     Ok(())
@@ -857,17 +942,18 @@ fn send_with_refresh(
     refresh: Option<&UrlRefresher>,
     guard: Option<&UrlGuard>,
 ) -> Result<Response> {
+    let allow_private = guard_allows_private(guard) || cfg!(test);
     let mut current = url.to_owned();
     for attempt in 0..2 {
-        guard_url(guard, &current)?;
-        let mut request = client.get(&current);
-        if with_range {
-            request = request.header(RANGE, "bytes=0-");
-        }
-        request = apply_headers_if_same_origin(request, headers, url, &current)?;
-        let response = request
-            .send()
-            .map_err(|error| AudioError::Network(error.to_string()))?;
+        let response = send_with_redirects(
+            client,
+            url,
+            &current,
+            headers,
+            with_range,
+            guard,
+            allow_private,
+        )?;
         if matches!(response.status(), StatusCode::FORBIDDEN | StatusCode::GONE)
             && attempt == 0
             && let Some(refresher) = refresh
@@ -887,12 +973,136 @@ fn send_with_refresh(
     Err(AudioError::Network("HTTP 授权续签失败".to_owned()))
 }
 
-fn stream_to_cache(response: &mut Response, cache: &Path) -> Result<()> {
+/// 受控跟随 301/302/303/307/308。reqwest 关闭了自动重定向，否则 30x 会绕过
+/// 插件权限与 SSRF 门控；但完全不跟随又会让 CDN 直链直接报 302 失败。
+fn send_with_redirects(
+    client: &Client,
+    origin: &str,
+    url: &str,
+    headers: &[(String, String)],
+    with_range: bool,
+    guard: Option<&UrlGuard>,
+    allow_private: bool,
+) -> Result<Response> {
+    let mut current = Url::parse(url).map_err(|error| AudioError::Network(error.to_string()))?;
+    for _ in 0..=MAX_REDIRECTS {
+        guard_url(guard, current.as_str())?;
+        ensure_media_url(&current, allow_private)?;
+        let mut request = client.get(current.as_str());
+        if with_range {
+            request = request.header(RANGE, "bytes=0-");
+        }
+        request = apply_headers_if_same_origin(request, headers, origin, current.as_str())?;
+        let response = request
+            .send()
+            .map_err(|error| AudioError::Network(error.to_string()))?;
+        if matches!(
+            response.status(),
+            StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT
+        ) {
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| {
+                    AudioError::Network(format!(
+                        "{current} 返回 HTTP {} 但缺少 Location",
+                        response.status().as_u16()
+                    ))
+                })?;
+            let next = current.join(location).map_err(|error| {
+                AudioError::Network(format!("无效重定向地址 {location}：{error}"))
+            })?;
+            if current.scheme() == "https" && next.scheme() != "https" {
+                return Err(AudioError::Network(format!(
+                    "拒绝 HTTPS 降级重定向：{next}"
+                )));
+            }
+            current = next;
+            continue;
+        }
+        return Ok(response);
+    }
+    Err(AudioError::Network("HTTP 重定向次数过多".to_owned()))
+}
+
+/// 未显式授权局域网时，媒体地址只能指向公网。IP 字面量在这里拦；域名交给
+/// 客户端的 [`PublicOnlyResolver`] 在建连时复核。
+fn ensure_media_url(url: &Url, allow_private: bool) -> Result<()> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(AudioError::Network(format!(
+            "只允许 http/https 媒体地址：{url}"
+        )));
+    }
+    if allow_private {
+        return Ok(());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| AudioError::Network("媒体地址缺少主机名".to_owned()))?;
+    if host_is_private_literal(host) {
+        return Err(AudioError::Network(format!(
+            "媒体地址指向非公网主机：{host}"
+        )));
+    }
+    Ok(())
+}
+
+fn guard_allows_private(guard: Option<&UrlGuard>) -> bool {
+    guard.is_some_and(UrlGuard::allows_private_network)
+}
+
+/// 读操作前检查整体截止时间，防止慢速滴流绕过单请求超时。
+struct DeadlineReader<R> {
+    inner: R,
+    deadline: Instant,
+}
+
+impl<R: Read> Read for DeadlineReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if Instant::now() >= self.deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "远程媒体下载超时",
+            ));
+        }
+        self.inner.read(buf)
+    }
+}
+
+fn map_stream_error(error: std::io::Error) -> AudioError {
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        AudioError::Network("远程媒体下载超时".to_owned())
+    } else {
+        AudioError::FileOpen(error)
+    }
+}
+
+fn stream_to_cache(response: &mut Response, cache: &Path, limit: u64) -> Result<()> {
     let tmp = temp_cache_path(cache);
+    let deadline = Instant::now() + STREAM_DOWNLOAD_DEADLINE;
     let result = (|| -> Result<()> {
+        if response.content_length().is_some_and(|len| len > limit) {
+            return Err(AudioError::Network(format!(
+                "远程媒体超过 {limit} 字节上限"
+            )));
+        }
         let mut out = File::create(&tmp).map_err(AudioError::FileOpen)?;
-        std::io::copy(response, &mut out).map_err(AudioError::FileOpen)?;
+        let mut reader = DeadlineReader {
+            inner: response.take(limit.saturating_add(1)),
+            deadline,
+        };
+        let copied = std::io::copy(&mut reader, &mut out).map_err(map_stream_error)?;
         out.flush().map_err(AudioError::FileOpen)?;
+        if copied > limit {
+            return Err(AudioError::Network(format!(
+                "远程媒体超过 {limit} 字节上限"
+            )));
+        }
         Ok(())
     })();
     if let Err(err) = result {
@@ -968,23 +1178,33 @@ fn same_origin(left: &str, right: &str) -> bool {
         && left.port_or_known_default() == right.port_or_known_default()
 }
 
-fn safe_remote_client() -> Result<&'static Client> {
-    static SAFE_CLIENT: OnceLock<Client> = OnceLock::new();
-    if let Some(client) = SAFE_CLIENT.get() {
+/// 远程抓取客户端。默认拒绝非公网解析结果；调用方门控明确允许局域网时
+/// 改用一个不带过滤解析器的客户端，否则 `nas.local` 这类域名永远连不上。
+fn remote_client(allows_private_network: bool) -> Result<&'static Client> {
+    static PUBLIC_CLIENT: OnceLock<Client> = OnceLock::new();
+    static PRIVATE_CLIENT: OnceLock<Client> = OnceLock::new();
+    let slot = if allows_private_network {
+        &PRIVATE_CLIENT
+    } else {
+        &PUBLIC_CLIENT
+    };
+    if let Some(client) = slot.get() {
         return Ok(client);
     }
-    let client = Client::builder()
+    let mut builder = Client::builder()
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
+        .user_agent("Capstan/MediaInput");
+    if !allows_private_network {
         // 连接期解析结果二次过滤，堵住 DNS Rebinding。
-        .dns_resolver(Arc::new(PublicOnlyResolver))
-        .user_agent("Capstan/MediaInput")
+        builder = builder.dns_resolver(Arc::new(PublicOnlyResolver));
+    }
+    let client = builder
         .build()
         .map_err(|error| AudioError::Network(error.to_string()))?;
-    let _ = SAFE_CLIENT.set(client);
-    SAFE_CLIENT
-        .get()
+    let _ = slot.set(client);
+    slot.get()
         .ok_or_else(|| AudioError::Network("无法初始化安全 HTTP 客户端".to_owned()))
 }
 
@@ -999,8 +1219,10 @@ fn public_url_guard() -> UrlGuard {
         if host_is_private_literal(host) {
             return Err(format!("非公网主机 {host}"));
         }
-        if resolves_to_non_public(host) {
-            return Err(format!("域名 {host} 解析到非公网地址"));
+        if let Some(blocked_ip) = resolves_to_non_public(host) {
+            return Err(format!(
+                "域名 {host} 解析到非公网地址 {blocked_ip}（若使用代理 TUN 或 hosts 请检查分流规则）"
+            ));
         }
         Ok(())
     })
@@ -1027,24 +1249,44 @@ fn host_is_private_literal(host: &str) -> bool {
         || !trimmed.contains('.')
 }
 
-fn resolves_to_non_public(host: &str) -> bool {
-    if host.parse::<IpAddr>().is_ok() {
-        return false;
+fn resolves_to_non_public(host: &str) -> Option<IpAddr> {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return None;
     }
     let Ok(addrs) = (host, 0u16).to_socket_addrs() else {
-        return false;
+        return None;
     };
-    let mut any = false;
-    for addr in addrs {
-        any = true;
-        if !is_public_ip(addr.ip()) {
-            return true;
-        }
-    }
-    !any
+    addrs
+        .into_iter()
+        .map(|addr| addr.ip())
+        .find(|ip| !is_allowed_resolved_ip(*ip))
 }
 
-/// 连接阶段的 DNS 解析器：只要有一个地址不是公网就拒绝整个域名。
+/// 代理软件 TUN Fake-IP 虚拟网段（IPv4 `198.18.0.0/15` 与 IPv6 `fc00::/18`）。
+/// 仅对域名解析结果放行，字面量 IP 仍由 [`is_public_ip`] 严格拦截。
+fn is_tun_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 198 && matches!(o[1], 18 | 19)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4() {
+                let o = v4.octets();
+                return o[0] == 198 && matches!(o[1], 18 | 19);
+            }
+            let s = v6.segments();
+            s[0] == 0xfc00 && (s[1] & 0xc000) == 0
+        }
+    }
+}
+
+fn is_allowed_resolved_ip(ip: IpAddr) -> bool {
+    is_public_ip(ip) || is_tun_fake_ip(ip)
+}
+
+/// 连接阶段的 DNS 解析器：只要有一个地址既非公网又非 TUN Fake-IP 就拒绝整个域名。
 #[derive(Clone, Copy, Debug, Default)]
 struct PublicOnlyResolver;
 
@@ -1059,8 +1301,12 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
             if addrs.is_empty() {
                 return Err("域名没有解析到任何地址".into());
             }
-            if addrs.iter().any(|addr| !is_public_ip(addr.ip())) {
-                return Err(format!("域名 {host} 解析到非公网地址，已拦截").into());
+            if let Some(blocked) = addrs.iter().find(|addr| !is_allowed_resolved_ip(addr.ip())) {
+                return Err(format!(
+                    "域名 {host} 解析到非公网地址 {}，已拦截（若使用代理 TUN 或 hosts 请检查分流规则）",
+                    blocked.ip()
+                )
+                .into());
             }
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
@@ -1125,18 +1371,56 @@ fn guard_url(guard: Option<&UrlGuard>, url: &str) -> Result<()> {
     }
 }
 
-fn http_client(timeout: Option<Duration>) -> Result<Client> {
+struct MediaClients {
+    public_stream: Client,
+    public_download: Client,
+    private_stream: Client,
+    private_download: Client,
+}
+
+static MEDIA_CLIENTS: OnceLock<std::result::Result<MediaClients, String>> = OnceLock::new();
+
+/// 按「是否 VOD 下载 + 是否授权局域网」复用四个客户端。旧实现每次开远程轨
+/// 都新建 `reqwest::blocking::Client`，重复建连接池与内部运行时。
+fn media_client(download: bool, allow_private: bool) -> Result<&'static Client> {
+    let clients = MEDIA_CLIENTS
+        .get_or_init(|| build_media_clients().map_err(|error| error.to_string()))
+        .as_ref()
+        .map_err(|error| AudioError::Network(error.clone()))?;
+    Ok(match (download, allow_private) {
+        (true, true) => &clients.private_download,
+        (true, false) => &clients.public_download,
+        (false, true) => &clients.private_stream,
+        (false, false) => &clients.public_stream,
+    })
+}
+
+fn build_media_clients() -> std::result::Result<MediaClients, reqwest::Error> {
+    Ok(MediaClients {
+        public_stream: build_media_client(None, false)?,
+        public_download: build_media_client(Some(STREAM_DOWNLOAD_TIMEOUT), false)?,
+        private_stream: build_media_client(None, true)?,
+        private_download: build_media_client(Some(STREAM_DOWNLOAD_TIMEOUT), true)?,
+    })
+}
+
+fn build_media_client(
+    total_timeout: Option<Duration>,
+    allow_private: bool,
+) -> std::result::Result<Client, reqwest::Error> {
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        // 禁止自动跟随重定向：公网地址 302 到内网会绕过插件权限与 SSRF 校验。
+        // 禁止自动跟随重定向：由 `send_with_redirects` 逐跳复核权限与 SSRF 后手动跟随。
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("Capstan/MediaInput");
-    if let Some(timeout) = timeout {
+    if let Some(timeout) = total_timeout {
         builder = builder.timeout(timeout);
     }
-    builder
-        .build()
-        .map_err(|error| AudioError::Network(error.to_string()))
+    if !allow_private {
+        // 连接期解析结果二次过滤，堵住 DNS Rebinding；授权局域网的插件不能挂。
+        builder = builder.dns_resolver(Arc::new(PublicOnlyResolver));
+    }
+    builder.build()
 }
 
 fn temp_cache_path(cache: &Path) -> PathBuf {
@@ -1414,10 +1698,10 @@ mod tests {
                 .mount(&server)
                 .await;
         });
-        let client = super::http_client(None).unwrap();
+        let client = super::media_client(true, true).unwrap();
         let allow_all = super::UrlGuard::new(|_| Ok(()));
         let ok = super::fetch_remote_bytes_via(
-            &client,
+            client,
             &format!("{}/small", server.uri()),
             &[],
             16,
@@ -1427,7 +1711,7 @@ mod tests {
         assert_eq!(ok, b"hello");
         assert!(
             super::fetch_remote_bytes_via(
-                &client,
+                client,
                 &format!("{}/big", server.uri()),
                 &[],
                 16,
@@ -1435,6 +1719,33 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn private_guarded_fetch_can_reach_lan_domains_by_name() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let server = runtime.block_on(wiremock::MockServer::start());
+        runtime.block_on(async {
+            wiremock::Mock::given(wiremock::matchers::path("/cover"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(b"img"))
+                .mount(&server)
+                .await;
+        });
+        let port = server.address().port();
+        let url = format!("http://localhost:{port}/cover");
+        let allow_all = super::UrlGuard::new(|_| Ok(()));
+
+        let error = super::fetch_remote_bytes_guarded(&url, &[], 16, &allow_all)
+            .expect_err("未授权局域网的抓取应被公网解析器拦下");
+        assert!(
+            matches!(error, super::AudioError::Network(_)),
+            "应报网络错误，而不是别的失败：{error}"
+        );
+
+        let lan_guard = allow_all.allowing_private_network(true);
+        let bytes = super::fetch_remote_bytes_guarded(&url, &[], 16, &lan_guard)
+            .expect("拿到 network.private 后应能抓取局域网域名");
+        assert_eq!(bytes, b"img");
     }
 
     #[test]
@@ -1479,5 +1790,129 @@ mod tests {
         let mut bytes = Vec::new();
         source.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"fLaC1234");
+    }
+
+    #[test]
+    fn media_urls_reject_private_literals_without_permission() {
+        for raw in [
+            "http://127.0.0.1/x",
+            "http://[::1]/x",
+            "http://[::ffff:127.0.0.1]/x",
+            "http://100.64.0.1/x",
+            "http://169.254.169.254/latest/meta-data",
+        ] {
+            let url = url::Url::parse(raw).expect("测试 URL");
+            assert!(
+                super::ensure_media_url(&url, false).is_err(),
+                "{raw} 未授权局域网时必须被拒绝"
+            );
+            assert!(
+                super::ensure_media_url(&url, true).is_ok(),
+                "{raw} 拿到授权后应放行"
+            );
+        }
+        let ftp = url::Url::parse("ftp://example.test/x").expect("测试 URL");
+        assert!(
+            super::ensure_media_url(&ftp, true).is_err(),
+            "只允许 http/https"
+        );
+        let public = url::Url::parse("http://1.1.1.1/x").expect("测试 URL");
+        assert!(super::ensure_media_url(&public, false).is_ok());
+    }
+
+    #[test]
+    fn remote_media_follows_cdn_redirects() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let server = runtime.block_on(wiremock::MockServer::start());
+        runtime.block_on(async {
+            wiremock::Mock::given(wiremock::matchers::path("/start"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(302).insert_header("location", "/final"),
+                )
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::path("/final"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(b"redirected"))
+                .mount(&server)
+                .await;
+        });
+
+        let url = format!("{}/start", server.uri());
+        let mut source = BufferedHttpMediaSource::new(&url, temp.path()).unwrap();
+        let mut body = Vec::new();
+        source.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"redirected", "CDN 302 应被受控跟随");
+    }
+
+    #[test]
+    fn redirect_loops_are_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let server = runtime.block_on(wiremock::MockServer::start());
+        runtime.block_on(async {
+            wiremock::Mock::given(wiremock::matchers::path("/loop"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(302).insert_header("location", "/loop"),
+                )
+                .mount(&server)
+                .await;
+        });
+
+        let Err(error) =
+            BufferedHttpMediaSource::new(&format!("{}/loop", server.uri()), temp.path())
+        else {
+            panic!("重定向环必须失败");
+        };
+        assert!(error.to_string().contains("重定向"), "{error}");
+    }
+
+    #[test]
+    fn stream_cache_rejects_bodies_over_the_byte_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let server = runtime.block_on(wiremock::MockServer::start());
+        runtime.block_on(async {
+            wiremock::Mock::given(wiremock::matchers::path("/big"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(vec![0u8; 64]))
+                .mount(&server)
+                .await;
+        });
+
+        let client = super::media_client(true, true).unwrap();
+        let mut response = client.get(format!("{}/big", server.uri())).send().unwrap();
+        let cache = temp.path().join("x.media");
+        let error =
+            super::stream_to_cache(&mut response, &cache, 16).expect_err("超过上限必须中止");
+        assert!(error.to_string().contains("上限"), "{error}");
+        assert!(!cache.exists(), "超限不应留下缓存文件");
+        assert!(
+            std::fs::read_dir(temp.path()).unwrap().next().is_none(),
+            "超限不应留下临时文件"
+        );
+    }
+
+    #[test]
+    fn hls_playlists_with_too_many_segments_are_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let server = runtime.block_on(wiremock::MockServer::start());
+        let mut playlist = String::from("#EXTM3U\n");
+        for _ in 0..=super::MAX_HLS_SEGMENTS {
+            playlist.push_str("#EXTINF:1,\nseg.ts\n");
+        }
+        runtime.block_on(async {
+            wiremock::Mock::given(wiremock::matchers::path("/many.m3u8"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(playlist))
+                .mount(&server)
+                .await;
+        });
+
+        let Err(error) =
+            HlsMediaSource::with_headers(&format!("{}/many.m3u8", server.uri()), temp.path(), &[])
+        else {
+            panic!("超过分片数上限必须失败");
+        };
+        assert!(error.to_string().contains("分片数"), "{error}");
     }
 }

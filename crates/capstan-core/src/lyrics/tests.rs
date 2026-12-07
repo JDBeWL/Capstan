@@ -80,6 +80,17 @@ fn ass_按_style_认原文与译文() {
 }
 
 #[test]
+fn ass_时间戳接受一位或三位小数() {
+    // 规范是两位厘秒，但实际文件里有 `.5`（= 500ms）与 `.345`（= 345ms）这类写法，
+    // 一律乘 10 会把 0.5s 算成 50ms、0.345s 算成 3450ms。
+    let text = "[Events]\n\
+        Dialogue: 0,0:00:01.5,0:00:02.5,orig,,0,0,0,,一\n\
+        Dialogue: 0,0:00:03.345,0:00:04.345,orig,,0,0,0,,二\n";
+    let lyrics = parse_ass(text);
+    assert_eq!(starts(&lyrics), [1_500, 3_345]);
+}
+
+#[test]
 fn ass_逐字区间按时长累加() {
     let lyrics = parse_ass(ASS_SAMPLE);
     let words = &lyrics.lines[0].words;

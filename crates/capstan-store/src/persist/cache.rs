@@ -182,9 +182,7 @@ pub fn migrate(from: &Path, to: &Path) -> io::Result<Migration> {
     if from_key == to_key {
         return Ok(report);
     }
-    if to_key.starts_with(&format!("{from_key}{}", separator()))
-        || from_key.starts_with(&format!("{to_key}{}", separator()))
-    {
+    if is_within(&to_key, &from_key) || is_within(&from_key, &to_key) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "缓存源目录与目标目录不能互为父子目录",
@@ -236,24 +234,35 @@ fn measure(dir: &Path) -> (u64, u64) {
     (files, bytes)
 }
 
-/// 规范化后的路径键：Windows 上大小写与 `/`、`\\` 都不敏感。
+/// 规范化后的路径键：Windows 上大小写与 `/`、`\` 都不敏感。
 fn path_key(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('/', "\\");
+    let mut text = path.to_string_lossy().into_owned();
     if cfg!(windows) {
-        text.to_ascii_lowercase()
-    } else {
-        text
+        text = text.replace('/', "\\").to_ascii_lowercase();
     }
+    // 根目录（`/`、`C:\`、`\\?\D:\`）统一去掉尾部分隔符。之前直接拼
+    // `format!("{key}{separator()}")`，遇到 `\\?\D:\` 会拼出双分隔符，
+    // 而且非 Windows 上 key 是反斜杠、separator() 是斜杠，父子判断永远为假。
+    while text.len() > 1 && text.ends_with(std::path::MAIN_SEPARATOR) {
+        text.pop();
+    }
+    text
 }
 
-#[cfg(windows)]
-const fn separator() -> &'static str {
-    "\\"
-}
-
-#[cfg(not(windows))]
-const fn separator() -> &'static str {
-    "/"
+/// `path` 是否位于 `base` 之下（相等不算）。按分隔符边界比较，
+/// 避免 `cache` 与 `cache2` 这种同前缀兄弟目录被误判为父子。
+fn is_within(path: &str, base: &str) -> bool {
+    if base == path {
+        return false;
+    }
+    let separator = std::path::MAIN_SEPARATOR;
+    if base.ends_with(separator) {
+        // 归一后只剩 Unix 根目录 `/` 会保留尾分隔符。
+        return path.starts_with(base);
+    }
+    path.len() > base.len()
+        && path.starts_with(base)
+        && path.as_bytes().get(base.len()) == Some(&(separator as u8))
 }
 
 fn move_files(src: &Path, dst: &Path, report: &mut Migration) -> io::Result<()> {
@@ -340,6 +349,37 @@ mod tests {
         assert_eq!(report.files, 0);
         assert!(dir.join(COVER_SUBDIR).join("a.thumb").is_file());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn migration_into_a_child_directory_is_rejected() {
+        let from = temp_dir("migrate-child");
+        let to = from.join("nested");
+        std::fs::create_dir_all(&to).unwrap();
+
+        let error = migrate(&from, &to).expect_err("迁移到子目录必须被拒绝");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        std::fs::remove_dir_all(&from).unwrap();
+    }
+
+    #[test]
+    fn path_keys_trim_trailing_separators_and_compare_by_component() {
+        let separator = std::path::MAIN_SEPARATOR;
+        let base = format!("home{separator}u{separator}cache");
+        let child = format!("{base}{separator}sub");
+
+        assert_eq!(
+            super::path_key(Path::new(&format!("{base}{separator}"))),
+            base,
+            "尾部分隔符应被去掉，否则父子判定会拼出双分隔符"
+        );
+        assert!(super::is_within(&child, &base));
+        assert!(!super::is_within(&base, &child), "父目录不在子目录之下");
+        assert!(!super::is_within(&base, &base), "同一目录不算父子");
+        assert!(
+            !super::is_within(&format!("{base}2"), &base),
+            "同前缀的兄弟目录不能误判为子目录"
+        );
     }
 
     /// 目标已有同名文件时保留目标；`index.log` 是追加写的，两份内容都要留下。

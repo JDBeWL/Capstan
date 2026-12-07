@@ -7,10 +7,16 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 const SECRET_KEY_INDEX: &str = ".secret-keys.json";
+/// 索引是共享文件的读-改-写，必须串行；否则两个线程各读到旧集合，
+/// 后写者会静静覆盖掉另一个刚记录的键。
+static SECRET_INDEX_LOCK: Mutex<()> = Mutex::new(());
 
 /// 记录插件实际写入过的凭据键。插件可用任意键名调用 `host-secrets.set`，
 /// 卸载时必须依据这份索引清理系统凭据库，避免产生孤儿凭据。
 pub fn record_secret_key(plugin_data_dir: &Path, key: &str) -> Result<(), String> {
+    let _guard = SECRET_INDEX_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let path = plugin_data_dir.join(SECRET_KEY_INDEX);
     let mut keys: BTreeSet<String> = fs::read_to_string(&path)
         .ok()
@@ -20,7 +26,7 @@ pub fn record_secret_key(plugin_data_dir: &Path, key: &str) -> Result<(), String
         return Ok(());
     }
     fs::create_dir_all(plugin_data_dir).map_err(|error| error.to_string())?;
-    let tmp = plugin_data_dir.join(format!("{SECRET_KEY_INDEX}.{}.tmp", std::process::id()));
+    let tmp = plugin_data_dir.join(format!("{SECRET_KEY_INDEX}.{}.tmp", crate::temp_suffix()));
     fs::write(
         &tmp,
         serde_json::to_vec(&keys).map_err(|error| error.to_string())?,

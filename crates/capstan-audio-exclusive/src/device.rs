@@ -11,11 +11,15 @@ use wasapi::{
 
 use crate::error::{ExclusiveError, Result};
 
-const BIT_DEPTHS: [(usize, SampleType); 4] = [
-    (32, SampleType::Float),
-    (32, SampleType::Int),
-    (24, SampleType::Int),
-    (16, SampleType::Int),
+/// 候选位宽：(容器位宽, 有效位宽, 样本类型)，按优先级降序。
+/// 24-in-32 单列一档：不少 USB DAC 在独占模式下只认这种「容器 32 位、24 位有效」的排布，
+/// 不给它这一档就只能退到 16-bit。
+const BIT_DEPTHS: [(usize, usize, SampleType); 5] = [
+    (32, 32, SampleType::Float),
+    (32, 32, SampleType::Int),
+    (32, 24, SampleType::Int),
+    (24, 24, SampleType::Int),
+    (16, 16, SampleType::Int),
 ];
 
 const FALLBACK_RATES: [u32; 11] = [
@@ -92,8 +96,8 @@ impl ExclusiveStream {
                 break;
             }
 
-            for (bits, sample_type) in BIT_DEPTHS {
-                let requested = wave_format(bits, sample_type, rate, channels);
+            for (bits, valid, sample_type) in BIT_DEPTHS {
+                let requested = wave_format(bits, valid, sample_type, rate, channels);
                 // `is_supported_exclusive_with_quirks` 会连通道掩码的变体一起试，
                 // 返回设备真正接受的那一份（可能与我们请求的不完全一样）
                 let Ok(accepted) = client.is_supported_exclusive_with_quirks(&requested) else {
@@ -279,6 +283,7 @@ fn candidates(preferred: Option<(u32, u16)>, mix_rate: u32, mix_channels: u16) -
 
 fn wave_format(
     bits: usize,
+    valid: usize,
     sample_type: SampleType,
     sample_rate: u32,
     channels: u16,
@@ -288,7 +293,7 @@ fn wave_format(
     let mask = (channels > 2).then(|| make_simple_channelmask(channels));
     WaveFormat::new(
         bits,
-        bits,
+        valid,
         &sample_type,
         sample_rate as usize,
         channels,
@@ -300,12 +305,15 @@ fn wave_format(
 fn interpret(accepted: &WaveFormat) -> Option<ExclusiveFormat> {
     let bits = accepted.get_bitspersample();
     let valid = accepted.get_validbitspersample();
-    // 24-in-32 这类「容器比有效位宽」的排布我们不写，写满 32 位会让音量差 256 倍。
-    if valid != 0 && valid != bits {
+    let sample_type = accepted.get_subformat().ok()?;
+    // 24-in-32（WAVEFORMATEXTENSIBLE）是 MSB 对齐：24 位有效样本占容器高位、低 8 位补零，
+    // 满度电平与 32-bit 完全一致，按 I32 写满即可。这类设备不能因为「有效位宽小于容器」
+    // 就被拒绝，否则会无谓地退化到 16-bit。
+    let narrow_in_wide = bits == 32 && valid == 24 && sample_type == SampleType::Int;
+    if valid != 0 && valid != bits && !narrow_in_wide {
         return None;
     }
 
-    let sample_type = accepted.get_subformat().ok()?;
     let samples = match (bits, sample_type) {
         (32, SampleType::Float) => PcmFormat::F32,
         (32, SampleType::Int) => PcmFormat::I32,
@@ -407,6 +415,22 @@ mod tests {
         let mut seen = list.clone();
         seen.dedup();
         assert_eq!(seen.len(), list.len());
+    }
+
+    #[test]
+    fn accepts_24_in_32_containers_and_writes_them_as_32_bit_int() {
+        // 容器 32 位 / 24 位有效是 MSB 对齐，满度与 32-bit 相同，按 I32 写满即可。
+        let accepted = wave_format(32, 24, SampleType::Int, 48_000, 2);
+        let format = interpret(&accepted).expect("24-in-32 必须被接受");
+        assert_eq!(format.samples, PcmFormat::I32);
+        assert_eq!(format.block_align, 8, "block align 按容器宽度算");
+        assert!(format.is_bit_perfect_for(48_000, 2));
+    }
+
+    #[test]
+    fn skips_containers_without_a_write_mapping() {
+        let accepted = wave_format(32, 20, SampleType::Int, 48_000, 2);
+        assert!(interpret(&accepted).is_none(), "20-in-32 没有写入映射");
     }
 
     #[test]

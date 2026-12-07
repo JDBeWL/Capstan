@@ -43,6 +43,7 @@ fn configured() -> (Renderer, Receiver<RenderResponse>, Controls) {
     let controls = Arc::new(Mutex::new(Vec::new()));
     let (mut renderer, responses) = renderer(opener(Arc::clone(&controls)));
     renderer.handle(RenderCommand::Configure {
+        request_id: 1,
         device: None,
         preferred: None,
     });
@@ -189,6 +190,7 @@ fn a_fresh_stream_resumes_after_a_device_failure() {
 
     // 设备回来了，重新协商并起播，样本要重新往设备里写。
     renderer.handle(RenderCommand::Configure {
+        request_id: 2,
         device: None,
         preferred: None,
     });
@@ -232,6 +234,7 @@ fn the_render_loop_does_not_spin_on_a_dead_device() {
 
     commands
         .send(RenderCommand::Configure {
+            request_id: 3,
             device: None,
             preferred: None,
         })
@@ -338,4 +341,23 @@ fn completion_belongs_to_a_generation_not_to_a_boolean() {
 
     shared.done_flag().store(second, Ordering::Release);
     assert!(shared.producer_done());
+}
+
+/// Configure 回执必须带回请求号：超时后迟到的旧回执不能被下一次协商误收。
+#[test]
+fn configure_echoes_its_request_id() {
+    let controls = Arc::new(Mutex::new(Vec::new()));
+    let (mut renderer, responses) = renderer(opener(Arc::clone(&controls)));
+    renderer.handle(RenderCommand::Configure {
+        request_id: 77,
+        device: None,
+        preferred: None,
+    });
+
+    match responses.recv_timeout(Duration::from_secs(1)) {
+        Ok(RenderResponse::Configured { request_id, .. }) => {
+            assert_eq!(request_id, 77, "回执必须携带本次协商的请求号");
+        }
+        other => panic!("应当收到带请求号的 Configured，实际 {other:?}"),
+    }
 }

@@ -878,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-audio"
-version = "0.6.6"
+version = "0.6.7"
 dependencies = [
  "ape-decoder",
  "async-channel",
@@ -904,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-audio-exclusive"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "capstan-audio",
  "capstan-audio-simd",
@@ -923,7 +923,7 @@ version = "0.2.1"
 
 [[package]]
 name = "capstan-core"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "criterion",
  "encoding_rs",
@@ -936,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-lyrics"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "base64 0.22.1",
  "capstan-core",
@@ -949,13 +949,14 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "unicode-normalization",
+ "url",
  "wana_kana",
  "wiremock",
 ]
 
 [[package]]
 name = "capstan-pkg"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "capstan-plugin-api",
  "capstan-theme",
@@ -967,6 +968,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml 1.1.8+spec-1.1.0",
+ "url",
  "wiremock",
  "zip",
 ]
@@ -984,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-plugin-host"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "capstan-pkg",
  "capstan-plugin-api",
@@ -1003,7 +1005,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-plugin-wasm"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "capstan-plugin-api",
  "capstan-plugin-host",
@@ -1017,7 +1019,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-store"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "capstan-analysis",
  "capstan-core",
@@ -1030,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-taskbar"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-channel",
  "image",
@@ -1040,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-theme"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "semver",
  "serde",
@@ -1051,7 +1053,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-ui"
-version = "0.8.14"
+version = "0.8.15"
 dependencies = [
  "async-channel",
  "capstan-analysis",

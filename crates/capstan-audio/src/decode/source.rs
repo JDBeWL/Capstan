@@ -353,9 +353,21 @@ impl PcmStream for LockFreeSource {
                 Fetched::Done => break,
                 Fetched::Starved => {
                     self.stalled = true;
-                    out[written] = 0.0;
-                    written += 1;
-                    break;
+                    // 欠载补静音必须补完整帧。只写 1 个采样会让后续整首歌的交错
+                    // 数据偏移一个声道（立体声即永久 L/R 互换）。
+                    let frame = usize::from(self.channels.max(1));
+                    if self.silence_left == 0 {
+                        self.silence_left = frame;
+                    }
+                    let room = out.len() - written;
+                    let take = self.silence_left.min(room);
+                    out[written..written + take].fill(0.0);
+                    written += take;
+                    self.silence_left -= take;
+                    if self.silence_left > 0 {
+                        // 缓冲区装不下这一帧的剩余部分，下次调用继续补齐。
+                        break;
+                    }
                 }
             }
         }
@@ -453,6 +465,29 @@ mod tests {
         drop(sender);
         let mut source = bare(receiver, WhenEmpty::Wait, false);
         assert_eq!(source.next(), None);
+    }
+
+    #[test]
+    fn starvation_pads_whole_frames_so_channels_stay_aligned() {
+        let (sender, receiver) = bounded(4);
+        let mut source = bare(receiver, WhenEmpty::PadWithSilence, false);
+
+        let mut out = vec![9.0f32; 6];
+        assert_eq!(
+            source.read_interleaved(&mut out),
+            6,
+            "欠载应补满整帧，而不是只补 1 个采样"
+        );
+        assert!(out.iter().all(|sample| *sample == 0.0));
+        assert!(source.is_stalled());
+
+        // 真样本必须从帧边界续上，不能因为上次只补了 1 个采样而整体错位。
+        sender
+            .send(vec![1.0, -1.0, 2.0, -2.0])
+            .expect("送一批真样本");
+        let mut next = vec![0.0f32; 4];
+        assert_eq!(source.read_interleaved(&mut next), 4);
+        assert_eq!(next, vec![1.0, -1.0, 2.0, -2.0]);
     }
 
     #[test]

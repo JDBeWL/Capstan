@@ -472,13 +472,19 @@ pub(super) fn load_thumb(
     let width = u32::from_le_bytes(data[4..8].try_into().ok()?);
     let height = u32::from_le_bytes(data[8..12].try_into().ok()?);
     let pixels = data[12..].to_vec();
-    if pixels.len() != width as usize * height as usize * 4 {
+    // 尺寸来自磁盘上的缓存文件，损坏后可能大到乘法溢出（debug 下直接 panic）。
+    let expected = usize::try_from(width)
+        .ok()
+        .zip(usize::try_from(height).ok())
+        .and_then(|(width, height)| width.checked_mul(height))
+        .and_then(|pixels| pixels.checked_mul(4))?;
+    if pixels.len() != expected {
         return None;
     }
     let frame = image::Frame::new(image::RgbaImage::from_raw(width, height, pixels)?);
     Some(Decoded::Fresh {
         image,
-        bytes: width as usize * height as usize * 4,
+        bytes: expected,
         frame,
     })
 }

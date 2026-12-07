@@ -86,11 +86,13 @@ impl<S: PcmStream> PcmStream for ChannelConvertSource<S> {
 
     fn read_interleaved(&mut self, out: &mut [f32]) -> usize {
         // 声道数一致且无残余单帧缓冲时直接透传，走零拷贝块读取。
-        if self.source_channels == self.target_channels && self.out_pos >= self.out.len() {
+        // 缓冲区小于一整帧时退回逐样本路径：这里返回 0 会被上层理解成流已耗尽，
+        // 而实际只是调用方给的块不够一个声道帧。
+        if self.source_channels == self.target_channels
+            && self.out_pos >= self.out.len()
+            && out.len() >= self.source_channels
+        {
             let aligned = out.len() - (out.len() % self.source_channels);
-            if aligned == 0 {
-                return 0;
-            }
             let mut got = 0;
             while got < aligned {
                 let n = self.inner.read_interleaved(&mut out[got..aligned]);
@@ -193,6 +195,18 @@ mod tests {
             LfeConfig::default(),
         );
         assert_eq!(converted.count(), 2);
+    }
+
+    #[test]
+    fn a_buffer_shorter_than_one_frame_still_returns_samples() {
+        let mut converted = ChannelConvertSource::new(
+            source(vec![0.1, 0.2, 0.3, 0.4], 2),
+            channels(2),
+            LfeConfig::default(),
+        );
+        let mut out = [0.0f32; 1];
+        assert_eq!(converted.read_interleaved(&mut out), 1, "不足一帧不是 EOF");
+        assert_eq!(out[0], 0.1);
     }
 
     #[test]

@@ -1919,6 +1919,36 @@ default = "lossless"
     }
 
     #[test]
+    fn overlong_plugin_log_lines_are_truncated_instead_of_dropped() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let gate = PermissionGate::new(
+            "com.example.logs",
+            PermissionSet::from_spec(&PermissionSpec::default()).expect("权限"),
+        );
+        let http = HttpProxy::new(gate.clone(), HttpLimits::default()).expect("HTTP 代理");
+        let mut state = HostState::new(
+            "com.example.logs",
+            gate,
+            http,
+            PluginConfig::new(),
+            PluginStorage::open(temp.path().join("storage")).expect("存储"),
+            Arc::new(MemoryVault::default()),
+            None,
+        );
+
+        // 12 KiB 的消息体：旧实现先按 8192 截断再拼 "[info] " 前缀，稳定超限后整条丢弃。
+        LogHost::log(&mut state, "info".to_owned(), "汉".repeat(4096));
+        let logs = state.logs();
+        assert_eq!(logs.len(), 1, "超长日志应截断保留，而不是整条丢弃");
+        assert!(logs[0].starts_with("[info] "), "{}", &logs[0][..16]);
+        assert!(
+            logs[0].len() <= 8 * 1024,
+            "单行必须落在上限内：{} 字节",
+            logs[0].len()
+        );
+    }
+
+    #[test]
     fn enforces_plugin_storage_quota() {
         let temp = tempfile::tempdir().expect("临时目录");
         let spec = PermissionSpec {

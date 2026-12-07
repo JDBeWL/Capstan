@@ -26,6 +26,21 @@ jobs:
       - name: Format check
         run: cargo fmt --all --check
 
+      - name: Product version consistency
+        shell: bash
+        run: |
+          # 主题包的宿主兼容基线与插件宿主读到的产品版本必须一致，否则「要求的宿主版本」
+          # 会比真实版本宽松，装得上却跑不起来。两处都在仓库里，这里盯住不要漂移。
+          product=$(sed -n '/^\[workspace.metadata.product\]/,/^\[/p' Cargo.toml \
+                    | sed -n 's/^version = "\(.*\)"$/\1/p')
+          theme=$(sed -n 's/^pub const THEME_HOST_COMPAT: &str = "\(.*\)";$/\1/p' \
+                    crates/capstan-theme/src/lib.rs)
+          echo "product=$product theme=$theme"
+          if [ -z "$product" ] || [ "$product" != "$theme" ]; then
+            echo "THEME_HOST_COMPAT 必须等于 workspace.metadata.product.version"
+            exit 1
+          fi
+
       - name: GPUI fork isolation check
         shell: bash
         run: |
@@ -45,6 +60,27 @@ jobs:
 
       - name: Tests
         run: cargo test --workspace
+
+      # 网易云插件与它的打包器不在 workspace 里（目标 wasm32，依赖 wit-bindgen），
+      # 而 `packages/` 又被 .gitignore 排除在仓库外，检出后可能根本不存在。
+      # 存在时就把组件打包链路整条跑一遍，缺失则明确跳过，而不是留一个永远失败的 job。
+      - name: Build NetEase plugin component (when packages/ is present)
+        shell: bash
+        run: |
+          set -euo pipefail
+          plugin=packages/capstan-plugin-netease
+          if [ ! -f "$plugin/Cargo.toml" ]; then
+            echo "packages/ 不在本仓库跟踪范围，跳过插件组件打包验证"
+            exit 0
+          fi
+          rustup target add wasm32-unknown-unknown
+          ( cd "$plugin" \
+            && cargo build --release --target wasm32-unknown-unknown \
+            && cargo run --release --manifest-path packer/Cargo.toml )
+          test -f "$plugin/dist/unpacked/plugin.wasm"
+          test -f "$plugin/dist/unpacked/manifest.toml"
+          ls "$plugin"/dist/*.capstan-pkg > /dev/null
+          test -s "$plugin/dist/SHA256SUMS"
 
   cross-platform:
     name: check (${{ matrix.os }})
@@ -79,3 +115,14 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D rustdoc::broken-intra-doc-links"
         run: cargo doc --workspace --no-deps
+
+      # 这些 crate 里有大量 `cfg(windows)` 分支（独占后端 stub、缓存目录父子判定等），
+      # 只在 windows-latest 上跑测试等于从未验证过另一半。
+      - name: Tests for platform-sensitive crates
+        run: >
+          cargo test
+          --package capstan-core
+          --package capstan-store
+          --package capstan-pkg
+          --package capstan-lyrics
+          --package capstan-audio-exclusive

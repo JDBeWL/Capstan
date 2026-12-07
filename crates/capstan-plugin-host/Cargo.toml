@@ -1,6 +1,6 @@
 [package]
 name = "capstan-plugin-host"
-version = "0.2.4"
+version = "0.2.5"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -25,7 +25,7 @@ url = { workspace = true }
 [dev-dependencies]
 tempfile = "3"
 wiremock = "0.6"
-tokio = { version = "1", features = ["rt", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [lints]
 workspace = true

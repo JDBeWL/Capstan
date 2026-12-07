@@ -34,7 +34,9 @@ const IDLE_GRACE: Duration = Duration::from_secs(1);
 #[derive(Clone, Debug)]
 pub enum RenderCommand {
     /// 按指定设备与声源口径协商，然后打开或重建独占流。
+    /// `request_id` 用于丢弃超时后迟到回执，避免错配给下一次 Configure。
     Configure {
+        request_id: u64,
         device: Option<String>,
         preferred: Option<(u32, u16)>,
     },
@@ -52,12 +54,16 @@ pub enum RenderCommand {
 #[derive(Clone, Debug)]
 pub enum RenderResponse {
     Configured {
+        request_id: u64,
         format: ExclusiveFormat,
         device_name: String,
         /// 流实际落在哪台设备上，可能因选定设备已拔出而退回默认设备。
         device_endpoint: String,
     },
-    Failed(String),
+    Failed {
+        request_id: u64,
+        message: String,
+    },
     /// 已建立的流中途失效，如拔卡、驱动复位、写入失败。控制线程据此退避重建。
     DeviceLost {
         message: String,
@@ -227,7 +233,11 @@ impl Renderer {
         match command {
             RenderCommand::Shutdown => {}
 
-            RenderCommand::Configure { device, preferred } => {
+            RenderCommand::Configure {
+                request_id,
+                device,
+                preferred,
+            } => {
                 // 独占具有排他性，不先释放现有流，新的流永远无法开启，因设备已被本进程占用。
                 // 顺序错误表现为「初始化超时」，而非明确的错误信息。
                 self.stop_stream();
@@ -247,6 +257,7 @@ impl Renderer {
                         self.fade = Fade::idle();
                         self.playing = false;
                         RenderResponse::Configured {
+                            request_id,
                             format,
                             device_name,
                             device_endpoint,
@@ -254,7 +265,10 @@ impl Renderer {
                     }
                     Err(err) => {
                         self.format = None;
-                        RenderResponse::Failed(err.to_string())
+                        RenderResponse::Failed {
+                            request_id,
+                            message: err.to_string(),
+                        }
                     }
                 };
                 let _ = self.responses.send(reply);

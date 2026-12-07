@@ -19,7 +19,7 @@ const DNS_CACHE_LIMIT: usize = 256;
 struct DnsEntry {
     checked_at: Instant,
     /// 只缓存「解析成功且结论明确」的结果；解析失败不能当成公网地址缓存。
-    private: bool,
+    blocked_ip: Option<IpAddr>,
 }
 
 static DNS_CACHE: OnceLock<Mutex<HashMap<String, DnsEntry>>> = OnceLock::new();
@@ -79,9 +79,14 @@ impl PermissionGate {
                 url: raw.to_owned(),
             });
         }
-        // 已获授权的域名再做一次解析结果复核，拦截公网域名 A 记录指向内网的写法。
-        if resolves_to_private_or_local(host) {
-            self.require(Permission::PrivateNetwork)?;
+        // 已获授权的域名再做一次解析结果复核，拦截公网域名 A 记录指向内网的写法；
+        // 兼容代理软件 TUN Fake-IP（198.18.0.0/15 与 fc00::/18），不误杀正常公网域名。
+        if !self.permissions.allows_private_network()
+            && let Some(blocked_ip) = resolves_to_private_or_local(host)
+        {
+            return Err(HostError::Network(format!(
+                "域名 {host} 解析到非公网地址 {blocked_ip}，已按防 SSRF 策略拦截（若使用代理 TUN 或 hosts 请检查分流规则）"
+            )));
         }
         Ok(url)
     }
@@ -108,11 +113,12 @@ impl PermissionGate {
                 url: raw.to_owned(),
             });
         }
-        if resolves_to_private_or_local(host) && !self.permissions.allows_private_network() {
-            return Err(HostError::NetworkDenied {
-                plugin: self.plugin.clone(),
-                url: raw.to_owned(),
-            });
+        if !self.permissions.allows_private_network()
+            && let Some(blocked_ip) = resolves_to_private_or_local(host)
+        {
+            return Err(HostError::Network(format!(
+                "媒体域名 {host} 解析到非公网地址 {blocked_ip}，已按防 SSRF 策略拦截（若使用代理 TUN 或 hosts 请检查分流规则）"
+            )));
         }
         Ok(url)
     }
@@ -163,36 +169,36 @@ pub fn is_private_or_local_host(host: &str) -> bool {
 /// 仅比对字符串无法发现，必须在放行前检查解析结果。
 ///
 /// 只应由已通过权限与白名单校验的调用方使用，否则会变成零权限 DNS 外泄通道。
-fn resolves_to_private_or_local(host: &str) -> bool {
+fn resolves_to_private_or_local(host: &str) -> Option<IpAddr> {
     let normalized = normalize_host(host);
     // 已是 IP 字面量时上面的判定已经覆盖，无需再走一次解析。
     if normalized.is_empty() || normalized.parse::<IpAddr>().is_ok() {
-        return false;
+        return None;
     }
     let cache = DNS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(entries) = cache.lock()
         && let Some(entry) = entries.get(&normalized)
         && entry.checked_at.elapsed() < DNS_CACHE_TTL
     {
-        return entry.private;
+        return entry.blocked_ip;
     }
     // 解析失败交给真正的连接阶段报错，这里不额外拦截，避免离线时误伤全部公网域名；
     // 关键是不能把“失败”当作“公网”缓存 60 秒，后续连接期还有 [`PublicOnlyResolver`]
     // 对每个实际连接地址做二次过滤。
     let Ok(addrs) = (normalized.as_str(), 0u16).to_socket_addrs() else {
-        return false;
+        return None;
     };
-    let mut private = false;
+    let mut blocked_ip = None;
     let mut any = false;
     for addr in addrs {
         any = true;
-        if is_private_or_local_ip(addr.ip()) {
-            private = true;
+        if !is_allowed_resolved_ip(addr.ip()) {
+            blocked_ip = Some(addr.ip());
             break;
         }
     }
     if !any {
-        return false;
+        return None;
     }
     if let Ok(mut entries) = cache.lock() {
         if entries.len() >= DNS_CACHE_LIMIT {
@@ -202,11 +208,11 @@ fn resolves_to_private_or_local(host: &str) -> bool {
             normalized,
             DnsEntry {
                 checked_at: Instant::now(),
-                private,
+                blocked_ip,
             },
         );
     }
-    private
+    blocked_ip
 }
 
 fn normalize_host(host: &str) -> String {
@@ -303,13 +309,42 @@ fn is_private_or_local_ipv6(ip: Ipv6Addr) -> bool {
         || is_teredo
 }
 
-/// 只有可路由的公网单播地址才返回 `true`。连接期 DNS 解析器与预检共用这一判定。
+/// 只有可路由的公网单播地址才返回 `true`。字面量 IP 校验严格使用这一判定。
 #[must_use]
 pub fn is_public_ip(ip: IpAddr) -> bool {
     !is_private_or_local_ip(ip)
 }
 
-/// 连接阶段的 DNS 解析器：在真正建立 TCP 连接前过滤所有非公网地址。
+/// 代理软件 TUN Fake-IP 虚拟网段（Clash / Mihomo / sing-box / Surge 默认使用
+/// IPv4 `198.18.0.0/15` 与 IPv6 `fc00::/18`）。仅对域名 DNS 解析结果放行，
+/// 字面量 URL（如 `http://198.18.0.1/`）仍会被拦截；真实局域网 IPv6 ULA（`fd00::/8`）
+/// 与回环/私网/链路本地段不受影响。
+#[must_use]
+pub fn is_tun_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            octets[0] == 198 && matches!(octets[1], 18 | 19)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4() {
+                let octets = v4.octets();
+                return octets[0] == 198 && matches!(octets[1], 18 | 19);
+            }
+            let segments = v6.segments();
+            segments[0] == 0xfc00 && (segments[1] & 0xc000) == 0
+        }
+    }
+}
+
+/// DNS 解析结果放行判定：允许公网单播与 TUN Fake-IP，仍严格拒绝回环、私网、
+/// 链路本地、CGNAT 与真实 ULA（`fd00::/8`）。
+#[must_use]
+pub fn is_allowed_resolved_ip(ip: IpAddr) -> bool {
+    is_public_ip(ip) || is_tun_fake_ip(ip)
+}
+
+/// 连接阶段的 DNS 解析器：在真正建立 TCP 连接前过滤所有非公网地址（兼容 TUN Fake-IP）。
 ///
 /// 仅靠请求前的字符串/DNS 预检无法防住 DNS Rebinding：预检时域名指向公网，
 /// `reqwest` 建连时再解析一次可能已变回 `127.0.0.1`。把过滤放在 `Resolve`
@@ -326,8 +361,15 @@ impl Resolve for PublicOnlyResolver {
             if resolved.is_empty() {
                 return Err("域名没有解析到任何地址".into());
             }
-            if resolved.iter().any(|addr| !is_public_ip(addr.ip())) {
-                return Err(format!("域名 {host} 解析到非公网地址，已拦截").into());
+            if let Some(blocked) = resolved
+                .iter()
+                .find(|addr| !is_allowed_resolved_ip(addr.ip()))
+            {
+                return Err(format!(
+                    "域名 {host} 解析到非公网地址 {}，已拦截（若使用代理 TUN 或 hosts 请检查分流规则）",
+                    blocked.ip()
+                )
+                .into());
             }
             Ok(Box::new(resolved.into_iter()) as Addrs)
         })
@@ -433,5 +475,49 @@ mod tests {
         assert!(!is_private_or_local_ip(
             "1.1.1.1".parse::<IpAddr>().expect("公网 IP")
         ));
+    }
+
+    #[test]
+    fn resolved_tun_fake_ip_is_allowed_while_literals_and_real_lan_stay_blocked() {
+        use super::is_allowed_resolved_ip;
+
+        // Clash / Mihomo / sing-box / Surge TUN Fake-IP 段对域名解析结果放行。
+        for fake in [
+            "198.18.0.1",
+            "198.19.255.254",
+            "::ffff:198.18.0.12",
+            "fc00::1",
+            "fc00:3fff::1",
+        ] {
+            let ip: IpAddr = fake.parse().expect("合法 IP");
+            assert!(
+                is_allowed_resolved_ip(ip),
+                "TUN Fake-IP {fake} 应对域名解析结果放行"
+            );
+            assert!(
+                is_private_or_local_host(fake),
+                "字面量 URL {fake} 仍必须被拦截"
+            );
+        }
+
+        // 真实回环、私网、云元数据、CGNAT、真实 IPv6 ULA（fd00::/8）与越界 fc00 必须继续拦截。
+        for blocked in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::1",
+            "fd00::1",
+            "fc00:4000::1",
+            "fe80::1",
+        ] {
+            let ip: IpAddr = blocked.parse().expect("合法 IP");
+            assert!(
+                !is_allowed_resolved_ip(ip),
+                "非公网地址 {blocked} 不得被放行"
+            );
+        }
     }
 }

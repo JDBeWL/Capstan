@@ -14,7 +14,7 @@ use crate::release::{fetch_expected_sha256, fetch_release_assets};
 use crate::safe_zip::{ExtractLimits, extract_zip, find_package_root};
 use crate::source::SourceRecord;
 use crate::stage::{StagedPackage, commit_with_source, stage_dir, stage_zip};
-use crate::url::{PackageKind, ParsedSource, Provider, parse_source};
+use crate::url::{PackageKind, ParsedSource, Provider, RepoRef, parse_source};
 use capstan_plugin_api::{PermissionDelta, PermissionSet, PluginManifest};
 
 /// 主题包下载体积上限。
@@ -163,14 +163,21 @@ pub fn install_theme_from_link(
         return Err(error);
     }
 
-    let staged = stage_zip(
+    let staged = match stage_zip(
         &zip_path,
         &staging_root,
         PackageKind::Theme,
         subpath.as_deref(),
         "0.1.0",
         capstan_theme::THEME_HOST_COMPAT,
-    )?;
+    ) {
+        Ok(staged) => staged,
+        Err(error) => {
+            // 暂存失败时下载的 ZIP 还留在 `.staging/`，不删就会在反复重试里越堆越多。
+            let _ = fs::remove_file(&zip_path);
+            return Err(error);
+        }
+    };
     let record = SourceRecord {
         schema_version: 1,
         package_id: staged.summary.id().to_owned(),
@@ -617,6 +624,71 @@ fn plugin_summary(
     }
 }
 
+/// 仓库归档里没有 `capstan-repo.toml` 时按单插件安装：在解压树里找包根并提交。
+fn install_single_plugin_from_tree(
+    extracted: &Path,
+    plugins_root: &Path,
+    repo: &RepoRef,
+    repo_url: &str,
+    ref_spec: Option<String>,
+    host_api: &str,
+    host_capstan: &str,
+) -> Result<InstalledPlugin, PkgError> {
+    let root = find_package_root(extracted, repo.subpath.as_deref(), "manifest.toml")?;
+    let staged = stage_local_plugin_dir(
+        &root,
+        &plugins_root.join(".staging"),
+        host_api,
+        host_capstan,
+    )?;
+    commit_staged_plugin(
+        &staged,
+        plugins_root,
+        repo.provider,
+        repo_url,
+        ref_spec,
+        repo.subpath.clone(),
+    )
+}
+
+/// 把已验收的暂存插件提交进 `plugins/<id>/` 并写入来源信息。
+/// 批量安装的单条与单插件回退共用这一处，保证两边写出的 `source.json` 一致。
+#[allow(clippy::too_many_arguments)]
+fn commit_staged_plugin(
+    staged: &crate::stage::StagedPackage,
+    plugins_root: &Path,
+    provider: Provider,
+    repo_url: &str,
+    ref_spec: Option<String>,
+    subpath: Option<String>,
+) -> Result<InstalledPlugin, PkgError> {
+    let (id, name, version, permissions) = plugin_summary(&staged.summary)?;
+    let record = SourceRecord {
+        schema_version: 1,
+        package_id: id.clone(),
+        kind: PackageKind::Plugin,
+        repo_url: repo_url.to_owned(),
+        provider,
+        ref_spec,
+        subpath,
+        version: version.clone(),
+        sha256: staged.sha256.clone(),
+        installed_at_unix: SourceRecord::now_unix(),
+        permissions: permissions
+            .iter()
+            .map(|permission| permission.to_string())
+            .collect(),
+    };
+    let path = finish_plugin_install(staged, plugins_root, &record, None)?;
+    Ok(InstalledPlugin {
+        id,
+        name,
+        version,
+        path,
+        permissions,
+    })
+}
+
 fn finish_plugin_install(
     staged: &crate::stage::StagedPackage,
     plugins_root: &Path,
@@ -707,14 +779,26 @@ pub fn install_plugins_from_link(
             &extracted,
             &ExtractLimits::for_kind(PackageKind::Plugin),
         )?;
-        let index_path = find_named(&extracted, "capstan-repo.toml", 0)
-            .ok_or_else(|| PkgError::MissingRoot("capstan-repo.toml".to_owned()))?;
+        let reference = repo.git_ref.clone().or_else(|| repo.release_tag.clone());
+        let Some(index_path) = find_named(&extracted, "capstan-repo.toml", 0) else {
+            // 没有仓库索引：独立插件仓库本来就不会放 `capstan-repo.toml`，
+            // 按文档承诺退回单插件安装，而不是直接报缺少索引。
+            return install_single_plugin_from_tree(
+                &extracted,
+                plugins_root,
+                repo,
+                input,
+                reference,
+                host_api,
+                host_capstan,
+            )
+            .map(|plugin| vec![plugin]);
+        };
         let source = fs::read_to_string(&index_path).map_err(|source| PkgError::Io {
             path: index_path.clone(),
             source,
         })?;
         let index = RepoIndex::parse(&source)?;
-        let reference = repo.git_ref.clone().or_else(|| repo.release_tag.clone());
         let mut installed = Vec::new();
         for entry in index
             .packages
@@ -730,31 +814,14 @@ pub fn install_plugins_from_link(
                 host_api,
                 host_capstan,
             )?;
-            let (id, name, version, permissions) = plugin_summary(&staged.summary)?;
-            let record = SourceRecord {
-                schema_version: 1,
-                package_id: id.clone(),
-                kind: PackageKind::Plugin,
-                repo_url: input.to_owned(),
-                provider: repo.provider,
-                ref_spec: reference.clone(),
-                subpath: Some(entry.path.clone()),
-                version: version.clone(),
-                sha256: staged.sha256.clone(),
-                installed_at_unix: SourceRecord::now_unix(),
-                permissions: permissions
-                    .iter()
-                    .map(|permission| permission.to_string())
-                    .collect(),
-            };
-            let path = finish_plugin_install(&staged, plugins_root, &record, None)?;
-            installed.push(InstalledPlugin {
-                id,
-                name,
-                version,
-                path,
-                permissions,
-            });
+            installed.push(commit_staged_plugin(
+                &staged,
+                plugins_root,
+                repo.provider,
+                input,
+                reference.clone(),
+                Some(entry.path.clone()),
+            )?);
         }
         if installed.is_empty() {
             return Err(PkgError::MissingRoot("仓库索引里没有插件包".to_owned()));
@@ -1004,11 +1071,13 @@ fn finish_install(
 
 /// 下载到本地文件，超过上限立即中止，避免大文件或无限流占满磁盘。
 pub fn download(url: &str, dest: &Path, max_bytes: u64) -> Result<(), PkgError> {
+    // 仓库 Release JSON 里的下载地址不可信，首跳也要过与重定向相同的校验。
+    let url = crate::parse_download_url(url, cfg!(test))?;
     let client = crate::http_client()
         .build()
         .map_err(|error| PkgError::Network(error.to_string()))?;
     let mut response = client
-        .get(url)
+        .get(url.as_str())
         .send()
         .map_err(|error| PkgError::Network(error.to_string()))?;
     if !response.status().is_success() {
@@ -1418,6 +1487,47 @@ secrets = true
             missing.to_string().contains(".capstan-pkg"),
             "报错应明确提示缺少预编译 .capstan-pkg：{missing}"
         );
+    }
+
+    #[test]
+    fn a_repo_without_an_index_falls_back_to_single_plugin_install() {
+        // 独立插件仓库的归档里没有 `capstan-repo.toml`，必须按文档退回单插件安装。
+        let temp = tempfile::tempdir().expect("临时目录");
+        let tree = temp.path().join("repo");
+        let root = tree.join("demo-plugin-main");
+        fs::create_dir_all(&root).expect("包根");
+        fs::write(
+            root.join("manifest.toml"),
+            PLUGIN.replace("com.example.test", "com.example.repo"),
+        )
+        .expect("清单");
+        fs::write(root.join("plugin.wasm"), b"\0asm").expect("入口");
+        let plugins = temp.path().join("plugins");
+        let repo = crate::url::RepoRef {
+            provider: crate::url::Provider::GitHub,
+            host: "github.com".to_owned(),
+            repo: "owner/demo".to_owned(),
+            git_ref: Some("main".to_owned()),
+            subpath: None,
+            release_tag: None,
+        };
+
+        let installed = super::install_single_plugin_from_tree(
+            &tree,
+            &plugins,
+            &repo,
+            "https://github.com/owner/demo",
+            Some("main".to_owned()),
+            "0.1.0",
+            "0.9.0",
+        )
+        .expect("无索引时应按单插件安装");
+        assert_eq!(installed.id, "com.example.repo");
+        let record = SourceRecord::load(&installed.path)
+            .expect("读取来源")
+            .expect("应有 source.json");
+        assert_eq!(record.repo_url, "https://github.com/owner/demo");
+        assert_eq!(record.ref_spec.as_deref(), Some("main"));
     }
 
     #[test]
