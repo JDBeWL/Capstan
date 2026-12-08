@@ -106,7 +106,7 @@ impl ApeSource {
 
     /// 先把第一帧解出来，让「文件根本解不开」在建链阶段就暴露，而不是静默放完。
     pub fn prefill(&mut self) -> Result<()> {
-        if self.frame.is_empty() && !self.pump()? {
+        if self.pos >= self.frame.len() && !self.pump()? {
             return Err(AudioError::NoAudioData);
         }
         Ok(())
@@ -114,11 +114,13 @@ impl ApeSource {
 
     /// 拉下一帧。`false` 表示整首已经解完。
     fn pump(&mut self) -> Result<bool> {
-        if !self.frame.is_empty() {
+        if self.pos < self.frame.len() {
             return Ok(true);
         }
         let index = self.next_frame;
         if index >= self.inner.info().total_frames {
+            self.frame.clear();
+            self.pos = 0;
             return Ok(false);
         }
         self.pos = 0;
@@ -267,5 +269,110 @@ mod tests {
     fn a_partial_trailing_sample_is_dropped() {
         let out = to_f32(&[0x00, 0x80, 0x11, 0x22, 0x33], &info(2, true, false));
         assert_eq!(out.len(), 2);
+    }
+
+    /// 构造一个最小合法的多帧 APE v3.990 静音文件，验证跨帧推进与 seek 不会死循环。
+    fn silent_mono_ape(
+        sample_rate: u32,
+        blocks_per_frame: u32,
+        final_frame_blocks: u32,
+        total_frames: u32,
+    ) -> Vec<u8> {
+        fn ieee_crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFF_u32;
+            for &byte in bytes {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        const DESCRIPTOR_BYTES: u32 = 52;
+        const HEADER_BYTES: u32 = 24;
+        const FRAME_BYTES: u32 = 12; // stored_crc (4) + special_codes (4) + padding (4)
+        const SPECIAL_FRAME_MONO_SILENCE: u32 = 1;
+
+        let seek_table_bytes = total_frames * 4;
+        let first_frame_offset = DESCRIPTOR_BYTES + HEADER_BYTES + seek_table_bytes;
+        let total_frame_bytes = total_frames * FRAME_BYTES;
+
+        let mut out = Vec::new();
+        // Descriptor (52 bytes)
+        out.extend_from_slice(b"MAC ");
+        out.extend_from_slice(&3990u16.to_le_bytes()); // version
+        out.extend_from_slice(&0u16.to_le_bytes()); // padding
+        out.extend_from_slice(&DESCRIPTOR_BYTES.to_le_bytes());
+        out.extend_from_slice(&HEADER_BYTES.to_le_bytes());
+        out.extend_from_slice(&seek_table_bytes.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // wav header_data_bytes
+        out.extend_from_slice(&total_frame_bytes.to_le_bytes()); // frame_data_bytes
+        out.extend_from_slice(&0u32.to_le_bytes()); // frame_data_bytes_high
+        out.extend_from_slice(&0u32.to_le_bytes()); // terminating_data_bytes
+        out.extend_from_slice(&[0u8; 16]); // md5
+
+        // Header (24 bytes)
+        out.extend_from_slice(&2000u16.to_le_bytes()); // compression_level (Normal)
+        out.extend_from_slice(&0u16.to_le_bytes()); // format_flags
+        out.extend_from_slice(&blocks_per_frame.to_le_bytes());
+        out.extend_from_slice(&final_frame_blocks.to_le_bytes());
+        out.extend_from_slice(&total_frames.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes()); // bits_per_sample
+        out.extend_from_slice(&1u16.to_le_bytes()); // channels (mono)
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+
+        // Seek table
+        for idx in 0..total_frames {
+            out.extend_from_slice(&(first_frame_offset + idx * FRAME_BYTES).to_le_bytes());
+        }
+
+        // Frames (each is a special mono-silence frame)
+        for idx in 0..total_frames {
+            let blocks = if idx + 1 == total_frames {
+                final_frame_blocks
+            } else {
+                blocks_per_frame
+            };
+            let pcm = vec![0u8; blocks as usize * 2];
+            let crc = (ieee_crc32(&pcm) >> 1) | 0x8000_0000;
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&SPECIAL_FRAME_MONO_SILENCE.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        out
+    }
+
+    /// 跨帧解码必须在当前帧耗尽后推进到下一帧，直到整首结束。
+    /// 旧实现 `pump()` 只判 `!self.frame.is_empty()`，第一帧耗尽后直接死循环。
+    #[test]
+    fn iterates_across_multiple_frames_and_terminates_cleanly() {
+        let dir = tempfile::tempdir().expect("建临时目录");
+        let path = dir.path().join("multi.ape");
+        std::fs::write(&path, silent_mono_ape(1000, 8, 5, 3)).expect("写测试 APE");
+
+        let mut source = super::ApeSource::new(&path).expect("打开测试 APE");
+        source.prefill().expect("预填首帧");
+
+        // 2 个整帧 × 8 + 1 个末帧 × 5 = 21 样本；若跨帧死循环此处会永不返回。
+        let samples: Vec<f32> = source.collect();
+        assert_eq!(samples.len(), 21);
+        assert!(samples.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn seek_across_frame_boundary_reads_exact_remaining_samples() {
+        let dir = tempfile::tempdir().expect("建临时目录");
+        let path = dir.path().join("seek.ape");
+        // 1000 Hz => 1 ms = 1 帧，总计 8 + 8 + 5 = 21 帧（21 ms）。
+        std::fs::write(&path, silent_mono_ape(1000, 8, 5, 3)).expect("写测试 APE");
+
+        let mut source = super::ApeSource::new(&path).expect("打开测试 APE");
+        source
+            .seek(std::time::Duration::from_millis(10))
+            .expect("跳转到第 2 帧内部");
+        let rest: Vec<f32> = source.collect();
+        assert_eq!(rest.len(), 11, "从第 10 样本到末尾应剩 11 个样本");
     }
 }

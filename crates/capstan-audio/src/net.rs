@@ -905,6 +905,9 @@ fn materialize_hls(
     let base = Url::parse(url).map_err(|error| AudioError::Network(error.to_string()))?;
     let mut current = base;
     for _ in 0..2 {
+        if Instant::now() >= deadline {
+            return Err(AudioError::Network("HLS 下载超时".to_owned()));
+        }
         if is_cancelled(cancel) {
             return Err(AudioError::Network("下载已取消".to_owned()));
         }
@@ -927,10 +930,13 @@ fn materialize_hls(
         // 相对分片地址要以重定向后的最终地址为基准解析。
         let effective = response.url().clone();
         let mut text = String::new();
-        response
-            .take(MAX_HLS_PLAYLIST_BYTES as u64 + 1)
+        let mut playlist_reader = CancelReader {
+            inner: DeadlineReader::new(response.take(MAX_HLS_PLAYLIST_BYTES as u64 + 1), deadline),
+            cancel,
+        };
+        playlist_reader
             .read_to_string(&mut text)
-            .map_err(|error| AudioError::Network(error.to_string()))?;
+            .map_err(map_stream_error)?;
         if text.len() > MAX_HLS_PLAYLIST_BYTES {
             return Err(AudioError::Network(format!(
                 "HLS 播放列表超过 {MAX_HLS_PLAYLIST_BYTES} 字节上限"

@@ -557,7 +557,12 @@ impl PluginHostManager {
                     normalize_source_status(&mut status);
                     status
                 }
-                Err(_) => default_source_status(&plugin),
+                Err(reason) => {
+                    if reason.kind.counts_toward_circuit() {
+                        failures.push((plugin.id().clone(), reason));
+                    }
+                    default_source_status(&plugin)
+                }
             };
             statuses.insert(plugin.id().clone(), status.clone());
             if plugin.is_music_source() {
@@ -839,12 +844,16 @@ impl PluginHostManager {
     pub fn authorize_plugin_media_url(&self, plugin_id: &str, url: &str) -> Result<(), HostError> {
         let id =
             PluginId::parse(plugin_id).map_err(|error| HostError::Runtime(error.to_string()))?;
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let plugin = guard
-            .registry
-            .get(&id)
-            .ok_or_else(|| HostError::NotFound(plugin_id.to_owned()))?;
-        PermissionGate::new(plugin.id().as_str(), plugin.permissions.clone())
+        // 锁内只拷贝权限快照并立即释放，避免同步 DNS 查询阻塞 UI 线程读取插件页与状态。
+        let (plugin_key, permissions) = {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let plugin = guard
+                .registry
+                .get(&id)
+                .ok_or_else(|| HostError::NotFound(plugin_id.to_owned()))?;
+            (plugin.id().as_str().to_owned(), plugin.permissions.clone())
+        };
+        PermissionGate::new(plugin_key, permissions)
             .authorize_media_url(url)
             .map(|_| ())
     }
@@ -1931,6 +1940,97 @@ entrypoint = "plugin.wasm"
                 .resolve_stream("com.example.demo", "ssrf-1", true)
                 .is_err(),
             "链路本地元数据地址必须被防 SSRF 拦截"
+        );
+    }
+
+    #[test]
+    fn refresh_ui_pages_trips_watchdog_on_ui_status_timeout_but_not_unsupported() {
+        struct TimeoutStatusBackend;
+        impl PluginRuntimeBackend for TimeoutStatusBackend {
+            fn validate_and_probe(
+                &self,
+                _plugin: &LoadedPlugin,
+                _data_root: &Path,
+                _logs_root: &Path,
+                _config: &PluginConfig,
+                _limits: &HttpLimits,
+            ) -> Result<(), CallError> {
+                Ok(())
+            }
+
+            fn ui_status(
+                &self,
+                _call: &PluginCall<'_>,
+            ) -> Result<capstan_plugin_api::SourceStatus, CallError> {
+                Err(CallError::new(
+                    CallErrorKind::Timeout,
+                    "ui_status exceeded budget",
+                ))
+            }
+        }
+
+        struct UnsupportedStatusBackend;
+        impl PluginRuntimeBackend for UnsupportedStatusBackend {
+            fn validate_and_probe(
+                &self,
+                _plugin: &LoadedPlugin,
+                _data_root: &Path,
+                _logs_root: &Path,
+                _config: &PluginConfig,
+                _limits: &HttpLimits,
+            ) -> Result<(), CallError> {
+                Ok(())
+            }
+
+            fn ui_status(
+                &self,
+                _call: &PluginCall<'_>,
+            ) -> Result<capstan_plugin_api::SourceStatus, CallError> {
+                Err(CallError::unsupported("plugin does not export ui_status"))
+            }
+        }
+
+        let temp_timeout = tempfile::tempdir().expect("临时目录");
+        seed_plugin(temp_timeout.path());
+        let timeout_manager = PluginHostManager::open(
+            temp_timeout.path(),
+            "0.1.0",
+            "0.9.0",
+            SafeMode::default(),
+            Some(Arc::new(TimeoutStatusBackend)),
+        )
+        .expect("管理器");
+        for _ in 0..3 {
+            timeout_manager.refresh_ui_pages().expect("刷新页面");
+        }
+        let rows = timeout_manager.list_summaries();
+        assert!(
+            matches!(
+                rows[0].runtime_state,
+                PluginRuntimeState::Tripped { failures: 3, .. }
+            ),
+            "ui_status 连续超时必须计入熔断：{:?}",
+            rows[0].runtime_state
+        );
+
+        let temp_unsupported = tempfile::tempdir().expect("临时目录");
+        seed_plugin(temp_unsupported.path());
+        let unsupported_manager = PluginHostManager::open(
+            temp_unsupported.path(),
+            "0.1.0",
+            "0.9.0",
+            SafeMode::default(),
+            Some(Arc::new(UnsupportedStatusBackend)),
+        )
+        .expect("管理器");
+        for _ in 0..5 {
+            unsupported_manager.refresh_ui_pages().expect("刷新页面");
+        }
+        let rows = unsupported_manager.list_summaries();
+        assert!(
+            !matches!(rows[0].runtime_state, PluginRuntimeState::Tripped { .. }),
+            "未实现 ui_status 不应触发熔断：{:?}",
+            rows[0].runtime_state
         );
     }
 }

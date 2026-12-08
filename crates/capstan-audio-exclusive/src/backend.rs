@@ -4,7 +4,6 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -249,8 +248,7 @@ impl ExclusiveBackend {
         preinstalled: Option<(Segment, LoadedTrack)>,
     ) -> Result<Duration> {
         let format = self.output_format()?;
-        let written = Arc::clone(&self.shared.written);
-        let finished = Arc::clone(&self.shared.finished);
+        let shared = self.shared.clone();
         let commands = self.commands.clone();
 
         let duration = self.pipeline.rebuild_with_next(
@@ -262,12 +260,11 @@ impl ExclusiveBackend {
             autoplay,
             preinstalled,
             move || {
-                // `written` 与 `finished` 必须在此同步归零，不能只等渲染线程处理 `Flush`。
-                // 否则刚播完（`finished == true`）就 Seek 时，`tick` 可能先于 `Flush` 读到
-                // 残留的完工标志，误发一次 `Ended` 跳到下一曲。
-                written.store(0, Ordering::SeqCst);
-                finished.store(false, Ordering::SeqCst);
-                let _ = commands.send(RenderCommand::Flush);
+                // 同步推进代次并清零位置，再随 `Flush` 下发新代次：
+                // 即使渲染线程在 `Flush` 到达前刚好排空旧曲，它写回的仍是旧代次，
+                // 不会把新曲误标为已播完。
+                let epoch = shared.begin_flush();
+                let _ = commands.send(RenderCommand::Flush { epoch });
             },
         )?;
 
@@ -359,7 +356,7 @@ impl ExclusiveBackend {
             return Ok(());
         };
 
-        let ended = self.shared.finished.load(Ordering::Acquire);
+        let ended = self.shared.is_finished();
         let path = current.path.clone();
         let position = if ended { current.base } else { self.position() };
         let playing = autoplay.unwrap_or(current.playing && !ended);
@@ -425,7 +422,7 @@ impl AudioBackend for ExclusiveBackend {
             return Ok(());
         };
         let written = self.shared.written.load(Ordering::Acquire);
-        let finished = self.shared.finished.load(Ordering::Acquire);
+        let finished = self.shared.is_finished();
         self.pipeline.set_next(
             format,
             after,
@@ -446,7 +443,7 @@ impl AudioBackend for ExclusiveBackend {
             return Ok(());
         };
         let written = self.shared.written.load(Ordering::Acquire);
-        let finished = self.shared.finished.load(Ordering::Acquire);
+        let finished = self.shared.is_finished();
         match prepared {
             Some(p) => self.pipeline.set_next(
                 format,
@@ -565,7 +562,7 @@ impl AudioBackend for ExclusiveBackend {
             return Ok(());
         }
 
-        let ended = self.shared.finished.load(Ordering::Acquire);
+        let ended = self.shared.is_finished();
         if self.pipeline.is_stopped() || !self.pipeline.has_push() || ended {
             let Some(current) = self.pipeline.current() else {
                 return Ok(());
@@ -647,7 +644,7 @@ impl AudioBackend for ExclusiveBackend {
     }
 
     fn is_finished(&self) -> bool {
-        self.shared.finished.load(Ordering::Acquire)
+        self.shared.is_finished()
     }
 
     fn has_pending_work(&self) -> bool {

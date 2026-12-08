@@ -15,6 +15,15 @@ use crate::error::{AudioError, Result};
 const MAGIC: &[u8; 4] = b"wvpk";
 const HEADER_LEN: usize = 8;
 
+/// `oxideav-wavpack` 解出的 `i32` 样本解释方式。
+/// 浮点块（`FLOAT_DATA`）在 `i32` 槽里直接存放 IEEE-754 `f32` 位模式；
+/// 整数块按容器字节宽度落在对应有符号位宽区间内。
+#[derive(Clone, Copy, Debug)]
+enum SampleFormat {
+    Float,
+    Int { scale: f32 },
+}
+
 /// 按组解码。`StreamIndex` 只走块头、不解码，播放时按成员组一组一组解。
 /// 整首解进内存（24bit 5.1）是每五分钟 500MB；独占后端拿 `open` 做格式协商，全解会额外等待一秒以上。
 pub struct WavPackSource {
@@ -23,15 +32,15 @@ pub struct WavPackSource {
     audio: Arc<Vec<u8>>,
     /// 只走块头的索引，每组的帧数、声道数、字节范围都在里面。
     index: Arc<StreamIndex>,
-    /// 当前这一组解出的交错样本，取值是容器位宽的整数。
+    /// 当前这一组解出的交错样本，整数为容器位宽值，浮点为 IEEE-754 位模式。
     frame: Vec<i32>,
     pos: usize,
     /// 下一组要从哪一帧开始解。
     next_frame: u64,
     channels: usize,
     rate: u32,
-    /// 把样本归一化到 f32 的除数，由容器位宽决定。
-    scale: f32,
+    /// 样本到 `f32` 的转换方式，由容器位宽与 `FLOAT_DATA` 标志决定。
+    sample_format: SampleFormat,
 }
 
 /// 解析一次得到的整份压缩数据与索引。seek 会重建解码器，但这两样不必重读。
@@ -40,7 +49,7 @@ struct Package {
     index: Arc<StreamIndex>,
     rate: u32,
     channels: usize,
-    scale: f32,
+    sample_format: SampleFormat,
 }
 
 struct CachedPackage {
@@ -90,8 +99,8 @@ fn load_package(path: &Path) -> Result<Arc<Package>> {
         return Err(AudioError::Decode("不是 WavPack 文件".to_owned()));
     }
 
-    // 采样率与位宽在第一个音频块的块头里，只解析这一块，不解码。
-    let (rate, bytes_per_sample) = {
+    // 采样率、位宽与浮点标志在第一个音频块的块头里，只解析这一块，不解码。
+    let (rate, bytes_per_sample, is_float) = {
         let block = oxideav_wavpack::first_audio_block(&bytes)
             .map_err(|err| AudioError::Decode(format!("{err:?}")))?
             .ok_or(AudioError::NoAudioData)?;
@@ -99,7 +108,11 @@ fn load_package(path: &Path) -> Result<Arc<Package>> {
             .sample_rate()
             .map_err(|err| AudioError::Decode(format!("{err:?}")))?
             .unwrap_or(44_100);
-        (rate, block.header.flags.bytes_per_sample())
+        (
+            rate,
+            block.header.flags.bytes_per_sample(),
+            block.is_float(),
+        )
     };
     if rate == 0 {
         return Err(AudioError::Decode("WavPack 文件头没给采样率".to_owned()));
@@ -111,11 +124,19 @@ fn load_package(path: &Path) -> Result<Arc<Package>> {
         return Err(AudioError::NoAudioData);
     }
 
-    // 16 位留在 16 位槽；24/32 位解码后落在 32 位槽，与 ffmpeg 的 s32le 逐样本一致。
-    let scale = if bytes_per_sample <= 2 {
-        32_768.0
+    // `oxideav-wavpack` 的 `decode_range` 保留容器原生位宽：
+    // - `FLOAT_DATA` 为真时，`i32` 槽位里直接是 IEEE-754 `f32` 位模式；
+    // - 整数流按 `bytes_per_sample` 分别落在 8 / 16 / 24 / 32 位有符号区间内。
+    let sample_format = if is_float {
+        SampleFormat::Float
     } else {
-        2_147_483_648.0
+        let scale = match bytes_per_sample {
+            1 => 128.0,
+            2 => 32_768.0,
+            3 => 8_388_608.0,
+            _ => 2_147_483_648.0,
+        };
+        SampleFormat::Int { scale }
     };
 
     let package = Arc::new(Package {
@@ -123,7 +144,7 @@ fn load_package(path: &Path) -> Result<Arc<Package>> {
         index: Arc::new(index),
         rate,
         channels,
-        scale,
+        sample_format,
     });
     let mut cache = cache();
     *cache = Some(CachedPackage {
@@ -148,7 +169,7 @@ impl WavPackSource {
             next_frame: first_frame,
             channels: package.channels,
             rate: package.rate,
-            scale: package.scale,
+            sample_format: package.sample_format,
         })
     }
 
@@ -270,7 +291,10 @@ impl Iterator for WavPackSource {
         }
         let sample = self.frame[self.pos];
         self.pos += 1;
-        Some(sample as f32 / self.scale)
+        Some(match self.sample_format {
+            SampleFormat::Float => f32::from_bits(sample.cast_unsigned()),
+            SampleFormat::Int { scale } => sample as f32 / scale,
+        })
     }
 }
 
@@ -469,5 +493,85 @@ mod tests {
         bytes.extend_from_slice(b"APETAGEX");
 
         assert_eq!(trim_trailing_tag(&bytes).len(), audio_len);
+    }
+
+    /// 8 / 16 / 24 / 32 位整数流按各自容器位宽归一化，不得把 8/24 位衰减 48 dB。
+    #[test]
+    fn normalizes_integer_bit_depths_to_full_scale() {
+        let _guard = cache_lock();
+        let dir = tempfile::tempdir().expect("建临时目录");
+
+        let cases: &[(&str, Vec<u8>, f32)] = &[
+            (
+                "8bit.wv",
+                encode_stream_stereo(&[64, -64, 64, -64], 64, 1).expect("编码 8-bit"),
+                0.5,
+            ),
+            (
+                "16bit.wv",
+                encode_stream_stereo(&[16_384, -16_384, 16_384, -16_384], 64, 2)
+                    .expect("编码 16-bit"),
+                0.5,
+            ),
+            (
+                "24bit.wv",
+                encode_stream_stereo(&[4_194_304, -4_194_304, 4_194_304, -4_194_304], 64, 3)
+                    .expect("编码 24-bit"),
+                0.5,
+            ),
+            (
+                "32bit.wv",
+                oxideav_wavpack::encode_stream_stereo_int32(
+                    &[1_073_741_824, -1_073_741_824, 1_073_741_824, -1_073_741_824],
+                    64,
+                    oxideav_wavpack::DecorrProfile::Normal,
+                )
+                .expect("编码 32-bit int"),
+                0.5,
+            ),
+        ];
+
+        for (name, bytes, expected) in cases {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).expect("写测试文件");
+            let samples: Vec<f32> = WavPackSource::new(&path).expect("打开").collect();
+            assert_eq!(samples.len(), 4, "{name} 样本数不对");
+            assert!(
+                (samples[0] - expected).abs() < 1e-5,
+                "{name} 左声道应接近 +{expected}，实际 {}",
+                samples[0]
+            );
+            assert!(
+                (samples[1] + expected).abs() < 1e-5,
+                "{name} 右声道应接近 -{expected}，实际 {}",
+                samples[1]
+            );
+        }
+    }
+
+    /// 32-bit IEEE 浮点 `WavPack` 必须按位模式还原为 `f32`，不得当作 32 位整数除以 2^31。
+    #[test]
+    fn decodes_32_bit_float_streams_without_corrupting_bits() {
+        let _guard = cache_lock();
+        let dir = tempfile::tempdir().expect("建临时目录");
+        let path = dir.path().join("float32.wv");
+
+        let input = [0.0_f32, 0.5, -0.5, 0.25, -0.75, 1.0];
+        let bytes = oxideav_wavpack::encode_stream_stereo_float(
+            &input,
+            64,
+            oxideav_wavpack::DecorrProfile::Normal,
+        )
+        .expect("编码 32-bit float");
+        std::fs::write(&path, &bytes).expect("写测试文件");
+
+        let decoded: Vec<f32> = WavPackSource::new(&path).expect("打开浮点流").collect();
+        assert_eq!(decoded.len(), input.len());
+        for (idx, (&got, &want)) in decoded.iter().zip(input.iter()).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-6,
+                "第 {idx} 个浮点样本失真：期望 {want}，实际 {got}"
+            );
+        }
     }
 }

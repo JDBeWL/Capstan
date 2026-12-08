@@ -249,10 +249,17 @@ pub fn is_private_or_local_host(host: &str) -> bool {
 /// - 正向结果缓存 60 秒；系统代理生效时不缓存正向结果，消除 DNS Rebinding 窗口。
 #[must_use]
 pub fn first_blocked_ip(host: &str) -> Option<IpAddr> {
-    match resolve_host(host) {
+    match resolve_host(host, false) {
         DnsVerdict::Blocked(blocked_ip) => Some(blocked_ip),
         DnsVerdict::Public | DnsVerdict::Failed => None,
     }
+}
+
+/// 当前是否处于「跟随系统代理且检测到已配置系统代理」模式。
+/// 代理模式下目标地址由代理端解析，调用方需要采用 fail-closed 的本地预检策略。
+#[must_use]
+pub fn is_system_proxy_active() -> bool {
+    proxy_resolution_active()
 }
 
 /// 域名解析复核（fail-closed 版本）。
@@ -260,11 +267,23 @@ pub fn first_blocked_ip(host: &str) -> Option<IpAddr> {
 /// 系统代理生效时目标地址由代理端解析，连接期 [`PublicOnlyResolver`] 复核不到真实
 /// 目标 IP，因此本地解析失败必须直接拒绝，而不是放行。
 pub fn verify_host_resolution(host: &str) -> Result<(), GuardError> {
-    match resolve_host(host) {
+    verify_host_resolution_with_proxy(host, proxy_resolution_active())
+}
+
+/// 域名解析复核，允许调用方显式指定代理是否生效（例如显式注入代理或测试直连客户端）。
+///
+/// - `proxy_active = true`：目标由代理端解析，本地解析失败按 fail-closed 拒绝，且不复用/写入公网正向缓存；
+/// - `proxy_active = false`：直连模式，连接期 [`PublicOnlyResolver`] 仍会做最终复核。
+pub fn verify_host_resolution_with_proxy(host: &str, proxy_active: bool) -> Result<(), GuardError> {
+    verdict_result(host, resolve_host(host, proxy_active), proxy_active)
+}
+
+fn verdict_result(host: &str, verdict: DnsVerdict, proxy_active: bool) -> Result<(), GuardError> {
+    match verdict {
         DnsVerdict::Blocked(blocked_ip) => Err(GuardError::Blocked(format!(
             "域名 {host} 解析到非公网地址 {blocked_ip}（若使用代理 TUN 或 hosts 请检查分流规则）"
         ))),
-        DnsVerdict::Failed if proxy_resolution_active() => Err(GuardError::Blocked(format!(
+        DnsVerdict::Failed if proxy_active => Err(GuardError::Blocked(format!(
             "域名 {host} 无法在本地解析，代理模式下无法复核目标地址，已按防 SSRF 策略拒绝"
         ))),
         DnsVerdict::Public | DnsVerdict::Failed => Ok(()),
@@ -319,7 +338,18 @@ impl DnsEntry {
 
 static DNS_CACHE: OnceLock<Mutex<HashMap<String, DnsEntry>>> = OnceLock::new();
 
-fn resolve_host(host: &str) -> DnsVerdict {
+fn resolve_host(host: &str, proxy_active: bool) -> DnsVerdict {
+    resolve_host_with(host, proxy_active, |name| {
+        (name, 0u16)
+            .to_socket_addrs()
+            .map(std::iter::Iterator::collect::<Vec<_>>)
+    })
+}
+
+fn resolve_host_with<F>(host: &str, proxy_active: bool, lookup: F) -> DnsVerdict
+where
+    F: FnOnce(&str) -> std::io::Result<Vec<SocketAddr>>,
+{
     let normalized = normalize_host(host);
     if normalized.is_empty() || normalized.parse::<IpAddr>().is_ok() {
         return DnsVerdict::Public;
@@ -328,10 +358,12 @@ fn resolve_host(host: &str) -> DnsVerdict {
     if let Ok(entries) = cache.lock()
         && let Some(entry) = entries.get(&normalized)
         && entry.checked_at.elapsed() < entry.ttl()
+        // 代理模式下不得信任此前直连期间写入的公网正向缓存，防止短 TTL DNS Rebinding。
+        && !(proxy_active && entry.verdict == DnsVerdict::Public)
     {
         return entry.verdict;
     }
-    let verdict = match (normalized.as_str(), 0u16).to_socket_addrs() {
+    let verdict = match lookup(&normalized) {
         Err(_) => DnsVerdict::Failed,
         Ok(addrs) => {
             let mut any = false;
@@ -350,9 +382,9 @@ fn resolve_host(host: &str) -> DnsVerdict {
             }
         }
     };
-    // 系统代理生效时，本地解析结果只是预检参考：若缓存为「公网」，短 TTL 的
+    // 代理生效时，本地解析结果只是预检参考：若缓存为「公网」，短 TTL 的
     // DNS Rebinding 域名可以在 60 秒窗口内被代理导向内网，因此不缓存正向结果。
-    if !(verdict == DnsVerdict::Public && proxy_resolution_active())
+    if !(verdict == DnsVerdict::Public && proxy_active)
         && let Ok(mut entries) = cache.lock()
     {
         insert_dns_cache(&mut entries, normalized, verdict);
@@ -382,17 +414,40 @@ fn normalize_host(host: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// 系统代理是否实际配置（环境变量或 Windows 注册表）。只用于决定连接期 DNS 复核
-/// 能否生效：代理生效时目标地址由代理端解析，本地解析失败必须 fail-closed。
+/// 系统代理列表的短 TTL 缓存，避免每次建连都读注册表或调用 `scutil`，
+/// 同时让用户在运行期间开关系统代理后几秒内自动生效。
+const PROXY_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct ProxyCache {
+    checked_at: Instant,
+    hosts: Vec<String>,
+}
+
+/// 系统代理是否实际配置（环境变量、Windows 注册表或 macOS 系统代理）。
+/// 只用于决定连接期 DNS 复核能否生效：代理生效时目标地址由代理端解析，本地解析失败必须 fail-closed。
 fn proxy_resolution_active() -> bool {
     follow_system_proxy() && !system_proxy_hosts().is_empty()
 }
 
 /// 系统代理自身的主机名。代理常配置为 `localhost` 或局域网域名，连接期解析器
 /// 必须放行代理主机，否则所有经代理的请求都会在建连前被自己的守卫拦下。
-fn system_proxy_hosts() -> &'static [String] {
-    static HOSTS: OnceLock<Vec<String>> = OnceLock::new();
-    HOSTS.get_or_init(collect_system_proxy_hosts)
+fn system_proxy_hosts() -> Vec<String> {
+    static HOSTS: OnceLock<Mutex<Option<ProxyCache>>> = OnceLock::new();
+    let cache = HOSTS.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.as_ref()
+        && entry.checked_at.elapsed() < PROXY_CACHE_TTL
+    {
+        return entry.hosts.clone();
+    }
+    let hosts = collect_system_proxy_hosts();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(ProxyCache {
+            checked_at: Instant::now(),
+            hosts: hosts.clone(),
+        });
+    }
+    hosts
 }
 
 fn collect_system_proxy_hosts() -> Vec<String> {
@@ -467,9 +522,63 @@ fn native_proxy_values() -> Vec<String> {
         .collect()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn native_proxy_values() -> Vec<String> {
+    let Ok(output) = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    parse_macos_scutil_proxy(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn native_proxy_values() -> Vec<String> {
     Vec::new()
+}
+
+/// 解析 macOS `scutil --proxy` 输出，仅收集已启用的 HTTP / HTTPS / SOCKS 代理主机。
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_scutil_proxy(output: &str) -> Vec<String> {
+    let mut web_enabled = false;
+    let mut secure_enabled = false;
+    let mut socks_enabled = false;
+    let mut web_proxy: Option<String> = None;
+    let mut secure_proxy: Option<String> = None;
+    let mut socks_proxy: Option<String> = None;
+
+    for line in output.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "HTTPEnable" => web_enabled = value == "1",
+            "HTTPSEnable" => secure_enabled = value == "1",
+            "SOCKSEnable" => socks_enabled = value == "1",
+            "HTTPProxy" if !value.is_empty() => web_proxy = Some(value.to_owned()),
+            "HTTPSProxy" if !value.is_empty() => secure_proxy = Some(value.to_owned()),
+            "SOCKSProxy" if !value.is_empty() => socks_proxy = Some(value.to_owned()),
+            _ => {}
+        }
+    }
+
+    let mut values = Vec::new();
+    if web_enabled && let Some(host) = web_proxy {
+        values.push(host);
+    }
+    if secure_enabled && let Some(host) = secure_proxy {
+        values.push(host);
+    }
+    if socks_enabled && let Some(host) = socks_proxy {
+        values.push(host);
+    }
+    values
 }
 
 fn is_proxy_host(host: &str, extra_exempt: &[String]) -> bool {
@@ -578,9 +687,10 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use super::{
-        GuardOptions, check_url, follow_system_proxy, is_allowed_resolved_ip,
-        is_private_or_local_host, is_public_ip, is_tun_fake_ip, proxy_entry_host,
-        proxy_hosts_from_values, set_follow_system_proxy,
+        GuardError, GuardOptions, check_url, follow_system_proxy, is_allowed_resolved_ip,
+        is_private_or_local_host, is_public_ip, is_tun_fake_ip, parse_macos_scutil_proxy,
+        proxy_entry_host, proxy_hosts_from_values, resolve_host_with, set_follow_system_proxy,
+        verdict_result,
     };
 
     #[test]
@@ -710,5 +820,59 @@ mod tests {
         set_follow_system_proxy(false);
         assert!(!follow_system_proxy());
         set_follow_system_proxy(original);
+    }
+
+    #[test]
+    fn parses_macos_scutil_proxy_output() {
+        let sample = r"
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : localhost
+  HTTPSEnable : 0
+  HTTPSPort : 7890
+  HTTPSProxy : disabled.proxy.local
+  SOCKSEnable : 1
+  SOCKSPort : 7891
+  SOCKSProxy : 127.0.0.1
+}
+";
+        let values = parse_macos_scutil_proxy(sample);
+        assert_eq!(values, ["localhost", "127.0.0.1"]);
+        assert_eq!(proxy_hosts_from_values(values), ["localhost", "127.0.0.1"]);
+    }
+
+    #[test]
+    fn unresolvable_host_fails_closed_only_when_proxy_resolution_is_active() {
+        // 使用注入的解析器，避免宿主机开启 TUN Fake-IP（198.18.0.0/15）时劫持真实 DNS。
+        let host = "nxdomain.unit-test.example";
+        let verdict = resolve_host_with(host, true, |_| Err(std::io::Error::other("nxdomain")));
+        let error = verdict_result(host, verdict, true)
+            .expect_err("代理模式下无法本地解析的域名必须 fail-closed 拒绝");
+        assert!(matches!(error, GuardError::Blocked(_)));
+
+        assert!(
+            verdict_result(host, verdict, false).is_ok(),
+            "直连模式由连接期解析器兜底，预检不应误杀解析失败"
+        );
+    }
+
+    #[test]
+    fn proxy_mode_does_not_trust_cached_public_dns_verdict() {
+        use std::net::SocketAddr;
+
+        let host = "rebind.unit-test.example";
+        let first = resolve_host_with(host, false, |_| {
+            Ok(vec![SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 0))])
+        });
+        assert!(verdict_result(host, first, false).is_ok());
+
+        // 切入代理模式后不得复用直连阶段写入的公网正向缓存，必须实时重新解析并拦截内网重绑定。
+        let second = resolve_host_with(host, true, |_| {
+            Ok(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))])
+        });
+        let error = verdict_result(host, second, true)
+            .expect_err("代理模式下必须拦截 DNS Rebinding 到内网的域名");
+        assert!(matches!(error, GuardError::Blocked(_)));
     }
 }

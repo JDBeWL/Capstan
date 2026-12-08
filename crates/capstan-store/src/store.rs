@@ -377,7 +377,13 @@ fn read_collections(conn: &Connection) -> Result<Collections, StoreError> {
     let Some(payload) = payload else {
         return Ok(Collections::default());
     };
-    Ok(serde_json::from_str(&payload)?)
+    match serde_json::from_str(&payload) {
+        Ok(collections) => Ok(collections),
+        Err(err) => {
+            log::warn!("跳过损坏的歌单快照，回退为空歌单以保留其余曲库数据：{err}");
+            Ok(Collections::default())
+        }
+    }
 }
 
 /// 启动时一次读事务加载曲库、收藏、关注、最近播放与歌单。

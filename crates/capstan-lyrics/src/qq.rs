@@ -194,7 +194,7 @@ pub(crate) fn fetch(
     if let Some(content) = envelope
         .content
         .as_deref()
-        .filter(|text| !text.trim().is_empty())
+        .filter(|text| !text.trim().is_empty() && text.len() <= MAX_ENCRYPTED_QRC_BYTES)
         && let Some(text) = lyrics_helper::decrypt_qrc(content)
     {
         if contains_forbidden_xml(&text) {

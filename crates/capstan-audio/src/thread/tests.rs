@@ -112,6 +112,7 @@ fn thread(open: OpenFn) -> (AudioThread, crate::EventReceiver, Arc<Snapshot>) {
         pending_switch: None,
         loader: crate::loader::AudioLoader::spawn(),
         pending_load: None,
+        pending_seek: None,
         next_input: None,
     };
     (thread, events_rx, snapshot)
@@ -656,4 +657,134 @@ fn hotplug_of_non_default_device_emits_notice_and_updates_list() {
         )),
         "拔出非默认设备也应发出通知：{after_unplug:?}"
     );
+}
+
+#[test]
+fn toggle_play_during_pending_load_updates_state_and_autoplay() {
+    let (mut thread, events, snapshot) = thread(Box::new(|_| {
+        Ok(Box::new(NullBackend) as Box<dyn AudioBackend>)
+    }));
+    thread.pending_load = Some(super::PendingLoad {
+        input: remote_wav_input(),
+        autoplay: true,
+        deferred_next: super::DeferredNext::Unset,
+    });
+    snapshot.set_state(PlaybackState::Playing);
+
+    // 第一次 TogglePlay 必须切到暂停，并同步更新快照与状态事件。
+    thread.handle(PlayerCommand::TogglePlay);
+    assert!(
+        !thread.pending_load.as_ref().expect("pending_load").autoplay,
+        "首次切换应取消待起播"
+    );
+    assert_eq!(snapshot.state(), PlaybackState::Paused);
+    assert!(matches!(
+        events.try_recv(),
+        Some(PlayerEvent::State(PlaybackState::Paused))
+    ));
+
+    // 第二次 TogglePlay 必须切回播放，不能因为状态未刷新而再次发 Pause。
+    thread.handle(PlayerCommand::TogglePlay);
+    assert!(
+        thread.pending_load.as_ref().expect("pending_load").autoplay,
+        "再次切换应恢复待起播"
+    );
+    assert_eq!(snapshot.state(), PlaybackState::Playing);
+    assert!(matches!(
+        events.try_recv(),
+        Some(PlayerEvent::State(PlaybackState::Playing))
+    ));
+}
+
+#[test]
+fn async_seek_holds_target_position_and_suppresses_spurious_ended() {
+    struct AsyncFinishedBackend {
+        seeks: Arc<AtomicUsize>,
+        position: Duration,
+        finished: bool,
+    }
+
+    impl AudioBackend for AsyncFinishedBackend {
+        fn prefers_async_prepare(&self) -> bool {
+            true
+        }
+
+        fn load(&mut self, _path: &Path, _autoplay: bool) -> Result<Duration> {
+            Ok(Duration::from_secs(1))
+        }
+
+        fn play(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn pause(&mut self) {}
+
+        fn stop(&mut self) {}
+
+        fn seek(&mut self, _position: Duration) -> Result<()> {
+            Ok(())
+        }
+
+        fn seek_prepared(&mut self, prepared: PreparedTrack) -> Result<()> {
+            self.seeks.fetch_add(1, Ordering::Relaxed);
+            self.position = prepared.start;
+            self.finished = false;
+            Ok(())
+        }
+
+        fn set_volume(&mut self, _volume: f32) {}
+
+        fn position(&self) -> Duration {
+            self.position
+        }
+
+        fn is_finished(&self) -> bool {
+            self.finished
+        }
+    }
+
+    let seeks = Arc::new(AtomicUsize::new(0));
+    let (mut thread, events, snapshot) = thread(Box::new(|_| {
+        Err(AudioError::DeviceOpen("此用例直接使用已有后端".to_owned()))
+    }));
+    thread.backend = Some(Box::new(AsyncFinishedBackend {
+        seeks: Arc::clone(&seeks),
+        position: Duration::from_millis(950),
+        finished: true,
+    }));
+    thread.current = Some(remote_wav_input());
+    thread.seen_content = true;
+    snapshot.set_state(PlaybackState::Playing);
+    snapshot.set_duration(Duration::from_secs(1));
+    snapshot.set_position(Duration::from_millis(950));
+
+    let target = Duration::from_millis(300);
+    thread.handle(PlayerCommand::Seek(target));
+    assert!(thread.pending_seek.is_some(), "异步跳转应记录在途状态");
+    assert_eq!(snapshot.position(), target);
+
+    // 跳转响应到达前 tick 不得把位置回弹回 950ms，也不得因旧后端 finished=true 误发 Ended。
+    thread.tick();
+    assert_eq!(
+        snapshot.position(),
+        target,
+        "在途异步跳转期间进度快照不能被旧后端位置覆写回弹"
+    );
+    let during_seek = drain_events(&events);
+    assert!(
+        !during_seek
+            .iter()
+            .any(|event| matches!(event, PlayerEvent::Ended)),
+        "在途异步跳转期间不得误报 Ended：{during_seek:?}"
+    );
+
+    // 后台跳转完成后落地并解除挂起。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while seeks.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+        thread.drain_loader_responses();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(seeks.load(Ordering::Relaxed), 1, "异步跳转最终应落地到后端");
+    assert!(thread.pending_seek.is_none(), "完成后应清除挂起跳转标记");
+    assert_eq!(snapshot.position(), target);
 }

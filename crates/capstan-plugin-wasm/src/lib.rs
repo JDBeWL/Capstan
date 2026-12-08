@@ -702,9 +702,10 @@ struct PluginCustomStream {
 
 impl PluginCustomStream {
     /// 流式读取的 trap/超时说明实例 Store 可能已经不一致：驱逐缓存并计入熔断，
-    /// 让下一次调用重新实例化，而不是继续复用损坏实例。
-    fn stream_error(&self, action: &str, error: &RuntimeError) -> io::Error {
+    /// 同时标记为已关闭，避免 `Drop` 或后续读取再向损坏/卡死的实例发起调用。
+    fn stream_error(&mut self, action: &str, error: &RuntimeError) -> io::Error {
         if matches!(error, RuntimeError::Trap(_) | RuntimeError::Timeout(_)) {
+            self.closed = true;
             if let Ok(mut cache) = self.instances.lock() {
                 cache.remove(&self.cache_key);
             }
@@ -728,6 +729,12 @@ impl Drop for PluginCustomStream {
 
 impl Read for PluginCustomStream {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "插件自定义字节流因实例异常已关闭",
+            ));
+        }
         if out.is_empty() {
             return Ok(0);
         }
@@ -767,6 +774,12 @@ impl Read for PluginCustomStream {
 
 impl Seek for PluginCustomStream {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        if self.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "插件自定义字节流因实例异常已关闭",
+            ));
+        }
         if !self.seekable {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -2203,5 +2216,86 @@ default = "lossless"
         manager
             .invoke_ui_action("community.netease", "refresh_cache", "")
             .expect("执行 UI 动作");
+    }
+
+    #[test]
+    fn custom_stream_marks_closed_and_evicts_cache_after_trap() {
+        use std::collections::HashMap;
+        use std::io::Read;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().expect("临时目录");
+        let runtime = runtime(200);
+        let component = fixture_component(&runtime, "plugin");
+        let gate = PermissionGate::new(
+            "com.example.stream",
+            PermissionSet::from_spec(&PermissionSpec::default()).expect("权限"),
+        );
+        let state = HostState::new(
+            "com.example.stream",
+            gate.clone(),
+            HttpProxy::new(gate, HttpLimits::default()).expect("HTTP 代理"),
+            PluginConfig::new(),
+            PluginStorage::open(temp.path().join("storage")).expect("存储"),
+            Arc::new(MemoryVault::default()),
+            None,
+        );
+        let instance = Arc::new(Mutex::new(
+            runtime
+                .instantiate_component(&component, state)
+                .expect("实例化 dummy 组件"),
+        ));
+        let cache_key = "com.example.stream#stream".to_owned();
+        let instances = Arc::new(Mutex::new(HashMap::from([(
+            cache_key.clone(),
+            super::CachedInstance {
+                len: 0,
+                modified: None,
+                config: String::new(),
+                permissions: String::new(),
+                instance: Arc::clone(&instance),
+                last_used: 1,
+            },
+        )])));
+        let failures = Arc::new(AtomicUsize::new(0));
+        let failures_hook = Arc::clone(&failures);
+
+        let mut stream = super::PluginCustomStream {
+            instance,
+            instances: Arc::clone(&instances),
+            cache_key: cache_key.clone(),
+            on_failure: Some(Arc::new(move |_| {
+                failures_hook.fetch_add(1, Ordering::SeqCst);
+            })),
+            handle: 1,
+            total_len: Some(1024),
+            seekable: true,
+            offset: 0,
+            buf: Vec::new(),
+            buf_pos: 0,
+            closed: false,
+        };
+
+        let mut buf = [0u8; 64];
+        assert!(stream.read(&mut buf).is_err(), "dummy read_stream 应 trap");
+        assert!(
+            stream.closed,
+            "trap 后必须标记 closed=true，避免 Drop 再次调用损坏实例的 close_stream"
+        );
+        assert!(
+            !instances.lock().expect("lock").contains_key(&cache_key),
+            "trap 后必须立即从缓存驱逐损坏实例"
+        );
+        assert_eq!(failures.load(Ordering::SeqCst), 1);
+
+        // 后续再次读取应直接返回 BrokenPipe，不再重入损坏实例也不重复计数。
+        let retry = stream
+            .read(&mut buf)
+            .expect_err("已关闭的损坏流不得再次进入 WASM");
+        assert_eq!(retry.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(failures.load(Ordering::SeqCst), 1);
+
+        drop(stream);
     }
 }

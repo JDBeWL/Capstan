@@ -43,7 +43,7 @@ pub struct SharedSinkState {
     fade_target_bits: AtomicU32,
     /// 已交给设备的有效样本数。
     pub written: AtomicU64,
-    /// 当前曲目自然播完并排空时记录对应代次。只有与 [`Self::flush_epoch`] 相同
+    /// 当前曲目自然播完并排空时记录对应代次。只有与 `flush_epoch` 相同
     /// 才算「这一代播完」，避免旧曲排空后误标刚切入的新曲。
     pub finished_epoch: AtomicU64,
     /// 累计欠载样本数（仅统计推送未完工时的补白）。

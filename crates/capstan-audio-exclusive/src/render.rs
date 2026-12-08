@@ -3,7 +3,7 @@
 //! 淡入淡出按挂钟时间推进。设备停转时按帧计数走不完淡出，Stop/Pause 的状态会停滞。
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use capstan_audio::{ProducerSync, RingReader};
@@ -45,8 +45,10 @@ pub enum RenderCommand {
     Stop,
     SetVolume(f32),
     /// 环里残留的样本作废，播放位置归零；切歌与 seek 均走这条。
-    /// 读取端只在下次读的时候按世代丢掉旧的存量，新写进来的采样照常交付。
-    Flush,
+    /// 携带控制线程推进后的新代次，读取端按世代丢掉旧存量，新写进来的采样照常交付。
+    Flush {
+        epoch: u64,
+    },
     Shutdown,
 }
 
@@ -76,8 +78,11 @@ pub struct RenderShared {
     sync: ProducerSync,
     /// 已写进设备的样本数，控制线程据此算播放位置。
     pub written: Arc<AtomicU64>,
-    /// 整首自然放完。
-    pub finished: Arc<AtomicBool>,
+    /// 当前曲目自然放完并排空时写入的代次。只有与 `flush_epoch` 相等才算当前代次已放完，
+    /// 避免旧曲排空在 `Flush` 到达前误标刚切入的新曲。
+    finished_epoch: Arc<AtomicU64>,
+    /// 每次切歌或 seek 由控制线程递增；从 1 起算，`finished_epoch == 0` 表示尚未放完。
+    flush_epoch: Arc<AtomicU64>,
     /// 累计欠载采样数，即环内无数据、只能以静音填充的那部分。
     /// 仅在推送线程尚未报告完工时计入；曲尾按 `DRAIN_LINGER` 有意补齐的静音不计。
     pub starved: Arc<AtomicU64>,
@@ -95,10 +100,42 @@ impl RenderShared {
         Self {
             sync,
             written: Arc::new(AtomicU64::new(0)),
-            finished: Arc::new(AtomicBool::new(false)),
+            finished_epoch: Arc::new(AtomicU64::new(0)),
+            flush_epoch: Arc::new(AtomicU64::new(1)),
             starved: Arc::new(AtomicU64::new(0)),
             stream_starts: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// 控制线程在切歌或 seek 时同步推进代次并清零位置，返回新代次随 `RenderCommand::Flush` 下发。
+    /// 即使渲染线程在 `Flush` 到达前刚好完成旧曲排空，它写回的仍是旧代次，不会把新曲误判为已播完。
+    pub fn begin_flush(&self) -> u64 {
+        let next = self.flush_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.written.store(0, Ordering::SeqCst);
+        self.finished_epoch.store(0, Ordering::SeqCst);
+        next
+    }
+
+    /// 当前播放代次编号。
+    #[must_use]
+    pub fn current_epoch(&self) -> u64 {
+        self.flush_epoch.load(Ordering::Acquire)
+    }
+
+    /// 当前代次是否已自然放完。
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        let finished = self.finished_epoch.load(Ordering::Acquire);
+        finished != 0 && finished == self.flush_epoch.load(Ordering::Acquire)
+    }
+
+    /// 渲染线程确认本代排空后上报完工；仅当 `epoch` 仍为最新代次且首次上报时返回 `true`。
+    pub fn mark_finished(&self, epoch: u64) -> bool {
+        if epoch == 0 || self.flush_epoch.load(Ordering::Acquire) != epoch {
+            return false;
+        }
+        let previous = self.finished_epoch.swap(epoch, Ordering::SeqCst);
+        previous != epoch && self.flush_epoch.load(Ordering::Acquire) == epoch
     }
 
     /// 起一代新的推送线程，返回它的世代号。
@@ -135,6 +172,7 @@ pub fn run(
     shared: RenderShared,
     open: OpenStream,
 ) {
+    let epoch = shared.current_epoch();
     let mut renderer = Renderer {
         reader,
         stream: None,
@@ -142,6 +180,7 @@ pub fn run(
         volume: 1.0,
         fade: Fade::idle(),
         playing: false,
+        epoch,
         drain_deadline: None,
         release_deadline: None,
         shared,
@@ -216,6 +255,8 @@ struct Renderer {
     volume: f32,
     fade: Fade,
     playing: bool,
+    /// 渲染线程当前正在播放的代次，仅在收到 `RenderCommand::Flush` 后更新。
+    epoch: u64,
     /// 环已排空、正在等设备缓冲播完的时刻。
     drain_deadline: Option<Instant>,
     /// 已上报放完、独占流仍在保留的截止时刻。到点仍无新曲目则释放设备。
@@ -286,9 +327,9 @@ impl Renderer {
             }
             RenderCommand::SetVolume(volume) => self.volume = volume.clamp(0.0, 1.0),
 
-            RenderCommand::Flush => {
+            RenderCommand::Flush { epoch } => {
+                self.epoch = epoch;
                 self.shared.written.store(0, Ordering::SeqCst);
-                self.shared.finished.store(false, Ordering::SeqCst);
                 // 跳转/切歌后从静音起，随后的 `Start` 才会真正淡入，而不是停在 1.0。
                 self.fade = Fade::silent();
                 // 暂停态不 pump，上一世代的残留会一直占着水位，让新推送线程误判环已满。
@@ -513,8 +554,7 @@ impl Renderer {
             return;
         }
 
-        if !self.shared.finished.load(Ordering::Acquire) {
-            self.shared.finished.store(true, Ordering::SeqCst);
+        if self.shared.mark_finished(self.epoch) {
             self.release_deadline = Some(Instant::now() + IDLE_GRACE);
         }
     }

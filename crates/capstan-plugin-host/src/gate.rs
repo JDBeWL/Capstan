@@ -1,7 +1,7 @@
 //! 权限门控。所有宿主能力（HTTP、媒体 CDN、凭据、存储、播放控制）都必须先经过这里，
 //! 不允许插件直接拿到 `reqwest::Client` 或文件句柄。
 
-use capstan_net_guard::verify_host_resolution;
+use capstan_net_guard::{GuardError, is_system_proxy_active, verify_host_resolution_with_proxy};
 pub use capstan_net_guard::{
     PublicOnlyResolver, is_private_or_local_host, is_private_or_local_ip, is_tun_fake_ip,
 };
@@ -50,6 +50,25 @@ impl PermissionGate {
     /// 必须命中 `network` 域名白名单；回环、链路本地与私网地址默认一律拦截以防 SSRF，
     /// 仅在显式授予 `network.private` 时放行。
     pub fn authorize_url(&self, raw: &str) -> Result<Url, HostError> {
+        self.authorize_url_with_proxy(raw, default_proxy_active())
+    }
+
+    /// 同 [`Self::authorize_url`]，允许调用方显式指定代理是否生效（用于显式代理或单测直连口径）。
+    pub fn authorize_url_with_proxy(
+        &self,
+        raw: &str,
+        proxy_active: bool,
+    ) -> Result<Url, HostError> {
+        self.authorize_url_with_verifier(raw, |host| {
+            verify_host_resolution_with_proxy(host, proxy_active)
+        })
+    }
+
+    fn authorize_url_with_verifier(
+        &self,
+        raw: &str,
+        verify_dns: impl FnOnce(&str) -> Result<(), GuardError>,
+    ) -> Result<Url, HostError> {
         let url = parse_http_url(&self.plugin, raw)?;
         let host = extract_host(&self.plugin, raw, &url)?;
         // 顺序很重要：IP 字面量判定是纯字符串运算，不需要解析；权限与白名单必须
@@ -67,9 +86,9 @@ impl PermissionGate {
         }
         // 已获授权的域名再做一次解析结果复核，拦截公网域名 A 记录指向内网的写法；
         // 兼容代理软件 TUN Fake-IP（198.18.0.0/15 与 fc00::/18），不误杀正常公网域名。
-        // 系统代理生效时解析失败按 fail-closed 处理：目标由代理端解析，本地是唯一预检点。
+        // 代理生效时解析失败按 fail-closed 处理：目标由代理端解析，本地是唯一预检点。
         if !self.permissions.allows_private_network() {
-            verify_host_resolution(host)
+            verify_dns(host)
                 .map_err(|error| HostError::Network(format!("已按防 SSRF 策略拦截：{error}")))?;
         }
         Ok(url)
@@ -79,6 +98,25 @@ impl PermissionGate {
     /// `media_domains` 通配白名单，或 `media_cdn = true` 的公网 CDN 拉取。回环、链路本地
     /// 与私网地址一律按 SSRF 拦截，除非插件显式获得 `network.private` 权限访问局域网自建服务。
     pub fn authorize_media_url(&self, raw: &str) -> Result<Url, HostError> {
+        self.authorize_media_url_with_proxy(raw, default_proxy_active())
+    }
+
+    /// 同 [`Self::authorize_media_url`]，允许调用方显式指定代理是否生效。
+    pub fn authorize_media_url_with_proxy(
+        &self,
+        raw: &str,
+        proxy_active: bool,
+    ) -> Result<Url, HostError> {
+        self.authorize_media_url_with_verifier(raw, |host| {
+            verify_host_resolution_with_proxy(host, proxy_active)
+        })
+    }
+
+    fn authorize_media_url_with_verifier(
+        &self,
+        raw: &str,
+        verify_dns: impl FnOnce(&str) -> Result<(), GuardError>,
+    ) -> Result<Url, HostError> {
         let url = parse_http_url(&self.plugin, raw)?;
         let host = extract_host(&self.plugin, raw, &url)?;
         if is_private_or_local_host(host) {
@@ -98,11 +136,18 @@ impl PermissionGate {
             });
         }
         if !self.permissions.allows_private_network() {
-            verify_host_resolution(host)
+            verify_dns(host)
                 .map_err(|error| HostError::Network(format!("已按防 SSRF 策略拦截：{error}")))?;
         }
         Ok(url)
     }
+}
+
+/// 单测构建下 HTTP 客户端已显式 `.no_proxy()` 直连，预检口径同步按直连处理，
+/// 避免开发者宿主机开启系统代理时导致不可解析的 RFC 2606 测试域名误败；
+/// 显式代理场景由 `authorize_*_with_proxy(..., true)` 与 `HttpProxy::new_with_proxy` 强制 fail-closed。
+fn default_proxy_active() -> bool {
+    !cfg!(test) && is_system_proxy_active()
 }
 
 fn parse_http_url(plugin: &str, raw: &str) -> Result<Url, HostError> {
@@ -260,5 +305,29 @@ mod tests {
                 "非公网地址 {blocked} 不得被放行"
             );
         }
+    }
+
+    #[test]
+    fn proxy_mode_fails_closed_when_dns_cannot_resolve() {
+        use capstan_net_guard::GuardError;
+
+        let gate = gate(&PermissionSpec {
+            network: vec!["*.example.invalid".to_owned()],
+            media_cdn: true,
+            ..PermissionSpec::default()
+        });
+        let fail_closed = |host: &str| Err(GuardError::Blocked(format!("{host} 无法本地解析")));
+        let api_err = gate
+            .authorize_url_with_verifier("https://api.example.invalid/v1", fail_closed)
+            .expect_err("代理模式下 DNS 复核拒绝时必须拦截 API 请求");
+        assert!(matches!(api_err, HostError::Network(_)));
+
+        let media_err = gate
+            .authorize_media_url_with_verifier(
+                "https://cdn.example.invalid/track.flac",
+                fail_closed,
+            )
+            .expect_err("代理模式下 DNS 复核拒绝时必须拦截媒体请求");
+        assert!(matches!(media_err, HostError::Network(_)));
     }
 }

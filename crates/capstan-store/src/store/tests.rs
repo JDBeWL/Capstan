@@ -225,6 +225,37 @@ fn collections_keep_the_id_counter() {
 }
 
 #[test]
+fn corrupt_collections_payload_does_not_wipe_bootstrap() {
+    let dir = temp_dir("corrupt-collections");
+    let path = dir.join("test.db");
+    let mut store = Store::open(&path).unwrap();
+    let tracks = vec![track("/m/a.flac"), track("/m/b.mp3")];
+    let ids: Vec<_> = tracks.iter().map(|item| item.id).collect();
+    store.replace_tracks(&tracks, &ids).unwrap();
+    store.replace_likes(&[tracks[0].id]).unwrap();
+    store.replace_follows(&["陈屿".to_owned()]).unwrap();
+    store.replace_recents(&[tracks[1].id]).unwrap();
+    store
+        .connection()
+        .execute(
+            "INSERT OR REPLACE INTO collections (id, payload) VALUES (1, '{not-valid-json')",
+            [],
+        )
+        .unwrap();
+
+    let boot = store
+        .load_bootstrap()
+        .expect("单行歌单 JSON 损坏不能拖垮整库启动快照");
+    assert_eq!(boot.tracks.len(), 2);
+    assert_eq!(boot.likes, vec![tracks[0].id]);
+    assert_eq!(boot.follows, vec!["陈屿".to_owned()]);
+    assert_eq!(boot.recents, vec![tracks[1].id]);
+    assert_eq!(boot.collections, Collections::default());
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn analysis_requires_the_same_version_and_stamp() {
     let dir = temp_dir("analysis");
     let path = dir.join("test.db");

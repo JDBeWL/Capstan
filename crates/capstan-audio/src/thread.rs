@@ -83,6 +83,7 @@ pub(crate) fn run(
         pending_switch: None,
         loader: AudioLoader::spawn(),
         pending_load: None,
+        pending_seek: None,
         next_input: None,
     };
 
@@ -180,6 +181,8 @@ struct AudioThread {
     loader: AudioLoader,
     /// 当前在途的异步装载请求；若在返回前收到 Seek/Play/Pause/SetNext 会在此合并。
     pending_load: Option<PendingLoad>,
+    /// 当前在途的异步跳转代次；完成前不让 `tick()` 用旧后端位置覆写快照或误报 `Ended`。
+    pending_seek: Option<u64>,
     /// 预载下一首的完整媒体入口。换段时按 `display_path` 匹配接管，
     /// 避免只凭路径重建而丢失请求头、格式提示、续签器与 `UrlGuard`。
     next_input: Option<MediaInput>,
@@ -252,6 +255,7 @@ impl AudioThread {
         self.next_input = None;
         // 用户显式装载。上一次打不开不代表这次也不行，必须先给设备一次机会。
         self.open_failed = false;
+        self.pending_seek = None;
         self.loader.cancel_preload();
         if self.use_async_loader() {
             let generation = self.loader.next_load_gen();
@@ -277,6 +281,12 @@ impl AudioThread {
                 start: Duration::ZERO,
                 autoplay,
             }) {
+                self.snapshot.set_state(if autoplay {
+                    PlaybackState::Playing
+                } else {
+                    PlaybackState::Paused
+                });
+                self.emit_state();
                 return;
             }
             self.pending_load = None;
@@ -341,6 +351,7 @@ impl AudioThread {
                 if self.loader.current_load_gen() != generation {
                     return;
                 }
+                self.pending_seek = None;
                 self.set_buffering(false, None);
                 let pending = self.pending_load.take();
                 let effective_autoplay = pending.as_ref().map_or(autoplay, |p| p.autoplay);
@@ -411,6 +422,7 @@ impl AudioThread {
                 if self.loader.current_load_gen() != generation {
                     return;
                 }
+                self.pending_seek = None;
                 match result {
                     Ok(prepared) => {
                         let prepared = *prepared;
@@ -418,6 +430,7 @@ impl AudioThread {
                         match self.backend().map(|b| b.seek_prepared(prepared)) {
                             Some(Ok(())) => {
                                 self.snapshot.set_position(target);
+                                self.seen_content = false;
                                 self.ended_reported = false;
                             }
                             Some(Err(err)) => {
@@ -462,6 +475,7 @@ impl AudioThread {
                     return;
                 }
                 self.pending_load = None;
+                self.pending_seek = None;
                 let (from, to) = match result {
                     Ok(pair) => *pair,
                     Err(err) => {
@@ -624,6 +638,7 @@ impl AudioThread {
         }
         self.loader.cancel_all();
         self.pending_load = None;
+        self.pending_seek = None;
         self.backend = None;
         self.open_failed = false;
         self.output_mode = wanted;
@@ -661,6 +676,7 @@ impl AudioThread {
         if !matches!(input, MediaInput::Local(_)) && self.use_async_loader() {
             let generation = self.loader.next_load_gen();
             self.loader.cancel_preload();
+            self.pending_seek = None;
             self.pending_load = Some(PendingLoad {
                 input: input.clone(),
                 autoplay: playing,
@@ -1064,6 +1080,7 @@ impl AudioThread {
                 plan,
             } => {
                 self.open_failed = false;
+                self.pending_seek = None;
                 self.loader.cancel_preload();
                 if self.use_async_loader() {
                     let generation = self.loader.next_load_gen();
@@ -1079,6 +1096,8 @@ impl AudioThread {
                         to,
                         plan,
                     }) {
+                        self.snapshot.set_state(PlaybackState::Playing);
+                        self.emit_state();
                         return;
                     }
                     self.pending_load = None;
@@ -1176,6 +1195,8 @@ impl AudioThread {
             PlayerCommand::Play => {
                 if let Some(pending) = self.pending_load.as_mut() {
                     pending.autoplay = true;
+                    self.snapshot.set_state(PlaybackState::Playing);
+                    self.emit_state();
                     return;
                 }
                 // 远程曲目的后端只保留 display_path（`https://` / `plugin://`），Stop→Play
@@ -1213,6 +1234,8 @@ impl AudioThread {
             PlayerCommand::Pause => {
                 if let Some(pending) = self.pending_load.as_mut() {
                     pending.autoplay = false;
+                    self.snapshot.set_state(PlaybackState::Paused);
+                    self.emit_state();
                     return;
                 }
                 // 空闲态不要为了暂停去懒打开音频设备。
@@ -1224,7 +1247,11 @@ impl AudioThread {
             }
 
             PlayerCommand::TogglePlay => {
-                let next = if self.snapshot.state().is_playing() {
+                let playing = self.pending_load.as_ref().map_or_else(
+                    || self.snapshot.state().is_playing(),
+                    |pending| pending.autoplay,
+                );
+                let next = if playing {
                     PlayerCommand::Pause
                 } else {
                     PlayerCommand::Play
@@ -1235,6 +1262,7 @@ impl AudioThread {
             PlayerCommand::Stop => {
                 self.loader.cancel_all();
                 self.pending_load = None;
+                self.pending_seek = None;
                 self.set_buffering(false, None);
                 let ok = match self.backend.as_deref_mut() {
                     Some(backend) => {
@@ -1286,13 +1314,14 @@ impl AudioThread {
                 {
                     self.loader.cancel_preload();
                     let generation = self.loader.next_load_gen();
-                    let _ = self.loader.send(LoadRequest::Seek {
+                    if self.loader.send(LoadRequest::Seek {
                         generation,
                         input,
                         position,
-                    });
-                    self.snapshot.set_position(position);
-                    self.ended_reported = false;
+                    }) {
+                        self.pending_seek = Some(generation);
+                        self.snapshot.set_position(position);
+                    }
                     return;
                 }
                 let result = self.backend().map(|b| b.seek(position));
@@ -1374,6 +1403,7 @@ impl AudioThread {
                     // 界面收到 Error 会先把状态显示成 Idle；这里把音频线程的真实状态补发一次。
                     self.emit_state();
                     // 流已经断了，不能再把下一拍的空缓冲判成自然播完。
+                    self.pending_seek = None;
                     self.seen_content = false;
                     self.ended_reported = true;
                 }
@@ -1427,14 +1457,9 @@ impl AudioThread {
             }
         }
 
-        // 远程异步装载期间（断流重建或切设备恢复），后端为空或已停止，进度只由
-        // `handle_loader_response` 的 `Loaded` 回写。这里若继续读空后端，会把刚存下
-        // 的续播点每 50ms 覆盖成 0:00，并提前把 `seen_content` 置真。
-        if self
-            .pending_load
-            .as_ref()
-            .is_some_and(|pending| pending.input.is_remote())
-        {
+        // 异步装载或异步跳转在途期间，旧后端仍可能停在旧位置、空缓冲或刚好播到尾帧：
+        // 这里跳过位置回写与自然播完检测，防止进度条回弹或误发 `Ended` 跳歌。
+        if self.pending_load.is_some() || self.pending_seek.is_some() {
             return;
         }
 

@@ -49,6 +49,8 @@ pub struct HttpProxy {
     gate: PermissionGate,
     client: Client,
     limits: HttpLimits,
+    /// 是否显式注入了代理；显式代理下预检一律按代理模式 fail-closed 处理。
+    explicit_proxy: bool,
 }
 
 impl HttpProxy {
@@ -105,11 +107,12 @@ impl HttpProxy {
             gate,
             client,
             limits,
+            explicit_proxy: proxy_url.is_some(),
         })
     }
 
     pub fn fetch(&self, request: HostRequest) -> Result<HostResponse, HostError> {
-        let url = self.gate.authorize_url(&request.url)?;
+        // 先校验请求体大小，避免超大请求体还触发阻塞式 DNS 预检。
         if request
             .body
             .as_ref()
@@ -120,6 +123,11 @@ impl HttpProxy {
                 self.limits.max_request_bytes
             )));
         }
+        let proxy_active =
+            self.explicit_proxy || (!cfg!(test) && capstan_net_guard::is_system_proxy_active());
+        let url = self
+            .gate
+            .authorize_url_with_proxy(&request.url, proxy_active)?;
         let method = reqwest::Method::from_bytes(request.method.as_bytes())
             .map_err(|error| HostError::Network(error.to_string()))?;
         let mut headers = HeaderMap::new();

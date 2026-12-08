@@ -1071,16 +1071,15 @@ fn apply_pending_db(
             }
         }
         Err(err) => {
-            log::warn!("数据库事务提交失败，已回滚（任务保留重试）：{err}");
             let _ = db.connection().execute_batch("ROLLBACK");
-            // 整批回滚，`applied` 里的任务同样没有落盘，保留在队列里。
+            // 整批回滚，`applied` 里的任务同样没有落盘，按错误类型决定保留重试或丢弃。
             if is_transient_sqlite_error(&err) {
                 // 提交持续被锁也要计入重试上限，否则会永久退避重试。
-                log::warn!("数据库事务提交失败，保留队列重试：{err}");
+                log::warn!("数据库事务提交失败，已回滚并保留队列重试：{err}");
                 let _ = count_transient_failure(pending, "事务提交");
             } else {
                 log::error!(
-                    "数据库事务提交遇到永久性错误，丢弃本批 {} 项写入：{err}",
+                    "数据库事务提交遇到永久性错误，已回滚并丢弃本批 {} 项写入：{err}",
                     pending.len()
                 );
                 pending.clear();

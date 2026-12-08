@@ -641,11 +641,18 @@ impl PluginCenterView {
                         view.status = Some(format!("{id_owned} 已是最新版本 v{version}"));
                     }
                     Ok(PluginUpdateCheck::Available(pending)) => {
-                        view.status = Some(format!(
-                            "发现新版本 {} v{}，请确认权限变更后升级。",
-                            pending.name, pending.version
-                        ));
-                        view.pending = Some(*pending);
+                        if pending.id == id_owned {
+                            view.status = Some(format!(
+                                "发现新版本 {} v{}，请确认权限变更后升级。",
+                                pending.name, pending.version
+                            ));
+                            view.pending = Some(*pending);
+                        } else {
+                            view.status = Some(format!(
+                                "检查更新失败：远端包 ID 为 {}，与当前插件 {id_owned} 不一致，已拒绝更新",
+                                pending.id
+                            ));
+                        }
                     }
                     Err(error) => {
                         view.status = Some(format!("检查更新失败：{error}"));

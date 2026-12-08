@@ -12,7 +12,7 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::units::Timestamp;
+use symphonia::core::units::{Duration as SymphoniaDuration, Time, TimeBase, Timestamp};
 
 use crate::error::{AudioError, Result};
 use crate::net::MediaInput;
@@ -155,6 +155,7 @@ impl MediaSource for PrefixedMediaSource {
 /// 一个音轨的 symphonia 解码器。实现 [`Iterator`]，逐样本输出交错 f32，声道数与声源一致。
 pub struct SymphoniaDecoder {
     sample_rate: u32,
+    time_base: Option<TimeBase>,
     total_duration: Option<Duration>,
     seekable: bool,
     state: DecoderState,
@@ -164,7 +165,8 @@ pub struct SymphoniaDecoder {
     decoder: Option<Box<dyn symphonia::core::codecs::audio::AudioDecoder>>,
     format: Option<Box<dyn FormatReader>>,
     track_id: Option<u32>,
-    current_sample: u64,
+    /// 解码器初始化前收到的跳转目标，留待 `initialize` 执行 `SeekTo::Time`。
+    pending_seek: Option<Duration>,
     /// `SeekMode::Accurate` 落到目标帧所在包头后，需要丢弃的前导样本数（交错后）。
     skip_samples: usize,
     source_channels: u16,
@@ -245,15 +247,11 @@ impl SymphoniaDecoder {
         // 声道数同样取自容器头；写 0 的畸形头退成单声道，因它会同时充当除数与帧长。
         let source_channels = (params.channels.as_ref().map_or(2, Channels::count) as u16).max(1);
 
-        // 时长只按容器声明的采样率算。用 CD 级的 44.1kHz 推断未知采样率的流，
-        // 会得到一个看似合理、实际错误的秒数。`try_from_secs_f64` 拦截的是 inf / NaN。
+        let time_base = track.time_base;
+        // 优先用容器声明的帧数与采样率；若容器未提供 `num_frames`（如部分 Matroska / MPEG-TS），
+        // 再按 `track.duration` 与轨道 `time_base` 折算真实时长。
         let total_duration = if seekable {
-            match (track.num_frames, stated_rate) {
-                (Some(frames), Some(rate)) => {
-                    Duration::try_from_secs_f64(frames as f64 / f64::from(rate)).ok()
-                }
-                _ => None,
-            }
+            compute_total_duration(track.num_frames, stated_rate, track.duration, time_base)
         } else {
             None
         };
@@ -265,6 +263,7 @@ impl SymphoniaDecoder {
 
         Ok(Self {
             sample_rate,
+            time_base,
             total_duration,
             seekable,
             state: DecoderState::Uninitialized,
@@ -274,7 +273,7 @@ impl SymphoniaDecoder {
             decoder: None,
             format: Some(format),
             track_id: Some(track_id),
-            current_sample: 0,
+            pending_seek: None,
             skip_samples: 0,
             source_channels,
             decoded_samples: 0,
@@ -351,24 +350,27 @@ impl SymphoniaDecoder {
         if !self.seekable {
             return Err(AudioError::Seek("直播流不支持跳转".to_owned()));
         }
-        let target_ts = (time.as_secs_f64() * f64::from(self.sample_rate)) as u64;
 
         if let (Some(format), Some(decoder), Some(track_id)) =
             (self.format.as_mut(), self.decoder.as_mut(), self.track_id)
         {
-            let seek_to = SeekTo::Timestamp {
-                ts: Timestamp::new(timestamp_of(target_ts)),
-                track_id,
+            // 使用 `SeekTo::Time` 让容器层自行按轨道 `time_base` 换算时间戳，
+            // 避免 Matroska（1/1000）或 MPEG-TS（1/90000）把样本帧号误当容器 tick。
+            let seek_to = SeekTo::Time {
+                time: symphonia_time(time),
+                track_id: Some(track_id),
             };
             match format.seek(SeekMode::Accurate, seek_to) {
                 Ok(seeked) => {
                     // 状态只在 symphonia 的 seek 成功后才改；失败时保持原样，调用方还能继续播。
-                    self.current_sample = target_ts;
-                    let overshoot = seeked
-                        .required_ts
-                        .get()
-                        .saturating_sub(seeked.actual_ts.get());
-                    self.skip_samples = overshoot as usize * usize::from(self.buffer.channels);
+                    self.pending_seek = None;
+                    self.skip_samples = overshoot_samples(
+                        seeked.required_ts,
+                        seeked.actual_ts,
+                        self.time_base,
+                        self.sample_rate,
+                        self.buffer.channels,
+                    );
                     self.buffer.clear();
                     decoder.reset();
                     self.state = DecoderState::Ready;
@@ -377,7 +379,7 @@ impl SymphoniaDecoder {
                 Err(err) => Err(AudioError::Seek(format!("{err:?}"))),
             }
         } else {
-            self.current_sample = target_ts;
+            self.pending_seek = Some(time);
             self.buffer.clear();
             self.state = DecoderState::Uninitialized;
             Ok(())
@@ -399,20 +401,24 @@ impl SymphoniaDecoder {
             .make_audio_decoder(params, &options)
             .map_err(|err| AudioError::DecoderCreate(err.to_string()))?;
 
-        if self.current_sample > 0 && self.seekable {
-            let seek_to = SeekTo::Timestamp {
-                ts: Timestamp::new(timestamp_of(self.current_sample)),
-                track_id,
+        if let Some(target) = self.pending_seek.take()
+            && !target.is_zero()
+            && self.seekable
+        {
+            let seek_to = SeekTo::Time {
+                time: symphonia_time(target),
+                track_id: Some(track_id),
             };
             if let Ok(seeked) = format.seek(SeekMode::Accurate, seek_to) {
-                let overshoot = seeked
-                    .required_ts
-                    .get()
-                    .saturating_sub(seeked.actual_ts.get());
-                self.skip_samples = overshoot as usize * usize::from(self.buffer.channels);
+                self.skip_samples = overshoot_samples(
+                    seeked.required_ts,
+                    seeked.actual_ts,
+                    self.time_base,
+                    self.sample_rate,
+                    self.buffer.channels,
+                );
                 decoder.reset();
             } else {
-                self.current_sample = 0;
                 self.skip_samples = 0;
             }
         }
@@ -561,11 +567,7 @@ impl Iterator for SymphoniaDecoder {
             return None;
         }
 
-        let sample = self.buffer.next();
-        if sample.is_some() {
-            self.current_sample += 1;
-        }
-        sample
+        self.buffer.next()
     }
 }
 
@@ -573,14 +575,72 @@ fn log_error_once(message: &str) {
     log::warn!("[capstan-audio] 解码中止：{message}");
 }
 
-/// 采样序号转 `Timestamp` 要的 `i64`。溢出时钳到上限，不 panic。
-fn timestamp_of(sample: u64) -> i64 {
-    i64::try_from(sample).unwrap_or(i64::MAX)
+fn compute_total_duration(
+    num_frames: Option<u64>,
+    stated_rate: Option<u32>,
+    track_duration: Option<SymphoniaDuration>,
+    time_base: Option<TimeBase>,
+) -> Option<Duration> {
+    if let (Some(frames), Some(rate)) = (num_frames, stated_rate) {
+        return Duration::try_from_secs_f64(frames as f64 / f64::from(rate)).ok();
+    }
+    let (Some(dur), Some(tb)) = (track_duration, time_base) else {
+        return None;
+    };
+    let time = tb.calc_duration(dur)?;
+    let (secs, nanos) = time.parts();
+    u64::try_from(secs)
+        .ok()
+        .map(|secs| Duration::new(secs, nanos))
+}
+
+fn symphonia_time(duration: Duration) -> Time {
+    let secs = i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
+    Time::try_new(secs, duration.subsec_nanos()).unwrap_or(Time::MAX)
+}
+
+/// 将 `SeekedTo` 返回的 `required_ts - actual_ts`（按容器 `time_base` 计）换算成需要跳过的交错样本数。
+fn overshoot_samples(
+    required_ts: Timestamp,
+    actual_ts: Timestamp,
+    time_base: Option<TimeBase>,
+    sample_rate: u32,
+    channels: u16,
+) -> usize {
+    let delta = required_ts.get().saturating_sub(actual_ts.get());
+    if delta <= 0 {
+        return 0;
+    }
+    let ticks = u128::from(delta.cast_unsigned());
+    let frames = match time_base {
+        Some(tb) => {
+            let numer = u128::from(tb.numer.get());
+            let denom = u128::from(tb.denom.get());
+            let rate = u128::from(sample_rate);
+            // 用有理数精确四舍五入：`(ticks * numer * rate + denom / 2) / denom`。
+            // 当 `time_base == 1/sample_rate` 时恒等于 `ticks`，零精度损失。
+            ticks
+                .saturating_mul(numer)
+                .saturating_mul(rate)
+                .saturating_add(denom / 2)
+                / denom
+        }
+        None => ticks,
+    };
+    usize::try_from(frames)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(usize::from(channels))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SymphoniaDecoder, buffer_samples};
+    use std::time::Duration;
+
+    use symphonia::core::units::{Duration as SymphoniaDuration, TimeBase, Timestamp};
+
+    use super::{
+        SymphoniaDecoder, buffer_samples, compute_total_duration, overshoot_samples, symphonia_time,
+    };
 
     /// 容量必须夹在可用区间里。采样率直接取自文件头，坏数据可以是任意 u32。
     #[test]
@@ -628,5 +688,87 @@ mod tests {
         );
         assert!((samples[2] - samples[0]).abs() < 1e-6);
         assert!((samples[3] - samples[1]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn overshoot_converts_container_timebase_ticks_to_interleaved_samples() {
+        // 采样率时基（FLAC / WAV）：1 tick = 1 帧，精确保持原值。
+        let sample_tb = TimeBase::try_from_recip(44_100).expect("44.1kHz 时基");
+        assert_eq!(
+            overshoot_samples(
+                Timestamp::new(1_250),
+                Timestamp::new(1_000),
+                Some(sample_tb),
+                44_100,
+                2
+            ),
+            500
+        );
+
+        // Matroska / WebM（1/1000）：10 ticks = 10 ms = 480 帧 @48kHz = 960 交错样本。
+        let mka_tb = TimeBase::try_from_recip(1_000).expect("1ms 时基");
+        assert_eq!(
+            overshoot_samples(
+                Timestamp::new(10_010),
+                Timestamp::new(10_000),
+                Some(mka_tb),
+                48_000,
+                2
+            ),
+            960
+        );
+
+        // MPEG-TS / HLS（1/90000）：900 ticks = 10 ms = 480 帧 @48kHz = 960 交错样本。
+        let ts_tb = TimeBase::try_from_recip(90_000).expect("90kHz 时基");
+        assert_eq!(
+            overshoot_samples(
+                Timestamp::new(900_900),
+                Timestamp::new(900_000),
+                Some(ts_tb),
+                48_000,
+                2
+            ),
+            960
+        );
+
+        // 实际落点不早于目标时不跳过样本。
+        assert_eq!(
+            overshoot_samples(
+                Timestamp::new(500),
+                Timestamp::new(600),
+                Some(mka_tb),
+                48_000,
+                2
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn total_duration_falls_back_to_container_duration_and_timebase() {
+        let mka_tb = TimeBase::try_from_recip(1_000).expect("1ms 时基");
+        assert_eq!(
+            compute_total_duration(
+                None,
+                Some(48_000),
+                Some(SymphoniaDuration::new(12_500)),
+                Some(mka_tb)
+            ),
+            Some(Duration::from_millis(12_500))
+        );
+
+        let ts_tb = TimeBase::try_from_recip(90_000).expect("90kHz 时基");
+        assert_eq!(
+            compute_total_duration(
+                None,
+                Some(48_000),
+                Some(SymphoniaDuration::new(900_000)),
+                Some(ts_tb)
+            ),
+            Some(Duration::from_secs(10))
+        );
+
+        let t = symphonia_time(Duration::new(12, 345_000_000));
+        assert_eq!(t.parts(), (12, 345_000_000));
     }
 }

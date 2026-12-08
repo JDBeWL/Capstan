@@ -249,7 +249,10 @@ pub fn find_package_root(
     subpath: Option<&str>,
     manifest: &str,
 ) -> Result<PathBuf, PkgError> {
-    if let Some(subpath) = subpath {
+    let subpath = subpath
+        .map(|raw| normalize_entry_name(raw, 16))
+        .transpose()?;
+    if let Some(subpath) = subpath.as_deref() {
         let direct = root.join(subpath);
         if direct.join(manifest).is_file() {
             return Ok(direct);
@@ -286,8 +289,7 @@ pub fn find_package_root(
         }
     }
 
-    if let Some(subpath) = subpath {
-        let wanted = subpath.trim_matches('/').replace('\\', "/");
+    if let Some(wanted) = subpath.as_deref() {
         let matches: Vec<PathBuf> = candidates
             .into_iter()
             .filter(|dir| {
@@ -471,5 +473,28 @@ mod tests {
         let error = extract_zip(&zip_path, &temp.path().join("out"), &limits)
             .expect_err("超过单文件上限必须拒绝");
         assert!(error.to_string().contains("上限"), "{error}");
+    }
+
+    #[test]
+    fn find_package_root_rejects_unsafe_subpath() {
+        use std::fs;
+
+        use crate::PkgError;
+
+        let temp = tempfile::tempdir().expect("临时目录");
+        let extracted = temp.path().join("extracted");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&extracted).expect("extracted");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("theme.toml"), "id = \"outside\"").expect("outside manifest");
+
+        for bad in ["../outside", "/etc/passwd", r"C:\Windows", "a/../outside"] {
+            let error = find_package_root(&extracted, Some(bad), "theme.toml")
+                .expect_err("不安全子路径必须在直接拼接前被拒绝");
+            assert!(
+                matches!(error, PkgError::UnsafeEntry(_)),
+                "{bad:?} 应返回 UnsafeEntry，实际为：{error}"
+            );
+        }
     }
 }

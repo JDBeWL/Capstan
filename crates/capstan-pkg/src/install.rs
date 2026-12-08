@@ -17,9 +17,7 @@ use crate::release::{fetch_expected_sha256, fetch_release_assets};
 use crate::safe_zip::{ExtractLimits, extract_zip, find_package_root};
 use crate::source::SourceRecord;
 use crate::stage::{StagedPackage, commit_with_source, stage_dir, stage_zip};
-#[cfg(test)]
-use crate::url::RepoRef;
-use crate::url::{PackageKind, ParsedSource, Provider, parse_source};
+use crate::url::{PackageKind, ParsedSource, Provider, RepoRef, parse_source};
 use capstan_plugin_api::{PermissionDelta, PermissionSet, PluginManifest};
 
 /// 进程内递增序号，与 PID 一起拼进临时目录/文件名，避免同一纳秒内的并发安装互相覆盖。
@@ -592,7 +590,36 @@ pub fn check_and_prepare_plugin_update(
             "本地导入的插件没有远端仓库地址，请重新选择本地新包覆盖安装".to_owned(),
         ));
     }
+    let installed_id = read_installed_plugin_id(plugin_dir);
     let pending = prepare_plugin_from_link(&record.repo_url, plugins_root, host_api, host_capstan)?;
+    finalize_plugin_update_check(&record, installed_id.as_deref(), pending)
+}
+
+fn read_installed_plugin_id(plugin_dir: &Path) -> Option<String> {
+    let source = fs::read_to_string(plugin_dir.join("manifest.toml")).ok()?;
+    let manifest = PluginManifest::parse(&source).ok()?;
+    Some(manifest.id.as_str().to_owned())
+}
+
+fn finalize_plugin_update_check(
+    record: &SourceRecord,
+    installed_id: Option<&str>,
+    pending: PendingPluginInstall,
+) -> Result<PluginUpdateCheck, PkgError> {
+    // 优先校验已安装目录清单里的真实插件 ID，防止被篡改的 source.json 或劫持的远端包跨目录覆盖其他插件。
+    let expected_id = installed_id.unwrap_or(record.package_id.as_str());
+    if record.package_id != expected_id {
+        return Err(PkgError::PackageIdMismatch {
+            expected: expected_id.to_owned(),
+            actual: record.package_id.clone(),
+        });
+    }
+    if pending.id != expected_id {
+        return Err(PkgError::PackageIdMismatch {
+            expected: expected_id.to_owned(),
+            actual: pending.id.clone(),
+        });
+    }
     if pending.version == record.version && pending.sha256.eq_ignore_ascii_case(&record.sha256) {
         let version = pending.version.clone();
         drop(pending);
@@ -803,20 +830,55 @@ pub fn install_themes_from_link(
             &extracted,
             &ExtractLimits::for_kind(PackageKind::Theme),
         )?;
-        if let Some(index_path) = find_named(&extracted, "capstan-repo.toml", 0) {
-            let source = fs::read_to_string(&index_path).map_err(|source| PkgError::Io {
-                path: index_path.clone(),
-                source,
-            })?;
-            let index = RepoIndex::parse(&source)?;
+        install_themes_from_extracted_tree(&extracted, repo, input, themes_root)
+    })();
+    let _ = fs::remove_dir_all(&work);
+    result
+}
+
+fn normalize_repo_subpath(raw: &str) -> String {
+    raw.trim().replace('\\', "/").trim_matches('/').to_owned()
+}
+
+fn entry_matches_subpath(entry_path: &str, subpath: &str) -> bool {
+    let entry = normalize_repo_subpath(entry_path);
+    let target = normalize_repo_subpath(subpath);
+    if target.is_empty() {
+        return true;
+    }
+    entry == target
+        || entry
+            .strip_prefix(&target)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn install_themes_from_extracted_tree(
+    extracted: &Path,
+    repo: &RepoRef,
+    input: &str,
+    themes_root: &Path,
+) -> Result<Vec<InstalledTheme>, PkgError> {
+    let reference = repo.git_ref.clone().or_else(|| repo.release_tag.clone());
+    if let Some(index_path) = find_named(extracted, "capstan-repo.toml", 0) {
+        let source = fs::read_to_string(&index_path).map_err(|source| PkgError::Io {
+            path: index_path.clone(),
+            source,
+        })?;
+        let index = RepoIndex::parse(&source)?;
+        let matching_entries: Vec<_> = index
+            .packages
+            .iter()
+            .filter(|entry| entry.kind == PackageKind::Theme)
+            .filter(|entry| {
+                repo.subpath
+                    .as_deref()
+                    .is_none_or(|subpath| entry_matches_subpath(&entry.path, subpath))
+            })
+            .collect();
+        if !matching_entries.is_empty() {
             let mut installed = Vec::new();
-            let reference = repo.git_ref.clone().or_else(|| repo.release_tag.clone());
-            for entry in index
-                .packages
-                .iter()
-                .filter(|entry| entry.kind == PackageKind::Theme)
-            {
-                let root = find_package_root(&extracted, Some(&entry.path), "theme.toml")?;
+            for entry in matching_entries {
+                let root = find_package_root(extracted, Some(&entry.path), "theme.toml")?;
                 installed.push(install_dir(
                     &root,
                     themes_root,
@@ -826,24 +888,23 @@ pub fn install_themes_from_link(
                     Some(entry.path.clone()),
                 )?);
             }
-            if installed.is_empty() {
-                return Err(PkgError::MissingRoot("仓库索引里没有主题包".to_owned()));
-            }
-            Ok(installed)
-        } else {
-            let root = find_package_root(&extracted, repo.subpath.as_deref(), "theme.toml")?;
-            Ok(vec![install_dir(
-                &root,
-                themes_root,
-                repo.provider,
-                input,
-                repo.git_ref.clone().or_else(|| repo.release_tag.clone()),
-                repo.subpath.clone(),
-            )?])
+            return Ok(installed);
         }
-    })();
-    let _ = fs::remove_dir_all(&work);
-    result
+        // 未指定子目录且索引里没有任何主题包时直接报错；指定了子目录但索引未收录时，
+        // 回退按单包路径查找该子目录（若子目录无效则由 find_package_root 报错）。
+        if repo.subpath.is_none() {
+            return Err(PkgError::MissingRoot("仓库索引里没有主题包".to_owned()));
+        }
+    }
+    let root = find_package_root(extracted, repo.subpath.as_deref(), "theme.toml")?;
+    Ok(vec![install_dir(
+        &root,
+        themes_root,
+        repo.provider,
+        input,
+        reference,
+        repo.subpath.clone(),
+    )?])
 }
 
 fn find_named(root: &Path, name: &str, depth: usize) -> Option<PathBuf> {
@@ -1486,5 +1547,160 @@ entrypoint = "plugin.wasm"
                 .expect("选择带 dist/*.capstan-pkg 的插件仓库目录应直接解析成功");
         assert_eq!(pending.id, "com.example.demo");
         assert_eq!(pending.version, "1.0.0");
+    }
+
+    #[test]
+    fn plugin_update_check_rejects_mismatched_package_id_and_cleans_staging() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let source = temp.path().join("other-plugin");
+        fs::create_dir_all(&source).expect("源目录");
+        fs::write(
+            source.join("manifest.toml"),
+            PLUGIN
+                .replace("com.example.test", "com.example.hijacked")
+                .replace("version = \"1.0.0\"", "version = \"2.0.0\""),
+        )
+        .expect("清单");
+        fs::write(source.join("plugin.wasm"), b"\0asm").expect("入口");
+
+        let plugins = temp.path().join("plugins");
+        let pending =
+            super::prepare_plugin_from_path(&source.to_string_lossy(), &plugins, "0.1.0", "0.9.0")
+                .expect("应能暂存远端包");
+        let staging_dir = pending.staged.staging_dir.clone();
+        assert!(staging_dir.exists());
+
+        let record = SourceRecord {
+            schema_version: 1,
+            package_id: "com.example.original".to_owned(),
+            kind: crate::url::PackageKind::Plugin,
+            repo_url: "https://github.com/example/original".to_owned(),
+            provider: crate::url::Provider::GitHub,
+            ref_spec: None,
+            subpath: None,
+            version: "1.0.0".to_owned(),
+            sha256: "0".repeat(64),
+            installed_at_unix: 0,
+            permissions: Vec::new(),
+        };
+
+        let error =
+            super::finalize_plugin_update_check(&record, Some("com.example.original"), pending)
+                .expect_err("远端更新包 ID 与当前插件不一致时必须拒绝");
+        assert!(matches!(
+            error,
+            PkgError::PackageIdMismatch {
+                ref expected,
+                ref actual
+            } if expected == "com.example.original" && actual == "com.example.hijacked"
+        ));
+        assert!(
+            !staging_dir.exists(),
+            "拒绝更新后必须通过 Drop 自动清理暂存目录"
+        );
+    }
+
+    #[test]
+    fn install_themes_from_indexed_repo_respects_subpath() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let extracted = temp.path().join("extracted");
+        let repo_root = extracted.join("themes-repo-main");
+        let alpha = repo_root.join("themes").join("alpha");
+        let beta = repo_root.join("themes").join("beta");
+        let unlisted = repo_root.join("themes").join("unlisted");
+        fs::create_dir_all(&alpha).expect("alpha");
+        fs::create_dir_all(&beta).expect("beta");
+        fs::create_dir_all(&unlisted).expect("unlisted");
+
+        fs::write(
+            repo_root.join("capstan-repo.toml"),
+            r#"
+schema_version = 1
+
+[[packages]]
+id = "test.alpha"
+kind = "theme"
+path = "themes/alpha"
+
+[[packages]]
+id = "test.beta"
+kind = "theme"
+path = "themes/beta"
+"#,
+        )
+        .expect("写索引");
+        fs::write(
+            alpha.join("theme.toml"),
+            THEME.replace("test.local", "test.alpha"),
+        )
+        .expect("alpha");
+        fs::write(
+            beta.join("theme.toml"),
+            THEME.replace("test.local", "test.beta"),
+        )
+        .expect("beta");
+        fs::write(
+            unlisted.join("theme.toml"),
+            THEME.replace("test.local", "test.unlisted"),
+        )
+        .expect("unlisted");
+
+        let make_repo = |subpath: Option<&str>| crate::url::RepoRef {
+            provider: crate::url::Provider::GitHub,
+            host: "github.com".to_owned(),
+            repo: "owner/themes-repo".to_owned(),
+            git_ref: Some("main".to_owned()),
+            subpath: subpath.map(str::to_owned),
+            release_tag: None,
+        };
+
+        // 1. 指定子目录时，即使存在 capstan-repo.toml 也只安装该子目录主题。
+        let only_alpha_dir = temp.path().join("themes-alpha");
+        let installed_alpha = super::install_themes_from_extracted_tree(
+            &extracted,
+            &make_repo(Some("themes/alpha")),
+            "https://github.com/owner/themes-repo/tree/main/themes/alpha",
+            &only_alpha_dir,
+        )
+        .expect("应仅安装指定子目录主题");
+        let ids: Vec<&str> = installed_alpha.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["test.alpha"]);
+
+        // 2. 子目录未列入索引但本身是合法主题目录时，回退单包安装。
+        let unlisted_dir = temp.path().join("themes-unlisted");
+        let installed_unlisted = super::install_themes_from_extracted_tree(
+            &extracted,
+            &make_repo(Some("themes/unlisted")),
+            "https://github.com/owner/themes-repo/tree/main/themes/unlisted",
+            &unlisted_dir,
+        )
+        .expect("未列入索引的合法子目录应回退单包安装");
+        let ids: Vec<&str> = installed_unlisted.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["test.unlisted"]);
+
+        // 3. 子目录不存在时直接报错，不得静默安装全仓主题。
+        let missing_dir = temp.path().join("themes-missing");
+        assert!(
+            super::install_themes_from_extracted_tree(
+                &extracted,
+                &make_repo(Some("themes/missing")),
+                "https://github.com/owner/themes-repo/tree/main/themes/missing",
+                &missing_dir,
+            )
+            .is_err()
+        );
+
+        // 4. 未指定子目录时保持安装索引内全部主题。
+        let all_dir = temp.path().join("themes-all");
+        let installed_all = super::install_themes_from_extracted_tree(
+            &extracted,
+            &make_repo(None),
+            "https://github.com/owner/themes-repo",
+            &all_dir,
+        )
+        .expect("无子目录时应安装索引全部主题");
+        let mut all_ids: Vec<&str> = installed_all.iter().map(|t| t.id.as_str()).collect();
+        all_ids.sort_unstable();
+        assert_eq!(all_ids, ["test.alpha", "test.beta"]);
     }
 }

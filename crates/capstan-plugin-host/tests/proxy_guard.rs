@@ -55,6 +55,43 @@ fn private_targets_never_reach_the_proxy() {
 }
 
 #[test]
+fn oversized_request_body_is_rejected_before_reaching_proxy() {
+    let proxy = FakeProxy::start();
+    let spec = PermissionSpec {
+        network: vec!["1.1.1.1".to_owned()],
+        ..PermissionSpec::default()
+    };
+    let permissions = PermissionSet::from_spec(&spec).expect("权限规格应合法");
+    let gate = PermissionGate::new("com.example.proxy-test", permissions);
+    let http = HttpProxy::new_with_proxy(
+        gate,
+        HttpLimits {
+            max_request_bytes: 16,
+            ..HttpLimits::default()
+        },
+        &proxy.url(),
+    )
+    .expect("应能构建带显式代理的 HTTP 客户端");
+
+    let error = http
+        .fetch(HostRequest {
+            method: "POST".to_owned(),
+            url: "http://1.1.1.1/upload".to_owned(),
+            headers: Vec::new(),
+            body: Some(vec![0u8; 32]),
+        })
+        .expect_err("超限请求体必须在发送前拒绝");
+    assert!(
+        matches!(error, capstan_plugin_host::HostError::BodyTooLarge(_)),
+        "应返回 BodyTooLarge，实际为：{error}"
+    );
+    assert!(
+        proxy.no_request_within(Duration::from_millis(300)),
+        "超限请求不应到达代理"
+    );
+}
+
+#[test]
 fn proxy_hostname_resolves_past_the_public_only_resolver() {
     let proxy = FakeProxy::start();
     // 生产环境的系统代理常配置成 `http://localhost:7890`。这里刻意用主机名而不是

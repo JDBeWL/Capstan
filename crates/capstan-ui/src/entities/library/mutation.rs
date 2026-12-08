@@ -125,6 +125,8 @@ impl LibraryEntity {
             self.recompute_visible(cx);
             self.set_focus(track.id, cx);
             self.persist();
+            self.emit_catalog(cx);
+            self.emit_queue(cx);
         }
     }
 
