@@ -10,6 +10,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::error::HostError;
 use crate::gate::{PermissionGate, PublicOnlyResolver};
+use capstan_net_guard::{DeadlineReader, ProxyAwareResolver};
 
 #[derive(Clone, Debug)]
 pub struct HttpLimits {
@@ -88,7 +89,14 @@ impl HttpProxy {
         // 仅公网解析器，在连接阶段再拦一次 DNS Rebinding；已授权时不能再挂，
         // 否则 `nas.local` / `navidrome.lan` 这类域名会在建连解析期被无条件拒绝。
         if !gate.permissions().allows_private_network() {
-            builder = builder.dns_resolver(Arc::new(PublicOnlyResolver));
+            // 显式代理的主机名（如 `localhost`）也要在建连解析期放行，否则请求
+            // 还没到达代理就会被自己的公网解析器拦下。
+            builder = match proxy_url {
+                Some(proxy_url) => {
+                    builder.dns_resolver(Arc::new(ProxyAwareResolver::from_proxy_url(proxy_url)))
+                }
+                None => builder.dns_resolver(Arc::new(PublicOnlyResolver)),
+            };
         }
         let client = builder
             .build()
@@ -145,8 +153,13 @@ impl HttpProxy {
             })
             .collect();
         let mut body = Vec::new();
-        response
-            .take(self.limits.max_response_bytes as u64 + 1)
+        // `timeout` 只限制单次 `read()`；再套一个总截止时间，服务端慢速滴流
+        // 就无法长期锁死插件的串行事件线程。
+        let mut reader = DeadlineReader::with_timeout(
+            response.take(self.limits.max_response_bytes as u64 + 1),
+            self.limits.timeout.saturating_mul(4),
+        );
+        reader
             .read_to_end(&mut body)
             .map_err(|error| HostError::Network(error.to_string()))?;
         if body.len() > self.limits.max_response_bytes {

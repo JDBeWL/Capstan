@@ -16,7 +16,7 @@ use url::Url;
 
 use crate::error::{AudioError, Result};
 
-use capstan_net_guard::{GuardOptions, PublicOnlyResolver, check_url, is_private_or_local_host};
+use capstan_net_guard::{DeadlineReader, GuardOptions, PublicOnlyResolver, check_url};
 
 /// 默认流媒体磁盘缓存上限（768 MB，占默认 1 GB 统一缓存预算的 75%），超出后按最近修改时间淘汰到 75%。
 pub const STREAM_CACHE_BUDGET: u64 = 768 * 1024 * 1024;
@@ -24,8 +24,9 @@ const DEFAULT_MAX_REMOTE_BYTES: usize = 32 * 1024 * 1024;
 /// 单条远程媒体落盘硬上限（1 GiB）。缓存预算管总量，这里防止单个异常响应或
 /// 无限流在预算核算之前就把磁盘写满。
 pub const MAX_STREAM_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
-/// VOD 下载的总时限。直播流走无总超时的客户端，避免长时间播放被切断。
-const STREAM_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+/// 远程封面/头像等小资源的总截止时间。客户端仍按单次读 25 秒兜底半开连接，
+/// 这里再限制整次抓取，避免服务端慢速滴流无限占用调用线程。
+const REMOTE_FETCH_DEADLINE: Duration = Duration::from_secs(60);
 /// 单次读超时。远端响应头正常返回后若在正文传输中途卡死（TCP 半开连接），
 /// 没有读超时时 `read()` 会永久阻塞，`CancelReader` / `DeadlineReader` 的前置检查
 /// 永远等不到下一轮，单线程 `AudioLoader` 与退出流程都会被拖死。25 秒远大于
@@ -705,8 +706,9 @@ impl MediaSource for HlsMediaSource {
     }
 }
 
-/// 下载受大小限制的远程二进制资源（如远程封面）。使用专用的 `reqwest` 客户端并
-/// **禁用系统代理**，否则代理会绕过连接期的公网 DNS 复核直达内网目标。
+/// 下载受大小限制的远程二进制资源（如远程封面）。使用专用的 `reqwest` 客户端：
+/// 默认跟随系统代理，代理主机本身由 `PublicOnlyResolver` 放行；代理模式下连接期
+/// 的 DNS 复核不生效，改由 `UrlGuard` 的本地预检兜底。
 ///
 /// 默认按公网 SSRF 策略校验：只允许 `http`/`https`，拒绝回环、私网、链路本地、
 /// 保留段与 IPv4 嵌入型 IPv6，并使用连接期 DNS 复核的专用客户端。插件或主题
@@ -799,7 +801,10 @@ fn fetch_remote_bytes_via(
             return Err(AudioError::Network("远程资源超出大小上限".to_owned()));
         }
         let mut out = Vec::new();
-        let mut limited = response.take((limit as u64).saturating_add(1));
+        let mut limited = DeadlineReader::with_timeout(
+            response.take((limit as u64).saturating_add(1)),
+            REMOTE_FETCH_DEADLINE,
+        );
         limited
             .read_to_end(&mut out)
             .map_err(|error| AudioError::Network(error.to_string()))?;
@@ -985,10 +990,10 @@ fn materialize_hls(
                         }
                         let remaining = MAX_STREAM_DOWNLOAD_BYTES.saturating_sub(written);
                         let mut reader = CancelReader {
-                            inner: DeadlineReader {
-                                inner: resp.take(remaining.saturating_add(1)),
+                            inner: DeadlineReader::new(
+                                resp.take(remaining.saturating_add(1)),
                                 deadline,
-                            },
+                            ),
                             cancel,
                         };
                         let copied =
@@ -1114,8 +1119,9 @@ fn send_with_redirects(
     Err(AudioError::Network("HTTP 重定向次数过多".to_owned()))
 }
 
-/// 未显式授权局域网时，媒体地址只能指向公网。IP 字面量在这里拦；域名交给
-/// 客户端的 [`PublicOnlyResolver`] 在建连时复核。
+/// 未显式授权局域网时，媒体地址只能指向公网。统一委托 net-guard：字面量与本地
+/// DNS 预检都会执行；系统代理生效时解析失败按 fail-closed 处理，避免目标地址
+/// 完全由代理端解析时绕过 SSRF 防线。
 fn ensure_media_url(url: &Url, allow_private: bool) -> Result<()> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(AudioError::Network(format!(
@@ -1125,37 +1131,12 @@ fn ensure_media_url(url: &Url, allow_private: bool) -> Result<()> {
     if allow_private {
         return Ok(());
     }
-    let host = url
-        .host_str()
-        .ok_or_else(|| AudioError::Network("媒体地址缺少主机名".to_owned()))?;
-    if is_private_or_local_host(host) {
-        return Err(AudioError::Network(format!(
-            "媒体地址指向非公网主机：{host}"
-        )));
-    }
-    Ok(())
+    check_url(url.as_str(), GuardOptions::default())
+        .map_err(|error| AudioError::Network(format!("媒体地址未通过 SSRF 校验：{error}")))
 }
 
 fn guard_allows_private(guard: Option<&UrlGuard>) -> bool {
     guard.is_some_and(UrlGuard::allows_private_network)
-}
-
-/// 读操作前检查整体截止时间，防止慢速滴流绕过单请求超时。
-struct DeadlineReader<R> {
-    inner: R,
-    deadline: Instant,
-}
-
-impl<R: Read> Read for DeadlineReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if Instant::now() >= self.deadline {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "远程媒体下载超时",
-            ));
-        }
-        self.inner.read(buf)
-    }
 }
 
 fn map_stream_error(error: std::io::Error) -> AudioError {
@@ -1202,10 +1183,7 @@ fn stream_to_cache(
         }
         let mut out = File::create(&tmp).map_err(AudioError::FileOpen)?;
         let mut reader = CancelReader {
-            inner: DeadlineReader {
-                inner: response.take(limit.saturating_add(1)),
-                deadline,
-            },
+            inner: DeadlineReader::new(response.take(limit.saturating_add(1)), deadline),
             cancel,
         };
         let copied = std::io::copy(&mut reader, &mut out).map_err(map_stream_error)?;
@@ -1374,9 +1352,11 @@ fn media_client(download: bool, allow_private: bool) -> Result<&'static Client> 
 fn build_media_clients() -> std::result::Result<MediaClients, reqwest::Error> {
     Ok(MediaClients {
         public_stream: build_media_client(STREAM_READ_TIMEOUT, false)?,
-        public_download: build_media_client(STREAM_DOWNLOAD_TIMEOUT, false)?,
+        // 下载客户端同样按单次读 25 秒兜底：300 秒会让半开连接把切歌/退出拖住 5 分钟；
+        // 总时长由外层 `DeadlineReader` 控制。
+        public_download: build_media_client(STREAM_READ_TIMEOUT, false)?,
         private_stream: build_media_client(STREAM_READ_TIMEOUT, true)?,
-        private_download: build_media_client(STREAM_DOWNLOAD_TIMEOUT, true)?,
+        private_download: build_media_client(STREAM_READ_TIMEOUT, true)?,
     })
 }
 

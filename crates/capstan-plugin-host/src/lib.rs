@@ -26,7 +26,7 @@ pub use runtime::{
     CallError, CallErrorKind, CustomByteStreamReader, OpenedCustomStream, OpenedStream, PluginCall,
     PluginHostManager, PluginLyricDocument, PluginLyricLine, PluginLyricWord, PluginPageEntry,
     PluginRuntimeBackend, PluginRuntimeState, PluginSearchGroup, PluginSourceEntry,
-    PluginStatusOverview, PluginSummary,
+    PluginStatusOverview, PluginSummary, StreamFailureHook,
 };
 pub use safe_mode::{SafeMode, StartupCrashGuard};
 pub use secrets::{

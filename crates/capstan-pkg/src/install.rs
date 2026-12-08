@@ -6,7 +6,9 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use capstan_net_guard::DeadlineReader;
 
 use crate::digest::verify_sha256;
 use crate::error::PkgError;
@@ -33,6 +35,10 @@ fn unique_suffix() -> String {
 
 /// 主题包下载体积上限。
 pub const MAX_THEME_DOWNLOAD_BYTES: u64 = 32 * 1024 * 1024;
+
+/// 单次包下载的总截止时间。客户端 `.timeout()` 只限制单次 `read()`，
+/// 服务端慢速滴流仍可无限占用安装线程，这里再控总时长。
+const PACKAGE_DOWNLOAD_DEADLINE: Duration = Duration::from_secs(300);
 /// 插件包下载体积上限。
 pub const MAX_PLUGIN_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -1001,13 +1007,14 @@ pub fn download(url: &str, dest: &Path, max_bytes: u64) -> Result<(), PkgError> 
         path: dest.to_path_buf(),
         source,
     })?;
-    let copied =
-        std::io::copy(&mut response.by_ref().take(max_bytes + 1), &mut file).map_err(|source| {
-            PkgError::Io {
-                path: dest.to_path_buf(),
-                source,
-            }
-        })?;
+    let mut reader = DeadlineReader::with_timeout(
+        response.by_ref().take(max_bytes + 1),
+        PACKAGE_DOWNLOAD_DEADLINE,
+    );
+    let copied = std::io::copy(&mut reader, &mut file).map_err(|source| PkgError::Io {
+        path: dest.to_path_buf(),
+        source,
+    })?;
     if copied > max_bytes {
         let _ = fs::remove_file(dest);
         return Err(PkgError::ZipLimit(format!("下载超过 {max_bytes} 字节上限")));

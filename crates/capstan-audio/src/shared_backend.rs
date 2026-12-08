@@ -43,8 +43,9 @@ pub struct SharedSinkState {
     fade_target_bits: AtomicU32,
     /// 已交给设备的有效样本数。
     pub written: AtomicU64,
-    /// 当前曲目自然播完并排空。
-    pub finished: AtomicBool,
+    /// 当前曲目自然播完并排空时记录对应代次。只有与 [`Self::flush_epoch`] 相同
+    /// 才算「这一代播完」，避免旧曲排空后误标刚切入的新曲。
+    pub finished_epoch: AtomicU64,
     /// 累计欠载样本数（仅统计推送未完工时的补白）。
     pub starved: AtomicU64,
     /// 切歌或 seek 时递增，回调感知后立刻重置排空倒计时并从 0 爬升增益。
@@ -61,9 +62,10 @@ impl SharedSinkState {
             volume_bits: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
             fade_target_bits: AtomicU32::new(0.0f32.to_bits()),
             written: AtomicU64::new(0),
-            finished: AtomicBool::new(false),
+            finished_epoch: AtomicU64::new(0),
             starved: AtomicU64::new(0),
-            flush_epoch: AtomicU64::new(0),
+            // 从 1 开始，`finished_epoch == 0` 明确表示「当前代次尚未播完」。
+            flush_epoch: AtomicU64::new(1),
             stream_error: AtomicBool::new(false),
             sync,
         }
@@ -89,13 +91,22 @@ impl SharedSinkState {
 
     fn flush(&self, autoplay: bool) {
         self.written.store(0, Ordering::SeqCst);
-        self.finished.store(false, Ordering::SeqCst);
+        // 先清「已播完」，再推进代次：即使回调恰好在这两步之间写入旧代次，
+        // `finished_epoch != flush_epoch` 也会让新曲继续被判定为未播完。
+        self.finished_epoch.store(0, Ordering::SeqCst);
         self.playing.store(autoplay, Ordering::Release);
         self.fade_target_bits.store(
             (if autoplay { 1.0f32 } else { 0.0f32 }).to_bits(),
             Ordering::Release,
         );
         self.flush_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// 当前代次是否已自然播完。`finished_epoch` 只在回调确认代次未变时写入。
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        let finished = self.finished_epoch.load(Ordering::Acquire);
+        finished != 0 && finished == self.flush_epoch.load(Ordering::Acquire)
     }
 
     fn volume(&self) -> f32 {
@@ -205,8 +216,15 @@ impl CallbackRender {
             if producer_done && self.reader.pending() == 0 {
                 let left = self.drain_remaining.get_or_insert(self.drain_frames_total);
                 *left = left.saturating_sub(frames_in_chunk.max(1));
-                if *left == 0 && !self.state.finished.load(Ordering::Acquire) {
-                    self.state.finished.store(true, Ordering::Release);
+                if *left == 0 {
+                    // 写前复核代次：旧曲排空后控制线程可能已 flush 切入新曲，
+                    // 此时不能把 `finished` 标到新代次上。
+                    let current_epoch = self.state.flush_epoch.load(Ordering::Acquire);
+                    if current_epoch == flush_epoch {
+                        self.state
+                            .finished_epoch
+                            .store(current_epoch, Ordering::Release);
+                    }
                 }
             } else {
                 self.drain_remaining = None;
@@ -474,7 +492,7 @@ impl SharedBackend {
             Handoff::Stop => {
                 self.sink.set_playing(false);
                 self.sink.written.store(0, Ordering::SeqCst);
-                self.sink.finished.store(false, Ordering::SeqCst);
+                self.sink.finished_epoch.store(0, Ordering::SeqCst);
                 self.pipeline.reset_after_stop();
                 self.wanted_next = None;
                 Ok(())
@@ -926,7 +944,7 @@ impl AudioBackend for SharedBackend {
 
     fn is_finished(&self) -> bool {
         // 淡出/交接进行中不能算“播完”，否则上层会提前进入 Ended→Play 分支。
-        self.pending.is_none() && self.sink.finished.load(Ordering::Acquire)
+        self.pending.is_none() && self.sink.is_finished()
     }
 
     fn has_pending_work(&self) -> bool {

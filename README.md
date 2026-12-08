@@ -36,7 +36,7 @@
 - **布局不写死列数**：断点只决定「哪块区域在不在」，每行列数由可用宽度反推，列数与卡宽同源计算。
 - **gpui 单一引入点**：全项目只有 `crates/capstan-ui/src/platform.rs` 可出现 `gpui` 名称，其余文件一律 `use crate::platform::*;`。CI 用一条 grep 断言维护该隔离，切换分叉只需改动这一处。
 - **无边框窗口缩放**：上游 `gpui-pre-windows` 在隐藏标题栏后只注册了顶边热区，本仓库 vendor 并补丁其 `WM_NCHITTEST`，见 `vendor/gpui-pre-windows/PATCH.md`。
-- **unsafe 隔离**：Windows 任务栏集成要调 COM、DWM 并子类化窗口过程，AVX2 / SSE2 内核要做未对齐向量读写；两处分别收在 `capstan-taskbar` 与 `capstan-audio-simd`，其余 crate 沿用 `unsafe_code = forbid`。
+- **unsafe 隔离**：Windows 任务栏集成要调 COM、DWM 并子类化窗口过程，WASAPI 独占输出要调 Win32 音频接口，AVX2 / SSE2 内核要做未对齐向量读写；这些分别收在 `capstan-taskbar`、`capstan-audio-exclusive/src/rt.rs` 与 `capstan-audio-simd`，其余 crate 沿用 `unsafe_code = forbid`。
 - **持久化**：曲库、分析缓存、收藏、关注、最近播放、自建歌单与封面索引存进一个 `capstan.db`，由单写线程按曲目 id 做增量 upsert；设置、续播、队列等小状态仍写 JSON，先写 `.tmp` 再 `rename`。读写失败只记录日志并退回默认值，数据目录损坏不会阻止播放器启动。
 - **在线歌词**：每个歌词源一个适配器，统一成候选与文档；匹配按标题 / 艺术家 / 专辑 / 时长打分，请求带超时、限流与响应体上限。落盘先在音频同目录写临时文件，再原子替换 `.lrc` / `.ass`，旧侧文件默认改名备份。
 
@@ -46,6 +46,7 @@
 |---|---|---|
 | `capstan-core` | 曲目与标签模型、播放队列语义、分组、歌词解析、文件名推测、目录扫描 | ~6.7k 行 |
 | `capstan-store` | SQLite 曲库、分析缓存与封面索引，JSON 数据目录，单写线程增量落盘 | ~2.7k 行 |
+| `capstan-net-guard` | 出站 URL 门控、公网 DNS 复核、系统代理识别与总截止读取器 | ~0.66k 行 |
 | `capstan-audio` | 解码链、播放线程、共享输出、命令 / 事件通道、进度快照、无缝与混音推流 | ~14k 行 |
 | `capstan-audio-simd` | 采样转 PCM 的 AVX2 / SSE2 内核，标量兜底 | ~0.49k 行 |
 | `capstan-audio-exclusive` | WASAPI 独占输出、格式协商、渲染线程与失联重建；非 Windows 平台提供显式不可用空实现 | ~2.8k 行 |

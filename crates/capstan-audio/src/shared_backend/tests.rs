@@ -55,10 +55,28 @@ fn rt_callback_ramps_and_reports_finished_after_drain() {
     // 排空后补一小段静音以等待硬件缓冲播完（20ms @ 1000Hz = 20 帧）。
     let mut tail = vec![0.0f32; 80];
     cb.fill(&mut tail);
+    assert!(state.is_finished(), "推送结束且环排空后应上报 finished");
+}
+
+#[test]
+fn flush_ignores_a_stale_finished_epoch() {
+    let sync = ProducerSync::new();
+    let state = Arc::new(SharedSinkState::new(sync, 1.0));
+    state.flush(true);
+    let stale_epoch = state.flush_epoch.load(Ordering::Acquire);
+    state.finished_epoch.store(stale_epoch, Ordering::Release);
+    assert!(state.is_finished(), "当前代次排空后应播完");
+
+    // 切歌进入新代次：旧曲的 finished 必须失效。
+    state.flush(true);
     assert!(
-        state.finished.load(Ordering::Acquire),
-        "推送结束且环排空后应上报 finished"
+        !state.is_finished(),
+        "flush 后新曲不能沿用旧代次的 finished"
     );
+
+    // 旧代次的 RT 回调迟到写入，不能把新曲误标为播完。
+    state.finished_epoch.store(stale_epoch, Ordering::Release);
+    assert!(!state.is_finished(), "旧代次迟到的 finished 不得影响新曲");
 }
 
 #[test]

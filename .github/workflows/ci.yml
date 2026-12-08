@@ -125,4 +125,6 @@ jobs:
           --package capstan-store
           --package capstan-pkg
           --package capstan-lyrics
+          --package capstan-net-guard
+          --package capstan-plugin-host
           --package capstan-audio-exclusive

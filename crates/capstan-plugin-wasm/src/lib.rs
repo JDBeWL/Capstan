@@ -14,7 +14,7 @@ use capstan_plugin_host::{
     CallError, CallErrorKind, CustomByteStreamReader, HttpLimits, HttpProxy, KeyringVault,
     LoadedPlugin, OpenedCustomStream, OpenedStream, PermissionGate, PluginCall, PluginConfig,
     PluginLyricDocument, PluginLyricLine, PluginLyricWord, PluginRuntimeBackend, PluginStorage,
-    SecretVault,
+    SecretVault, StreamFailureHook,
 };
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Config, Engine, Module, Store};
@@ -438,7 +438,8 @@ struct CachedInstance {
 pub struct WasmRuntimeBackend {
     runtime: PluginRuntime,
     cache: Mutex<HashMap<PathBuf, CachedComponent>>,
-    instances: Mutex<HashMap<String, CachedInstance>>,
+    /// 与 [`PluginCustomStream`] 共享：流式调用 trap/超时后能从解码线程直接驱逐损坏实例。
+    instances: Arc<Mutex<HashMap<String, CachedInstance>>>,
     /// LRU 时钟，每次命中或插入都推进。
     clock: AtomicU64,
 }
@@ -456,7 +457,7 @@ impl WasmRuntimeBackend {
         Ok(Self {
             runtime: PluginRuntime::new(config)?,
             cache: Mutex::new(HashMap::new()),
-            instances: Mutex::new(HashMap::new()),
+            instances: Arc::new(Mutex::new(HashMap::new())),
             clock: AtomicU64::new(0),
         })
     }
@@ -597,6 +598,65 @@ impl WasmRuntimeBackend {
         Ok(instance)
     }
 
+    /// 在独立实例上重新解析并持有自定义字节流句柄。
+    fn open_custom_stream(
+        &self,
+        call: &PluginCall<'_>,
+        item_id: &str,
+        prefer_lossless: bool,
+    ) -> Result<OpenedStream, CallError> {
+        let instance = self.stream_instance(call)?;
+        let cache_key = format!("{}{STREAM_INSTANCE_SUFFIX}", call.plugin.id());
+        let resolved = {
+            let mut guard = instance.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.resolve_stream(
+                item_id,
+                WitQuality {
+                    max_bitrate_kbps: None,
+                    prefer_lossless,
+                },
+            )
+        };
+        let custom = match resolved {
+            Ok(stream) => match api_stream(stream) {
+                ApiStream::CustomByteStream(custom) => custom,
+                _ => {
+                    return Err(CallError::plugin(
+                        "open_stream 第二次解析未返回自定义字节流",
+                    ));
+                }
+            },
+            Err(error) => {
+                if matches!(
+                    error,
+                    RuntimeError::Trap(_) | RuntimeError::Timeout(_) | RuntimeError::Instantiate(_)
+                ) {
+                    self.evict_instance(call.plugin.id().as_str());
+                }
+                let error = call_error(error);
+                return Err(CallError::new(error.kind, format!("open_stream: {error}")));
+            }
+        };
+        let reader = PluginCustomStream {
+            instance,
+            instances: Arc::clone(&self.instances),
+            cache_key,
+            on_failure: call.on_stream_failure.clone(),
+            handle: custom.handle,
+            total_len: custom.total_len,
+            seekable: custom.seekable,
+            offset: 0,
+            buf: Vec::new(),
+            buf_pos: 0,
+            closed: false,
+        };
+        Ok(OpenedStream::Custom(OpenedCustomStream {
+            format_hint: custom.format_hint,
+            live: !custom.seekable && custom.total_len.is_none(),
+            reader: Box::new(reader),
+        }))
+    }
+
     /// 丢弃单个插件的驻留实例（trap/超时后 Store 可能不一致，下次重新实例化）。
     fn evict_instance(&self, plugin_id: &str) {
         let mut cache = self
@@ -626,6 +686,11 @@ impl WasmRuntimeBackend {
 struct PluginCustomStream {
     /// 与后端实例缓存共用同一实例，避免每次切歌都重建整套 WASM 实例与 `HttpProxy` 线程。
     instance: Arc<Mutex<PluginInstance>>,
+    /// 损坏实例驱逐需要访问后端缓存，实例在解码线程也必须能自行清理。
+    instances: Arc<Mutex<HashMap<String, CachedInstance>>>,
+    cache_key: String,
+    /// 宿主注入的熔断回调，仅在 trap/超时这类可隔离异常时触发。
+    on_failure: Option<StreamFailureHook>,
     handle: u64,
     total_len: Option<u64>,
     seekable: bool,
@@ -633,6 +698,22 @@ struct PluginCustomStream {
     buf: Vec<u8>,
     buf_pos: usize,
     closed: bool,
+}
+
+impl PluginCustomStream {
+    /// 流式读取的 trap/超时说明实例 Store 可能已经不一致：驱逐缓存并计入熔断，
+    /// 让下一次调用重新实例化，而不是继续复用损坏实例。
+    fn stream_error(&self, action: &str, error: &RuntimeError) -> io::Error {
+        if matches!(error, RuntimeError::Trap(_) | RuntimeError::Timeout(_)) {
+            if let Ok(mut cache) = self.instances.lock() {
+                cache.remove(&self.cache_key);
+            }
+            if let Some(on_failure) = &self.on_failure {
+                on_failure(&format!("{action}: {error}"));
+            }
+        }
+        io::Error::other(error.to_string())
+    }
 }
 
 impl Drop for PluginCustomStream {
@@ -652,12 +733,15 @@ impl Read for PluginCustomStream {
         }
         if self.buf_pos >= self.buf.len() {
             let ask = out.len().clamp(16 * 1024, 256 * 1024) as u32;
-            let chunk = self
+            let result = self
                 .instance
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .read_stream(self.handle, ask)
-                .map_err(|error| io::Error::other(error.to_string()))?;
+                .read_stream(self.handle, ask);
+            let chunk = match result {
+                Ok(chunk) => chunk,
+                Err(error) => return Err(self.stream_error("read_stream", &error)),
+            };
             if chunk.is_empty() {
                 return Ok(0);
             }
@@ -710,12 +794,15 @@ impl Seek for PluginCustomStream {
         }
         let target = u64::try_from(target)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "seek offset out of range"))?;
-        let actual = self
+        let result = self
             .instance
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .seek_stream(self.handle, target)
-            .map_err(|error| io::Error::other(error.to_string()))?;
+            .seek_stream(self.handle, target);
+        let actual = match result {
+            Ok(actual) => actual,
+            Err(error) => return Err(self.stream_error("seek_stream", &error)),
+        };
         self.offset = actual;
         self.buf.clear();
         self.buf_pos = 0;
@@ -748,6 +835,7 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
             logs_root,
             config,
             limits,
+            on_stream_failure: None,
         };
         self.with_instance(&call, "probe", |_instance| Ok(()))
     }
@@ -927,55 +1015,41 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
         item_id: &str,
         prefer_lossless: bool,
     ) -> Result<OpenedStream, CallError> {
-        // 音频读取用独立实例：与 UI 的控制面调用分开加锁，长请求不会把解码线程阻塞。
-        let instance = self.stream_instance(call)?;
+        let quality = WitQuality {
+            max_bitrate_kbps: None,
+            prefer_lossless,
+        };
+        // 先用控制面实例解析：绝大多数插件直接返回 Http/Hls，不需要再常驻第二份
+        // 256 MiB 的 WASM 实例；这样也不会割裂主实例里的登录态/临时令牌。
+        let instance = self.instance(call)?;
         let resolved = {
             let mut guard = instance.lock().unwrap_or_else(PoisonError::into_inner);
-            guard
-                .resolve_stream(
-                    item_id,
-                    WitQuality {
-                        max_bitrate_kbps: None,
-                        prefer_lossless,
-                    },
-                )
-                .map_err(|error| {
-                    let error = call_error(error);
-                    CallError::new(error.kind, format!("open_stream: {error}"))
-                })
+            guard.resolve_stream(item_id, quality)
         };
         let stream = match resolved {
-            Ok(stream) => stream,
+            Ok(stream) => api_stream(stream),
             Err(error) => {
-                // 与 with_instance 同一口径：trap/超时后 Store 可能不一致，丢弃缓存实例。
+                // 与 with_instance 同一口径：trap/超时/实例化失败后 Store 可能不一致，丢弃缓存实例。
                 if matches!(
-                    error.kind,
-                    CallErrorKind::Trap | CallErrorKind::Timeout | CallErrorKind::Instantiate
+                    error,
+                    RuntimeError::Trap(_) | RuntimeError::Timeout(_) | RuntimeError::Instantiate(_)
                 ) {
                     self.evict_instance(call.plugin.id().as_str());
                 }
-                return Err(error);
+                let error = call_error(error);
+                return Err(CallError::new(error.kind, format!("open_stream: {error}")));
             }
         };
-        match api_stream(stream) {
+        match stream {
             ApiStream::Http(http) => Ok(OpenedStream::Http(http)),
             ApiStream::Hls(hls) => Ok(OpenedStream::Hls(hls)),
             ApiStream::CustomByteStream(custom) => {
-                let reader = PluginCustomStream {
-                    instance,
-                    handle: custom.handle,
-                    total_len: custom.total_len,
-                    seekable: custom.seekable,
-                    offset: 0,
-                    buf: Vec::new(),
-                    buf_pos: 0,
-                    closed: false,
-                };
-                Ok(OpenedStream::Custom(OpenedCustomStream {
-                    format_hint: custom.format_hint,
-                    live: !custom.seekable && custom.total_len.is_none(),
-                    reader: Box::new(reader),
-                }))
+                // 控制面实例上的句柄不再使用，先释放；下面在独立实例上重新解析，
+                // 让解码线程的长时间 read 不再锁住 UI 的控制面调用。
+                if let Ok(mut guard) = instance.lock() {
+                    let _ = guard.close_stream(custom.handle);
+                }
+                self.open_custom_stream(call, item_id, prefer_lossless)
             }
         }
     }

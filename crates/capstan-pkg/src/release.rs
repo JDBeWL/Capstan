@@ -3,7 +3,9 @@
 //! 取 Release `.capstan-theme`，若无 Release 则由调用方回退到分支源码归档。
 
 use std::io::Read;
+use std::time::Duration;
 
+use capstan_net_guard::DeadlineReader;
 use serde_json::Value;
 
 use crate::digest::parse_sha256sums;
@@ -12,6 +14,8 @@ use crate::url::{PackageKind, Provider};
 
 /// Release API 响应体与校验文件体积上限。
 const MAX_METADATA_BYTES: u64 = 1024 * 1024;
+/// 元数据请求的总截止时间，防止慢速滴流长期占用安装线程。
+const METADATA_DEADLINE: Duration = Duration::from_secs(30);
 
 /// 从单个 Release 解析出的包资产与可选校验文件。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,9 +183,9 @@ fn fetch_text(url: &str, max_bytes: u64) -> Result<String, PkgError> {
         )));
     }
     let mut bytes = Vec::new();
-    response
-        .by_ref()
-        .take(max_bytes + 1)
+    let mut reader =
+        DeadlineReader::with_timeout(response.by_ref().take(max_bytes + 1), METADATA_DEADLINE);
+    reader
         .read_to_end(&mut bytes)
         .map_err(|error| PkgError::Network(error.to_string()))?;
     if bytes.len() as u64 > max_bytes {

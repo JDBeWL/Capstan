@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -85,6 +86,19 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     let is_six_to_four = segments[0] == 0x2002;
     // Teredo 2001:0000::/32 的客户端地址通常映射到私有 IPv4，整段按非公网处理。
     let is_teredo = segments[0] == 0x2001 && segments[1] == 0;
+    // 本地 NAT64（RFC 8215）64:ff9b:1::/48 与 IPv4-translated ::ffff:0:0:0/96：
+    // 都可能承载内网 IPv4 地址，且无法像 WKP NAT64 那样可靠地拆出嵌入地址，整段拒绝。
+    let is_local_nat64 = segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001;
+    let is_ipv4_translated = segments[0] == 0
+        && segments[1] == 0
+        && segments[2] == 0
+        && segments[3] == 0
+        && segments[4] == 0xffff
+        && segments[5] == 0;
+    // 100::/64（Discard-Only）与 2001:2::/48（Benchmarking）都不是可路由公网地址。
+    let is_discard_only =
+        segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0;
+    let is_benchmarking = segments[0] == 0x2001 && segments[1] == 0x0002;
     !(ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
@@ -93,7 +107,11 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
         || is_site_local
         || is_documentation
         || is_six_to_four
-        || is_teredo)
+        || is_teredo
+        || is_local_nat64
+        || is_ipv4_translated
+        || is_discard_only
+        || is_benchmarking)
 }
 
 /// 代理软件 TUN Fake-IP 虚拟网段（Clash / Mihomo / sing-box / Surge 默认使用
@@ -123,6 +141,43 @@ pub fn is_tun_fake_ip(ip: IpAddr) -> bool {
 #[must_use]
 pub fn is_allowed_resolved_ip(ip: IpAddr) -> bool {
     is_public_ip(ip) || is_tun_fake_ip(ip)
+}
+
+/// 给阻塞读取套一个总截止时间。
+///
+/// `reqwest::blocking` 的 `.timeout()` 只限制响应头等待与**单次** `read()`；
+/// 服务端每隔十余秒发 1 字节即可无限占用调用线程。包装后每次读前检查总截止
+/// 时间，慢速滴流会在窗口结束时以 `TimedOut` 失败。
+pub struct DeadlineReader<R> {
+    inner: R,
+    deadline: Instant,
+}
+
+impl<R> DeadlineReader<R> {
+    #[must_use]
+    pub fn with_timeout(inner: R, timeout: Duration) -> Self {
+        Self {
+            inner,
+            deadline: Instant::now() + timeout,
+        }
+    }
+
+    #[must_use]
+    pub fn new(inner: R, deadline: Instant) -> Self {
+        Self { inner, deadline }
+    }
+}
+
+impl<R: Read> Read for DeadlineReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if Instant::now() >= self.deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "远程资源读取超过总截止时间",
+            ));
+        }
+        self.inner.read(buf)
+    }
 }
 
 /// 请求出口复核选项。
@@ -190,42 +245,30 @@ pub fn is_private_or_local_host(host: &str) -> bool {
 /// 对域名做本地 DNS 复核，返回第一个既非公网也非 TUN Fake-IP 的地址。
 ///
 /// - 字面量 IP 返回 `None`（由 [`is_private_or_local_host`] 覆盖）。
-/// - 解析失败返回 `None`：P1 保持既有语义，交给连接阶段报错；仅做 5 秒负缓存。
-/// - 正向结果缓存 60 秒，避免每次请求、每次重定向都打 DNS。
+/// - 解析失败返回 `None`：仅供只需「字面量 + 已知恶意解析」预检的调用方使用。
+/// - 正向结果缓存 60 秒；系统代理生效时不缓存正向结果，消除 DNS Rebinding 窗口。
 #[must_use]
 pub fn first_blocked_ip(host: &str) -> Option<IpAddr> {
-    let normalized = normalize_host(host);
-    if normalized.is_empty() || normalized.parse::<IpAddr>().is_ok() {
-        return None;
+    match resolve_host(host) {
+        DnsVerdict::Blocked(blocked_ip) => Some(blocked_ip),
+        DnsVerdict::Public | DnsVerdict::Failed => None,
     }
-    let cache = DNS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(entries) = cache.lock()
-        && let Some(entry) = entries.get(&normalized)
-        && entry.checked_at.elapsed() < entry.ttl()
-    {
-        return entry.blocked_ip;
+}
+
+/// 域名解析复核（fail-closed 版本）。
+///
+/// 系统代理生效时目标地址由代理端解析，连接期 [`PublicOnlyResolver`] 复核不到真实
+/// 目标 IP，因此本地解析失败必须直接拒绝，而不是放行。
+pub fn verify_host_resolution(host: &str) -> Result<(), GuardError> {
+    match resolve_host(host) {
+        DnsVerdict::Blocked(blocked_ip) => Err(GuardError::Blocked(format!(
+            "域名 {host} 解析到非公网地址 {blocked_ip}（若使用代理 TUN 或 hosts 请检查分流规则）"
+        ))),
+        DnsVerdict::Failed if proxy_resolution_active() => Err(GuardError::Blocked(format!(
+            "域名 {host} 无法在本地解析，代理模式下无法复核目标地址，已按防 SSRF 策略拒绝"
+        ))),
+        DnsVerdict::Public | DnsVerdict::Failed => Ok(()),
     }
-    let Ok(addrs) = (normalized.as_str(), 0u16).to_socket_addrs() else {
-        if let Ok(mut entries) = cache.lock() {
-            insert_dns_cache(&mut entries, normalized, None, true);
-        }
-        return None;
-    };
-    let mut any = false;
-    let mut blocked_ip = None;
-    for addr in addrs {
-        any = true;
-        if !is_allowed_resolved_ip(addr.ip()) {
-            blocked_ip = Some(addr.ip());
-            break;
-        }
-    }
-    // 空解析结果与解析失败同样不做 60 秒正向缓存。
-    let failed = !any;
-    if let Ok(mut entries) = cache.lock() {
-        insert_dns_cache(&mut entries, normalized, blocked_ip, failed);
-    }
-    blocked_ip
 }
 
 /// 请求发送前的统一复核：协议、字面量主机与本地 DNS 解析结果。
@@ -246,42 +289,78 @@ pub fn check_url(raw: &str, options: GuardOptions) -> Result<(), GuardError> {
     if is_private_or_local_host(host) {
         return Err(GuardError::Blocked(format!("非公网主机 {host}")));
     }
-    if let Some(blocked_ip) = first_blocked_ip(host) {
-        return Err(GuardError::Blocked(format!(
-            "域名 {host} 解析到非公网地址 {blocked_ip}（若使用代理 TUN 或 hosts 请检查分流规则）"
-        )));
-    }
-    Ok(())
+    verify_host_resolution(host)
 }
 
 const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const DNS_FAILURE_TTL: Duration = Duration::from_secs(5);
 const DNS_CACHE_LIMIT: usize = 256;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DnsVerdict {
+    Public,
+    Blocked(IpAddr),
+    Failed,
+}
+
 struct DnsEntry {
     checked_at: Instant,
-    blocked_ip: Option<IpAddr>,
-    failed: bool,
+    verdict: DnsVerdict,
 }
 
 impl DnsEntry {
     fn ttl(&self) -> Duration {
-        if self.failed {
-            DNS_FAILURE_TTL
-        } else {
-            DNS_CACHE_TTL
+        match self.verdict {
+            DnsVerdict::Failed => DNS_FAILURE_TTL,
+            DnsVerdict::Public | DnsVerdict::Blocked(_) => DNS_CACHE_TTL,
         }
     }
 }
 
 static DNS_CACHE: OnceLock<Mutex<HashMap<String, DnsEntry>>> = OnceLock::new();
 
-fn insert_dns_cache(
-    entries: &mut HashMap<String, DnsEntry>,
-    host: String,
-    blocked_ip: Option<IpAddr>,
-    failed: bool,
-) {
+fn resolve_host(host: &str) -> DnsVerdict {
+    let normalized = normalize_host(host);
+    if normalized.is_empty() || normalized.parse::<IpAddr>().is_ok() {
+        return DnsVerdict::Public;
+    }
+    let cache = DNS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(entries) = cache.lock()
+        && let Some(entry) = entries.get(&normalized)
+        && entry.checked_at.elapsed() < entry.ttl()
+    {
+        return entry.verdict;
+    }
+    let verdict = match (normalized.as_str(), 0u16).to_socket_addrs() {
+        Err(_) => DnsVerdict::Failed,
+        Ok(addrs) => {
+            let mut any = false;
+            let mut blocked_ip = None;
+            for addr in addrs {
+                any = true;
+                if !is_allowed_resolved_ip(addr.ip()) {
+                    blocked_ip = Some(addr.ip());
+                    break;
+                }
+            }
+            match blocked_ip {
+                Some(blocked_ip) => DnsVerdict::Blocked(blocked_ip),
+                None if any => DnsVerdict::Public,
+                None => DnsVerdict::Failed,
+            }
+        }
+    };
+    // 系统代理生效时，本地解析结果只是预检参考：若缓存为「公网」，短 TTL 的
+    // DNS Rebinding 域名可以在 60 秒窗口内被代理导向内网，因此不缓存正向结果。
+    if !(verdict == DnsVerdict::Public && proxy_resolution_active())
+        && let Ok(mut entries) = cache.lock()
+    {
+        insert_dns_cache(&mut entries, normalized, verdict);
+    }
+    verdict
+}
+
+fn insert_dns_cache(entries: &mut HashMap<String, DnsEntry>, host: String, verdict: DnsVerdict) {
     // 缓存只服务于预检；连接期 `PublicOnlyResolver` 始终实时解析，防止 DNS Rebinding。
     if entries.len() >= DNS_CACHE_LIMIT && !entries.contains_key(&host) {
         entries.clear();
@@ -290,8 +369,7 @@ fn insert_dns_cache(
         host,
         DnsEntry {
             checked_at: Instant::now(),
-            blocked_ip,
-            failed,
+            verdict,
         },
     );
 }
@@ -304,41 +382,194 @@ fn normalize_host(host: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// 系统代理是否实际配置（环境变量或 Windows 注册表）。只用于决定连接期 DNS 复核
+/// 能否生效：代理生效时目标地址由代理端解析，本地解析失败必须 fail-closed。
+fn proxy_resolution_active() -> bool {
+    follow_system_proxy() && !system_proxy_hosts().is_empty()
+}
+
+/// 系统代理自身的主机名。代理常配置为 `localhost` 或局域网域名，连接期解析器
+/// 必须放行代理主机，否则所有经代理的请求都会在建连前被自己的守卫拦下。
+fn system_proxy_hosts() -> &'static [String] {
+    static HOSTS: OnceLock<Vec<String>> = OnceLock::new();
+    HOSTS.get_or_init(collect_system_proxy_hosts)
+}
+
+fn collect_system_proxy_hosts() -> Vec<String> {
+    let mut values: Vec<String> = [
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+    ]
+    .into_iter()
+    .filter_map(|name| std::env::var(name).ok())
+    .filter(|value| !value.trim().is_empty())
+    .collect();
+    values.extend(native_proxy_values());
+    proxy_hosts_from_values(values)
+}
+
+fn proxy_hosts_from_values<I>(values: I) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut hosts: Vec<String> = Vec::new();
+    for value in values {
+        // Windows 的 `ProxyServer` 可能是 `http=host:port;https=host:port`。
+        for entry in value.split(';') {
+            let entry = entry
+                .rsplit_once('=')
+                .map_or(entry, |(_, proxy)| proxy)
+                .trim();
+            if let Some(host) = proxy_entry_host(entry)
+                && !hosts
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&host))
+            {
+                hosts.push(host);
+            }
+        }
+    }
+    hosts
+}
+
+fn proxy_entry_host(entry: &str) -> Option<String> {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return None;
+    }
+    let url = if entry.contains("://") {
+        entry.to_owned()
+    } else {
+        format!("http://{entry}")
+    };
+    let host = reqwest::Url::parse(&url).ok()?.host_str()?.to_owned();
+    Some(normalize_host(&host))
+}
+
+#[cfg(windows)]
+fn native_proxy_values() -> Vec<String> {
+    let Ok(settings) = windows_registry::CURRENT_USER
+        .open("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
+    else {
+        return Vec::new();
+    };
+    if settings.get_u32("ProxyEnable").unwrap_or(0) == 0 {
+        return Vec::new();
+    }
+    settings
+        .get_string("ProxyServer")
+        .ok()
+        .into_iter()
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn native_proxy_values() -> Vec<String> {
+    Vec::new()
+}
+
+fn is_proxy_host(host: &str, extra_exempt: &[String]) -> bool {
+    let normalized = normalize_host(host);
+    if extra_exempt
+        .iter()
+        .any(|proxy| proxy.eq_ignore_ascii_case(&normalized))
+    {
+        return true;
+    }
+    follow_system_proxy()
+        && system_proxy_hosts()
+            .iter()
+            .any(|proxy| proxy.eq_ignore_ascii_case(&normalized))
+}
+
+async fn resolve_public_host(
+    host: String,
+    extra_exempt: Vec<String>,
+) -> Result<Addrs, Box<dyn std::error::Error + Send + Sync>> {
+    // `reqwest::blocking` 的运行时是单线程的，future 内同步解析会阻塞同一客户端上
+    // 的所有并发请求，也让连接/总超时无法在 DNS 阶段生效。解析放到阻塞线程池执行。
+    let resolve_host = host.clone();
+    let addrs = tokio::task::spawn_blocking(move || -> Result<Vec<SocketAddr>, String> {
+        let addrs: Vec<SocketAddr> = (resolve_host.as_str(), 0u16)
+            .to_socket_addrs()
+            .map(std::iter::Iterator::collect::<Vec<_>>)
+            .map_err(|error| error.to_string())?;
+        if addrs.is_empty() {
+            return Err("域名没有解析到任何地址".to_owned());
+        }
+        if !is_proxy_host(&resolve_host, &extra_exempt)
+            && let Some(blocked) = addrs.iter().find(|addr| !is_allowed_resolved_ip(addr.ip()))
+        {
+            return Err(format!(
+                "域名 {resolve_host} 解析到非公网地址 {}，已拦截（若使用代理 TUN 或 hosts 请检查分流规则）",
+                blocked.ip()
+            ));
+        }
+        Ok(addrs)
+    })
+    .await
+    .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?
+    .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { error.into() })?;
+    Ok(Box::new(addrs.into_iter()) as Addrs)
+}
+
 /// 连接阶段的 DNS 解析器：在真正建立 TCP 连接前过滤所有非公网地址（兼容 TUN Fake-IP）。
 ///
 /// 仅靠请求前的字符串/DNS 预检无法防住 DNS Rebinding：预检时域名指向公网，
 /// `reqwest` 建连时再解析一次可能已变回 `127.0.0.1`。把过滤放在 `Resolve`
 /// 内部，预检与建连使用同一套判定，攻击窗口随之消失。
+///
+/// 系统代理生效时，代理主机名本身会被放行：它通常就是 `localhost` 或局域网域名，
+/// 不放行会让所有经代理的请求都连不上代理。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PublicOnlyResolver;
 
 impl Resolve for PublicOnlyResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_owned();
-        Box::pin(async move {
-            // `reqwest::blocking` 的运行时是单线程的，future 内同步解析会阻塞同一客户端上
-            // 的所有并发请求，也让连接/总超时无法在 DNS 阶段生效。解析放到阻塞线程池执行。
-            let resolve_host = host.clone();
-            let addrs: Vec<SocketAddr> = tokio::task::spawn_blocking(move || {
-                (resolve_host.as_str(), 0u16)
-                    .to_socket_addrs()
-                    .map(std::iter::Iterator::collect::<Vec<_>>)
-            })
-            .await
-            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?
-            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?;
-            if addrs.is_empty() {
-                return Err("域名没有解析到任何地址".into());
-            }
-            if let Some(blocked) = addrs.iter().find(|addr| !is_allowed_resolved_ip(addr.ip())) {
-                return Err(format!(
-                    "域名 {host} 解析到非公网地址 {}，已拦截（若使用代理 TUN 或 hosts 请检查分流规则）",
-                    blocked.ip()
-                )
-                .into());
-            }
-            Ok(Box::new(addrs.into_iter()) as Addrs)
-        })
+        Box::pin(resolve_public_host(name.as_str().to_owned(), Vec::new()))
+    }
+}
+
+/// 与 [`PublicOnlyResolver`] 相同，但额外放行显式注入的代理主机（如测试用的本地代理）。
+#[derive(Clone, Debug, Default)]
+pub struct ProxyAwareResolver {
+    exempt_hosts: Vec<String>,
+}
+
+impl ProxyAwareResolver {
+    #[must_use]
+    pub fn new<I, S>(hosts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            exempt_hosts: hosts
+                .into_iter()
+                .map(Into::into)
+                .map(|host| normalize_host(&host))
+                .collect(),
+        }
+    }
+
+    #[must_use]
+    pub fn from_proxy_url(proxy_url: &str) -> Self {
+        Self {
+            exempt_hosts: proxy_entry_host(proxy_url).into_iter().collect(),
+        }
+    }
+}
+
+impl Resolve for ProxyAwareResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(resolve_public_host(
+            name.as_str().to_owned(),
+            self.exempt_hosts.clone(),
+        ))
     }
 }
 
@@ -348,7 +579,8 @@ mod tests {
 
     use super::{
         GuardOptions, check_url, follow_system_proxy, is_allowed_resolved_ip,
-        is_private_or_local_host, is_public_ip, is_tun_fake_ip, set_follow_system_proxy,
+        is_private_or_local_host, is_public_ip, is_tun_fake_ip, proxy_entry_host,
+        proxy_hosts_from_values, set_follow_system_proxy,
     };
 
     #[test]
@@ -384,6 +616,59 @@ mod tests {
         assert!(is_tun_fake_ip(fake));
         assert!(is_allowed_resolved_ip(fake));
         assert!(!is_public_ip(fake));
+    }
+
+    #[test]
+    fn special_purpose_ipv6_prefixes_are_not_public() {
+        for raw in [
+            // RFC 8215 本地 NAT64
+            "64:ff9b:1::1",
+            // IPv4-translated
+            "::ffff:0:0:0",
+            // Discard-Only
+            "100::1",
+            // Benchmarking
+            "2001:2::1",
+        ] {
+            let ip: Ipv6Addr = raw.parse().expect("IPv6 地址");
+            assert!(!is_public_ip(IpAddr::V6(ip)), "{raw} 应判定为非公网");
+        }
+        let public: Ipv6Addr = "2606:4700:4700::1111".parse().expect("公网 IPv6");
+        assert!(is_public_ip(IpAddr::V6(public)));
+    }
+
+    #[test]
+    fn deadline_reader_stops_slow_drip_reads() {
+        use std::io::Read;
+        use std::time::Duration;
+
+        let mut reader =
+            super::DeadlineReader::with_timeout(std::io::Cursor::new(vec![0u8; 8]), Duration::ZERO);
+        let mut out = [0u8; 1];
+        let error = reader.read(&mut out).expect_err("超过总截止时间必须失败");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn parses_proxy_hosts_from_common_configuration_forms() {
+        assert_eq!(
+            proxy_entry_host("http://localhost:7890").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(
+            proxy_entry_host("127.0.0.1:7890").as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            proxy_entry_host("socks5h://proxy.lan:1080").as_deref(),
+            Some("proxy.lan")
+        );
+        assert_eq!(proxy_entry_host("  "), None);
+
+        // Windows 注册表常见写法：`http=host:port;https=host:port`。
+        let hosts =
+            proxy_hosts_from_values(["http=localhost:7890;https=localhost:7891".to_owned()]);
+        assert_eq!(hosts, ["localhost"]);
     }
 
     #[test]

@@ -266,7 +266,9 @@ impl AnalysisEntity {
 
     /// 请求分析一首曲目；已有内存结果或此前失败过时跳过。
     pub fn request(&self, track: &Track, priority: AnalysisPriority) {
-        if !track.is_playable()
+        // 远程流没有本地文件可离线扫描，投递进来只会逐条报错。
+        if track.is_remote()
+            || !track.is_playable()
             || self.results.contains_key(&track.id)
             || self.failed.contains(&track.id)
         {

@@ -277,7 +277,7 @@ impl Iterator for LockFreeSource {
             Fetched::Starved => {
                 self.stalled = true;
                 // 一次欠载补一整帧（`channels` 个采样），保持声道交错对齐。
-                self.silence_left = self.channels.saturating_sub(1) as usize;
+                self.silence_left = self.frame_width().saturating_sub(1);
                 return Some(0.0);
             }
         }
@@ -298,6 +298,13 @@ enum Fetched {
 }
 
 impl LockFreeSource {
+    /// 对外汇报的有效声道数。畸形文件头写 0 时 [`PcmStream::channels`] 会回退为
+    /// 立体声，欠载补静音必须按同一个值补满整帧，否则一帧只补 1 个采样会让后续
+    /// 声道永久错位。
+    fn frame_width(&self) -> usize {
+        usize::from(self.channels().get())
+    }
+
     /// 换上新块，把刚读完的旧块还给解码线程复用。
     fn install(&mut self, mut batch: Vec<f32>) {
         std::mem::swap(&mut self.chunk, &mut batch);
@@ -390,7 +397,7 @@ impl PcmStream for LockFreeSource {
                     self.stalled = true;
                     // 欠载补静音必须补完整帧。只写 1 个采样会让后续整首歌的交错
                     // 数据偏移一个声道（立体声即永久 L/R 互换）。
-                    let frame = usize::from(self.channels.max(1));
+                    let frame = self.frame_width();
                     if self.silence_left == 0 {
                         self.silence_left = frame;
                     }
@@ -523,6 +530,34 @@ mod tests {
         let mut next = vec![0.0f32; 4];
         assert_eq!(source.read_interleaved(&mut next), 4);
         assert_eq!(next, vec![1.0, -1.0, 2.0, -2.0]);
+    }
+
+    #[test]
+    fn zero_channel_header_pads_the_stereo_frames_it_reports() {
+        let (sender, receiver) = bounded(4);
+        let mut source = bare(receiver, WhenEmpty::PadWithSilence, false);
+        source.channels = 0;
+        assert_eq!(
+            source.channels(),
+            DEFAULT_CHANNELS,
+            "畸形头对外仍按立体声汇报"
+        );
+
+        // 缓冲区 5 个采样 = 两个整帧 + 半个帧；剩余半个帧必须在下次读取时先补齐。
+        let mut first = vec![9.0f32; 5];
+        assert_eq!(source.read_interleaved(&mut first), 5);
+        assert!(first.iter().all(|sample| *sample == 0.0));
+
+        sender
+            .send(vec![1.0, -1.0, 2.0, -2.0])
+            .expect("送一批真样本");
+        let mut next = vec![0.0f32; 4];
+        assert_eq!(source.read_interleaved(&mut next), 4);
+        assert_eq!(
+            next,
+            vec![0.0, 1.0, -1.0, 2.0],
+            "欠载补帧的剩余采样要先补齐，真样本才能从帧边界接上"
+        );
     }
 
     #[test]

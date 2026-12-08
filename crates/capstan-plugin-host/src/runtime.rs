@@ -80,6 +80,9 @@ pub struct PluginStatusOverview {
     pub safe_mode: bool,
 }
 
+/// 自定义字节流在解码阶段失败时的回调。
+pub type StreamFailureHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// 一次插件调用的宿主侧上下文。后端据此打开隔离 Store、挂载权限门控与配置。
 pub struct PluginCall<'a> {
     pub plugin: &'a LoadedPlugin,
@@ -87,6 +90,8 @@ pub struct PluginCall<'a> {
     pub logs_root: &'a Path,
     pub config: &'a PluginConfig,
     pub limits: &'a HttpLimits,
+    /// 自定义字节流在解码阶段发生 trap/超时时回调，用于计入宿主熔断器。
+    pub on_stream_failure: Option<StreamFailureHook>,
 }
 
 /// 插件调用失败的分类。熔断器只把宿主可隔离的异常（trap、超时、实例化失败）计入失败；
@@ -383,7 +388,8 @@ pub struct PluginHostManager {
     safe_mode: SafeMode,
     limits: HttpLimits,
     backend: Option<Arc<dyn PluginRuntimeBackend>>,
-    state: Mutex<ManagerState>,
+    /// 与自定义字节流共享同一个状态句柄：解码线程的 trap/超时也要能计入熔断器。
+    state: Arc<Mutex<ManagerState>>,
 }
 
 impl PluginHostManager {
@@ -409,13 +415,13 @@ impl PluginHostManager {
             safe_mode,
             limits: HttpLimits::default(),
             backend,
-            state: Mutex::new(ManagerState {
+            state: Arc::new(Mutex::new(ManagerState {
                 registry,
                 watchdogs: BTreeMap::new(),
                 pages: Vec::new(),
                 sources: Vec::new(),
                 statuses: BTreeMap::new(),
-            }),
+            })),
         })
     }
 
@@ -522,6 +528,7 @@ impl PluginHostManager {
                 logs_root: &self.logs_dir,
                 config: &config,
                 limits: &self.limits,
+                on_stream_failure: None,
             };
             let mut plugin_pages = Vec::new();
             if plugin.permissions.contains(Permission::UiNav) {
@@ -801,6 +808,7 @@ impl PluginHostManager {
                 logs_root: &self.logs_dir,
                 config: &config,
                 limits: &self.limits,
+                on_stream_failure: None,
             };
             match backend.search(&call, query, limit) {
                 Ok(mut items) if !items.is_empty() => {
@@ -998,6 +1006,7 @@ impl PluginHostManager {
                 logs_root: &self.logs_dir,
                 config: &config,
                 limits: &self.limits,
+                on_stream_failure: None,
             };
             if let Err(reason) = backend.deliver_event(&call, kind, payload_json)
                 && reason.kind.counts_toward_circuit()
@@ -1101,6 +1110,7 @@ impl PluginHostManager {
             logs_root: &self.logs_dir,
             config: &config,
             limits: &self.limits,
+            on_stream_failure: Some(stream_failure_hook(&self.state, id.clone())),
         };
         match invoke(&call) {
             Ok(value) => {
@@ -1331,10 +1341,7 @@ impl PluginHostManager {
     /// 记录一次运行期失败；达到阈值时打开熔断冷却并返回 `true`。
     /// 这里只打开熔断器，不改写用户在注册表里的启停意图，冷却结束后即可半开探测自动恢复。
     pub fn record_failure(&self, id: &PluginId, reason: &str) -> bool {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let slot = guard.watchdogs.entry(id.clone()).or_default();
-        slot.last_error = Some(reason.to_owned());
-        slot.watchdog.record_failure(Instant::now())
+        record_failure_in(self.state.as_ref(), id, reason)
     }
 
     pub fn record_success(&self, id: &PluginId) {
@@ -1344,6 +1351,21 @@ impl PluginHostManager {
             slot.last_error = None;
         }
     }
+}
+
+/// 生成供解码线程使用的失败回调：把自定义字节流的 trap/超时计入熔断器。
+fn stream_failure_hook(state: &Arc<Mutex<ManagerState>>, id: PluginId) -> StreamFailureHook {
+    let state = Arc::clone(state);
+    Arc::new(move |reason| {
+        record_failure_in(&state, &id, reason);
+    })
+}
+
+fn record_failure_in(state: &Mutex<ManagerState>, id: &PluginId, reason: &str) -> bool {
+    let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+    let slot = guard.watchdogs.entry(id.clone()).or_default();
+    slot.last_error = Some(reason.to_owned());
+    slot.watchdog.record_failure(Instant::now())
 }
 
 fn authorize_stream_spec(plugin: &LoadedPlugin, stream: &StreamSpec) -> Result<(), CallError> {
@@ -1813,6 +1835,7 @@ entrypoint = "plugin.wasm"
             SafeMode {
                 enabled: true,
                 reason: Some("测试安全模式".to_owned()),
+                auto: false,
             },
             None,
         )

@@ -54,6 +54,26 @@ fn private_targets_never_reach_the_proxy() {
     );
 }
 
+#[test]
+fn proxy_hostname_resolves_past_the_public_only_resolver() {
+    let proxy = FakeProxy::start();
+    // 生产环境的系统代理常配置成 `http://localhost:7890`。这里刻意用主机名而不是
+    // 字面量 IP，让连接期解析器真正解析代理主机；旧实现会把 `127.0.0.1` 拦下。
+    let proxy_url = format!("http://localhost:{}", proxy.addr.port());
+    let http = proxy_client(&["1.1.1.1"], &proxy_url);
+
+    let response = http
+        .fetch(request("http://1.1.1.1/proxy-check"))
+        .expect("经 localhost 代理应成功");
+    assert_eq!(response.status, 200);
+
+    let request_line = proxy.next_request();
+    assert!(
+        request_line.starts_with("GET http://1.1.1.1/proxy-check "),
+        "代理应收到绝对地址请求行，实际为：{request_line}"
+    );
+}
+
 fn proxy_client(network: &[&str], proxy_url: &str) -> HttpProxy {
     let spec = PermissionSpec {
         network: network.iter().map(|host| (*host).to_owned()).collect(),

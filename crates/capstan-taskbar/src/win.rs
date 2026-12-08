@@ -36,9 +36,9 @@ use windows::{
             },
             WindowsAndMessaging::{
                 CreateIconIndirect, DestroyIcon, GetClientRect, HICON, HTMINBUTTON, ICONINFO,
-                IsIconic, SC_MINIMIZE, SetWindowTextW, WA_INACTIVE, WM_ACTIVATE, WM_COMMAND,
-                WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL, WM_NCDESTROY,
-                WM_NCLBUTTONDOWN, WM_SIZE, WM_SYSCOMMAND,
+                IsIconic, RegisterWindowMessageW, SC_MINIMIZE, SetWindowTextW, WA_INACTIVE,
+                WM_ACTIVATE, WM_COMMAND, WM_DWMSENDICONICLIVEPREVIEWBITMAP,
+                WM_DWMSENDICONICTHUMBNAIL, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_SIZE, WM_SYSCOMMAND,
             },
         },
     },
@@ -113,6 +113,10 @@ impl Taskbar {
             actions: action_tx,
             last_client: Mutex::new(initial_client),
             snapshot: Mutex::new(None),
+            buttons: Mutex::new(ButtonState {
+                list: list.clone(),
+                current: [THUMBBUTTON::default(); 4],
+            }),
         });
         // 先登记再安装子类化：窗口过程一旦可达，任何一步失败都必须能通过 `Drop` 撤销。
         let key = hwnd.0 as isize;
@@ -242,12 +246,15 @@ impl Taskbar {
         } else {
             (self.icons.heart, self.labels.like)
         };
-        [
+        let buttons = [
             button(ID_PREV, self.icons.prev, self.labels.prev, state.enabled),
             button(ID_PLAY, play_icon, play_tip, state.enabled),
             button(ID_NEXT, self.icons.next, self.labels.next, state.enabled),
             button(ID_LIKE, like_icon, like_tip, state.enabled),
-        ]
+        ];
+        // 资源管理器重启后窗口过程需要用这份快照重新登记按钮。
+        lock(&self.shared.buttons).current = buttons;
+        buttons
     }
 }
 
@@ -289,7 +296,18 @@ struct Shared {
     last_client: Mutex<(u32, u32)>,
     /// 失焦或最小化前的最后一帧。最小化窗口无法 `PrintWindow`，速览只能回放这张图。
     snapshot: Mutex<Option<Arc<Art>>>,
+    /// 缩略图按钮的最近一次配置。`TaskbarButtonCreated`（资源管理器重启）后要重新登记。
+    buttons: Mutex<ButtonState>,
 }
+
+struct ButtonState {
+    list: ITaskbarList3,
+    current: [THUMBBUTTON; 4],
+}
+
+// `ITaskbarList3` 与 `HICON` 是进程级资源，窗口过程只会跑在创建窗口的 UI 线程上。
+// 子类化表是进程级静态，这里显式声明按钮快照可跨线程存放；实际读写都发生在那一条线程。
+unsafe impl Send for ButtonState {}
 
 struct Subclass {
     shared: Arc<Shared>,
@@ -351,6 +369,17 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
         let classes = lock(subclasses());
         Arc::clone(&classes.get(&key)?.shared)
     };
+
+    // 资源管理器重启后窗口会收到这条注册消息。缩略图按钮属于任务栏对象，必须重新
+    // 登记，否则任务栏缩略图工具栏会整块消失。
+    let buttons_created = taskbar_button_created_message();
+    if buttons_created != 0 && msg == buttons_created {
+        let state = lock(&shared.buttons);
+        if let Err(err) = unsafe { state.list.ThumbBarAddButtons(hwnd, &state.current) } {
+            log::warn!("任务栏集成：资源管理器重启后重新添加缩略图按钮失败：{err}");
+        }
+        return None;
+    }
 
     match msg {
         WM_COMMAND => {
@@ -457,12 +486,27 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
         }
         WM_NCDESTROY => {
             lock(subclasses()).remove(&key);
-            // 文档要求子类化过程在 `WM_NCDESTROY` 时自行摘链；窗口销毁后子类化记录
-            // 由 ComCtl32 回收，不需要（也不能）再调用 `RemoveWindowSubclass`。
+            // Win32 文档要求子类化过程在 `WM_NCDESTROY` 时自行摘链：窗口销毁后
+            // ComCtl32 不会替调用方清理这条记录，不摘会让回调指针随已销毁句柄残留。
+            // SAFETY: `hwnd` 是当前回调收到的窗口句柄；使用与安装时相同的回调与 ID，
+            // 只移除本实例的链节点。
+            unsafe {
+                let _ = RemoveWindowSubclass(hwnd, Some(taskbar_proc), SUBCLASS_ID);
+            }
             None
         }
         _ => None,
     }
+}
+
+/// `TaskbarButtonCreated` 没有预定义常量，需要 `RegisterWindowMessageW` 取得进程内消息号。
+fn taskbar_button_created_message() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    *MESSAGE.get_or_init(|| {
+        let name: Vec<u16> = "TaskbarButtonCreated\0".encode_utf16().collect();
+        // SAFETY: `name` 是以 NUL 结尾的宽字符串，且在本调用内一直有效；注册消息只读取它。
+        unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) }
+    })
 }
 
 fn clamp_request(width: u32, height: u32) -> (u32, u32) {

@@ -31,8 +31,8 @@ pub use url::{PackageKind, ParsedSource, Provider, RepoRef, parse_source};
 use std::sync::{Arc, OnceLock};
 
 use capstan_net_guard::{
-    GuardOptions, PublicOnlyResolver, check_url, first_blocked_ip, follow_system_proxy,
-    is_private_or_local_host,
+    GuardOptions, PublicOnlyResolver, check_url, follow_system_proxy, is_private_or_local_host,
+    verify_host_resolution,
 };
 
 /// 安装器统一的 HTTP 客户端。进程内只构建一次，避免每次请求都新建连接池与运行时线程。
@@ -52,8 +52,6 @@ fn http_client_builder() -> reqwest::blocking::ClientBuilder {
     let builder = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .user_agent("Capstan/PackageInstaller")
-        // 禁用系统代理：否则配置的 HTTP 代理会绕过 `PublicOnlyResolver` 直连内网目标。
-        .no_proxy()
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 {
                 return attempt.stop();
@@ -105,9 +103,9 @@ pub(crate) fn parse_download_url(raw: &str, allow_private: bool) -> Result<reqwe
     if host_is_private(&url) {
         return Err(PkgError::Network(format!("拒绝访问非公网下载地址：{raw}")));
     }
-    if let Some(blocked_ip) = first_blocked_ip(url.host_str().unwrap_or_default()) {
+    if let Err(error) = verify_host_resolution(url.host_str().unwrap_or_default()) {
         return Err(PkgError::Network(format!(
-            "下载地址解析到非公网地址 {blocked_ip}，已拦截（若使用代理 TUN 或 hosts 请检查分流规则）：{raw}"
+            "下载地址未通过 SSRF 校验（{error}）：{raw}"
         )));
     }
     Ok(url)

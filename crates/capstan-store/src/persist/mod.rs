@@ -888,6 +888,27 @@ fn apply_pending(pending: &mut HashMap<&'static str, SaveJob>, root: Option<&Pat
     }
 }
 
+/// 给整批待写任务累计一次瞬态失败，超限的直接放弃；返回是否仍有任务值得重试。
+///
+/// 事务控制语句（`BEGIN`/`SAVEPOINT`/`RELEASE`/`COMMIT`）与 `Store::open`
+/// 都可能因外部进程锁库而失败，这些错误同样必须计入 `DB_MAX_RETRIES`，
+/// 否则共享写线程会永久空转，把 JSON 落盘一起饿死。
+fn count_transient_failure(pending: &mut HashMap<DbKey, DbJob>, context: &str) -> bool {
+    pending.retain(|key, job| {
+        job.attempts += 1;
+        if job.attempts >= DB_MAX_RETRIES {
+            log::error!(
+                "数据库{context}连续瞬态失败 {} 次，放弃写入 {key:?}",
+                job.attempts
+            );
+            false
+        } else {
+            true
+        }
+    });
+    !pending.is_empty()
+}
+
 fn apply_pending_db(
     slot: &mut Option<store::Store>,
     root: Option<&Path>,
@@ -906,6 +927,11 @@ fn apply_pending_db(
         match store::Store::open(&path) {
             Ok(store) => *slot = Some(store),
             Err(err) => {
+                if is_transient_store_error(&err) {
+                    // 外部进程短暂锁库不应把整批写入丢掉，按重试上限退避重试。
+                    log::warn!("打开数据库遇到瞬态锁冲突，保留队列重试：{err}");
+                    return count_transient_failure(pending, "打开");
+                }
                 log::warn!("打开数据库失败，本次数据库写入被丢弃：{err}");
                 pending.clear();
                 return false;
@@ -917,9 +943,11 @@ fn apply_pending_db(
     };
     if let Err(err) = db.connection().execute_batch("BEGIN IMMEDIATE") {
         // 瞬态 SQLITE_BUSY 不应丢掉整批写入；保留队列，由退避定时器重试。
+        // 但必须累计重试次数，否则外部进程持续锁库会让写线程永久空转，
+        // 同线程的 settings/resume/queue JSON 落盘全部被饿死。
         if is_transient_sqlite_error(&err) {
             log::warn!("数据库事务开启失败，保留队列重试：{err}");
-            return true;
+            return count_transient_failure(pending, "事务开启");
         }
         // 只读库、磁盘满、库损坏等永久性错误重试也不会成功，直接丢弃本批并报错。
         log::error!(
@@ -951,7 +979,16 @@ fn apply_pending_db(
             .execute_batch(&format!("SAVEPOINT {savepoint}"))
         {
             if is_transient_sqlite_error(&err) {
-                log::warn!("数据库保存点创建失败 {key:?}，稍后重试：{err}");
+                job.attempts += 1;
+                if job.attempts >= DB_MAX_RETRIES {
+                    log::error!(
+                        "数据库保存点创建连续瞬态失败 {} 次，放弃写入 {key:?}：{err}",
+                        job.attempts
+                    );
+                    give_up.push(key);
+                } else {
+                    log::warn!("数据库保存点创建失败 {key:?}，稍后重试：{err}");
+                }
             } else {
                 log::error!("数据库保存点创建失败且不可恢复 {key:?}，放弃该写入：{err}");
                 give_up.push(key);
@@ -972,7 +1009,18 @@ fn apply_pending_db(
                     let _ = db
                         .connection()
                         .execute_batch(&format!("RELEASE {savepoint}"));
-                    if !is_transient_sqlite_error(&err) {
+                    if is_transient_sqlite_error(&err) {
+                        job.attempts += 1;
+                        if job.attempts >= DB_MAX_RETRIES {
+                            log::error!(
+                                "数据库保存点释放连续瞬态失败 {} 次，放弃写入 {key:?}：{err}",
+                                job.attempts
+                            );
+                            give_up.push(key);
+                        } else {
+                            log::warn!("数据库保存点释放失败 {key:?}，稍后重试：{err}");
+                        }
+                    } else {
                         log::error!("数据库保存点释放失败且不可恢复 {key:?}，放弃该写入：{err}");
                         give_up.push(key);
                     }
@@ -1028,18 +1076,8 @@ fn apply_pending_db(
             // 整批回滚，`applied` 里的任务同样没有落盘，保留在队列里。
             if is_transient_sqlite_error(&err) {
                 // 提交持续被锁也要计入重试上限，否则会永久退避重试。
-                pending.retain(|key, job| {
-                    job.attempts += 1;
-                    if job.attempts >= DB_MAX_RETRIES {
-                        log::error!(
-                            "数据库事务提交连续瞬态失败 {} 次，放弃写入 {key:?}：{err}",
-                            job.attempts
-                        );
-                        false
-                    } else {
-                        true
-                    }
-                });
+                log::warn!("数据库事务提交失败，保留队列重试：{err}");
+                let _ = count_transient_failure(pending, "事务提交");
             } else {
                 log::error!(
                     "数据库事务提交遇到永久性错误，丢弃本批 {} 项写入：{err}",

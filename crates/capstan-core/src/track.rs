@@ -450,12 +450,23 @@ impl Track {
     }
 
     /// SQLite `tracks.path` 列的唯一键：本地用路径字符串，远程用 `remote:<url>`，
-    /// 避免多首远程曲目因空 `path` 触发 `UNIQUE` 约束冲突。
+    /// 避免多首远程曲目因空 `path` 触发 `UNIQUE` 约束冲突。尚未解析出流地址的
+    /// 插件曲目回退为 `plugin:<plugin_id>:<item_id>`，否则它们会全部挤到 `remote:`。
     #[must_use]
     pub fn storage_key(&self) -> Cow<'_, str> {
         match &self.source {
             TrackSource::Local => self.path.to_string_lossy(),
-            TrackSource::Remote { url, .. } => Cow::Owned(format!("remote:{url}")),
+            TrackSource::Remote {
+                url,
+                plugin_id,
+                item_id,
+                ..
+            } => match (url.trim(), plugin_id.as_deref(), item_id.as_deref()) {
+                ("", Some(plugin_id), Some(item_id)) => {
+                    Cow::Owned(format!("plugin:{plugin_id}:{item_id}"))
+                }
+                _ => Cow::Owned(format!("remote:{url}")),
+            },
         }
     }
 
@@ -626,6 +637,22 @@ mod tests {
         assert!(!remote.is_live());
         assert_eq!(remote.stream_url(), Some(url));
         assert_eq!(remote.format().as_deref(), Some("flac"));
+    }
+
+    #[test]
+    fn unresolved_plugin_tracks_use_distinct_storage_keys() {
+        let first = Track::remote_plugin("demo", "a", "", "A", false);
+        let second = Track::remote_plugin("demo", "b", "", "B", false);
+        assert_eq!(first.storage_key(), "plugin:demo:a");
+        assert_eq!(second.storage_key(), "plugin:demo:b");
+        assert_ne!(
+            first.storage_key(),
+            second.storage_key(),
+            "空 url 的插件曲目不能共用同一个 tracks.path 键"
+        );
+
+        let resolved = Track::remote_plugin("demo", "a", "https://cdn.test/a", "A", false);
+        assert_eq!(resolved.storage_key(), "remote:https://cdn.test/a");
     }
 
     #[test]

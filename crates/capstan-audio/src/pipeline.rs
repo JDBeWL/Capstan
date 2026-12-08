@@ -469,7 +469,14 @@ impl MixPipeline {
         let (decoder, prefilled) = match prepared {
             // 仅当异步预备的入点与当前有效入点一致时复用，避免混音降级为无缝后入点错位。
             Some((decoder, prepared_start)) if prepared_start == in_start => (decoder, true),
-            _ => (TrackDecoder::open(&next_track.path)?, false),
+            // 有完整媒体入口时按入口打开，远程流不会因为只有 display_path 而被当成本地文件。
+            _ => (
+                match &next_track.input {
+                    Some(input) => TrackDecoder::open_input(input)?,
+                    None => TrackDecoder::open(&next_track.path)?,
+                },
+                false,
+            ),
         };
         let (source, duration) = Self::build_segment(format, decoder, in_start, prefilled)?;
         let compiled =

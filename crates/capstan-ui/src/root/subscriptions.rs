@@ -119,7 +119,29 @@ impl RootView {
                 // 音频已无缝或混音接入下一首。先提交曲库光标与高亮，再由播放实体接管元信息；
                 // 这条路径不得走 `load`，否则会重新装载并破坏接缝。
                 PlaybackEvent::TrackStarted { path, duration, .. } => {
-                    let id = TrackId::from_path(path);
+                    // 远程曲线目没有本地路径：插件自定义流用 `plugin://` 稳定键，HTTP/HLS
+                    // 用队列中同 URL 的曲目回查。直接 `from_path` 会让高亮与元信息全部失配。
+                    let matched = {
+                        let library = this.library.read(cx);
+                        let playlist = library.playlist();
+                        playlist
+                            .order()
+                            .iter()
+                            .filter_map(|id| playlist.by_id(*id))
+                            .find(|track| {
+                                track.path.as_path() == path.as_path()
+                                    || track.source.url() == Some(path.to_string_lossy().as_ref())
+                            })
+                            .map(|track| track.id)
+                    };
+                    let id = matched.unwrap_or_else(|| {
+                        let text = path.to_string_lossy();
+                        if text.starts_with("plugin://") {
+                            TrackId::from_remote(text.as_ref())
+                        } else {
+                            TrackId::from_path(path)
+                        }
+                    });
                     let adopted = this
                         .library
                         .update(cx, |library, cx| library.adopt_playing(id, cx));

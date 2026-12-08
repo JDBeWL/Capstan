@@ -615,18 +615,31 @@ impl LibraryEntity {
     }
 
     /// `S` 键的五态整体循环：顺序 → 随机 → 智能混排 → 列表循环 → 单曲循环。
+    /// 插件临时远程队列不参与智能混排，跳过该档：顺序 → 随机 → 列表循环 → 单曲循环。
     pub fn cycle_mode(&mut self, cx: &mut Context<Self>) {
-        let (shuffle, smart_mix, repeat) = match (
-            self.queue_state.shuffle.get(),
-            self.queue_state.smart_mix.get(),
-            self.queue_state.repeat.get(),
-        ) {
-            (_, _, RepeatState::One) => (false, false, RepeatState::Off),
-            (true, _, _) => (false, true, RepeatState::Off),
-            (false, true, _) => (false, false, RepeatState::All),
-            (false, false, RepeatState::All) => (false, false, RepeatState::One),
-            (false, false, RepeatState::Off) => (true, false, RepeatState::Off),
-        };
+        let remote_queue = self.is_remote_queue_active();
+        let mut shuffle = self.queue_state.shuffle.get();
+        // 远程队列若残留了混排状态，这里一并清掉，循环过程中也不再进入。
+        let mut smart_mix = self.queue_state.smart_mix.get() && !remote_queue;
+        let mut repeat = self.queue_state.repeat.get();
+        if repeat == RepeatState::One {
+            (shuffle, smart_mix, repeat) = (false, false, RepeatState::Off);
+        } else if shuffle {
+            shuffle = false;
+            if remote_queue {
+                // 远程队列跳过智能混排，随机之后直接进入列表循环。
+                repeat = RepeatState::All;
+            } else {
+                smart_mix = true;
+            }
+        } else if smart_mix {
+            smart_mix = false;
+            repeat = RepeatState::All;
+        } else if repeat == RepeatState::All {
+            repeat = RepeatState::One;
+        } else {
+            shuffle = true;
+        }
         self.queue_state.shuffle.set(shuffle);
         self.queue_state.smart_mix.set(smart_mix);
         self.queue_state.repeat.set(repeat);

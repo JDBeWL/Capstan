@@ -475,6 +475,14 @@ impl LibraryEntity {
         if self.catalog_state.loading.get() {
             return;
         }
+        // 插件临时队列里的远程曲目没有本地路径；写盘会用空路径覆盖原本的本地队列。
+        if self
+            .playlist
+            .queue()
+            .is_some_and(|ids| ids.iter().any(|id| self.track_is_remote(*id)))
+        {
+            return;
+        }
         let paths = self.playlist.queue().map(|ids| {
             ids.iter()
                 .filter_map(|id| self.playlist.by_id(*id).map(|track| track.path.clone()))
@@ -490,6 +498,15 @@ impl LibraryEntity {
         if self.catalog_state.loading.get() {
             return;
         }
+        // 同 `persist_queue`：远程队列不应写进本地顺序文件。
+        if self
+            .playlist
+            .order()
+            .iter()
+            .any(|id| self.track_is_remote(*id))
+        {
+            return;
+        }
         let paths = self
             .playlist
             .order()
@@ -497,6 +514,11 @@ impl LibraryEntity {
             .filter_map(|id| self.playlist.by_id(*id).map(|track| track.path.clone()))
             .collect::<Vec<_>>();
         crate::queue_store::save_arranged(Some(paths));
+    }
+
+    /// 队列里的这一项是否为没有本地路径的远程曲目。
+    fn track_is_remote(&self, id: TrackId) -> bool {
+        self.playlist.by_id(id).is_some_and(Track::is_remote)
     }
 
     /// 启动时把上次混排的顺序铺回 `order`。队列本身仍是 `queue.json` 里的原顺序，

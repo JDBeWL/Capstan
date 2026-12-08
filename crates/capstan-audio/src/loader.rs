@@ -234,7 +234,15 @@ fn run_loader(
                 if latest_preload.load(Ordering::Acquire) != generation {
                     continue;
                 }
-                let result = prepare_track(&next.path, in_start).map(|prepared| {
+                // 预载同样要能随切歌/退出中断：远程流的下载会阻塞在解码器里。
+                let cancel = || latest_preload.load(Ordering::Acquire) != generation;
+                // 有完整媒体入口时按入口打开，保留请求头、格式提示与续签回调；
+                // 只有旧调用方未提供入口时才退回本地路径。
+                let result = match next.input.as_ref() {
+                    Some(input) => prepare_input(input, in_start, Some(&cancel)),
+                    None => prepare_input(&MediaInput::local(&next.path), in_start, Some(&cancel)),
+                }
+                .map(|prepared| {
                     Box::new(PreparedNext {
                         next,
                         decoder: prepared.decoder,

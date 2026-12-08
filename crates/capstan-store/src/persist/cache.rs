@@ -168,7 +168,6 @@ fn clear_dir_contents(dir: &Path, report: &mut ClearReport) {
 /// 「先复制、核对大小、再删源」，中途失败时源文件都还在，重跑一次即可接着搬。
 pub fn migrate(from: &Path, to: &Path) -> io::Result<Migration> {
     let mut report = Migration::default();
-    fs::create_dir_all(to)?;
     // `from == to` 只比较字面量：Windows 盘符大小写、尾部分隔符或符号链接指向同一
     // 目录时，旧实现会把 `index.log` 追加给自己，再删光所有缓存。
     let from_c = match fs::canonicalize(from) {
@@ -176,7 +175,9 @@ pub fn migrate(from: &Path, to: &Path) -> io::Result<Migration> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(report),
         Err(error) => return Err(error),
     };
-    let to_c = fs::canonicalize(to)?;
+    // 目标目录可能还不存在。必须在创建任何目录之前完成父子校验，否则拒绝迁移到
+    // 子目录时会在旧缓存目录下留下刚建好的空文件夹。
+    let to_c = canonicalize_existing_ancestor(to)?;
     let from_key = path_key(&from_c);
     let to_key = path_key(&to_c);
     if from_key == to_key {
@@ -188,6 +189,7 @@ pub fn migrate(from: &Path, to: &Path) -> io::Result<Migration> {
             "缓存源目录与目标目录不能互为父子目录",
         ));
     }
+    fs::create_dir_all(to)?;
     for name in CACHE_SUBDIRS {
         let src = from.join(name);
         if !src.is_dir() {
@@ -208,6 +210,31 @@ pub fn migrate(from: &Path, to: &Path) -> io::Result<Migration> {
         let _ = fs::remove_dir_all(&src);
     }
     Ok(report)
+}
+
+/// 规范化目标路径，允许它尚不存在：对最近的已存在祖先做 `canonicalize`，再把
+/// 还没创建的组件拼回去。这样在 `create_dir_all` 之前就能按真实路径判断父子关系。
+fn canonicalize_existing_ancestor(path: &Path) -> io::Result<PathBuf> {
+    let mut missing = Vec::new();
+    let mut cursor = std::path::absolute(path)?;
+    loop {
+        match fs::canonicalize(&cursor) {
+            Ok(mut resolved) => {
+                for part in missing.iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let (Some(name), Some(parent)) = (cursor.file_name(), cursor.parent()) else {
+                    return Err(error);
+                };
+                missing.push(name.to_owned());
+                cursor = parent.to_owned();
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn measure(dir: &Path) -> (u64, u64) {
@@ -359,6 +386,17 @@ mod tests {
 
         let error = migrate(&from, &to).expect_err("迁移到子目录必须被拒绝");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        std::fs::remove_dir_all(&from).unwrap();
+    }
+
+    #[test]
+    fn rejecting_a_missing_child_target_leaves_no_empty_directory() {
+        let from = temp_dir("migrate-missing-child");
+        let to = from.join("nested");
+
+        let error = migrate(&from, &to).expect_err("迁移到不存在的子目录也必须被拒绝");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!to.exists(), "被拒绝的迁移不能在源目录下留下空文件夹");
         std::fs::remove_dir_all(&from).unwrap();
     }
 

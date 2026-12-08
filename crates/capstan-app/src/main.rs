@@ -68,6 +68,7 @@ fn main() {
         let (startup_guard, safe_mode) =
             StartupCrashGuard::begin_startup(&data_dir, std::env::args_os());
         let safe_mode_enabled = safe_mode.enabled;
+        let safe_mode_auto = safe_mode.auto;
         if safe_mode_enabled {
             log::warn!(
                 "安全模式已激活（{}），第三方插件全部保持停用",
@@ -132,9 +133,10 @@ fn main() {
         });
         match open_result {
             Ok(_) => {
-                if !safe_mode_enabled {
-                    // 正常退出与正常窗口关闭都算健康启动。安全模式保留未清零的计数，
-                    // 避免一次「安全模式下的正常退出」掩盖上一轮插件崩溃。
+                // 自动安全模式只是临时降级：插件已被全部停用，若本次启动能正常退出，
+                // 就清零崩溃计数，下次启动重新尝试正常模式。显式 `--safe-mode` 则保留
+                // 计数，避免一次安全模式下的正常退出掩盖上一轮插件崩溃。
+                if !safe_mode_enabled || safe_mode_auto {
                     let quit_guard = startup_guard.clone();
                     std::mem::forget(cx.on_app_quit(move |_| {
                         quit_guard.mark_healthy();

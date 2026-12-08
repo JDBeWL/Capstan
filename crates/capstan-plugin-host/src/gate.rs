@@ -1,7 +1,7 @@
 //! 权限门控。所有宿主能力（HTTP、媒体 CDN、凭据、存储、播放控制）都必须先经过这里，
 //! 不允许插件直接拿到 `reqwest::Client` 或文件句柄。
 
-use capstan_net_guard::first_blocked_ip;
+use capstan_net_guard::verify_host_resolution;
 pub use capstan_net_guard::{
     PublicOnlyResolver, is_private_or_local_host, is_private_or_local_ip, is_tun_fake_ip,
 };
@@ -67,12 +67,10 @@ impl PermissionGate {
         }
         // 已获授权的域名再做一次解析结果复核，拦截公网域名 A 记录指向内网的写法；
         // 兼容代理软件 TUN Fake-IP（198.18.0.0/15 与 fc00::/18），不误杀正常公网域名。
-        if !self.permissions.allows_private_network()
-            && let Some(blocked_ip) = first_blocked_ip(host)
-        {
-            return Err(HostError::Network(format!(
-                "域名 {host} 解析到非公网地址 {blocked_ip}，已按防 SSRF 策略拦截（若使用代理 TUN 或 hosts 请检查分流规则）"
-            )));
+        // 系统代理生效时解析失败按 fail-closed 处理：目标由代理端解析，本地是唯一预检点。
+        if !self.permissions.allows_private_network() {
+            verify_host_resolution(host)
+                .map_err(|error| HostError::Network(format!("已按防 SSRF 策略拦截：{error}")))?;
         }
         Ok(url)
     }
@@ -99,12 +97,9 @@ impl PermissionGate {
                 url: raw.to_owned(),
             });
         }
-        if !self.permissions.allows_private_network()
-            && let Some(blocked_ip) = first_blocked_ip(host)
-        {
-            return Err(HostError::Network(format!(
-                "媒体域名 {host} 解析到非公网地址 {blocked_ip}，已按防 SSRF 策略拦截（若使用代理 TUN 或 hosts 请检查分流规则）"
-            )));
+        if !self.permissions.allows_private_network() {
+            verify_host_resolution(host)
+                .map_err(|error| HostError::Network(format!("已按防 SSRF 策略拦截：{error}")))?;
         }
         Ok(url)
     }

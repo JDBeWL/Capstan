@@ -14,6 +14,9 @@ pub const AUTO_SAFE_MODE_CRASH_THRESHOLD: u32 = 2;
 pub struct SafeMode {
     pub enabled: bool,
     pub reason: Option<String>,
+    /// 是否由连续异常启动自动触发。显式 `--safe-mode` / 环境变量为 `false`，
+    /// 自动触发的安全模式允许在正常退出后清零崩溃计数，否则会永久锁死。
+    pub auto: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -59,6 +62,7 @@ impl StartupCrashGuard {
                     reason: Some(format!(
                         "检测到连续 {previous} 次异常启动，已自动进入安全模式"
                     )),
+                    auto: true,
                 },
             );
         }
@@ -102,6 +106,7 @@ impl SafeMode {
                 return Self {
                     enabled: true,
                     reason: Some("命令行参数 --safe-mode".to_owned()),
+                    auto: false,
                 };
             }
         }
@@ -110,6 +115,7 @@ impl SafeMode {
             return Self {
                 enabled: true,
                 reason: Some("环境变量 CAPSTAN_SAFE_MODE".to_owned()),
+                auto: false,
             };
         }
         Self::default()
@@ -124,6 +130,7 @@ mod tests {
     fn detects_the_flag_without_reading_the_process_environment() {
         let mode = SafeMode::detect(["capstan.exe", "--safe-mode"]);
         assert!(mode.enabled);
+        assert!(!mode.auto, "显式安全模式不能被当成崩溃自动触发");
         assert!(mode.reason.is_some());
         assert!(!SafeMode::detect(["capstan.exe"]).enabled);
     }
@@ -137,6 +144,10 @@ mod tests {
         assert!(!second.enabled);
         let (guard, third) = StartupCrashGuard::begin_startup(temp.path(), ["capstan.exe"]);
         assert!(third.enabled, "连续异常启动必须触发自动安全模式");
+        assert!(
+            third.auto,
+            "崩溃触发的安全模式必须标记为自动，才能正常退出恢复"
+        );
         assert!(third.reason.is_some());
 
         guard.mark_healthy();

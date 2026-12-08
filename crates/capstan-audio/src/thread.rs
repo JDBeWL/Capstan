@@ -1427,6 +1427,17 @@ impl AudioThread {
             }
         }
 
+        // 远程异步装载期间（断流重建或切设备恢复），后端为空或已停止，进度只由
+        // `handle_loader_response` 的 `Loaded` 回写。这里若继续读空后端，会把刚存下
+        // 的续播点每 50ms 覆盖成 0:00，并提前把 `seen_content` 置真。
+        if self
+            .pending_load
+            .as_ref()
+            .is_some_and(|pending| pending.input.is_remote())
+        {
+            return;
+        }
+
         // 远程流失联时上面可能已经换了一条新后端；进度必须从新流重新取，
         // 否则会把旧流的 0/末位置写回快照。
         let (position, finished, mixing, mix_progress) =

@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-app"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "capstan-audio",
  "capstan-audio-exclusive",
@@ -878,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-audio"
-version = "0.6.9"
+version = "0.6.10"
 dependencies = [
  "ape-decoder",
  "async-channel",
@@ -924,7 +924,7 @@ version = "0.2.1"
 
 [[package]]
 name = "capstan-core"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "criterion",
  "encoding_rs",
@@ -958,15 +958,16 @@ dependencies = [
 
 [[package]]
 name = "capstan-net-guard"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "reqwest",
  "tokio",
+ "windows-registry 0.6.1",
 ]
 
 [[package]]
 name = "capstan-pkg"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "capstan-net-guard",
  "capstan-plugin-api",
@@ -997,7 +998,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-plugin-host"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "capstan-net-guard",
  "capstan-pkg",
@@ -1017,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-plugin-wasm"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "capstan-plugin-api",
  "capstan-plugin-host",
@@ -1031,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-store"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "capstan-analysis",
  "capstan-core",
@@ -1044,7 +1045,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-taskbar"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "async-channel",
  "image",
@@ -1054,7 +1055,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-theme"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "semver",
  "serde",
@@ -1065,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-ui"
-version = "0.8.17"
+version = "0.8.18"
 dependencies = [
  "async-channel",
  "capstan-analysis",
