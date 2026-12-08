@@ -4,6 +4,8 @@
 
 use super::*;
 
+use crate::entities::CatalogEvent;
+
 impl RootView {
     /// 注册播放、曲库、视图与生命周期订阅。放在 `Self` 构造之后，
     /// 使构造阶段只负责建立实体与装配字段。
@@ -477,16 +479,20 @@ impl RootView {
             this.refresh_settings_snapshot(cx);
         });
 
-        // 队列增删、排序与随机、循环模式切换都会 notify 曲库。下一首变化即重下预载，
-        // 槽位可替换，不会打断正在播放的段。收藏状态也在同一次通知里同步给任务栏。
-        // 曲库目录/队列通知：只做预载，不处理收藏。
-        let on_library_changed = cx.observe(&library, |this, library, cx| {
-            let revision = library.read(cx).playlist().revision();
-            if revision != this.last_queue_revision {
-                this.last_queue_revision = revision;
-                this.sync_preload(cx);
-            }
-            this.refresh_settings_snapshot(cx);
+        // 目录元数据、扫描进度与导入结果都由 `CatalogEntity` 发出。`LibraryEntity`
+        // 自身已不再 `notify`，观察它只会得到永不触发的死监听。
+        // 队列增删与排序由 `QueueEntity` 单独订阅；这里统一刷新设置快照，并在队列下标
+        // 变化（如扫描增删曲目）时重下预载。
+        let catalog_signal = library.read(cx).catalog_entity();
+        let on_catalog_changed = catalog_signal.map(|catalog| {
+            cx.subscribe(&catalog, |this, _, _: &CatalogEvent, cx| {
+                let revision = this.library.read(cx).playlist().revision();
+                if revision != this.last_queue_revision {
+                    this.last_queue_revision = revision;
+                    this.sync_preload(cx);
+                }
+                this.refresh_settings_snapshot(cx);
+            })
         });
 
         // 收藏/关注使用独立实体通知，任务栏与根视图只在这里同步。
@@ -507,6 +513,8 @@ impl RootView {
                         this.dispatch_plugin_event("like_toggled", payload);
                     }
                 }
+                // 收藏数量与关注状态也进入设置面板快照，变更时一并刷新。
+                this.refresh_settings_snapshot(cx);
                 cx.notify();
             },
         );
@@ -606,7 +614,7 @@ impl RootView {
 
         self._bounds_watch = Some(bounds_watch);
         self.sync_resume_watcher(cx);
-        self._subscriptions = vec![
+        let mut subscriptions = vec![
             on_playback,
             on_play,
             on_transport,
@@ -617,7 +625,6 @@ impl RootView {
             on_grid,
             on_search,
             on_shell,
-            on_library_changed,
             on_user_data,
             on_queue_changed,
             on_cover,
@@ -635,6 +642,8 @@ impl RootView {
             on_window_closed,
             appearance_watch,
         ];
+        subscriptions.extend(on_catalog_changed);
+        self._subscriptions = subscriptions;
     }
 
     /// 退出前的统一收尾：保存续播与窗口几何，停掉音频/分析/任务栏，再刷写持久化队列。

@@ -8,6 +8,7 @@ description = "Anonymous multi-provider lyrics search, matching, normalization a
 
 [dependencies]
 capstan-core = { workspace = true }
+capstan-net-guard = { workspace = true }
 lyrics-helper = { version = "=0.6.2", default-features = false }
 wana_kana = { version = "=5.0.0", default-features = false }
 unicode-normalization = "0.1"

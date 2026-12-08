@@ -433,7 +433,11 @@ impl PluginCenterView {
         self.toast.update(cx, |toast, cx| {
             toast.show_plain("插件配置已保存".to_owned(), cx);
         });
-        cx.emit(PluginCenterEvent::PluginsChanged);
+        // 含凭据的保存在后台写完系统凭据库后再触发全量刷新，避免插件重拉状态时
+        // 仍读到旧凭据或空凭据。
+        if secrets.is_empty() {
+            cx.emit(PluginCenterEvent::PluginsChanged);
+        }
         self.rows = load_rows(self.host.as_deref());
         cx.notify();
 
@@ -453,10 +457,16 @@ impl PluginCenterView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                view.status = Some(match result {
-                    Ok(()) => "插件配置与凭据已保存".to_owned(),
-                    Err(error) => format!("凭据保存失败：{error}"),
-                });
+                match result {
+                    Ok(()) => {
+                        view.status = Some("插件配置与凭据已保存".to_owned());
+                        // 凭据已真正写入系统凭据库，此时再刷新，插件重拉状态才拿得到新凭据。
+                        cx.emit(PluginCenterEvent::PluginsChanged);
+                    }
+                    Err(error) => {
+                        view.status = Some(format!("凭据保存失败：{error}"));
+                    }
+                }
                 cx.notify();
             });
         })

@@ -55,6 +55,36 @@ pub fn record_secret_key(plugin_data_dir: &Path, key: &str) -> Result<(), String
     })
 }
 
+/// 从索引中移除一个凭据键。调用方应在系统凭据删除成功后同步调用，
+/// 否则频繁轮换键名的插件会一直累积旧键，最终撞上 `MAX_SECRET_KEYS` 上限。
+pub fn remove_secret_key(plugin_data_dir: &Path, key: &str) -> Result<(), String> {
+    let _guard = SECRET_INDEX_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let path = plugin_data_dir.join(SECRET_KEY_INDEX);
+    let mut keys = read_index_locked(plugin_data_dir)?;
+    if !keys.remove(key) {
+        return Ok(());
+    }
+    if keys.is_empty() {
+        match fs::remove_file(&path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let tmp = plugin_data_dir.join(format!("{SECRET_KEY_INDEX}.{}.tmp", crate::temp_suffix()));
+    fs::write(
+        &tmp,
+        serde_json::to_vec(&keys).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    fs::rename(&tmp, &path).map_err(|error| {
+        let _ = fs::remove_file(&tmp);
+        error.to_string()
+    })
+}
+
 /// 读取插件写入过的凭据键索引；索引不存在时返回空列表。
 #[must_use]
 pub fn recorded_secret_keys(plugin_data_dir: &Path) -> Vec<String> {

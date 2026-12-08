@@ -5,12 +5,11 @@ use reqwest::redirect::Policy;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::io::{self, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use capstan_net_guard::{GuardOptions, PublicOnlyResolver, check_url};
 
 const USER_AGENT: &str = "Capstan/0.7.0 (anonymous lyrics client)";
 pub(crate) const SEARCH_CAP: usize = 512 * 1024;
@@ -248,142 +247,6 @@ pub struct HttpClient {
     allow_http: bool,
 }
 
-/// 重定向目标不能是回环/私网/链路本地地址；歌词接口被劫持时不应变成内网探测器。
-///
-/// 直接匹配 [`url::Host`]：`host_str()` 对 IPv6 返回带方括号的 `[::1]`，
-/// 再 `parse::<IpAddr>()` 必然失败，旧实现因此整段 IPv6 过滤都是死代码。
-#[allow(clippy::case_sensitive_file_extension_comparisons)]
-fn is_private_host(url: &reqwest::Url) -> bool {
-    match url.host() {
-        Some(url::Host::Ipv4(ip)) => !is_public_ip(IpAddr::V4(ip)),
-        Some(url::Host::Ipv6(ip)) => !is_public_ip(IpAddr::V6(ip)),
-        Some(url::Host::Domain(domain)) => {
-            let host = domain.trim_end_matches('.').to_ascii_lowercase();
-            host.is_empty()
-                || host == "localhost"
-                || host.ends_with(".localhost")
-                || host.ends_with(".local")
-                || host.ends_with(".internal")
-                || host.ends_with(".home.arpa")
-                || host.ends_with(".lan")
-                || !host.contains('.')
-        }
-        None => true,
-    }
-}
-
-/// 与插件宿主、安装器一致的「非公网」集合，含 CGNAT、IPv4-mapped IPv6、
-/// NAT64/6to4/Teredo 等绕过写法。
-fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_ipv4(v4),
-        IpAddr::V6(v6) => is_public_ipv6(v6),
-    }
-}
-
-fn is_public_ipv4(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    let cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
-    let benchmark = octets[0] == 198 && matches!(octets[1], 18 | 19);
-    !(ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        || cgnat
-        || benchmark
-        || octets[0] == 0
-        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-        || octets[0] >= 240)
-}
-
-fn is_public_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4() {
-        return is_public_ipv4(v4);
-    }
-    let segments = ip.segments();
-    let unique_local = (segments[0] & 0xfe00) == 0xfc00;
-    let link_local = (segments[0] & 0xffc0) == 0xfe80;
-    let site_local = (segments[0] & 0xffc0) == 0xfec0;
-    let documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
-    let teredo = segments[0] == 0x2001 && segments[1] == 0;
-    let nat64 = segments[0] == 0x0064
-        && segments[1] == 0xff9b
-        && segments[2] == 0
-        && segments[3] == 0
-        && segments[4] == 0
-        && segments[5] == 0;
-    let six_to_four = segments[0] == 0x2002;
-    !(ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || unique_local
-        || link_local
-        || site_local
-        || documentation
-        || teredo
-        || nat64
-        || six_to_four)
-}
-
-/// 代理软件 TUN Fake-IP 虚拟网段（IPv4 `198.18.0.0/15` 与 IPv6 `fc00::/18`）。
-/// 仅对域名解析结果放行，字面量 IP 仍由 [`is_public_ip`] 严格拦截。
-fn is_tun_fake_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            octets[0] == 198 && matches!(octets[1], 18 | 19)
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4() {
-                let octets = v4.octets();
-                return octets[0] == 198 && matches!(octets[1], 18 | 19);
-            }
-            let segments = v6.segments();
-            segments[0] == 0xfc00 && (segments[1] & 0xc000) == 0
-        }
-    }
-}
-
-fn is_allowed_resolved_ip(ip: IpAddr) -> bool {
-    is_public_ip(ip) || is_tun_fake_ip(ip)
-}
-
-/// 连接阶段的 DNS 解析器：任一解析结果既非公网又非 TUN Fake-IP 即拒绝，堵住 DNS Rebinding。
-#[derive(Clone, Copy, Debug, Default)]
-struct PublicOnlyResolver;
-
-impl Resolve for PublicOnlyResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_owned();
-        Box::pin(async move {
-            // `reqwest::blocking` 的单线程运行时里同步解析会阻塞所有并发请求，改到阻塞池。
-            let resolve_host = host.clone();
-            let addrs: Vec<SocketAddr> = tokio::task::spawn_blocking(move || {
-                (resolve_host.as_str(), 0u16)
-                    .to_socket_addrs()
-                    .map(std::iter::Iterator::collect::<Vec<_>>)
-            })
-            .await
-            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?
-            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?;
-            if addrs.is_empty() {
-                return Err("域名没有解析到任何地址".into());
-            }
-            if let Some(blocked) = addrs.iter().find(|addr| !is_allowed_resolved_ip(addr.ip())) {
-                return Err(format!(
-                    "域名 {host} 解析到非公网地址 {}，已拦截（若使用代理 TUN 或 hosts 请检查分流规则）",
-                    blocked.ip()
-                )
-                .into());
-            }
-            Ok(Box::new(addrs.into_iter()) as Addrs)
-        })
-    }
-}
-
 impl HttpClient {
     pub fn new() -> Result<Self, LyricsError> {
         Self::with_endpoints(Endpoints::default(), false)
@@ -401,18 +264,16 @@ impl HttpClient {
     }
 
     fn with_endpoints(endpoints: Endpoints, allow_http: bool) -> Result<Self, LyricsError> {
-        let client = Client::builder()
+        let builder = Client::builder()
             .user_agent(USER_AGENT)
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(12))
-            // 禁用系统代理：否则 HTTP 代理会绕过 `PublicOnlyResolver` 直连内网目标。
-            .no_proxy()
             .redirect(Policy::custom(|attempt| {
                 let downgrade = attempt.previous().last().is_some_and(|previous| {
                     previous.scheme() == "https" && attempt.url().scheme() != "https"
                 });
                 // 重定向目标同样不能是内网/回环：歌词 API 被劫持时不能把请求引到本地服务。
-                let private = is_private_host(attempt.url());
+                let private = check_url(attempt.url().as_str(), GuardOptions::default()).is_err();
                 if downgrade || private || attempt.previous().len() >= 10 {
                     attempt.stop()
                 } else {
@@ -420,11 +281,18 @@ impl HttpClient {
                 }
             }))
             // 首跳预检只看到 URL 字面量；建连时再解析一次才能拦住 DNS Rebinding。
-            .dns_resolver(Arc::new(PublicOnlyResolver))
-            .build()
-            .map_err(|error| {
-                LyricsError::InvalidPayload(format!("cannot build HTTP client: {error}"))
-            })?;
+            .dns_resolver(Arc::new(PublicOnlyResolver));
+        // 默认跟随系统代理；代理模式下连接期解析器不生效，由首跳与重定向的本地预检兜底。
+        // 单测固定直连，避免宿主系统代理影响本地请求。
+        let client = if capstan_net_guard::follow_system_proxy() && !cfg!(test) {
+            builder
+        } else {
+            builder.no_proxy()
+        }
+        .build()
+        .map_err(|error| {
+            LyricsError::InvalidPayload(format!("cannot build HTTP client: {error}"))
+        })?;
         Ok(Self {
             client,
             limits: Arc::new(Limits {
@@ -524,7 +392,9 @@ impl HttpClient {
                     ));
                 }
                 // 重定向策略管不到首跳：直接指向内网的端点必须在这里拒绝。
-                if !self.allow_http && is_private_host(request.url()) {
+                if !self.allow_http
+                    && check_url(request.url().as_str(), GuardOptions::default()).is_err()
+                {
                     return Err(LyricsError::InvalidPayload(
                         "provider endpoint must resolve to a public host".into(),
                     ));

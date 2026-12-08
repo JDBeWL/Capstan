@@ -53,9 +53,7 @@ pub struct NowPlaying {
     mix_hide: Option<Task<()>>,
     _track_sub: Subscription,
     _cover_sub: Subscription,
-    _library_sub: Subscription,
     _user_sub: Option<Subscription>,
-    _queue_sub: Option<Subscription>,
     _change_subs: Vec<Subscription>,
     _shell_sub: Subscription,
     _analysis_sub: Subscription,
@@ -127,15 +125,11 @@ impl NowPlaying {
             this.refresh_covers(cx);
         });
 
-        // 关注状态、艺术家统计、下一首都来自曲库；曲库变了要重画。
-        let library_sub = cx.observe(&library, |_, _, cx| cx.notify());
+        // 关注状态、艺术家统计、下一首都来自曲库；目录/队列/浏览子实体统一在
+        // `change_subscriptions` 里订阅，曲库自身不再 `notify`。
         let user_sub = library
             .read(cx)
             .user_data()
-            .map(|signal| cx.subscribe(&signal, |_, _, _, cx| cx.notify()));
-        let queue_sub = library
-            .read(cx)
-            .queue_entity()
             .map(|signal| cx.subscribe(&signal, |_, _, _, cx| cx.notify()));
         let change_subs = LibraryEntity::change_subscriptions(&library, cx);
         // 浮层模式下右上角新增关闭键；面板实体不一定随根视图重绘，需自行订阅外壳。
@@ -167,9 +161,7 @@ impl NowPlaying {
             mix_hide: None,
             _track_sub: track_sub,
             _cover_sub: cover_sub,
-            _library_sub: library_sub,
             _user_sub: user_sub,
-            _queue_sub: queue_sub,
             _change_subs: change_subs,
             _shell_sub: shell_sub,
             _analysis_sub: analysis_sub,

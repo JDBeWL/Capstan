@@ -13,7 +13,7 @@ use capstan_plugin_host::PluginHostManager;
 
 use crate::common::toast::ToastEntity;
 use crate::cover::{CoverCache, CoverCacheEvent};
-use crate::entities::{LibraryEntity, PlaybackEntity};
+use crate::entities::{LibraryEntity, PlaybackEntity, UserDataEvent};
 use crate::icon::{Glyph, icon_inherit};
 use crate::platform::*;
 use crate::shell::{NavSection, PluginPageRef, ShellEntity};

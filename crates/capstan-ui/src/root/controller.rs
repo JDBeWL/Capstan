@@ -250,9 +250,12 @@ impl AppController {
                 } else {
                     None
                 };
+                // 一并保存完整媒体入口，远程换段时鉴权、续签与权限控制才不会丢。
+                let input = self.playback.read(cx).media_input_for(next_track);
                 Some(NextTrack {
                     path: next_track.path.clone(),
                     mix: plan,
+                    input: Some(input),
                 })
             }
             _ => None,

@@ -479,16 +479,16 @@ fn bracketed_ipv6_and_embedded_ipv4_targets_are_private() {
         "https://[64:ff9b::7f00:1]/x",
         "https://[2002:7f00:1::]/x",
     ] {
-        let url = reqwest::Url::parse(raw).expect("测试 URL");
-        assert!(is_private_host(&url), "{raw} 必须判为非公网");
+        assert!(
+            check_url(raw, GuardOptions::default()).is_err(),
+            "{raw} 必须判为非公网"
+        );
     }
-    assert!(!is_private_host(
-        &reqwest::Url::parse("https://[2606:4700:4700::1111]/x").expect("公网 IPv6")
-    ));
-    assert!(!is_private_host(
-        &reqwest::Url::parse("https://1.1.1.1/x").expect("公网 IPv4")
-    ));
-    assert!(is_private_host(
-        &reqwest::Url::parse("https://100.64.0.1/x").expect("CGNAT")
-    ));
+    for raw in ["https://[2606:4700:4700::1111]/x", "https://1.1.1.1/x"] {
+        assert!(
+            check_url(raw, GuardOptions::default()).is_ok(),
+            "{raw} 应判定为公网"
+        );
+    }
+    assert!(check_url("https://100.64.0.1/x", GuardOptions::default()).is_err());
 }

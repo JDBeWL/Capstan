@@ -247,7 +247,18 @@ impl SecretsHost for HostState {
         self.gate
             .require(Permission::Secrets)
             .map_err(|error| error.to_string())?;
-        self.secrets.delete(&key)
+        self.secrets.delete(&key)?;
+        // 系统凭据删除成功后再同步移除索引；否则残留索引会占用单插件键数上限。
+        if let Some(data_dir) = self
+            .storage
+            .root()
+            .parent()
+            .map(std::path::Path::to_path_buf)
+        {
+            capstan_plugin_host::remove_secret_key(&data_dir, &key)
+                .map_err(|error| format!("移除凭据键 {key} 索引失败：{error}"))?;
+        }
+        Ok(())
     }
 }
 

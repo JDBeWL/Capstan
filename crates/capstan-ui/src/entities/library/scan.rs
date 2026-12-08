@@ -454,8 +454,9 @@ impl LibraryEntity {
                 self.playlist.apply_current_sort();
             }
         }
-        // 剔过行就得重算投影，否则可见行号指向的曲目已经错位。
-        if dropped > 0 && self.is_filtering() {
+        // 集合或元数据有变就得重算投影，否则筛选/作用域视图的可见行仍指向旧下标，
+        // 排序非 `ImportOrder` 时会显示错位曲目，`ImportOrder` 下新增项也不会出现。
+        if (added > 0 || refreshed > 0 || dropped > 0) && self.is_filtering() {
             self.recompute_visible(cx);
         }
         *self.catalog_state.scanning.borrow_mut() = None;

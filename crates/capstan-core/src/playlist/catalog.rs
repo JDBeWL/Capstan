@@ -216,6 +216,7 @@ impl TrackCatalog {
         self.index.clear();
         self.import_seq.clear();
         self.analyzed_bpm.clear();
+        self.ephemeral.clear();
     }
 
     /// 重建 `index`。任何改动 `tracks` 次序的地方都要调它。

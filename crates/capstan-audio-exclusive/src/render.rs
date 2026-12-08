@@ -306,7 +306,10 @@ impl Renderer {
         self.release_deadline = None;
         if self.playing {
             // 30ms 淡出窗口内的 pause→play：取消 FadeThen::Pause/Stop 并淡回 1.0。
-            if matches!(self.fade.then, FadeThen::Pause | FadeThen::Stop) {
+            // Seek/同采样率切歌会先 `Flush`（增益清零但 `playing` 仍为真）再 `Start`，
+            // 此处必须同样在增益未到 1.0 时重新淡入，否则 `pump` 会一直乘 0.0 永久静音。
+            if matches!(self.fade.then, FadeThen::Pause | FadeThen::Stop) || self.fade.target < 1.0
+            {
                 self.fade.to(1.0, FadeThen::Nothing);
             }
             return;

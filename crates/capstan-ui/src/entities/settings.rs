@@ -263,6 +263,11 @@ impl SettingsEntity {
         self.update_and_save(cx, |settings| settings.recursive_import = recursive);
     }
 
+    /// 是否跟随系统代理。客户端在构建时读取，写入后提示用户重启生效。
+    pub fn set_follow_system_proxy(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.update_and_save(cx, |settings| settings.follow_system_proxy = enabled);
+    }
+
     pub fn set_cache_budget(&mut self, budget: CacheBudget, cx: &mut Context<Self>) {
         self.update_and_save(cx, |settings| settings.cache_budget = budget);
     }

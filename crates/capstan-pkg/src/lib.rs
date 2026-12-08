@@ -28,16 +28,27 @@ pub use source::SourceRecord;
 pub use stage::{PackageSummary, StagedPackage, commit, stage_zip};
 pub use url::{PackageKind, ParsedSource, Provider, RepoRef, parse_source};
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-// 本 crate 有一个同名的 `url` 模块（仓库链接解析），必须显式指向外部 crate。
-use ::url::Host;
+use capstan_net_guard::{
+    GuardOptions, PublicOnlyResolver, check_url, first_blocked_ip, follow_system_proxy,
+    is_private_or_local_host,
+};
 
-/// 安装器统一的 HTTP 客户端。生产构建强制 HTTPS、限制重定向次数，并在连接阶段
-/// 用 [`PublicOnlyResolver`] 复核每次解析结果；测试构建放宽为允许 `wiremock` 的本地 HTTP。
-pub(crate) fn http_client() -> reqwest::blocking::ClientBuilder {
+/// 安装器统一的 HTTP 客户端。进程内只构建一次，避免每次请求都新建连接池与运行时线程。
+pub(crate) fn http_client() -> Result<&'static reqwest::blocking::Client, PkgError> {
+    static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            http_client_builder()
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| PkgError::Network(error.clone()))
+}
+
+fn http_client_builder() -> reqwest::blocking::ClientBuilder {
     let builder = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .user_agent("Capstan/PackageInstaller")
@@ -48,7 +59,9 @@ pub(crate) fn http_client() -> reqwest::blocking::ClientBuilder {
                 return attempt.stop();
             }
             let scheme_ok = cfg!(test) || attempt.url().scheme() == "https";
-            if !scheme_ok || host_is_private(attempt.url()) {
+            // 代理模式下连接期 DNS 复核会失效，重定向的每一跳都要在本地重新预检。
+            let blocked = check_url(attempt.url().as_str(), GuardOptions::default()).is_err();
+            if !scheme_ok || blocked {
                 attempt.stop()
             } else {
                 attempt.follow()
@@ -56,6 +69,13 @@ pub(crate) fn http_client() -> reqwest::blocking::ClientBuilder {
         }))
         // 首跳预检只能看到 URL 字面量；建连时再解析一次才能拦住 DNS Rebinding。
         .dns_resolver(Arc::new(PublicOnlyResolver));
+    // 默认跟随系统代理；关闭设置时退回显式直连。单测固定直连，避免宿主系统代理
+    // 把 wiremock 的本地请求带偏；集成测试构建的库不启用 `cfg(test)`，仍可覆盖代理路径。
+    let builder = if follow_system_proxy() && !cfg!(test) {
+        builder
+    } else {
+        builder.no_proxy()
+    };
     if cfg!(test) {
         builder
     } else {
@@ -85,7 +105,7 @@ pub(crate) fn parse_download_url(raw: &str, allow_private: bool) -> Result<reqwe
     if host_is_private(&url) {
         return Err(PkgError::Network(format!("拒绝访问非公网下载地址：{raw}")));
     }
-    if let Some(blocked_ip) = resolves_to_private(&url) {
+    if let Some(blocked_ip) = first_blocked_ip(url.host_str().unwrap_or_default()) {
         return Err(PkgError::Network(format!(
             "下载地址解析到非公网地址 {blocked_ip}，已拦截（若使用代理 TUN 或 hosts 请检查分流规则）：{raw}"
         )));
@@ -93,162 +113,15 @@ pub(crate) fn parse_download_url(raw: &str, allow_private: bool) -> Result<reqwe
     Ok(url)
 }
 
-/// 判断主机名或 IP 字面量是否非公网。直接匹配 [`url::Host`] 而不是
-/// `host_str().parse::<IpAddr>()`：后者对 IPv6 返回带方括号的 `[::1]`，
-/// 解析必然失败，会让整段 IPv6 过滤成为不可达死代码。
+/// 判断主机名或 IP 字面量是否非公网。交给 net-guard 统一判定，
+/// 由其 `normalize_host` 处理 IPv6 方括号与大小写，避免这段过滤退化成死代码。
 #[allow(clippy::case_sensitive_file_extension_comparisons)]
 pub(crate) fn host_is_private(url: &reqwest::Url) -> bool {
-    match url.host() {
-        Some(Host::Ipv4(ip)) => !is_public_ip(IpAddr::V4(ip)),
-        Some(Host::Ipv6(ip)) => !is_public_ip(IpAddr::V6(ip)),
-        Some(Host::Domain(domain)) => domain_is_private(domain),
-        None => true,
-    }
-}
-
-#[allow(clippy::case_sensitive_file_extension_comparisons)]
-fn domain_is_private(domain: &str) -> bool {
-    let host = domain.trim_end_matches('.').to_ascii_lowercase();
-    host.is_empty()
-        || host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
-        || host.ends_with(".home.arpa")
-        || host.ends_with(".lan")
-        // 无点主机名通常是内网短名，无法在公网解析。
-        || !host.contains('.')
+    url.host()
+        .is_none_or(|host| is_private_or_local_host(&host.to_string()))
 }
 
 /// 已通过的域名再做一次解析复核，拦住「公网域名 A 记录指向内网」的写法；
-/// 兼容代理软件 TUN Fake-IP（`198.18.0.0/15` 与 `fc00::/18`）。
-fn resolves_to_private(url: &reqwest::Url) -> Option<IpAddr> {
-    let host = url.host_str()?;
-    if !matches!(url.host(), Some(Host::Domain(_))) {
-        return None;
-    }
-    let Ok(addrs) = (host, 0u16).to_socket_addrs() else {
-        // 解析失败交给真正的连接阶段报错，不在这里误伤离线环境。
-        return None;
-    };
-    addrs
-        .into_iter()
-        .map(|addr| addr.ip())
-        .find(|ip| !is_allowed_resolved_ip(*ip))
-}
-
-/// 与 `capstan-plugin-host` / `capstan-audio` 保持一致的非公网地址集合，
-/// 含 CGNAT、IPv4-mapped IPv6、NAT64/6to4/Teredo 等绕过写法。
-pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_ipv4(v4),
-        IpAddr::V6(v6) => is_public_ipv6(v6),
-    }
-}
-
-fn is_public_ipv4(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    let cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
-    let benchmark = octets[0] == 198 && matches!(octets[1], 18 | 19);
-    !(ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        || cgnat
-        || benchmark
-        || octets[0] == 0
-        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-        || octets[0] >= 240)
-}
-
-fn is_public_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4() {
-        return is_public_ipv4(v4);
-    }
-    let segments = ip.segments();
-    let unique_local = (segments[0] & 0xfe00) == 0xfc00;
-    let link_local = (segments[0] & 0xffc0) == 0xfe80;
-    let site_local = (segments[0] & 0xffc0) == 0xfec0;
-    let documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
-    let teredo = segments[0] == 0x2001 && segments[1] == 0;
-    let nat64 = segments[0] == 0x0064
-        && segments[1] == 0xff9b
-        && segments[2] == 0
-        && segments[3] == 0
-        && segments[4] == 0
-        && segments[5] == 0;
-    let six_to_four = segments[0] == 0x2002;
-    !(ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || unique_local
-        || link_local
-        || site_local
-        || documentation
-        || teredo
-        || nat64
-        || six_to_four)
-}
-
-/// 代理软件 TUN Fake-IP 虚拟网段（IPv4 `198.18.0.0/15` 与 IPv6 `fc00::/18`）。
-/// 仅对域名解析结果放行，字面量 IP 仍由 [`is_public_ip`] 严格拦截。
-fn is_tun_fake_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            octets[0] == 198 && matches!(octets[1], 18 | 19)
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4() {
-                let octets = v4.octets();
-                return octets[0] == 198 && matches!(octets[1], 18 | 19);
-            }
-            let segments = v6.segments();
-            segments[0] == 0xfc00 && (segments[1] & 0xc000) == 0
-        }
-    }
-}
-
-fn is_allowed_resolved_ip(ip: IpAddr) -> bool {
-    is_public_ip(ip) || is_tun_fake_ip(ip)
-}
-
-/// 连接阶段的 DNS 解析器：任一解析结果既非公网又非 TUN Fake-IP 即拒绝整个域名。
-#[derive(Clone, Copy, Debug, Default)]
-struct PublicOnlyResolver;
-
-impl Resolve for PublicOnlyResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_owned();
-        Box::pin(async move {
-            // 同步解析会卡住 `reqwest::blocking` 的共享单线程运行时，改到阻塞池执行。
-            let resolve_host = host.clone();
-            let addrs: Vec<SocketAddr> = tokio::task::spawn_blocking(move || {
-                (resolve_host.as_str(), 0u16)
-                    .to_socket_addrs()
-                    .map(std::iter::Iterator::collect::<Vec<_>>)
-            })
-            .await
-            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?
-            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?;
-            if addrs.is_empty() {
-                return Err("域名没有解析到任何地址".into());
-            }
-            if let Some(blocked) = addrs.iter().find(|addr| !is_allowed_resolved_ip(addr.ip())) {
-                return Err(format!(
-                    "域名 {host} 解析到非公网地址 {}，已拦截（若使用代理 TUN 或 hosts 请检查分流规则）",
-                    blocked.ip()
-                )
-                .into());
-            }
-            Ok(Box::new(addrs.into_iter()) as Addrs)
-        })
-    }
-}
-
 /// 从包文件名提取 `(major, minor, patch)`，用于多版本归档中挑选最新版本。
 pub(crate) fn version_key(path: &std::path::Path) -> (u64, u64, u64) {
     let stem = path

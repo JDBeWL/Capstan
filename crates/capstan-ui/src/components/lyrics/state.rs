@@ -372,10 +372,15 @@ impl LyricsView {
                 cx.notify();
             }
         });
-        let lib_sub = cx.observe(&library, |this, _, cx| {
-            if this.shell.read(cx).shows_lyrics() {
-                cx.notify();
-            }
+        // `LibraryEntity` 不再 `notify`，目录/队列/浏览变化改由子实体转发。
+        // 红心状态走 `UserDataEntity`，全屏歌词的红心按钮依赖它刷新。
+        let lib_subs = LibraryEntity::change_subscriptions(&library, cx);
+        let user_sub = library.read(cx).user_data().map(|signal| {
+            cx.subscribe(&signal, |this, _, _: &UserDataEvent, cx| {
+                if this.shell.read(cx).shows_lyrics() {
+                    cx.notify();
+                }
+            })
         });
         // 离线分析可能晚于开屏完成，结果到达时需刷新 BPM 显示。
         let analysis_sub = cx.observe(&analysis, |this, _, cx| {
@@ -472,16 +477,20 @@ impl LyricsView {
             was_dual: false,
             mix_hide: None,
             shown_cover: None,
-            _subs: vec![
-                observe,
-                watch,
-                size_watch,
-                entity_watch,
-                cover_sub,
-                lib_sub,
-                analysis_sub,
-                mix_sub,
-            ],
+            _subs: {
+                let mut subs = vec![
+                    observe,
+                    watch,
+                    size_watch,
+                    entity_watch,
+                    cover_sub,
+                    analysis_sub,
+                    mix_sub,
+                ];
+                subs.extend(lib_subs);
+                subs.extend(user_sub);
+                subs
+            },
         }
     }
 

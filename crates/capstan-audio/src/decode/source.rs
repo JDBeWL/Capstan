@@ -88,7 +88,23 @@ impl DecoderPool {
         let rx = self.rx.clone();
         let idle = Arc::clone(&self.idle);
         let total = Arc::clone(&self.total);
-        let worker_id = total.fetch_add(1, Ordering::AcqRel);
+        // 原子地占用一个线程名额：并发提交可能同时读到“未满”，直接 `fetch_add` 会超发线程。
+        let mut reserved = self.total.load(Ordering::Acquire);
+        loop {
+            if reserved >= POOL_MAX_WORKERS {
+                return Ok(());
+            }
+            match self.total.compare_exchange_weak(
+                reserved,
+                reserved + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => reserved = actual,
+            }
+        }
+        let worker_id = reserved;
         let spawned = thread::Builder::new()
             .name(format!("capstan-decode-{worker_id}"))
             .spawn(move || {
@@ -343,6 +359,18 @@ impl PcmStream for LockFreeSource {
     fn read_interleaved(&mut self, out: &mut [f32]) -> usize {
         let mut written = 0;
         while written < out.len() {
+            // 上次调用欠载补静音时缓冲区装不下整帧剩余部分，先在这里补齐。
+            // 否则本次 fetch 到的真实帧会接在半帧静音之后，导致后续声道永久偏移。
+            if self.silence_left > 0 {
+                let take = self.silence_left.min(out.len() - written);
+                out[written..written + take].fill(0.0);
+                written += take;
+                self.silence_left -= take;
+                if self.silence_left > 0 {
+                    break;
+                }
+                continue;
+            }
             if self.chunk_pos < self.chunk.len() {
                 let avail = self.chunk.len() - self.chunk_pos;
                 let take = avail.min(out.len() - written);

@@ -20,7 +20,7 @@ use crate::components::plugin_page::{
     remote_cover_thumb, sync_likes_from_plugin_items, sync_plugin_like,
 };
 use crate::cover::{CoverCache, CoverCacheEvent};
-use crate::entities::{LibraryEntity, PlaybackEntity};
+use crate::entities::{LibraryEntity, PlaybackEntity, UserDataEvent};
 use crate::icon::Glyph;
 use crate::platform::*;
 use crate::shell::{Breakpoint, NavSection, PanelTab, PluginDetailRef, ShellEntity};
@@ -81,8 +81,12 @@ impl PluginDetailView {
     ) -> Self {
         let shell_sub = cx.observe(&shell, |_, _, cx| cx.notify());
         let cover_sub = cx.subscribe(&covers, |_, _, _: &CoverCacheEvent, cx| cx.notify());
-        let lib_sub = cx.observe(&library, |_, _, cx| cx.notify());
         let change_subs = LibraryEntity::change_subscriptions(&library, cx);
+        // 曲库自身不再 `notify`；红心/关注状态由 `UserDataEntity` 独立通知。
+        let user_sub = library
+            .read(cx)
+            .user_data()
+            .map(|signal| cx.subscribe(&signal, |_, _, _: &UserDataEvent, cx| cx.notify()));
         let row_height = shell.read(cx).row_height();
         let breakpoint = shell.read(cx).breakpoint();
         let catalog_revision = shell.read(cx).plugin_catalog_revision();
@@ -114,7 +118,8 @@ impl PluginDetailView {
             page_has_error: false,
             self_ref: cx.entity().downgrade(),
             _subs: {
-                let mut subs = vec![shell_sub, cover_sub, lib_sub];
+                let mut subs = vec![shell_sub, cover_sub];
+                subs.extend(user_sub);
                 subs.extend(change_subs);
                 subs
             },

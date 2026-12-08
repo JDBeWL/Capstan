@@ -52,13 +52,38 @@ pub struct HttpProxy {
 
 impl HttpProxy {
     pub fn new(gate: PermissionGate, limits: HttpLimits) -> Result<Self, HostError> {
+        Self::build(gate, limits, None)
+    }
+
+    /// 仅供代理集成测试使用：注入显式代理，避免测试进程修改全局环境变量。
+    #[doc(hidden)]
+    pub fn new_with_proxy(
+        gate: PermissionGate,
+        limits: HttpLimits,
+        proxy_url: &str,
+    ) -> Result<Self, HostError> {
+        Self::build(gate, limits, Some(proxy_url))
+    }
+
+    fn build(
+        gate: PermissionGate,
+        limits: HttpLimits,
+        proxy_url: Option<&str>,
+    ) -> Result<Self, HostError> {
         let mut builder = Client::builder()
             .timeout(limits.timeout)
             .redirect(reqwest::redirect::Policy::none())
-            // 系统代理会让 reqwest 把域名交给代理再解析，完全绕过下面的 IP 过滤；
-            // 插件请求必须直连，否则 SSRF 防线对代理用户失效。
-            .no_proxy()
             .user_agent("Capstan-Plugin-Host/0.1");
+        if let Some(proxy_url) = proxy_url {
+            let proxy = reqwest::Proxy::all(proxy_url)
+                .map_err(|error| HostError::Network(error.to_string()))?;
+            // 显式代理优先于系统代理；关掉自动系统匹配，避免宿主代理配置干扰测试。
+            builder = builder.no_proxy().proxy(proxy);
+        } else if !capstan_net_guard::follow_system_proxy() || cfg!(test) {
+            // 默认跟随系统代理。代理模式下连接期解析器不生效，SSRF 防线由
+            // `PermissionGate::authorize_url` 的本地预检承担；关闭设置或单测时显式直连。
+            builder = builder.no_proxy();
+        }
         // 只有拿到 `network.private` 的插件才允许访问局域网服务。未授权时仍挂
         // 仅公网解析器，在连接阶段再拦一次 DNS Rebinding；已授权时不能再挂，
         // 否则 `nas.local` / `navidrome.lan` 这类域名会在建连解析期被无条件拒绝。

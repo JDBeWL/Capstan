@@ -43,8 +43,8 @@ impl BottomBar {
         volume: Entity<VolumeControl>,
         cx: &mut Context<Self>,
     ) -> Self {
-        // 模式按钮的图标随模式变化，因此须观察曲库；曲库通知频率较低。
-        let library_sub = cx.observe(&library, |_, _, cx| cx.notify());
+        // 模式按钮、播放模式与队列状态都由 `change_subscriptions` 里的目录/队列/浏览
+        // 子实体通知；曲库自身不再 `notify`，无需再观察它。
         let shell_sub = cx.observe(&shell, |_, _, cx| cx.notify());
         // 设备变化、换曲与缓冲状态变化时刷新底栏（驱动 LIVE 与缓冲状态徽章），仍避开 10Hz 进度通知。
         let device_sub = cx.subscribe(&playback, |_, _, event: &PlaybackEvent, cx| {
@@ -63,13 +63,8 @@ impl BottomBar {
             .read(cx)
             .user_data()
             .map(|signal| cx.subscribe(&signal, |_, _, _, cx| cx.notify()));
-        let queue_sub = library
-            .read(cx)
-            .queue_entity()
-            .map(|signal| cx.subscribe(&signal, |_, _, _, cx| cx.notify()));
-        let mut subs = vec![library_sub, shell_sub, device_sub];
+        let mut subs = vec![shell_sub, device_sub];
         subs.extend(user_sub);
-        subs.extend(queue_sub);
         subs.extend(LibraryEntity::change_subscriptions(&library, cx));
 
         Self {

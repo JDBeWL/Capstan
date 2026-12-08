@@ -146,7 +146,8 @@ impl PluginCenterView {
             }
             cx.notify();
         });
-        let lib_sub = cx.observe(&library, |_, _, cx| cx.notify());
+        // 曲库自身不再 `notify`；本地曲目/专辑计数依赖目录、队列与浏览子实体的通知。
+        let change_subs = LibraryEntity::change_subscriptions(&library, cx);
         Self {
             host,
             shell,
@@ -165,7 +166,11 @@ impl PluginCenterView {
             account_poll: None,
             scroll: ScrollHandle::new(),
             drop_active: false,
-            _subs: vec![shell_sub, lib_sub],
+            _subs: {
+                let mut subs = vec![shell_sub];
+                subs.extend(change_subs);
+                subs
+            },
         }
     }
 

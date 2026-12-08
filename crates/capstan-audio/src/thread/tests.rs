@@ -112,6 +112,7 @@ fn thread(open: OpenFn) -> (AudioThread, crate::EventReceiver, Arc<Snapshot>) {
         pending_switch: None,
         loader: crate::loader::AudioLoader::spawn(),
         pending_load: None,
+        next_input: None,
     };
     (thread, events_rx, snapshot)
 }

@@ -66,7 +66,6 @@ impl LibraryHub {
         covers: Entity<CoverCache>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let observe_library = cx.observe(&library, |_, _, cx| cx.notify());
         let change_subs = LibraryEntity::change_subscriptions(&library, cx);
         let user_sub = library
             .read(cx)
@@ -87,7 +86,7 @@ impl LibraryHub {
             scroll: ScrollHandle::new(),
             data: None,
             _subs: {
-                let mut subs = vec![observe_library, observe_shell, on_cover];
+                let mut subs = vec![observe_shell, on_cover];
                 subs.extend(user_sub);
                 subs.extend(change_subs);
                 subs

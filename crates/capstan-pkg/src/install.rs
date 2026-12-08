@@ -986,9 +986,7 @@ fn finish_install(
 pub fn download(url: &str, dest: &Path, max_bytes: u64) -> Result<(), PkgError> {
     // 仓库 Release JSON 里的下载地址不可信，首跳也要过与重定向相同的校验。
     let url = crate::parse_download_url(url, cfg!(test))?;
-    let client = crate::http_client()
-        .build()
-        .map_err(|error| PkgError::Network(error.to_string()))?;
+    let client = crate::http_client()?;
     let mut response = client
         .get(url.as_str())
         .send()

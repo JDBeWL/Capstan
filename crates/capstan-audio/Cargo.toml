@@ -1,6 +1,6 @@
 [package]
 name = "capstan-audio"
-version = "0.6.8"
+version = "0.6.9"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -8,6 +8,7 @@ description = "Audio engine for Capstan. Exclusive playback thread, symphonia de
 
 [dependencies]
 capstan-core = { workspace = true }
+capstan-net-guard = { workspace = true }
 cpal = "0.18"
 symphonia = { version = "0.6", features = ["all"] }
 # symphonia 0.6 解不了的三类格式，改用这些纯 Rust 解码器补上。

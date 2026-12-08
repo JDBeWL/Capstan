@@ -6,6 +6,20 @@ use super::appearance::*;
 use super::audio::*;
 use super::*;
 
+/// Windows 路径大小写不敏感，且可能带 `\\?\` 前缀；比较前统一归一化，
+/// 否则同一目录写成不同大小写时会被误判成父子关系。
+#[cfg(windows)]
+fn comparable_path(path: &std::path::Path) -> std::path::PathBuf {
+    let text = path.to_string_lossy();
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    std::path::PathBuf::from(text.to_lowercase())
+}
+
+#[cfg(not(windows))]
+fn comparable_path(path: &std::path::Path) -> std::path::PathBuf {
+    path.to_path_buf()
+}
+
 pub struct SettingsPanel {
     pub(super) settings: Entity<SettingsEntity>,
     /// 主题包安装输入框与状态。
@@ -390,14 +404,18 @@ impl SettingsPanel {
             cx.notify();
             return;
         };
-        // 互为父子时迁移会把缓存搬进自己里面，目录结构直接坏掉，必须先拒绝。
-        if to.starts_with(&from) || from.starts_with(&to) {
-            self.cache_status = Some("新位置不能是当前缓存目录本身或其子目录".to_owned());
+        // 先判断“就是当前目录”：`starts_with` 对相等路径也为真，顺序反了会误报子目录。
+        // Windows 下大小写不敏感，统一归一化后再比较。
+        let from_cmp = comparable_path(&from);
+        let to_cmp = comparable_path(&to);
+        if to_cmp == from_cmp {
+            self.cache_status = Some("缓存已经在这个目录里".to_owned());
             cx.notify();
             return;
         }
-        if to == from {
-            self.cache_status = Some("缓存已经在这个目录里".to_owned());
+        // 互为父子时迁移会把缓存搬进自己里面，目录结构直接坏掉，必须先拒绝。
+        if to_cmp.starts_with(&from_cmp) || from_cmp.starts_with(&to_cmp) {
+            self.cache_status = Some("新位置不能是当前缓存目录本身或其子目录".to_owned());
             cx.notify();
             return;
         }
@@ -538,6 +556,11 @@ impl Render for SettingsPanel {
         let recursive: Picker = Rc::new(move |index: usize, cx: &mut App| {
             let value = index == 0;
             for_recursive.update(cx, |this, cx| this.set_recursive_import(value, cx));
+        });
+
+        let for_network = self.settings.clone();
+        let network_proxy: Picker = Rc::new(move |index: usize, cx: &mut App| {
+            for_network.update(cx, |this, cx| this.set_follow_system_proxy(index == 0, cx));
         });
 
         // 下面三项是启动时的偏好。改完不动当前界面，否则「收起右面板」会变成一条关不掉的设置。
@@ -905,6 +928,18 @@ impl Render for SettingsPanel {
             ))
             .child(block_row(roots_block(&self.snapshot.library, window, cx)));
 
+        let network_section = section("Network", "网络").child(choice_row(
+            window,
+            cx,
+            Glyph::Devices,
+            "系统代理（重启生效）",
+            &[
+                ("跟随系统", settings.follow_system_proxy),
+                ("始终直连", !settings.follow_system_proxy),
+            ],
+            &network_proxy,
+        ));
+
         let shown_cache_budget = self.cache_budget_drag.unwrap_or(settings.cache_budget);
         let cache_slider_active = self.cache_slider_hovered || self.cache_budget_drag.is_some();
         let body = div()
@@ -925,6 +960,7 @@ impl Render for SettingsPanel {
             .child(audio_section)
             .child(automix_section)
             .child(import_section)
+            .child(network_section)
             .child(data_section(
                 &self.snapshot.library,
                 CacheSectionState {

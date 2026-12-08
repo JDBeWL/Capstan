@@ -148,6 +148,8 @@ impl RootView {
     ) -> Self {
         // 先读盘，下面的实体按它初始化。
         let stored = Settings::load();
+        // 网络客户端是进程级缓存，必须先于任何请求把代理策略写入 net-guard。
+        capstan_net_guard::set_follow_system_proxy(stored.follow_system_proxy);
         // 缓存根目录必须先落定：封面缓存与流媒体缓存都按它取路径。
         crate::persist::set_cache_root(stored.cache_dir.clone());
         let sys_appearance = crate::platform::window_appearance(window);

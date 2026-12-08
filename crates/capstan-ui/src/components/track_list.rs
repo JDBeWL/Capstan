@@ -20,7 +20,9 @@ use capstan_core::{CollectionId, Track, TrackId};
 
 use crate::common::anim;
 use crate::cover::CoverCache;
-use crate::entities::{AnalysisEntity, LibraryEntity, LibraryEvent, Scope, ScopeKind};
+use crate::entities::{
+    AnalysisEntity, LibraryEntity, LibraryEvent, Scope, ScopeKind, UserDataEvent,
+};
 use crate::platform::*;
 use crate::settings::TrackColumns;
 use crate::shell::{Breakpoint, NavSection, ShellEntity};
@@ -168,12 +170,12 @@ impl TrackList {
         analysis: Entity<AnalysisEntity>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let observe = cx.observe(&library, |_, _, cx| cx.notify());
-        let queue_sub = library
-            .read(cx)
-            .queue_entity()
-            .map(|signal| cx.subscribe(&signal, |_, _, _, cx| cx.notify()));
         let change_subs = LibraryEntity::change_subscriptions(&library, cx);
+        // 红心按钮状态由 `UserDataEntity` 独立通知；曲库自身不再 `notify`，必须单独订阅。
+        let user_sub = library
+            .read(cx)
+            .user_data()
+            .map(|signal| cx.subscribe(&signal, |_, _, _: &UserDataEvent, cx| cx.notify()));
         let observe_shell = cx.observe(&shell, |_, _, cx| cx.notify());
         // 封面解码完成时要重绘，否则行首占位图一直挂着。
         let observe_covers = cx.observe(&covers, |_, _, cx| cx.notify());
@@ -235,14 +237,13 @@ impl TrackList {
             anchor: None,
             _subs: {
                 let mut subs = vec![
-                    observe,
                     observe_shell,
                     observe_covers,
                     observe_settings,
                     observe_analysis,
                     follow,
                 ];
-                subs.extend(queue_sub);
+                subs.extend(user_sub);
                 subs.extend(change_subs);
                 subs
             },

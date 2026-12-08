@@ -16,7 +16,7 @@ use crate::components::{LyricPicker, SettingsEntity};
 use crate::cover::CoverCache;
 use crate::entities::{
     AnalysisEntity, LibraryEntity, LyricOrigin, LyricsEntity, LyricsState, MIX_TITLE_HANDOFF,
-    PlaybackEntity, PlaybackEvent, error_message,
+    PlaybackEntity, PlaybackEvent, UserDataEvent, error_message,
 };
 use crate::icon::{Glyph, icon_inherit};
 use crate::platform::*;

@@ -166,9 +166,7 @@ fn missing_release_error(kind: PackageKind) -> PkgError {
 
 fn fetch_text(url: &str, max_bytes: u64) -> Result<String, PkgError> {
     let url = crate::parse_download_url(url, cfg!(test))?;
-    let client = crate::http_client()
-        .build()
-        .map_err(|error| PkgError::Network(error.to_string()))?;
+    let client = crate::http_client()?;
     let mut response = client
         .get(url.as_str())
         .header(reqwest::header::ACCEPT, "application/json, text/plain, */*")

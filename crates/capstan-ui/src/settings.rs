@@ -270,6 +270,9 @@ pub struct Settings {
     pub cache_budget: CacheBudget,
     /// 缓存根目录。`None` 表示跟随数据目录；改动时旧位置上的封面与流媒体缓存整体搬过去。
     pub cache_dir: Option<std::path::PathBuf>,
+    /// 网络请求是否跟随系统代理。默认开启；关闭后所有客户端显式直连。
+    /// 仅在客户端构建时读取，切换后需重启生效。
+    pub follow_system_proxy: bool,
     /// 用户要的音量，取值 0..=1。静音时这里存的仍是静音前的值，见 [`Settings::muted`]。
     pub volume: f32,
     /// 退出时是否处于静音。
@@ -325,6 +328,7 @@ impl Default for Settings {
             resume_position: true,
             cache_budget: CacheBudget::default(),
             cache_dir: None,
+            follow_system_proxy: true,
             volume: 1.0,
             muted: false,
             preferred_device: None,
@@ -659,6 +663,7 @@ mod tests {
             lyrics_show_romaji: true,
             cache_budget: super::CacheBudget::from_gb(8),
             cache_dir: Some(std::path::PathBuf::from("/tmp/capstan-cache")),
+            follow_system_proxy: false,
             resume_position: false,
             volume: 0.35,
             muted: true,

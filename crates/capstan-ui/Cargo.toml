@@ -1,6 +1,6 @@
 [package]
 name = "capstan-ui"
-version = "0.8.16"
+version = "0.8.17"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,6 +12,7 @@ capstan-core = { workspace = true }
 capstan-audio = { workspace = true }
 capstan-analysis = { workspace = true }
 capstan-lyrics = { workspace = true }
+capstan-net-guard = { workspace = true }
 capstan-taskbar = { workspace = true }
 capstan-store = { workspace = true }
 capstan-pkg = { workspace = true }

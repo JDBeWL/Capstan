@@ -83,6 +83,7 @@ pub(crate) fn run(
         pending_switch: None,
         loader: AudioLoader::spawn(),
         pending_load: None,
+        next_input: None,
     };
 
     loop {
@@ -179,6 +180,9 @@ struct AudioThread {
     loader: AudioLoader,
     /// 当前在途的异步装载请求；若在返回前收到 Seek/Play/Pause/SetNext 会在此合并。
     pending_load: Option<PendingLoad>,
+    /// 预载下一首的完整媒体入口。换段时按 `display_path` 匹配接管，
+    /// 避免只凭路径重建而丢失请求头、格式提示、续签器与 `UrlGuard`。
+    next_input: Option<MediaInput>,
 }
 
 /// 一次等待重试的设备切换。`notice` 是成功后要告诉用户的文案。
@@ -244,6 +248,8 @@ impl AudioThread {
     }
 
     fn load_media_input(&mut self, input: MediaInput, autoplay: bool) {
+        // 换曲后旧的预载入口不再适用，避免后续换段误接管。
+        self.next_input = None;
         // 用户显式装载。上一次打不开不代表这次也不行，必须先给设备一次机会。
         self.open_failed = false;
         self.loader.cancel_preload();
@@ -1116,6 +1122,8 @@ impl AudioThread {
             }
 
             PlayerCommand::SetNext { after, next } => {
+                // 连同完整媒体入口一起留存，供无缝换段时接管。
+                self.next_input = next.as_ref().and_then(|track| track.input.clone());
                 // 若主曲目仍在异步加载中且目标路径吻合，暂存预载，待主曲装载落地后立刻下发。
                 if let Some(pending) = self.pending_load.as_mut()
                     && pending.display_path() == after
@@ -1207,8 +1215,9 @@ impl AudioThread {
                     pending.autoplay = false;
                     return;
                 }
-                let ok = self.backend().map(AudioBackend::pause).is_some();
-                if ok {
+                // 空闲态不要为了暂停去懒打开音频设备。
+                if let Some(backend) = self.backend.as_deref_mut() {
+                    backend.pause();
                     self.snapshot.set_state(PlaybackState::Paused);
                     self.emit_state();
                 }
@@ -1227,7 +1236,14 @@ impl AudioThread {
                 self.loader.cancel_all();
                 self.pending_load = None;
                 self.set_buffering(false, None);
-                let ok = self.backend().map(AudioBackend::stop).is_some();
+                let ok = match self.backend.as_deref_mut() {
+                    Some(backend) => {
+                        backend.stop();
+                        true
+                    }
+                    // 空闲态不要为了停止去懒打开音频设备。
+                    None => false,
+                };
                 if ok {
                     self.seen_content = false;
                     self.ended_reported = true;
@@ -1382,7 +1398,22 @@ impl AudioThread {
                         .as_ref()
                         .is_none_or(|current| current.display_path() != path)
                     {
-                        self.current = Some(self.advanced_input(&path));
+                        // 预载时保存了完整入口，按路径匹配到就直接接管；
+                        // 匹配不到才退回按路径重建（此时只能保住缓存目录）。
+                        let matched = self
+                            .next_input
+                            .as_ref()
+                            .is_some_and(|input| input.display_path() == path);
+                        self.current = Some(if matched {
+                            self.next_input
+                                .take()
+                                .unwrap_or_else(|| self.advanced_input(&path))
+                        } else {
+                            self.next_input = None;
+                            self.advanced_input(&path)
+                        });
+                    } else {
+                        self.next_input = None;
                     }
                     self.ended_reported = false;
                     let state = self.snapshot.state();

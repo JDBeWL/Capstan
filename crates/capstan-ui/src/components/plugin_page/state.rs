@@ -25,8 +25,13 @@ impl PluginPageView {
             cx.notify();
         });
         let cover_sub = cx.subscribe(&covers, |_, _, _: &CoverCacheEvent, cx| cx.notify());
-        let lib_sub = cx.observe(&library, |_, _, cx| cx.notify());
+        // 曲库自身不再 `notify`；目录/队列变化走 `change_subscriptions`，
+        // 红心状态走 `UserDataEntity`，两者都要订阅才能让插件曲目行保持新鲜。
         let change_subs = LibraryEntity::change_subscriptions(&library, cx);
+        let user_sub = library
+            .read(cx)
+            .user_data()
+            .map(|signal| cx.subscribe(&signal, |_, _, _: &UserDataEvent, cx| cx.notify()));
         let input_sub = cx.subscribe(&search_input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.submit_search(cx);
@@ -56,7 +61,8 @@ impl PluginPageView {
             scroll: ScrollHandle::new(),
             self_ref: cx.entity().downgrade(),
             _subs: {
-                let mut subs = vec![shell_sub, cover_sub, lib_sub, input_sub];
+                let mut subs = vec![shell_sub, cover_sub, input_sub];
+                subs.extend(user_sub);
                 subs.extend(change_subs);
                 subs
             },

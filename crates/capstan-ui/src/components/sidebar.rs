@@ -45,7 +45,6 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) -> Self {
         let observe_shell = cx.observe(&shell, |_, _, cx| cx.notify());
-        let observe_library = cx.observe(&library, |_, _, cx| cx.notify());
         let on_cover = cx.subscribe(&covers, |this, _, event: &CoverCacheEvent, cx| {
             let relevant = match event {
                 CoverCacheEvent::Evicted => true,
@@ -72,7 +71,7 @@ impl Sidebar {
             plugin_host,
             count_epoch: 0,
             _subs: {
-                let mut subs = vec![observe_shell, observe_library, on_cover];
+                let mut subs = vec![observe_shell, on_cover];
                 subs.extend(change_subs);
                 subs
             },

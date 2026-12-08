@@ -1,12 +1,13 @@
 [package]
 name = "capstan-pkg"
-version = "0.3.6"
+version = "0.3.7"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Capstan extension packaging: repository links, repo index, safe ZIP extraction, SHA-256 and install staging."
 
 [dependencies]
+capstan-net-guard = { workspace = true }
 capstan-plugin-api = { workspace = true }
 capstan-theme = { workspace = true }
 serde = { workspace = true }

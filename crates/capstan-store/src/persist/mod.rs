@@ -37,8 +37,12 @@ const LEGACY_DIR: &str = "Lyre";
 const COALESCE_WINDOW: Duration = Duration::from_millis(150);
 /// 退出前等待后台刷盘的耐心上限；正常情况下一个 rename 就结束。
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
-/// `SQLITE_BUSY` 后的退避重试间隔。不能回到阻塞 `recv()` 等新写入，否则重试永不触发。
+/// `SQLITE_BUSY` 后的初始退避重试间隔。不能回到阻塞 `recv()` 等新写入，否则重试永不触发。
 const DB_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+/// 指数退避的上限，避免长时间占用写线程空转。
+const DB_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(2);
+/// 单个任务对瞬态锁冲突的最大重试次数。超限丢弃并报错，防止永久刷日志。
+const DB_MAX_RETRIES: u32 = 8;
 
 /// 各平台用户数据目录的父目录；环境变量缺失时返回 `None`。
 fn base_dir() -> Option<PathBuf> {
@@ -576,6 +580,21 @@ struct DbJob {
     apply: DbTask,
     /// 事务提交成功后才执行；用于把内存快照推进到与磁盘一致的状态。
     on_commit: Option<Box<dyn FnOnce() + Send>>,
+    /// 已因瞬态错误失败的次数，用于指数退避与上限控制；同一键的新写入会重置它。
+    attempts: u32,
+}
+
+/// 仅 `SQLITE_BUSY` / `SQLITE_LOCKED` 值得退避重试。约束冲突、磁盘满、只读库、
+/// 库损坏与 JSON 序列化错误都是永久性失败，无限重试只会刷爆日志。
+fn is_transient_sqlite_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+fn is_transient_store_error(err: &StoreError) -> bool {
+    matches!(err, StoreError::Sqlite(source) if is_transient_sqlite_error(source))
 }
 
 impl Writer {
@@ -684,6 +703,7 @@ impl Writer {
             key,
             apply,
             on_commit: Some(on_commit),
+            attempts: 0,
         };
         if let Some(tx) = &self.tx {
             let _ = tx.send(Command::Db(job));
@@ -735,15 +755,20 @@ fn run_writer(rx: &Receiver<Command>, root: Option<&Path>, stats: &Stats) {
     let mut pending_db: HashMap<DbKey, DbJob> = HashMap::new();
     let mut db: Option<store::Store> = None;
     let mut retry_at: Option<Instant> = None;
+    // 瞬态锁冲突的当前退避间隔，成功后重置；避免固定 100ms 空转。
+    let mut retry_backoff = DB_RETRY_BACKOFF;
 
     'writer: loop {
         let first = if let Some(deadline) = retry_at.take() {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(command) => command,
                 Err(RecvTimeoutError::Timeout) => {
-                    // 事务仍被其他连接占用：按退避定时重试，不能阻塞等新写入。
+                    // 事务仍被其他连接占用：按指数退避定时重试，不能阻塞等新写入。
                     if apply_pending_db(&mut db, root, &mut pending_db, stats) {
-                        retry_at = Some(Instant::now() + DB_RETRY_BACKOFF);
+                        retry_backoff = (retry_backoff * 2).min(DB_RETRY_BACKOFF_MAX);
+                        retry_at = Some(Instant::now() + retry_backoff);
+                    } else {
+                        retry_backoff = DB_RETRY_BACKOFF;
                     }
                     continue;
                 }
@@ -770,12 +795,21 @@ fn run_writer(rx: &Receiver<Command>, root: Option<&Path>, stats: &Stats) {
             }
             Command::Remove(file) => {
                 remove_at(root, file);
+                // 退避倒计时已被 `take()` 消费；若仍有待写任务必须重新挂上定时器，
+                // 否则会永久阻塞在 `rx.recv()` 上不再重试。
+                if !pending_db.is_empty() {
+                    retry_at = Some(Instant::now() + retry_backoff);
+                }
                 continue;
             }
             Command::Flush(done) => {
                 apply_pending(&mut pending, root, stats);
                 flush_pending_db(&mut db, root, &mut pending_db, stats);
                 let _ = done.send(());
+                // 有界 flush 仍失败时同样要保留退避定时器，不能丢掉残留任务。
+                if !pending_db.is_empty() {
+                    retry_at = Some(Instant::now() + retry_backoff);
+                }
                 continue;
             }
         }
@@ -801,6 +835,9 @@ fn run_writer(rx: &Receiver<Command>, root: Option<&Path>, stats: &Stats) {
                     apply_pending(&mut pending, root, stats);
                     flush_pending_db(&mut db, root, &mut pending_db, stats);
                     let _ = done.send(());
+                    if !pending_db.is_empty() {
+                        retry_at = Some(Instant::now() + retry_backoff);
+                    }
                     continue 'writer;
                 }
                 Err(RecvTimeoutError::Timeout) => break,
@@ -813,7 +850,10 @@ fn run_writer(rx: &Receiver<Command>, root: Option<&Path>, stats: &Stats) {
         }
         apply_pending(&mut pending, root, stats);
         if apply_pending_db(&mut db, root, &mut pending_db, stats) {
-            retry_at = Some(Instant::now() + DB_RETRY_BACKOFF);
+            retry_backoff = (retry_backoff * 2).min(DB_RETRY_BACKOFF_MAX);
+            retry_at = Some(Instant::now() + retry_backoff);
+        } else {
+            retry_backoff = DB_RETRY_BACKOFF;
         }
     }
 }
@@ -877,8 +917,17 @@ fn apply_pending_db(
     };
     if let Err(err) = db.connection().execute_batch("BEGIN IMMEDIATE") {
         // 瞬态 SQLITE_BUSY 不应丢掉整批写入；保留队列，由退避定时器重试。
-        log::warn!("数据库事务开启失败，保留队列重试：{err}");
-        return true;
+        if is_transient_sqlite_error(&err) {
+            log::warn!("数据库事务开启失败，保留队列重试：{err}");
+            return true;
+        }
+        // 只读库、磁盘满、库损坏等永久性错误重试也不会成功，直接丢弃本批并报错。
+        log::error!(
+            "数据库事务开启遇到永久性错误，丢弃 {} 项写入：{err}",
+            pending.len()
+        );
+        pending.clear();
+        return false;
     }
 
     // 不先 `drain`：任务只有在事务真正提交成功后才从队列移除。否则单个 job 的
@@ -890,6 +939,8 @@ fn apply_pending_db(
     let mut bytes = 0u64;
     // 本事务内成功写入、等待 COMMIT 确认的任务。提交成功后才移除并执行 `on_commit`。
     let mut applied: Vec<DbKey> = Vec::new();
+    // 永久失败或超过重试上限的任务，循环结束后统一从队列移除。
+    let mut give_up: Vec<DbKey> = Vec::new();
     for (index, key) in keys.into_iter().enumerate() {
         let savepoint = format!("capstan_job_{index}");
         let Some(job) = pending.get_mut(&key) else {
@@ -899,7 +950,12 @@ fn apply_pending_db(
             .connection()
             .execute_batch(&format!("SAVEPOINT {savepoint}"))
         {
-            log::warn!("数据库保存点创建失败 {key:?}：{err}");
+            if is_transient_sqlite_error(&err) {
+                log::warn!("数据库保存点创建失败 {key:?}，稍后重试：{err}");
+            } else {
+                log::error!("数据库保存点创建失败且不可恢复 {key:?}，放弃该写入：{err}");
+                give_up.push(key);
+            }
             continue;
         }
         match (job.apply)(db.connection()) {
@@ -916,6 +972,10 @@ fn apply_pending_db(
                     let _ = db
                         .connection()
                         .execute_batch(&format!("RELEASE {savepoint}"));
+                    if !is_transient_sqlite_error(&err) {
+                        log::error!("数据库保存点释放失败且不可恢复 {key:?}，放弃该写入：{err}");
+                        give_up.push(key);
+                    }
                     continue;
                 }
                 writes += 1;
@@ -924,7 +984,7 @@ fn apply_pending_db(
             }
             Err(err) => {
                 // 局部失败只回滚该 job：`write_likes` 之类先 DELETE 再 INSERT 的写法
-                // 不会把清空后的半截数据提交进库。任务留在队列里等下一轮重试。
+                // 不会把清空后的半截数据提交进库。
                 log::warn!("写入数据库 {key:?} 失败，已回滚该任务：{err}");
                 let _ = db
                     .connection()
@@ -932,6 +992,20 @@ fn apply_pending_db(
                 let _ = db
                     .connection()
                     .execute_batch(&format!("RELEASE {savepoint}"));
+                if is_transient_store_error(&err) {
+                    job.attempts += 1;
+                    if job.attempts >= DB_MAX_RETRIES {
+                        log::error!(
+                            "写入数据库 {key:?} 连续瞬态失败 {} 次，放弃：{err}",
+                            job.attempts
+                        );
+                        give_up.push(key);
+                    }
+                } else {
+                    // 约束冲突、磁盘满、只读库、库损坏与 JSON 错误重试也不会成功。
+                    log::error!("写入数据库 {key:?} 遇到永久性错误，放弃重试：{err}");
+                    give_up.push(key);
+                }
             }
         }
     }
@@ -952,7 +1026,32 @@ fn apply_pending_db(
             log::warn!("数据库事务提交失败，已回滚（任务保留重试）：{err}");
             let _ = db.connection().execute_batch("ROLLBACK");
             // 整批回滚，`applied` 里的任务同样没有落盘，保留在队列里。
+            if is_transient_sqlite_error(&err) {
+                // 提交持续被锁也要计入重试上限，否则会永久退避重试。
+                pending.retain(|key, job| {
+                    job.attempts += 1;
+                    if job.attempts >= DB_MAX_RETRIES {
+                        log::error!(
+                            "数据库事务提交连续瞬态失败 {} 次，放弃写入 {key:?}：{err}",
+                            job.attempts
+                        );
+                        false
+                    } else {
+                        true
+                    }
+                });
+            } else {
+                log::error!(
+                    "数据库事务提交遇到永久性错误，丢弃本批 {} 项写入：{err}",
+                    pending.len()
+                );
+                pending.clear();
+            }
         }
+    }
+    // 永久失败或超限的任务不推进内存快照，直接从队列移除，避免无限重试。
+    for key in give_up {
+        pending.remove(&key);
     }
     // 还有没成功的任务就让调用方退避重试。
     !pending.is_empty()

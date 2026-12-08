@@ -15,7 +15,7 @@ use crate::components::SearchBox;
 use crate::components::detail::{HeroInfo, hero_for};
 use crate::components::plugin_page;
 use crate::cover::{CoverCache, CoverCacheEvent};
-use crate::entities::{LibraryEntity, PlaybackEntity, Scope, filter};
+use crate::entities::{LibraryEntity, PlaybackEntity, Scope, UserDataEvent, filter};
 use crate::icon::{Glyph, icon_inherit};
 use crate::platform::*;
 use crate::shell::{Breakpoint, MusicSource, NavSection, PluginDetailRef, ShellEntity};
@@ -218,7 +218,6 @@ impl SearchPage {
         plugin_host: Option<Arc<PluginHostManager>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let observe = cx.observe(&library, |_, _, cx| cx.notify());
         let observe_shell = cx.observe(&shell, |this, shell, cx| {
             let next_source = shell.read(cx).active_source().clone();
             if next_source != this.last_source {
@@ -235,6 +234,11 @@ impl SearchPage {
             }
         });
         let change_subs = LibraryEntity::change_subscriptions(&library, cx);
+        // 曲库自身不再 `notify`；搜索结果里的红心与关注由 `UserDataEntity` 独立通知。
+        let user_sub = library
+            .read(cx)
+            .user_data()
+            .map(|signal| cx.subscribe(&signal, |_, _, _: &UserDataEvent, cx| cx.notify()));
         // 只对当前结果中等待的封面重绘；整页 observe 会在每次解码时重算分组与 Hero。
         let on_cover = cx.subscribe(&covers, |this, _, event: &CoverCacheEvent, cx| {
             let relevant = match event {
@@ -276,7 +280,8 @@ impl SearchPage {
             expanded_playlists: false,
             self_ref: cx.entity().downgrade(),
             _subs: {
-                let mut subs = vec![observe, observe_shell, on_cover];
+                let mut subs = vec![observe_shell, on_cover];
+                subs.extend(user_sub);
                 subs.extend(change_subs);
                 subs
             },

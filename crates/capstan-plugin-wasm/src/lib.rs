@@ -419,6 +419,9 @@ struct CachedComponent {
 /// 单插件实例缓存上限。实例保留线性内存与初始化状态，避免每次调用重新实例化；
 /// 上限同时约束常驻内存（每实例最多 256 MiB），超出后淘汰最早插入的实例。
 const MAX_CACHED_INSTANCES: usize = 4;
+/// 自定义字节流专用实例在缓存键上的后缀。音频解码线程独享该实例的锁，
+/// 不与控制面（`ui_render` / `search` / `browse`）共享，避免长请求阻塞读取。
+const STREAM_INSTANCE_SUFFIX: &str = "#stream";
 
 struct CachedInstance {
     len: u64,
@@ -426,7 +429,7 @@ struct CachedInstance {
     config: String,
     permissions: String,
     instance: Arc<Mutex<PluginInstance>>,
-    /// 最近一次命中的单调时刻，用于淘汰真正的 LRU，而不是 HashMap 的随机键顺序。
+    /// 最近一次命中的单调时刻，用于淘汰真正的 LRU，而不是 `HashMap` 的随机键顺序。
     last_used: u64,
 }
 
@@ -520,7 +523,28 @@ impl WasmRuntimeBackend {
 
     /// 取得可复用的插件实例。仅在组件文件或配置/权限变化时重建，保留插件的线性内存状态。
     fn instance(&self, call: &PluginCall<'_>) -> Result<Arc<Mutex<PluginInstance>>, CallError> {
+        self.instance_for(call, None)
+    }
+
+    /// 取得音频读取专用的插件实例。与 [`Self::instance`] 分开缓存与加锁，
+    /// 避免 UI 的长请求占住同一把锁而让解码线程断流。
+    fn stream_instance(
+        &self,
+        call: &PluginCall<'_>,
+    ) -> Result<Arc<Mutex<PluginInstance>>, CallError> {
+        self.instance_for(call, Some(STREAM_INSTANCE_SUFFIX))
+    }
+
+    fn instance_for(
+        &self,
+        call: &PluginCall<'_>,
+        suffix: Option<&str>,
+    ) -> Result<Arc<Mutex<PluginInstance>>, CallError> {
         let plugin_id = call.plugin.id().as_str().to_owned();
+        let cache_key = suffix.map_or_else(
+            || plugin_id.clone(),
+            |suffix| format!("{plugin_id}{suffix}"),
+        );
         let meta = std::fs::metadata(&call.plugin.entrypoint)
             .map_err(|error| CallError::plugin(error.to_string()))?;
         let len = meta.len();
@@ -533,7 +557,7 @@ impl WasmRuntimeBackend {
                 .instances
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = cache.get_mut(&plugin_id)
+            if let Some(entry) = cache.get_mut(&cache_key)
                 && entry.len == len
                 && entry.modified == modified
                 && entry.config == config
@@ -550,7 +574,7 @@ impl WasmRuntimeBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         // 淘汰真正最久未用的实例，而不是 `HashMap` 的随机遍历顺序。
-        if !cache.contains_key(&plugin_id)
+        if !cache.contains_key(&cache_key)
             && cache.len() >= MAX_CACHED_INSTANCES
             && let Some(evicted) = cache
                 .iter()
@@ -560,7 +584,7 @@ impl WasmRuntimeBackend {
             cache.remove(&evicted);
         }
         cache.insert(
-            plugin_id,
+            cache_key,
             CachedInstance {
                 len,
                 modified,
@@ -575,10 +599,12 @@ impl WasmRuntimeBackend {
 
     /// 丢弃单个插件的驻留实例（trap/超时后 Store 可能不一致，下次重新实例化）。
     fn evict_instance(&self, plugin_id: &str) {
-        self.instances
+        let mut cache = self
+            .instances
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(plugin_id);
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.remove(plugin_id);
+        cache.remove(&format!("{plugin_id}{STREAM_INSTANCE_SUFFIX}"));
     }
 
     /// 释放指定插件的驻留实例与编译产物。停用/卸载后不再调用，但内存（最高 256 MiB
@@ -901,9 +927,9 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
         item_id: &str,
         prefer_lossless: bool,
     ) -> Result<OpenedStream, CallError> {
-        // 复用实例缓存：普通 HTTP/HLS 切歌时不再新建整套 WASM 实例与 `HttpProxy` 线程。
-        let instance = self.instance(call)?;
-        let stream = {
+        // 音频读取用独立实例：与 UI 的控制面调用分开加锁，长请求不会把解码线程阻塞。
+        let instance = self.stream_instance(call)?;
+        let resolved = {
             let mut guard = instance.lock().unwrap_or_else(PoisonError::into_inner);
             guard
                 .resolve_stream(
@@ -916,7 +942,20 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
                 .map_err(|error| {
                     let error = call_error(error);
                     CallError::new(error.kind, format!("open_stream: {error}"))
-                })?
+                })
+        };
+        let stream = match resolved {
+            Ok(stream) => stream,
+            Err(error) => {
+                // 与 with_instance 同一口径：trap/超时后 Store 可能不一致，丢弃缓存实例。
+                if matches!(
+                    error.kind,
+                    CallErrorKind::Trap | CallErrorKind::Timeout | CallErrorKind::Instantiate
+                ) {
+                    self.evict_instance(call.plugin.id().as_str());
+                }
+                return Err(error);
+            }
         };
         match api_stream(stream) {
             ApiStream::Http(http) => Ok(OpenedStream::Http(http)),

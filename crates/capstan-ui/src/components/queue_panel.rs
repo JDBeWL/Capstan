@@ -46,14 +46,13 @@ pub struct QueuePanel {
     analysis: Entity<AnalysisEntity>,
     toast: Entity<ToastEntity>,
     plugin_host: Option<Arc<PluginHostManager>>,
-    _sub: Subscription,
     _shell_sub: Subscription,
     _covers_sub: Subscription,
     _analysis_sub: Subscription,
     _queue_sub: Option<Subscription>,
     _change_subs: Vec<Subscription>,
     scroll: ListState,
-    // `observe(library)` 在任何曲库变化时都会触发，所以记住上次定位的曲目，
+    // 队列变化订阅会触发定位，所以记住上次定位的曲目，
     // 只在正在播放的那首确实换了时才滚动，否则用户翻看队列时会被强制滚回当前曲。
     last_anchored: Option<TrackId>,
     /// 缓存的轻量行模型。只存 `TrackId`，曲目数据在可视区里现查。
@@ -75,10 +74,8 @@ impl QueuePanel {
         plugin_host: Option<Arc<PluginHostManager>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let sub = cx.observe(&library, |this, library, cx| {
-            this.anchor(&library, cx);
-            cx.notify();
-        });
+        // 队列增删与定位由 `QueueEntity` 订阅处理；目录/浏览变化由
+        // `change_subscriptions` 覆盖。曲库自身不再 `notify`。
         let queue_sub = library.read(cx).queue_entity().map(|signal| {
             cx.subscribe(&signal, |this, _, _, cx| {
                 let library = this.library.clone();
@@ -100,7 +97,6 @@ impl QueuePanel {
             analysis,
             toast,
             plugin_host,
-            _sub: sub,
             _shell_sub: shell_sub,
             _covers_sub: covers_sub,
             _analysis_sub: analysis_sub,

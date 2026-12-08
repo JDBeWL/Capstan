@@ -31,6 +31,7 @@ pub use runtime::{
 pub use safe_mode::{SafeMode, StartupCrashGuard};
 pub use secrets::{
     KeyringVault, MemoryVault, SecretVault, record_secret_key, recorded_secret_keys,
+    remove_secret_key,
 };
 pub use storage::PluginStorage;
 pub use watchdog::{Watchdog, WatchdogConfig};

@@ -780,7 +780,16 @@ impl AudioBackend for SharedBackend {
     }
 
     fn set_auto_mix(&mut self, enabled: bool) {
+        if self.pipeline.auto_mix() == enabled {
+            return;
+        }
         self.pipeline.set_auto_mix_flag(enabled);
+        if !enabled {
+            // 关闭自动混音后，已预载段的混音计划不再适用；清掉它并与独占后端保持一致，
+            // 让上层重新下发新的预载。
+            self.wanted_next = None;
+            self.pipeline.clear_next();
+        }
     }
 
     fn is_mixing(&self) -> bool {

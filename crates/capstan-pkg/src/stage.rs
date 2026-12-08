@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use capstan_plugin_api::{PermissionSet, PluginId, PluginManifest};
@@ -17,6 +18,18 @@ use crate::url::PackageKind;
 
 /// `manifest.toml` 体积上限。
 pub const MAX_PLUGIN_MANIFEST_BYTES: u64 = 256 * 1024;
+
+/// 进程内递增序号。`SystemTime` 在 Windows 时钟粒度较粗，同一时刻的并发暂存
+/// 会拼出相同目录名，导致清理或解压互相干扰；序号保证同一进程内目录名唯一。
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn staging_dir_name() -> String {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("staging-{}-{stamp}-{seq}", std::process::id())
+}
 
 /// 暂存包的验收摘要，直接用于安装确认卡。
 #[derive(Clone, Debug)]
@@ -102,10 +115,7 @@ pub fn stage_zip(
         path: work_root.to_path_buf(),
         source,
     })?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    let staging_dir = work_root.join(format!("staging-{}-{stamp}", std::process::id()));
+    let staging_dir = work_root.join(staging_dir_name());
     fs::create_dir_all(&staging_dir).map_err(|source| PkgError::Io {
         path: staging_dir.clone(),
         source,
@@ -227,10 +237,7 @@ pub fn stage_dir(
         path: work_root.to_path_buf(),
         source,
     })?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    let staging_dir = work_root.join(format!("staging-{}-{stamp}", std::process::id()));
+    let staging_dir = work_root.join(staging_dir_name());
     let content = staging_dir.join("content").join("package");
     let result = (|| {
         copy_tree(&package_root, &content, &ExtractLimits::for_kind(kind))?;

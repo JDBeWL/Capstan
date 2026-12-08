@@ -689,6 +689,12 @@ impl PlaybackEntity {
         }
     }
 
+    /// 构造曲目的完整媒体入口，供预载下一首时与 `NextTrack` 一同下发，
+    /// 让无缝换段后仍保留请求头、格式提示、续签器与 `UrlGuard`。
+    pub fn media_input_for(&self, track: &Track) -> MediaInput {
+        media_input_for(track, self.plugin_host.as_ref())
+    }
+
     /// 关窗时显式释放音频句柄，触发 `PlayerCommand::Shutdown`，避免直接 `process::exit`
     /// 把音频线程连同未消费的命令一起截断。句柄离开作用域后不再接受新命令。
     pub fn shutdown(&mut self) {
@@ -701,11 +707,15 @@ fn load_command_for(
     autoplay: bool,
     plugin_host: Option<&Arc<PluginHostManager>>,
 ) -> PlayerCommand {
+    match media_input_for(track, plugin_host) {
+        MediaInput::Local(path) => PlayerCommand::Load { path, autoplay },
+        input => PlayerCommand::LoadInput { input, autoplay },
+    }
+}
+
+fn media_input_for(track: &Track, plugin_host: Option<&Arc<PluginHostManager>>) -> MediaInput {
     match &track.source {
-        TrackSource::Local => PlayerCommand::Load {
-            path: track.path.clone(),
-            autoplay,
-        },
+        TrackSource::Local => MediaInput::local(track.path.clone()),
         TrackSource::Remote { url, live, .. } => {
             let cache_dir = crate::persist::stream_dir()
                 .unwrap_or_else(|| std::env::temp_dir().join("capstan-stream-cache"));
@@ -730,7 +740,7 @@ fn load_command_for(
                     .allowing_private_network(allows_private),
                 );
             }
-            PlayerCommand::LoadInput { input, autoplay }
+            input
         }
     }
 }

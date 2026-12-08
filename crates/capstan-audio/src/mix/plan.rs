@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::net::MediaInput;
+
 use super::curve::{Automation, CompiledAutomation};
 use super::tempo::{MAX_TEMPO_RATIO, MIN_TEMPO_RATIO, TempoMode};
 
@@ -182,21 +184,28 @@ impl MixPlan {
 }
 
 /// 预载下一首的载荷，含曲目路径与可选混音计划。`mix` 为 `None` 时执行纯无缝换轨。
+/// `input` 保存完整媒体入口，换段时直接接管，避免只凭 `display_path` 重建丢失鉴权信息。
 #[derive(Clone, Debug, PartialEq)]
 pub struct NextTrack {
     pub path: PathBuf,
     pub mix: Option<MixPlan>,
+    pub input: Option<MediaInput>,
 }
 
 impl NextTrack {
     pub fn gapless(path: PathBuf) -> Self {
-        Self { path, mix: None }
+        Self {
+            path,
+            mix: None,
+            input: None,
+        }
     }
 
     pub fn mixed(path: PathBuf, mix: MixPlan) -> Self {
         Self {
             path,
             mix: Some(mix),
+            input: None,
         }
     }
 }

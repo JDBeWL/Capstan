@@ -3,7 +3,6 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -17,6 +16,8 @@ use url::Url;
 
 use crate::error::{AudioError, Result};
 
+use capstan_net_guard::{GuardOptions, PublicOnlyResolver, check_url, is_private_or_local_host};
+
 /// 默认流媒体磁盘缓存上限（768 MB，占默认 1 GB 统一缓存预算的 75%），超出后按最近修改时间淘汰到 75%。
 pub const STREAM_CACHE_BUDGET: u64 = 768 * 1024 * 1024;
 const DEFAULT_MAX_REMOTE_BYTES: usize = 32 * 1024 * 1024;
@@ -25,6 +26,11 @@ const DEFAULT_MAX_REMOTE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_STREAM_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 /// VOD 下载的总时限。直播流走无总超时的客户端，避免长时间播放被切断。
 const STREAM_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+/// 单次读超时。远端响应头正常返回后若在正文传输中途卡死（TCP 半开连接），
+/// 没有读超时时 `read()` 会永久阻塞，`CancelReader` / `DeadlineReader` 的前置检查
+/// 永远等不到下一轮，单线程 `AudioLoader` 与退出流程都会被拖死。25 秒远大于
+/// 正常直播/点播的包间隔，又能在半开连接上及时返回错误。
+const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(25);
 /// 单次下载/拼接的整体截止时间，防止慢速滴流绕过单请求超时。
 const STREAM_DOWNLOAD_DEADLINE: Duration = Duration::from_secs(600);
 /// m3u8 文本上限；正常播放列表远小于此值。
@@ -699,7 +705,8 @@ impl MediaSource for HlsMediaSource {
     }
 }
 
-/// 下载受大小限制的远程二进制资源（如远程封面），复用工作区 `reqwest` 与系统代理。
+/// 下载受大小限制的远程二进制资源（如远程封面）。使用专用的 `reqwest` 客户端并
+/// **禁用系统代理**，否则代理会绕过连接期的公网 DNS 复核直达内网目标。
 ///
 /// 默认按公网 SSRF 策略校验：只允许 `http`/`https`，拒绝回环、私网、链路本地、
 /// 保留段与 IPv4 嵌入型 IPv6，并使用连接期 DNS 复核的专用客户端。插件或主题
@@ -1121,7 +1128,7 @@ fn ensure_media_url(url: &Url, allow_private: bool) -> Result<()> {
     let host = url
         .host_str()
         .ok_or_else(|| AudioError::Network("媒体地址缺少主机名".to_owned()))?;
-    if host_is_private_literal(host) {
+    if is_private_or_local_host(host) {
         return Err(AudioError::Network(format!(
             "媒体地址指向非公网主机：{host}"
         )));
@@ -1309,9 +1316,12 @@ fn remote_client(allows_private_network: bool) -> Result<&'static Client> {
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
-        // 禁用系统代理：否则配置的 HTTP 代理会绕过 `PublicOnlyResolver` 的建连复核直达内网。
-        .no_proxy()
         .user_agent("Capstan/MediaInput");
+    // 默认跟随系统代理；代理模式下连接期解析器不生效，由 `UrlGuard` 的本地预检兜底。
+    // 单测固定直连，避免宿主系统代理影响本地 wiremock 请求。
+    if !capstan_net_guard::follow_system_proxy() || cfg!(test) {
+        builder = builder.no_proxy();
+    }
     if !allows_private_network {
         // 连接期解析结果二次过滤，堵住 DNS Rebinding。
         builder = builder.dns_resolver(Arc::new(PublicOnlyResolver));
@@ -1326,170 +1336,10 @@ fn remote_client(allows_private_network: bool) -> Result<&'static Client> {
 
 /// 默认公网 SSRF 策略：字面量 + DNS 预检均拒绝非公网地址。
 fn public_url_guard() -> UrlGuard {
-    UrlGuard::new(|raw| {
-        let url = Url::parse(raw).map_err(|error| format!("无效地址：{error}"))?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err("只允许 http/https".to_owned());
-        }
-        let host = url.host_str().ok_or_else(|| "地址缺少主机名".to_owned())?;
-        if host_is_private_literal(host) {
-            return Err(format!("非公网主机 {host}"));
-        }
-        if let Some(blocked_ip) = resolves_to_non_public(host) {
-            return Err(format!(
-                "域名 {host} 解析到非公网地址 {blocked_ip}（若使用代理 TUN 或 hosts 请检查分流规则）"
-            ));
-        }
-        Ok(())
-    })
+    UrlGuard::new(|raw| check_url(raw, GuardOptions::default()).map_err(|error| error.to_string()))
 }
 
 #[allow(clippy::case_sensitive_file_extension_comparisons)]
-fn host_is_private_literal(host: &str) -> bool {
-    let trimmed = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if trimmed.is_empty() {
-        return true;
-    }
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return !is_public_ip(ip);
-    }
-    trimmed == "localhost"
-        || trimmed.ends_with(".localhost")
-        || trimmed.ends_with(".local")
-        || trimmed.ends_with(".internal")
-        || trimmed.ends_with(".home.arpa")
-        || trimmed.ends_with(".lan")
-        || !trimmed.contains('.')
-}
-
-fn resolves_to_non_public(host: &str) -> Option<IpAddr> {
-    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if trimmed.parse::<IpAddr>().is_ok() {
-        return None;
-    }
-    let Ok(addrs) = (host, 0u16).to_socket_addrs() else {
-        return None;
-    };
-    addrs
-        .into_iter()
-        .map(|addr| addr.ip())
-        .find(|ip| !is_allowed_resolved_ip(*ip))
-}
-
-/// 代理软件 TUN Fake-IP 虚拟网段（IPv4 `198.18.0.0/15` 与 IPv6 `fc00::/18`）。
-/// 仅对域名解析结果放行，字面量 IP 仍由 [`is_public_ip`] 严格拦截。
-fn is_tun_fake_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            o[0] == 198 && matches!(o[1], 18 | 19)
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4() {
-                let o = v4.octets();
-                return o[0] == 198 && matches!(o[1], 18 | 19);
-            }
-            let s = v6.segments();
-            s[0] == 0xfc00 && (s[1] & 0xc000) == 0
-        }
-    }
-}
-
-fn is_allowed_resolved_ip(ip: IpAddr) -> bool {
-    is_public_ip(ip) || is_tun_fake_ip(ip)
-}
-
-/// 连接阶段的 DNS 解析器：只要有一个地址既非公网又非 TUN Fake-IP 就拒绝整个域名。
-#[derive(Clone, Copy, Debug, Default)]
-struct PublicOnlyResolver;
-
-impl reqwest::dns::Resolve for PublicOnlyResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_owned();
-        Box::pin(async move {
-            // 解析放到阻塞线程池：`reqwest::blocking` 跑在单线程 `current_thread` 运行时上，
-            // 在 future 里直接 `to_socket_addrs` 会卡死整个共享客户端的并发请求，
-            // 也会让连接/总超时在 DNS 阶段失效。
-            let resolve_host = host.clone();
-            let addrs: Vec<SocketAddr> = tokio::task::spawn_blocking(move || {
-                (resolve_host.as_str(), 0u16)
-                    .to_socket_addrs()
-                    .map(std::iter::Iterator::collect::<Vec<_>>)
-            })
-            .await
-            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?
-            .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })?;
-            if addrs.is_empty() {
-                return Err("域名没有解析到任何地址".into());
-            }
-            if let Some(blocked) = addrs.iter().find(|addr| !is_allowed_resolved_ip(addr.ip())) {
-                return Err(format!(
-                    "域名 {host} 解析到非公网地址 {}，已拦截（若使用代理 TUN 或 hosts 请检查分流规则）",
-                    blocked.ip()
-                )
-                .into());
-            }
-            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
-}
-
-/// 与 `capstan-plugin-host` 的判定保持一致的非公网地址集合。
-fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            let cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
-            let benchmark = o[0] == 198 && matches!(o[1], 18 | 19);
-            !(v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4.is_documentation()
-                || cgnat
-                || benchmark
-                || o[0] == 0
-                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
-                || o[0] >= 240)
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4() {
-                return is_public_ip(IpAddr::V4(v4));
-            }
-            let s = v6.segments();
-            let ula = (s[0] & 0xfe00) == 0xfc00;
-            let link_local = (s[0] & 0xffc0) == 0xfe80;
-            let site_local = (s[0] & 0xffc0) == 0xfec0;
-            let documentation = s[0] == 0x2001 && s[1] == 0x0db8;
-            let teredo = s[0] == 0x2001 && s[1] == 0;
-            let nat64 = s[0] == 0x0064
-                && s[1] == 0xff9b
-                && s[2] == 0
-                && s[3] == 0
-                && s[4] == 0
-                && s[5] == 0;
-            let six_to_four = s[0] == 0x2002;
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || ula
-                || link_local
-                || site_local
-                || documentation
-                || teredo
-                || nat64
-                || six_to_four)
-        }
-    }
-}
-
 fn guard_url(guard: Option<&UrlGuard>, url: &str) -> Result<()> {
     match guard {
         Some(guard) => guard.check(url),
@@ -1523,31 +1373,37 @@ fn media_client(download: bool, allow_private: bool) -> Result<&'static Client> 
 
 fn build_media_clients() -> std::result::Result<MediaClients, reqwest::Error> {
     Ok(MediaClients {
-        public_stream: build_media_client(None, false)?,
-        public_download: build_media_client(Some(STREAM_DOWNLOAD_TIMEOUT), false)?,
-        private_stream: build_media_client(None, true)?,
-        private_download: build_media_client(Some(STREAM_DOWNLOAD_TIMEOUT), true)?,
+        public_stream: build_media_client(STREAM_READ_TIMEOUT, false)?,
+        public_download: build_media_client(STREAM_DOWNLOAD_TIMEOUT, false)?,
+        private_stream: build_media_client(STREAM_READ_TIMEOUT, true)?,
+        private_download: build_media_client(STREAM_DOWNLOAD_TIMEOUT, true)?,
     })
 }
 
 fn build_media_client(
-    total_timeout: Option<Duration>,
+    timeout: Duration,
     allow_private: bool,
 ) -> std::result::Result<Client, reqwest::Error> {
-    let mut builder = Client::builder()
+    let builder = Client::builder()
         .connect_timeout(Duration::from_secs(15))
+        // `reqwest::blocking` 把 `timeout` 施加在响应体的每次 `read()` 上（见其 `Response::read`），
+        // 因此这里等价于读超时：半开连接会在窗口内返回错误，而不是永久阻塞。
+        .timeout(timeout)
         // 禁止自动跟随重定向：由 `send_with_redirects` 逐跳复核权限与 SSRF 后手动跟随。
         .redirect(reqwest::redirect::Policy::none())
-        // 禁用系统代理：否则代理会绕过 `PublicOnlyResolver` 直连内网目标。
-        .no_proxy()
         .user_agent("Capstan/MediaInput");
-    if let Some(timeout) = total_timeout {
-        builder = builder.timeout(timeout);
-    }
-    if !allow_private {
+    // 默认跟随系统代理；关闭设置或单测时显式直连。
+    let builder = if capstan_net_guard::follow_system_proxy() && !cfg!(test) {
+        builder
+    } else {
+        builder.no_proxy()
+    };
+    let builder = if allow_private {
+        builder
+    } else {
         // 连接期解析结果二次过滤，堵住 DNS Rebinding；授权局域网的插件不能挂。
-        builder = builder.dns_resolver(Arc::new(PublicOnlyResolver));
-    }
+        builder.dns_resolver(Arc::new(PublicOnlyResolver))
+    };
     builder.build()
 }
 

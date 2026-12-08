@@ -523,7 +523,7 @@ fn normalize_repo(segments: &[&str]) -> Result<String, PkgError> {
             )));
         }
         // `.git` 本身是合法字符组合，剥掉后缀后可能变成空串，必须在这里拦下。
-        let trimmed = segment.trim_end_matches(".git");
+        let trimmed = segment.strip_suffix(".git").unwrap_or(segment);
         if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
             return Err(PkgError::InvalidUrl(format!(
                 "仓库分段 {segment:?} 去掉 `.git` 后为空"

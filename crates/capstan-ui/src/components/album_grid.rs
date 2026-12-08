@@ -131,7 +131,6 @@ impl AlbumGrid {
         covers: Entity<CoverCache>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let observe_library = cx.observe(&library, |_, _, cx| cx.notify());
         let observe_shell = cx.observe(&shell, |_, _, cx| cx.notify());
         let observe_covers = cx.observe(&covers, |_, _, cx| cx.notify());
         let change_subs = LibraryEntity::change_subscriptions(&library, cx);
@@ -143,7 +142,7 @@ impl AlbumGrid {
             rows_cache: None,
             scroll: UniformListScrollHandle::default(),
             _subs: {
-                let mut subs = vec![observe_library, observe_shell, observe_covers];
+                let mut subs = vec![observe_shell, observe_covers];
                 subs.extend(change_subs);
                 subs
             },

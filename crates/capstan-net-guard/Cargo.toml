@@ -1,0 +1,15 @@
+[package]
+name = "capstan-net-guard"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared SSRF guard and public-only DNS resolver for Capstan network clients."
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false }
+# 仅用 `spawn_blocking` 把阻塞 DNS 解析移出 reqwest::blocking 的单线程运行时。
+tokio = { version = "1", features = ["rt"] }
+
+[lints]
+workspace = true
