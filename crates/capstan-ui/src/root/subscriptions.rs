@@ -40,7 +40,6 @@ impl RootView {
         let lyric_picker = self.lyric_picker.clone();
         let track_list = self.track_list.clone();
         let settings_panel = self.settings_panel.clone();
-        let plugin_center = self.plugin_center.clone();
         let search_page = self.search_page.clone();
 
         // 首次渲染前先把播放/外壳/曲库的只读状态推给设置面板。
@@ -599,13 +598,6 @@ impl RootView {
             },
         );
 
-        let on_plugin_center = cx.subscribe(
-            &plugin_center,
-            |this, _, event: &PluginCenterEvent, cx| match event {
-                PluginCenterEvent::PluginsChanged => this.on_plugins_changed(cx),
-            },
-        );
-
         let on_search_page = cx.observe(&search_page, |this, _, cx| {
             if this.shell.read(cx).nav_section() == NavSection::Search {
                 cx.notify();
@@ -671,7 +663,6 @@ impl RootView {
             on_analysis,
             on_settings,
             on_settings_panel,
-            on_plugin_center,
             on_search_page,
             on_overrides,
             on_now_playing,

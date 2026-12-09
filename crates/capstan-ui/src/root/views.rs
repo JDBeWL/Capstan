@@ -23,7 +23,6 @@ pub(super) struct ViewEntities {
     pub(super) queue_panel: Entity<QueuePanel>,
     pub(super) mix_editor: Entity<MixEditor>,
     pub(super) settings_panel: Entity<SettingsPanel>,
-    pub(super) plugin_center: Entity<PluginCenterView>,
     pub(super) plugin_page: Entity<PluginPageView>,
     pub(super) plugin_detail: Entity<PluginDetailView>,
     pub(super) bottom_bar: Entity<BottomBar>,
@@ -186,8 +185,7 @@ pub(super) fn build_views(
         )
     });
     let settings_panel = cx.new(|cx| {
-        let snapshot =
-            settings_data::collect(&library, &playback, shell.read(cx).center_width(), cx);
+        let snapshot = settings_data::collect(&library, &playback, &shell, cx);
         SettingsPanel::new(settings.clone(), snapshot, plugin_host.cloned(), window, cx)
     });
     let bottom_bar = cx.new(|cx| {
@@ -211,17 +209,6 @@ pub(super) fn build_views(
             library.clone(),
             settings.clone(),
             search.clone(),
-            cx,
-        )
-    });
-    let plugin_center = cx.new(|cx| {
-        PluginCenterView::new(
-            plugin_host.cloned(),
-            shell.clone(),
-            library.clone(),
-            settings.clone(),
-            toast.clone(),
-            window,
             cx,
         )
     });
@@ -276,7 +263,6 @@ pub(super) fn build_views(
         queue_panel,
         mix_editor,
         settings_panel,
-        plugin_center,
         plugin_page,
         plugin_detail,
         bottom_bar,

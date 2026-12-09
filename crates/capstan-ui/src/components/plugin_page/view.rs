@@ -112,11 +112,11 @@ impl Render for PluginPageView {
                                     })
                                     .on_click(move |_, _, cx| {
                                         shell.update(cx, |shell, cx| {
-                                            shell.open_plugin_center(Some(plugin_id.clone()), cx);
+                                            shell.open_plugin_settings(Some(plugin_id.clone()), cx);
                                         });
                                     })
-                                    .child(icon_inherit(Glyph::Plugins, 13.))
-                                    .child("客制化"),
+                                    .child(icon_inherit(Glyph::Settings, 13.))
+                                    .child("插件设置"),
                             )
                         })
                         .child(

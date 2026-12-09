@@ -8,11 +8,12 @@ use crate::components::settings_panel::{
 };
 use crate::entities::{LibraryEntity, PlaybackEntity};
 use crate::platform::*;
+use crate::shell::{NavSection, ShellEntity};
 
 pub(super) fn collect(
     library: &Entity<LibraryEntity>,
     playback: &Entity<PlaybackEntity>,
-    center_width: f32,
+    shell: &Entity<ShellEntity>,
     cx: &App,
 ) -> SettingsSnapshot {
     let playback = playback.read(cx);
@@ -21,6 +22,15 @@ pub(super) fn collect(
         playback.output_detail().to_owned()
     } else {
         String::new()
+    };
+
+    let (center_width, nav_is_settings, active_plugin_id) = {
+        let shell = shell.read(cx);
+        (
+            shell.center_width(),
+            shell.nav_section() == NavSection::Settings,
+            shell.settings_plugin_target().map(str::to_owned),
+        )
     };
 
     let library = library.read(cx);
@@ -51,6 +61,8 @@ pub(super) fn collect(
         exclusive_output,
         output_detail,
         wide: center_width >= WIDE_MIN,
+        nav_is_settings,
+        active_plugin_id,
         library: library_snapshot,
     }
 }

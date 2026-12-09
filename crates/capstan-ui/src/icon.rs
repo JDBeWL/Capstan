@@ -66,7 +66,7 @@ pub enum Glyph {
     PanelRight,
     /// 明暗主题，半实心圆。
     Appearance,
-    /// 插件与音乐来源管理（三方格加号）。
+    /// 插件管理入口，三方格加号。
     Plugins,
     /// 刷新。
     Refresh,
@@ -211,7 +211,7 @@ fn svg_source(glyph: Glyph) -> &'static str {
             r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/>"#,
             r#"<path d="M12 3a9 9 0 0 1 0 18Z"/>"#
         ),
-        // 插件中心与管理入口，三格圆角方框配右上角加号。
+        // 插件管理入口，三格圆角方框配右上角加号。
         Glyph::Plugins => filled!(
             r#"<rect x="3" y="3" width="7" height="7" rx="1.8" fill="none" stroke="currentColor" stroke-width="2"/>"#,
             r#"<rect x="3" y="14" width="7" height="7" rx="1.8" fill="none" stroke="currentColor" stroke-width="2"/>"#,

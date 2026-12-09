@@ -479,7 +479,6 @@ fn find_first_plugin_archive(dir: &Path) -> Option<PathBuf> {
         })
         .collect();
     matches.sort();
-    // 文件名形如 `name-0.2.2.capstan-pkg`；按版本号降序选最新，而不是字典序把 v0.1.0 装回去。
     matches
         .into_iter()
         .max_by_key(|path| crate::version_key(path))

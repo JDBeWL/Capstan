@@ -102,7 +102,7 @@ pub(super) fn local_active_index(nav: NavSection, scope: &Scope) -> Option<usize
     }
 }
 
-/// 插件异常或安全模式摘要，用于在「插件中心」入口上给出非侵入提示。
+/// 插件异常或安全模式摘要，用于在侧栏「设置」入口上给出非侵入提示。
 pub(super) fn plugin_alert(
     host: Option<&PluginHostManager>,
 ) -> Option<(&'static str, &'static str)> {
@@ -336,7 +336,7 @@ pub(super) fn nav_row(
     row.into_any_element()
 }
 
-/// 展开态底部工具项（插件中心、设置），独立绘制选中态与可选状态徽标。
+/// 展开态底部工具项，独立绘制选中态与可选状态徽标。
 pub(super) fn utility_row(
     id: &'static str,
     glyph: Glyph,
@@ -553,6 +553,5 @@ mod tests {
         );
         assert_eq!(local_active_index(NavSection::Search, &Scope::All), None);
         assert_eq!(local_active_index(NavSection::Settings, &Scope::All), None);
-        assert_eq!(local_active_index(NavSection::Plugins, &Scope::All), None);
     }
 }

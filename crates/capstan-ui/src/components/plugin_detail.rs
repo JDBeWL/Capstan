@@ -690,10 +690,10 @@ fn render_page_head(
             )
             .separator()
             .item(
-                PopupMenuItem::new(format!("客制化「{more_plugin_name}」")).on_click(
+                PopupMenuItem::new(format!("「{more_plugin_name}」设置")).on_click(
                     move |_, _, cx| {
                         custom_shell.update(cx, |shell, cx| {
-                            shell.open_plugin_center(Some(custom_id.clone()), cx);
+                            shell.open_plugin_settings(Some(custom_id.clone()), cx);
                         });
                     },
                 ),

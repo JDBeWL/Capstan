@@ -356,7 +356,7 @@ pub(crate) fn render_overlay(
         .text_color(theme::text_muted())
         .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
         .on_click(move |_, _, cx| {
-            manage_shell.update(cx, |shell, cx| shell.open_plugin_center(None, cx));
+            manage_shell.update(cx, |shell, cx| shell.open_plugin_settings(None, cx));
         })
         .child(icon_inherit(Glyph::Plugins, 16.))
         .child(

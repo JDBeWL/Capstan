@@ -15,7 +15,7 @@ pub struct NavPage {
     pub icon: Option<String>,
 }
 
-/// 插件连接与账号状态摘要，用于「音乐来源」切换器与插件中心。
+/// 插件连接与账号状态摘要，用于来源切换器与设置插件页。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceStatus {
     #[serde(default)]

@@ -346,7 +346,7 @@ mod tests {
             nav: NavSection::default(),
             plugin_page: None,
             plugin_detail: None,
-            plugin_center_target: None,
+            settings_plugin_target: None,
             plugin_pages: Vec::new(),
             music_sources: Vec::new(),
             plugin_catalog_revision: 0,

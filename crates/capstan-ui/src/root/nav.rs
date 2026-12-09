@@ -104,6 +104,7 @@ impl RootView {
 /// 悬停提示说退到哪去。取历史栈顶，不是当前位置。
 pub(super) fn back_tooltip(spot: Option<(NavSection, Option<String>)>) -> String {
     match spot {
+        Some((NavSection::Settings, Some(_))) => "返回插件设置".to_owned(),
         Some((_, Some(label))) => format!("返回「{label}」"),
         Some((NavSection::Albums, None)) => "返回专辑".to_owned(),
         Some((NavSection::Artists, None)) => "返回艺术家".to_owned(),
@@ -111,7 +112,6 @@ pub(super) fn back_tooltip(spot: Option<(NavSection, Option<String>)>) -> String
         Some((NavSection::Home, None)) => "返回首页".to_owned(),
         Some((NavSection::Search, None)) => "返回搜索".to_owned(),
         Some((NavSection::Settings, None)) => "返回设置".to_owned(),
-        Some((NavSection::Plugins, None)) => "返回插件中心".to_owned(),
         Some((NavSection::PluginPage, None)) => "返回来源页面".to_owned(),
         Some((NavSection::PluginDetail, None)) => "返回合集详情".to_owned(),
         // 曲目列表，或栈空（此时按钮不画，走不到这一支）
@@ -125,6 +125,7 @@ pub fn back_hint_for(shell: &ShellEntity, library: &LibraryEntity) -> SharedStri
         let label = match spot.section {
             NavSection::PluginDetail => spot.plugin_detail.as_ref().map(|d| d.title.clone()),
             NavSection::PluginPage => spot.plugin_page.as_ref().map(|p| p.title.clone()),
+            NavSection::Settings => spot.settings_plugin_target.clone(),
             _ => library.label_for(&spot.scope),
         };
         (spot.section, label)
@@ -243,10 +244,59 @@ pub fn navigate(
     });
 }
 
-/// 设置页开关。进设置必先压当前作用域落点，「已在设置页时按 = 后退一步」走不到空栈。
+/// 从设置内的单插件详情页返回设置总览。上一落点本身就是设置总览时直接出栈，
+/// 保证前进栈可回到该插件且关闭设置时不会再拐回详情页。
+pub fn leave_plugin_settings(
+    shell: &Entity<ShellEntity>,
+    library: &Entity<LibraryEntity>,
+    cx: &mut App,
+) {
+    let prev_is_overview = shell.read(cx).peek_history().is_some_and(|spot| {
+        spot.section == NavSection::Settings && spot.settings_plugin_target.is_none()
+    });
+    if prev_is_overview {
+        navigate(shell, library, NavDirection::Back, cx);
+    } else {
+        shell.update(cx, |shell, cx| {
+            shell.set_settings_plugin_target(None, cx);
+        });
+    }
+}
+
+/// 关闭设置总览并回到最近的非设置落点；历史里没有非设置落点时退回曲目列表。
+pub fn close_settings(shell: &Entity<ShellEntity>, library: &Entity<LibraryEntity>, cx: &mut App) {
+    let here = {
+        let scope = library.read(cx).scope().clone();
+        shell.read(cx).capture_spot(scope)
+    };
+    let popped = shell.update(cx, |shell, _| shell.pop_history_outside_settings(here));
+    let Some(spot) = popped else {
+        shell.update(cx, |shell, cx| shell.set_nav(NavSection::Tracks, cx));
+        return;
+    };
+    let section = spot.section;
+    let scope = spot.scope.clone();
+    library.update(cx, |library, cx| {
+        if drops_query_on(section) && library.has_query() {
+            library.clear_query(cx);
+        }
+        library.restore_scope(scope, cx);
+    });
+    shell.update(cx, |shell, cx| {
+        shell.restore_spot(spot);
+        cx.notify();
+    });
+}
+
+/// 设置页开关。停留在插件设置子页时先回到设置总览，停留在总览时退出设置；
+/// 从其他页面进入前压入当前作用域落点。
 pub fn toggle_settings(shell: &Entity<ShellEntity>, library: &Entity<LibraryEntity>, cx: &mut App) {
     if shell.read(cx).nav_section() == NavSection::Settings {
-        navigate(shell, library, NavDirection::Back, cx);
+        if shell.read(cx).settings_plugin_target().is_some() {
+            leave_plugin_settings(shell, library, cx);
+        } else {
+            close_settings(shell, library, cx);
+        }
         return;
     }
     let spot = (
@@ -255,7 +305,7 @@ pub fn toggle_settings(shell: &Entity<ShellEntity>, library: &Entity<LibraryEnti
     );
     shell.update(cx, |shell, cx| {
         shell.push_history(spot.0, spot.1, cx);
-        shell.set_nav(NavSection::Settings, cx);
+        shell.open_settings_overview(cx);
     });
 }
 
@@ -299,6 +349,13 @@ mod tests {
             "返回「城市漫游」"
         );
 
+        assert_eq!(
+            back_tooltip(Some((
+                NavSection::Settings,
+                Some("community.netease".to_owned())
+            ))),
+            "返回插件设置"
+        );
         for spot in [
             None,
             Some((NavSection::Home, None)),

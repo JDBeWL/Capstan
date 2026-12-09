@@ -81,7 +81,7 @@ pub struct PluginDetailRef {
     pub kind_label: String,
 }
 
-/// 导航历史栈里的一条完整落点，跨本地曲库、流媒体音源与插件中心保持对称回退。
+/// 导航历史栈里的一条完整落点，跨本地曲库、流媒体音源与设置保持对称回退。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavSpot {
     pub source: MusicSource,
@@ -89,7 +89,7 @@ pub struct NavSpot {
     pub scope: Scope,
     pub plugin_page: Option<PluginPageRef>,
     pub plugin_detail: Option<PluginDetailRef>,
-    pub plugin_center_target: Option<String>,
+    pub settings_plugin_target: Option<String>,
 }
 
 /// 右侧面板的页签。`None` 表示整个面板收起。
@@ -125,8 +125,8 @@ pub struct ShellEntity {
     plugin_page: Option<PluginPageRef>,
     /// 当前打开的流媒体合集详情；`nav == PluginDetail` 时有效。
     plugin_detail: Option<PluginDetailRef>,
-    /// 插件中心当前打开的单插件客制化目标 ID；`None` 表示停留在插件总览。
-    plugin_center_target: Option<String>,
+    /// 设置页内当前打开的单插件详情目标 ID；`None` 表示停留在设置总览。
+    settings_plugin_target: Option<String>,
     /// 已启用插件声明的导航页。由根视图在后台刷新后写入。
     plugin_pages: Vec<PluginPageRef>,
     /// 已启用的音乐来源插件列表。由根视图在后台刷新后写入。
@@ -186,7 +186,7 @@ impl ShellEntity {
             nav: NavSection::default(),
             plugin_page: None,
             plugin_detail: None,
-            plugin_center_target: None,
+            settings_plugin_target: None,
             plugin_pages: Vec::new(),
             music_sources: Vec::new(),
             plugin_catalog_revision: 0,
@@ -280,10 +280,12 @@ impl ShellEntity {
             .flatten()
     }
 
-    /// 插件中心正在查看的单插件 ID；`None` 表示停留在插件总览。
+    /// 设置页内正在查看的单插件 ID；不在设置页或停留在设置总览时为 `None`。
     #[must_use]
-    pub fn plugin_center_target(&self) -> Option<&str> {
-        self.plugin_center_target.as_deref()
+    pub fn settings_plugin_target(&self) -> Option<&str> {
+        (self.nav == NavSection::Settings)
+            .then_some(self.settings_plugin_target.as_deref())
+            .flatten()
     }
 
     /// 已启用插件声明的全部页面。
@@ -340,7 +342,7 @@ impl ShellEntity {
                 plugin_id: source.plugin_id.clone(),
             };
             if let Some(target_page) = self.preferred_page_for(&source)
-                && !matches!(self.nav, NavSection::Settings | NavSection::Plugins)
+                && self.nav != NavSection::Settings
             {
                 self.plugin_page = Some(target_page);
                 self.nav = NavSection::PluginPage;
@@ -406,10 +408,7 @@ impl ShellEntity {
                 let already_local_main = self.active_source.is_local()
                     && !matches!(
                         self.nav,
-                        NavSection::Plugins
-                            | NavSection::Settings
-                            | NavSection::PluginPage
-                            | NavSection::PluginDetail
+                        NavSection::Settings | NavSection::PluginPage | NavSection::PluginDetail
                     );
                 self.active_source = MusicSource::Local;
                 self.pending_source_persist = Some(MusicSource::Local);
@@ -440,8 +439,8 @@ impl ShellEntity {
                     self.plugin_page = Some(target_page);
                     self.nav = NavSection::PluginPage;
                 } else {
-                    self.plugin_center_target = Some(info.plugin_id);
-                    self.nav = NavSection::Plugins;
+                    self.settings_plugin_target = Some(info.plugin_id);
+                    self.nav = NavSection::Settings;
                 }
             }
         }
@@ -509,33 +508,67 @@ impl ShellEntity {
         cx.notify();
     }
 
-    /// 打开独立的插件中心页面；传入 `Some(plugin_id)` 时直达该插件的客制化与账号详情页。
-    pub fn open_plugin_center(&mut self, plugin_id: Option<String>, cx: &mut Context<Self>) {
+    /// 进入设置总览，清空可能残留的单插件子目标；历史落点由调用方决定是否压栈。
+    pub fn open_settings_overview(&mut self, cx: &mut Context<Self>) {
         self.source_switcher_open = false;
-        if self.nav == NavSection::Plugins && self.plugin_center_target == plugin_id {
+        let changed = self.nav != NavSection::Settings
+            || self.settings_plugin_target.is_some()
+            || self.lyrics;
+        self.settings_plugin_target = None;
+        self.nav = NavSection::Settings;
+        self.lyrics = false;
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// 打开设置页；传入 `Some(plugin_id)` 时直达该插件的设置详情子页。
+    pub fn open_plugin_settings(&mut self, plugin_id: Option<String>, cx: &mut Context<Self>) {
+        self.source_switcher_open = false;
+        if self.nav == NavSection::Settings && self.settings_plugin_target == plugin_id {
             self.lyrics = false;
             cx.notify();
             return;
         }
         let spot = self.capture_spot(Scope::All);
         self.push_spot(spot);
-        self.plugin_center_target = plugin_id;
-        self.nav = NavSection::Plugins;
+        self.settings_plugin_target = plugin_id;
+        self.nav = NavSection::Settings;
         self.lyrics = false;
         cx.notify();
     }
 
-    /// 在插件中心内切换详情目标（或返回插件总览）。
-    pub fn set_plugin_center_target(&mut self, plugin_id: Option<String>, cx: &mut Context<Self>) {
-        if self.nav == NavSection::Plugins && self.plugin_center_target == plugin_id {
+    /// 在设置页内切换单插件详情目标，或返回设置总览。
+    pub fn set_settings_plugin_target(
+        &mut self,
+        plugin_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.nav == NavSection::Settings && self.settings_plugin_target == plugin_id {
             return;
         }
         let spot = self.capture_spot(Scope::All);
         self.push_spot(spot);
-        self.plugin_center_target = plugin_id;
-        self.nav = NavSection::Plugins;
+        self.settings_plugin_target = plugin_id;
+        self.nav = NavSection::Settings;
         self.lyrics = false;
         cx.notify();
+    }
+
+    /// 插件被卸载后清理历史与当前位置中指向该插件的设置子页引用。
+    pub fn forget_plugin_settings_target(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+        let mut changed = false;
+        self.nav_history
+            .retain(|spot| spot.settings_plugin_target.as_deref() != Some(plugin_id));
+        self.nav_forward
+            .retain(|spot| spot.settings_plugin_target.as_deref() != Some(plugin_id));
+        if self.settings_plugin_target.as_deref() == Some(plugin_id) {
+            self.settings_plugin_target = None;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     /// 在展开态与图标态之间切换侧栏；窄档下无法展开，保持图标态不变。

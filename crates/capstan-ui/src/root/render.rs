@@ -415,11 +415,6 @@ impl RootView {
                 .min_h_0()
                 .child(cached_fill(self.settings_panel.clone()))
                 .into_any_element(),
-            NavSection::Plugins => div()
-                .flex_1()
-                .min_h_0()
-                .child(cached_fill(self.plugin_center.clone()))
-                .into_any_element(),
             NavSection::PluginPage => div()
                 .flex_1()
                 .min_h_0()
@@ -435,7 +430,7 @@ impl RootView {
         if frame.nav == NavSection::Home {
             return content;
         }
-        // 作用域、插件页、合集详情与插件中心子目标都进 key，切换子页时获得独立入场动画。
+        // 作用域、插件页、合集详情与设置内插件子页都进 key，切换子页时获得独立入场动画。
         let scope = self.library.read(cx).scope().clone();
         let extra_key = {
             let shell = self.shell.read(cx);
@@ -448,8 +443,8 @@ impl RootView {
                     .plugin_detail()
                     .map(|d| format!("{}-{}", d.plugin_id, d.node_id))
                     .unwrap_or_default(),
-                NavSection::Plugins => shell
-                    .plugin_center_target()
+                NavSection::Settings => shell
+                    .settings_plugin_target()
                     .unwrap_or("overview")
                     .to_owned(),
                 _ => String::new(),

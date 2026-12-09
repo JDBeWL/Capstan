@@ -27,9 +27,11 @@ pub struct SettingsPanel {
     pub(super) installing_theme: bool,
     pub(super) theme_install_status: Option<String>,
     pub(super) install_task: Option<Task<()>>,
-    /// 插件宿主只读引用，用于在设置页展示插件概览与直达插件中心。
+    /// 插件宿主引用，用于在设置页统一管理插件列表、安装升级与单插件二级配置页。
     pub(super) plugin_host: Option<Arc<PluginHostManager>>,
-    /// 拖放主题包到设置页时的悬停高亮态。
+    /// 设置页内的插件管理与单插件配置草稿状态。
+    pub(super) plugins: plugins::PluginsState,
+    /// 拖放主题包或插件包到设置页时的悬停高亮态。
     pub(super) drop_active: bool,
     /// 根视图推入的只读快照：输出格式、窗口宽度与曲库统计。
     pub(super) snapshot: SettingsSnapshot,
@@ -71,6 +73,7 @@ impl SettingsPanel {
             InputState::new(window, cx)
                 .placeholder("https://github.com/user/repo 或 github:user/repo")
         });
+        let plugins = plugins::PluginsState::new(plugin_host.as_deref(), window, cx);
         let sub = cx.observe(&settings, |_, _, cx| cx.notify());
         Self {
             settings,
@@ -79,6 +82,7 @@ impl SettingsPanel {
             theme_install_status: None,
             install_task: None,
             plugin_host,
+            plugins,
             drop_active: false,
             snapshot,
             cache_moving: false,
@@ -147,6 +151,9 @@ impl SettingsPanel {
     ) {
         if self.installing_theme {
             return;
+        }
+        if self.snapshot.active_plugin_id.is_some() {
+            cx.emit(SettingsPanelEvent::SelectPlugin(None));
         }
         self.start_theme_install(path.to_string_lossy().into_owned(), false, cx);
     }
@@ -293,7 +300,16 @@ impl SettingsPanel {
         if self.snapshot == snapshot {
             return;
         }
+        let leaving_settings = !snapshot.nav_is_settings;
+        let leaving_plugin_detail = snapshot.active_plugin_id.is_none();
         self.snapshot = snapshot;
+        if leaving_settings {
+            self.stop_plugin_account_poll();
+        } else if leaving_plugin_detail {
+            self.stop_plugin_account_poll();
+            self.take_plugin_draft_checked(cx);
+            self.plugins.draft_dirty = false;
+        }
         cx.notify();
     }
 
@@ -475,6 +491,121 @@ impl SettingsPanel {
 
 impl Render for SettingsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_plugin_draft(window, cx);
+
+        let drop_overlay = self.drop_active.then(|| {
+            div()
+                .absolute()
+                .inset(px(theme::GAP_MD))
+                .rounded(px(theme::radius_lg()))
+                .border_2()
+                .border_color(theme::accent())
+                .bg(theme::panel().opacity(0.92))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(theme::GAP_SM))
+                        .child(icon(Glyph::Folder, 24., theme::accent()))
+                        .child(
+                            div()
+                                .text_size(px(theme::FONT_SUBTITLE))
+                                .font_weight(theme::WEIGHT_TITLE)
+                                .text_color(theme::text())
+                                .child("松开以安装主题包或插件包"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::FONT_CAPTION))
+                                .text_color(theme::text_muted())
+                                .child("支持 .capstan-theme、.capstan-pkg 压缩包或本地目录"),
+                        ),
+                )
+        });
+
+        let wrap_shell = |header_el: AnyElement,
+                          scroll_el: AnyElement,
+                          bar_el: AnyElement,
+                          cx: &mut Context<Self>| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .w_full()
+                .h_full()
+                .relative()
+                .flex()
+                .flex_col()
+                .on_drag_move::<ExternalPaths>(cx.listener(
+                    |this, _: &DragMoveEvent<ExternalPaths>, _window, cx| {
+                        cx.stop_propagation();
+                        if !this.drop_active {
+                            this.drop_active = true;
+                            cx.notify();
+                        }
+                    },
+                ))
+                .on_file_drop_exit(cx.listener(|this, _event: &FileDropEvent, _window, cx| {
+                    if this.drop_active {
+                        this.drop_active = false;
+                        cx.notify();
+                    }
+                }))
+                .on_drop::<ExternalPaths>(cx.listener(
+                    |this, paths: &ExternalPaths, _window, cx| {
+                        cx.stop_propagation();
+                        this.drop_active = false;
+                        if let Some(path) = paths.paths().first() {
+                            match plugins::classify_dropped_package(path) {
+                                plugins::DroppedPackageKind::Plugin => {
+                                    this.install_plugin_from_local_path(path, cx);
+                                }
+                                plugins::DroppedPackageKind::Theme => {
+                                    this.install_theme_from_local_path(path, cx);
+                                }
+                            }
+                        }
+                        cx.notify();
+                    },
+                ))
+                .child(header_el)
+                .child(scroll_el)
+                .child(bar_el)
+                .children(drop_overlay)
+        };
+
+        if let Some(plugin_id) = self.snapshot.active_plugin_id.clone() {
+            let entity = cx.entity();
+            let detail_header = self
+                .render_plugin_detail_header(&plugin_id, &entity)
+                .into_any_element();
+            let detail_body = self.render_plugin_detail_body(&plugin_id, cx);
+            let scroll_area = div()
+                .id("settings-plugin-detail-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.plugins.detail_scroll)
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(CONTENT_MAX_W))
+                        .mx_auto()
+                        .child(detail_body),
+                )
+                .into_any_element();
+            let bar = crate::common::scroll::scrollbar(
+                &self.plugins.detail_scroll,
+                "settings-plugin-detail-scrollbar",
+            )
+            .into_any_element();
+            return wrap_shell(detail_header, scroll_area, bar, cx);
+        }
+
         let settings_entity = self.settings.read(cx);
         let settings = settings_entity.settings();
         let catalog = settings_entity.theme_catalog().clone();
@@ -950,10 +1081,7 @@ impl Render for SettingsPanel {
             // 右边多留一档。滚动条叠在滚动区上，不避让会压在数字和路径上。
             .p(px(theme::PAGE_PAD))
             .child(appearance_section)
-            .child(plugins::plugin_summary_section(
-                self.plugin_host.as_deref(),
-                &cx.entity(),
-            ))
+            .child(plugins::plugins_section(self, &cx.entity()))
             .child(list_section)
             .child(lyrics_section)
             .child(startup_section)
@@ -993,79 +1121,12 @@ impl Render for SettingsPanel {
                     .max_w(px(CONTENT_MAX_W))
                     .mx_auto()
                     .child(body),
-            );
+            )
+            .into_any_element();
 
-        let drop_overlay = self.drop_active.then(|| {
-            div()
-                .absolute()
-                .inset(px(theme::GAP_MD))
-                .rounded(px(theme::radius_lg()))
-                .border_2()
-                .border_color(theme::accent())
-                .bg(theme::panel().opacity(0.92))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(theme::GAP_SM))
-                        .child(icon(Glyph::Folder, 24., theme::accent()))
-                        .child(
-                            div()
-                                .text_size(px(theme::FONT_SUBTITLE))
-                                .font_weight(theme::WEIGHT_TITLE)
-                                .text_color(theme::text())
-                                .child("松开以安装主题包"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(theme::FONT_CAPTION))
-                                .text_color(theme::text_muted())
-                                .child("支持主题目录或 .capstan-theme 压缩包"),
-                        ),
-                )
-        });
-
-        div()
-            .flex_1()
-            .min_w_0()
-            .w_full()
-            .h_full()
-            .relative()
-            .flex()
-            .flex_col()
-            .on_drag_move::<ExternalPaths>(cx.listener(
-                |this, _: &DragMoveEvent<ExternalPaths>, _window, cx| {
-                    cx.stop_propagation();
-                    if !this.drop_active {
-                        this.drop_active = true;
-                        cx.notify();
-                    }
-                },
-            ))
-            .on_file_drop_exit(cx.listener(|this, _event: &FileDropEvent, _window, cx| {
-                if this.drop_active {
-                    this.drop_active = false;
-                    cx.notify();
-                }
-            }))
-            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                cx.stop_propagation();
-                this.drop_active = false;
-                if let Some(path) = paths.paths().first() {
-                    this.install_theme_from_local_path(path, cx);
-                }
-                cx.notify();
-            }))
-            .child(header(&cx.entity()))
-            .child(scroll_area)
-            .child(crate::common::scroll::scrollbar(
-                &self.scroll,
-                "settings-scrollbar",
-            ))
-            .children(drop_overlay)
+        let overview_header = header(&cx.entity()).into_any_element();
+        let bar =
+            crate::common::scroll::scrollbar(&self.scroll, "settings-scrollbar").into_any_element();
+        wrap_shell(overview_header, scroll_area, bar, cx)
     }
 }

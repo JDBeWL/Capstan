@@ -10,10 +10,9 @@ use crate::common::toast::ToastEntity;
 use crate::components::{
     AlbumGrid, BottomBar, GridEvent, HomeView, LibraryHub, LyricPicker, LyricPickerEvent,
     LyricsView, MiniNowPlaying, MiniPlayerEvent, MixEditor, MixEditorEvent, NowPlaying,
-    NowPlayingEvent, PluginCenterEvent, PluginCenterView, PluginDetailView, PluginPageView,
-    QueuePanel, QueuePanelEvent, SearchBox, SearchBoxEvent, SearchPage, SeekBar, SettingsEntity,
-    SettingsPanel, Sidebar, TopBar, TrackList, TrackListEvent, Transport, TransportEvent,
-    VolumeControl,
+    NowPlayingEvent, PluginDetailView, PluginPageView, QueuePanel, QueuePanelEvent, SearchBox,
+    SearchBoxEvent, SearchPage, SeekBar, SettingsEntity, SettingsPanel, Sidebar, TopBar, TrackList,
+    TrackListEvent, Transport, TransportEvent, VolumeControl,
 };
 use crate::cover::{CoverCache, CoverCacheEvent};
 // `Scope` 必须显式导入。`platform::*` 里带着 `gpui::Scope<'_>`，靠 glob 引进来会撞名。
@@ -67,7 +66,6 @@ pub struct RootView {
     bottom_bar: Entity<BottomBar>,
     top_bar: Entity<TopBar>,
     settings_panel: Entity<SettingsPanel>,
-    plugin_center: Entity<PluginCenterView>,
     plugin_page: Entity<PluginPageView>,
     plugin_detail: Entity<PluginDetailView>,
     /// 只在落盘前读「恢复播放位置」开关，不 observe。
@@ -281,7 +279,6 @@ impl RootView {
             queue_panel,
             mix_editor,
             settings_panel,
-            plugin_center,
             plugin_page,
             plugin_detail,
             bottom_bar,
@@ -320,7 +317,6 @@ impl RootView {
             toast,
             top_bar,
             settings_panel,
-            plugin_center,
             plugin_page,
             plugin_detail,
             settings,
@@ -402,7 +398,7 @@ impl RootView {
         });
     }
 
-    /// 在后台读取已启用插件的导航页与音乐来源，再把结果写回外壳并刷新插件中心摘要。
+    /// 在后台读取已启用插件的导航页与音乐来源，再把结果写回外壳并刷新设置面板插件列表。
     fn refresh_plugin_pages(&mut self, cx: &mut Context<Self>) {
         let Some(host) = self.plugin_host.clone() else {
             return;
@@ -411,7 +407,7 @@ impl RootView {
         let shell = self.shell.clone();
         let covers = self.covers.clone();
         let settings = self.settings.clone();
-        let plugin_center = self.plugin_center.clone();
+        let settings_panel = self.settings_panel.clone();
         let executor = cx.background_executor().clone();
         self.plugin_pages_task = Some(cx.spawn(async move |_, cx| {
             let (entries, source_entries) = executor
@@ -490,7 +486,7 @@ impl RootView {
                     }
                 });
             }
-            plugin_center.update(cx, PluginCenterView::refresh_rows);
+            settings_panel.update(cx, SettingsPanel::refresh_plugin_rows);
         }));
     }
 
@@ -531,12 +527,7 @@ impl RootView {
 
     /// 把播放、外壳与曲库的只读状态压成快照交给设置面板。
     fn refresh_settings_snapshot(&mut self, cx: &mut Context<Self>) {
-        let snapshot = settings_data::collect(
-            &self.library,
-            &self.playback,
-            self.shell.read(cx).center_width(),
-            cx,
-        );
+        let snapshot = settings_data::collect(&self.library, &self.playback, &self.shell, cx);
         self.settings_panel
             .update(cx, |panel, cx| panel.set_snapshot(snapshot, cx));
     }
@@ -550,12 +541,7 @@ impl RootView {
         use crate::components::settings_panel::SettingsPanelEvent;
         match event {
             SettingsPanelEvent::Close => {
-                if self.shell.read(cx).can_go_back() {
-                    toggle_settings(&self.shell, &self.library, cx);
-                } else {
-                    self.shell
-                        .update(cx, |shell, cx| shell.set_nav(NavSection::Tracks, cx));
-                }
+                nav::close_settings(&self.shell, &self.library, cx);
             }
             SettingsPanelEvent::ForgetRoot(path) => {
                 self.library
@@ -570,9 +556,26 @@ impl RootView {
             SettingsPanelEvent::RefreshTags => {
                 self.library.update(cx, LibraryEntity::refresh_tags);
             }
-            SettingsPanelEvent::OpenPluginCenter => {
-                self.shell
-                    .update(cx, |shell, cx| shell.open_plugin_center(None, cx));
+            SettingsPanelEvent::SelectPlugin(Some(plugin_id)) => {
+                self.shell.update(cx, |shell, cx| {
+                    shell.set_settings_plugin_target(Some(plugin_id), cx);
+                });
+            }
+            SettingsPanelEvent::SelectPlugin(None) => {
+                nav::leave_plugin_settings(&self.shell, &self.library, cx);
+            }
+            SettingsPanelEvent::PluginUninstalled(plugin_id) => {
+                self.shell.update(cx, |shell, cx| {
+                    shell.forget_plugin_settings_target(&plugin_id, cx);
+                });
+            }
+            SettingsPanelEvent::PluginsChanged => {
+                self.on_plugins_changed(cx);
+            }
+            SettingsPanelEvent::ShowToast(message) => {
+                self.toast.update(cx, |toast, cx| {
+                    toast.show_plain(message, cx);
+                });
             }
             SettingsPanelEvent::CacheDirChanged => {
                 // 迁移已由面板做完，这里只把封面缓存改指新位置。流媒体缓存按需取路径，无需处理。

@@ -169,7 +169,7 @@ pub trait PluginRuntimeBackend: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// 插件账号与连接状态摘要，展示在「音乐来源」切换器与插件中心。
+    /// 插件账号与连接状态摘要，展示在来源切换器与设置插件页。
     fn ui_status(&self, _call: &PluginCall<'_>) -> Result<SourceStatus, CallError> {
         Ok(SourceStatus::default())
     }
@@ -333,7 +333,7 @@ pub enum PluginRuntimeState {
     LoadError(String),
 }
 
-/// 插件中心列表项快照。
+/// 设置插件列表项快照。
 #[derive(Clone, Debug)]
 pub struct PluginSummary {
     pub id: String,
@@ -597,7 +597,10 @@ impl PluginHostManager {
             return Ok(());
         }
         let plugins = self.enabled_plugins_matching(|plugin| {
-            plugin.permissions.contains(Permission::UiNav) || plugin.is_music_source()
+            plugin.permissions.contains(Permission::UiNav)
+                || plugin.is_music_source()
+                || (plugin.permissions.contains(Permission::UiSettings)
+                    && plugin.permissions.contains(Permission::Secrets))
         });
 
         let Some(backend) = &self.backend else {

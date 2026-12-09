@@ -22,10 +22,8 @@ pub enum NavSection {
     Library,
     /// 搜索页，一个大输入框加下方结果列表。
     Search,
-    /// 设置页，顶栏齿轮与 `Ctrl + ,` 只通向这里。
+    /// 设置页，顶栏齿轮与 `Ctrl + ,` 只通向这里，同时承载单插件二级设置页。
     Settings,
-    /// 独立的插件中心与单插件客制化页。
-    Plugins,
     /// 音乐来源或扩展插件声明的页面。具体插件与页面标识保存在 `ShellEntity::plugin_page`。
     PluginPage,
     /// 流媒体来源的原生合集、歌单或专辑详情页。具体定位保存在 `ShellEntity::plugin_detail`。
@@ -52,7 +50,6 @@ impl NavSection {
             Self::Library => "音乐库",
             Self::Search => "搜索",
             Self::Settings => "设置",
-            Self::Plugins => "插件中心",
             Self::PluginPage => "插件",
             Self::PluginDetail => "合集详情",
         }
@@ -67,7 +64,6 @@ impl NavSection {
             Self::Artists => crate::icon::Glyph::Artist,
             Self::Search => crate::icon::Glyph::Search,
             Self::Settings => crate::icon::Glyph::Settings,
-            Self::Plugins => crate::icon::Glyph::Plugins,
             Self::Library | Self::PluginPage | Self::PluginDetail => crate::icon::Glyph::Music,
         }
     }
@@ -155,11 +151,11 @@ impl ShellEntity {
             scope,
             plugin_page: self.plugin_page.clone(),
             plugin_detail: self.plugin_detail.clone(),
-            plugin_center_target: self.plugin_center_target.clone(),
+            settings_plugin_target: self.settings_plugin_target.clone(),
         }
     }
 
-    /// 还原一条导航落点（同步激活音乐来源、插件页、详情与插件中心目标），不直接 notify。
+    /// 还原一条导航落点，同步激活音乐来源、插件页、详情与设置内单插件目标，不直接 notify。
     pub fn restore_spot(&mut self, spot: NavSpot) {
         self.source_switcher_open = false;
         self.lyrics = false;
@@ -184,7 +180,7 @@ impl ShellEntity {
         }
         self.plugin_page = spot.plugin_page;
         self.plugin_detail = spot.plugin_detail;
-        self.plugin_center_target = spot.plugin_center_target;
+        self.settings_plugin_target = spot.settings_plugin_target;
         self.apply_nav(spot.section);
     }
 
@@ -224,6 +220,18 @@ impl ShellEntity {
     /// 刻意不 `cx.notify()`。重绘由 `RootView::go_back` 在曲库实体的上下文里触发，分两处会渲染两遍。
     pub fn pop_history(&mut self, current: NavSpot) -> Option<NavSpot> {
         let popped = self.nav_history.pop()?;
+        self.nav_forward.push(current);
+        Some(popped)
+    }
+
+    /// 退出设置总览时退回最近的非设置落点，避免停留在插件设置子页与总览之间打转。
+    pub fn pop_history_outside_settings(&mut self, current: NavSpot) -> Option<NavSpot> {
+        let index = self
+            .nav_history
+            .iter()
+            .rposition(|spot| spot.section != NavSection::Settings)?;
+        let popped = self.nav_history.remove(index);
+        self.nav_history.truncate(index);
         self.nav_forward.push(current);
         Some(popped)
     }
@@ -407,7 +415,7 @@ mod tests {
             nav: NavSection::default(),
             plugin_page: None,
             plugin_detail: None,
-            plugin_center_target: None,
+            settings_plugin_target: None,
             plugin_pages: Vec::new(),
             music_sources: Vec::new(),
             plugin_catalog_revision: 0,
@@ -433,7 +441,7 @@ mod tests {
             scope,
             plugin_page: None,
             plugin_detail: None,
-            plugin_center_target: None,
+            settings_plugin_target: None,
         }
     }
 
@@ -783,5 +791,32 @@ mod tests {
             shell.active_plugin_page_key(),
             Some(("community.netease".to_owned(), "library".to_owned()))
         );
+    }
+
+    #[test]
+    fn settings_plugin_target_round_trips_through_history_spots() {
+        let mut shell = shell_for_history();
+        shell.apply_nav(NavSection::Settings);
+        assert_eq!(shell.settings_plugin_target(), None);
+
+        let overview_spot = shell.capture_spot(Scope::All);
+        shell.push_spot(overview_spot.clone());
+        shell.settings_plugin_target = Some("community.netease".to_owned());
+        assert_eq!(shell.settings_plugin_target(), Some("community.netease"));
+
+        let detail_spot = shell.capture_spot(Scope::All);
+        let back = shell
+            .pop_history(detail_spot.clone())
+            .expect("应退回设置总览");
+        shell.restore_spot(back);
+        assert_eq!(shell.nav_section(), NavSection::Settings);
+        assert_eq!(shell.settings_plugin_target(), None);
+
+        let forward = shell
+            .pop_forward(overview_spot)
+            .expect("应前进回插件设置子页");
+        shell.restore_spot(forward);
+        assert_eq!(shell.nav_section(), NavSection::Settings);
+        assert_eq!(shell.settings_plugin_target(), Some("community.netease"));
     }
 }

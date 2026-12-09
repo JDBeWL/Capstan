@@ -440,7 +440,7 @@ impl PluginPageView {
             "open_settings" | "open_plugin_settings" | "open_account"
         ) {
             self.shell.update(cx, |shell, cx| {
-                shell.open_plugin_center(Some(plugin_id.clone()), cx);
+                shell.open_plugin_settings(Some(plugin_id.clone()), cx);
             });
             return;
         }

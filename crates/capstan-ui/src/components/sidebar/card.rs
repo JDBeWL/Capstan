@@ -247,7 +247,7 @@ impl Sidebar {
                         .hover(|s| s.bg(theme::hover()))
                         .on_click(move |_, _, cx| {
                             shell.update(cx, |shell, cx| {
-                                shell.open_plugin_center(Some(target_id.clone()), cx);
+                                shell.open_plugin_settings(Some(target_id.clone()), cx);
                             });
                         })
                         .child(if needs_auth {
@@ -331,10 +331,9 @@ impl Sidebar {
             .into_any_element()
     }
 
-    /// 展开态底部固定工具区：插件中心与设置。
+    /// 展开态底部固定工具区，仅保留「设置」入口并在插件异常或安全模式时挂出状态徽标。
     fn utility_section(&self, nav: NavSection) -> AnyElement {
         let alert = plugin_alert(self.plugin_host.as_deref());
-        let plugins_shell = self.shell.clone();
         let settings_shell = self.shell.clone();
         let settings_library = self.library.clone();
         let plain = theme::is_plain();
@@ -348,29 +347,11 @@ impl Sidebar {
             .flex_col()
             .gap(px(NAV_GAP))
             .child(utility_row(
-                "side-plugins",
-                Glyph::Plugins,
-                "插件中心",
-                nav == NavSection::Plugins,
-                alert,
-                move |_, _, cx| {
-                    plugins_shell.update(cx, |shell, cx| {
-                        if shell.nav_section() == NavSection::Plugins
-                            && shell.plugin_center_target().is_none()
-                        {
-                            shell.close_lyrics(cx);
-                        } else {
-                            shell.open_plugin_center(None, cx);
-                        }
-                    });
-                },
-            ))
-            .child(utility_row(
                 "side-settings",
                 Glyph::Settings,
                 "设置",
                 nav == NavSection::Settings,
-                None,
+                alert,
                 move |_, _, cx| {
                     crate::root::toggle_settings(&settings_shell, &settings_library, cx);
                 },
@@ -378,7 +359,7 @@ impl Sidebar {
             .into_any_element()
     }
 
-    /// 图标态（64px）整栏渲染，按「搜索」「主导航」「插件中心、设置与底部音乐来源」三段排布。
+    /// 图标态（64px）整栏渲染，按「搜索」「主导航」「设置与底部音乐来源」三段排布。
     pub(super) fn render_icons(
         &self,
         frame: &SidebarFrame,
@@ -425,11 +406,10 @@ impl Sidebar {
         };
 
         let alert = plugin_alert(self.plugin_host.as_deref());
-        let plugins_tip = match alert {
-            Some((_, tip)) => format!("插件中心 · {tip}"),
-            None => "插件中心".to_owned(),
+        let settings_tip = match alert {
+            Some((_, tip)) => format!("设置 · {tip}"),
+            None => "设置".to_owned(),
         };
-        let plugins_shell = self.shell.clone();
         let settings_shell = self.shell.clone();
         let settings_library = self.library.clone();
 
@@ -464,31 +444,12 @@ impl Sidebar {
                     .items_center()
                     .gap(px(NAV_GAP))
                     .child(icon_tile(
-                        "side-icon-plugins",
-                        Glyph::Plugins,
-                        plugins_tip,
-                        frame.nav == NavSection::Plugins,
-                        true,
-                        alert.is_some(),
-                        move |_, _, cx| {
-                            plugins_shell.update(cx, |shell, cx| {
-                                if shell.nav_section() == NavSection::Plugins
-                                    && shell.plugin_center_target().is_none()
-                                {
-                                    shell.close_lyrics(cx);
-                                } else {
-                                    shell.open_plugin_center(None, cx);
-                                }
-                            });
-                        },
-                    ))
-                    .child(icon_tile(
                         "side-icon-settings",
                         Glyph::Settings,
-                        "设置".to_owned(),
+                        settings_tip,
                         frame.nav == NavSection::Settings,
                         true,
-                        false,
+                        alert.is_some(),
                         move |_, _, cx| {
                             crate::root::toggle_settings(&settings_shell, &settings_library, cx);
                         },
@@ -609,7 +570,7 @@ impl Sidebar {
                     false,
                     move |_, _, cx| {
                         shell.update(cx, |shell, cx| {
-                            shell.open_plugin_center(Some(target.clone()), cx);
+                            shell.open_plugin_settings(Some(target.clone()), cx);
                         });
                     },
                 ))

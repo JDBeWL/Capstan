@@ -35,8 +35,14 @@ pub enum SettingsPanelEvent {
     ImportFolder,
     Rescan,
     RefreshTags,
-    /// 打开独立插件中心页。
-    OpenPluginCenter,
+    /// 在设置页内进入单插件详情子页，或传入 `None` 返回设置总览。
+    SelectPlugin(Option<String>),
+    /// 某个插件已卸载，由根视图同步清理导航历史与当前子页引用。
+    PluginUninstalled(String),
+    /// 插件安装、启停、登录或配置变更，由根视图统一刷新来源、页面与歌词提供方。
+    PluginsChanged,
+    /// 请求根视图展示轻量提示文案。
+    ShowToast(String),
     /// 缓存根目录已切换并迁移完成，封面缓存要改指新位置。
     CacheDirChanged,
     /// 用户主动请求清理指定范围的缓存。
