@@ -15,7 +15,7 @@ fn mono_stride_matches_gdi_word_alignment() {
             "{px}px 的单色位图行步长必须按 16 位 WORD 对齐"
         );
         assert_eq!(stride % 2, 0);
-        // 旧实现按 8 位对齐分配，在 20px / 24px 上会少分配 1/4 ~ 1/3。
+        // 按 8 位对齐分配会在 20px、24px 上少分配 1/4 到 1/3。
         assert!(stride >= (px as usize).div_ceil(8));
     }
     assert_eq!(mono_bitmap_stride(20), 4);

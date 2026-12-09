@@ -306,13 +306,9 @@ fn run_loader(
                 // 有完整媒体入口时按入口打开，保留请求头、格式提示与续签回调；
                 // 只有旧调用方未提供入口时才退回本地路径。
                 let result = match next.input.as_ref() {
-                    Some(input) => prepare_input_with_token(
-                        input,
-                        in_start,
-                        Some(&cancel),
-                        None,
-                        Some(token),
-                    ),
+                    Some(input) => {
+                        prepare_input_with_token(input, in_start, Some(&cancel), None, Some(token))
+                    }
                     None => prepare_input_with_token(
                         &MediaInput::local(&next.path),
                         in_start,

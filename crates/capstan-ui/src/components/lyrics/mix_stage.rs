@@ -465,8 +465,8 @@ pub(super) fn lyric_row(
             .child(wrap_text(&line.text, size, is_active, text_w))
     };
 
-    // 可悬停、可点击的区域就是这块药丸本身。整行铺满正文列，但短句右边并没有字，
-    // 那片空白以前跟着高亮、点一下还会跳行，看起来像整条横带被选中。
+    // 可悬停、可点击的区域就是这块药丸本身。整行铺满正文列，但短句右边的空白不
+    // 属于热区；若把空白也算进去，整条横带都会被当成选中。
     let mut pill = div()
         .id(SharedString::from(format!("lyric-pill-{index}")))
         .flex_none()
@@ -519,8 +519,8 @@ pub(super) fn lyric_row(
         );
     }
 
-    // 竖条只表示「唱到这一句」。以前非当前行悬停也会让它淡入，整条空白带都跟着亮，
-    // 和当前行几乎分不出来。
+    // 竖条只表示「唱到这一句」。若非当前行悬停也让它淡入，整条空白带随之变亮，
+    // 无法与当前行区分。
     let marker = div()
         .absolute()
         .left_0()

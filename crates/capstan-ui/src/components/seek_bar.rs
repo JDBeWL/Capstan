@@ -159,7 +159,8 @@ impl Render for SeekBar {
                     .bg(theme::border_soft())
                     // 边缓冲边播放期间，在已播进度条下方铺一层淡色已缓冲进度，下满转正后自然隐去。
                     .when_some(
-                        buffered_ratio.filter(|&buffered| !live && buffered > 0.0 && buffered < 1.0),
+                        buffered_ratio
+                            .filter(|&buffered| !live && buffered > 0.0 && buffered < 1.0),
                         |track, buffered| {
                             track.child(
                                 div()

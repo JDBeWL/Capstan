@@ -71,7 +71,7 @@ impl PermissionGate {
     ) -> Result<Url, HostError> {
         let url = parse_http_url(&self.plugin, raw)?;
         let host = extract_host(&self.plugin, raw, &url)?;
-        // 顺序很重要：IP 字面量判定是纯字符串运算，不需要解析；权限与白名单必须
+        // 顺序有约束。IP 字面量判定是纯字符串运算，不需要解析；权限与白名单必须
         // 在任何 DNS 查询之前完成，否则零权限插件就能用子域名编码把数据外泄出去。
         if is_private_or_local_host(host) {
             self.require(Permission::PrivateNetwork)?;

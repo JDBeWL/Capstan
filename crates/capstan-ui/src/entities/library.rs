@@ -469,15 +469,14 @@ impl LibraryEntity {
         }
     }
 
-    /// 把当前显式队列写盘。`queue()` 为 `None`（跟着曲库走）时写 `null`。
-    /// 队列变化的每个出口都要调一次，重启后接回这条队列。
-    /// 插件临时队列单独落盘在 `plugin-queue.json`，不覆写本地 `queue.json`；
-    /// 切回本地队列时同步清除 `plugin-queue.json`。
+    /// 把当前显式队列写盘；`queue()` 为 `None` 时写 `null`，表示跟随曲库。
+    /// 队列变化的每个出口都要调一次，重启后接回这条队列。插件临时队列单独落盘
+    /// 在 `plugin-queue.json`，不覆写本地 `queue.json`，切回本地队列时同步清除。
     fn persist_queue(&self) {
         if self.catalog_state.loading.get() {
             return;
         }
-        // 插件临时队列里的远程曲目没有本地路径；单独落盘以保护原本的本地队列，同时支持重启恢复。
+        // 插件临时队列里的远程曲目没有本地路径，单独落盘以保护本地队列，同时支持重启恢复。
         if self
             .playlist
             .queue()

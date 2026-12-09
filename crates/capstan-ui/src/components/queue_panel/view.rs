@@ -133,31 +133,33 @@ impl Render for QueuePanel {
                             let bpm = track.as_ref().and_then(|t| lib.effective_bpm(t));
                             let camelot = analysis.camelot(*id);
                             // 流媒体/插件曲目不支持本地过渡编排，两端均为本地曲才提供过渡编辑与契合度指示。
-                            let editable_next = track.as_ref().zip(next_id).and_then(|(cur, next)| {
-                                if next == *id || cur.is_remote() {
-                                    return None;
-                                }
-                                let next_track = lib.playlist().by_id(next)?;
-                                (!next_track.is_remote()).then_some(next)
-                            });
-                            let compat = track.as_ref().zip(editable_next).and_then(|(cur, next)| {
-                                let an_a = analysis.get(*id)?;
-                                let an_b = analysis.get(next)?;
-                                let next_track = lib.playlist().by_id(next)?;
-                                let item_a = capstan_analysis::ArrangeItem::from_analysis(
-                                    *id,
-                                    &an_a,
-                                    cur.artist.as_deref(),
-                                    cur.album.as_deref(),
-                                );
-                                let item_b = capstan_analysis::ArrangeItem::from_analysis(
-                                    next,
-                                    &an_b,
-                                    next_track.artist.as_deref(),
-                                    next_track.album.as_deref(),
-                                );
-                                Some(capstan_analysis::pair_score(&item_a, &item_b))
-                            });
+                            let editable_next =
+                                track.as_ref().zip(next_id).and_then(|(cur, next)| {
+                                    if next == *id || cur.is_remote() {
+                                        return None;
+                                    }
+                                    let next_track = lib.playlist().by_id(next)?;
+                                    (!next_track.is_remote()).then_some(next)
+                                });
+                            let compat =
+                                track.as_ref().zip(editable_next).and_then(|(cur, next)| {
+                                    let an_a = analysis.get(*id)?;
+                                    let an_b = analysis.get(next)?;
+                                    let next_track = lib.playlist().by_id(next)?;
+                                    let item_a = capstan_analysis::ArrangeItem::from_analysis(
+                                        *id,
+                                        &an_a,
+                                        cur.artist.as_deref(),
+                                        cur.album.as_deref(),
+                                    );
+                                    let item_b = capstan_analysis::ArrangeItem::from_analysis(
+                                        next,
+                                        &an_b,
+                                        next_track.artist.as_deref(),
+                                        next_track.album.as_deref(),
+                                    );
+                                    Some(capstan_analysis::pair_score(&item_a, &item_b))
+                                });
                             (track, bpm, camelot, compat, editable_next)
                         };
                         match track {

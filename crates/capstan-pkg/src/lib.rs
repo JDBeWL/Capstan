@@ -82,7 +82,7 @@ fn http_client_builder() -> reqwest::blocking::ClientBuilder {
 }
 
 /// 校验下载地址的首跳。仓库 Release JSON 里的 `browser_download_url` 不可信，
-/// 不能只在重定向回调里检查——指向 `https://127.0.0.1/...` 或 `https://[::1]/...`
+/// 不能只在重定向回调里检查，因为指向 `https://127.0.0.1/...` 或 `https://[::1]/...`
 /// 的初始地址会直接越过回调。
 pub(crate) fn parse_download_url(raw: &str, allow_private: bool) -> Result<reqwest::Url, PkgError> {
     let url = reqwest::Url::parse(raw)
@@ -160,8 +160,8 @@ mod tests {
         reqwest::Url::parse(raw).expect("测试 URL")
     }
 
-    /// `host_str()` 对 IPv6 返回带方括号的 `[::1]`，旧实现直接 parse 必然失败，
-    /// 导致整段 IPv6 过滤从未生效。这里逐个盯死绕过写法。
+    /// `host_str()` 对 IPv6 返回带方括号的 `[::1]`，直接 parse 必然失败，
+    /// 导致整段 IPv6 过滤从未生效。这里逐个校验绕过写法。
     #[test]
     fn bracketed_ipv6_and_embedded_ipv4_are_private() {
         for raw in [

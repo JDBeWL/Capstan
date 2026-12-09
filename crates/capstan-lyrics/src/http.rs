@@ -176,8 +176,8 @@ impl Semaphore {
 
     fn acquire(&self, control: &RequestControl) -> Result<SemaphorePermit<'_>, LyricsError> {
         loop {
-            // 取消检查与等待都不能在持锁时做：旧实现持着 `permits` 互斥锁
-            // `thread::sleep(20ms)`，归还许可的线程也会被同一把锁堵住。
+            // 取消检查与等待都不能在持锁时做：持着 `permits` 互斥锁
+            // `thread::sleep(20ms)` 时，归还许可的线程也会被同一把锁堵住。
             control.check()?;
             let mut permits = self
                 .permits

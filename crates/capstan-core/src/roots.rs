@@ -54,7 +54,7 @@ impl Roots {
         let path = normalise(path);
         let before = self.items.len();
         // Windows 路径大小写不敏感：`D:\\Music` 与 `d:\\music` 是同一根，
-        // 旧实现只做 `!=`，从这里删不掉但 `add`/`root_of` 又能命中。
+        // 只做 `!=` 会导致这里删不掉，但 `add` 与 `root_of` 又能命中。
         self.items.retain(|known| !paths_equal(known, &path));
         self.items.len() != before
     }

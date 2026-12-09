@@ -94,8 +94,8 @@ struct Draft {
 /// 嗅探格式。认内容而不是只认扩展名，有人把 ASS 存成 `.lrc`。
 pub fn parse_document(text: &str) -> Lyrics {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    // 不能直接 `get(..4096)`：中文/emoji 落在字节 4096 中间时 `get` 返回 `None`，
-    // 旧实现会回退成对整个文件做小写克隆（大文件瞬间分配两份）。
+    // 不能直接 `get(..4096)`：中文或 emoji 落在字节 4096 中间时 `get` 返回 `None`，
+    // 回退成对整个文件做小写克隆会让大文件瞬间分配两份。
     let mut end = 4096.min(text.len());
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;

@@ -240,7 +240,10 @@ fn try_cached_plugin_playback(
     track.artist.clone_from(&base_track.artist);
     track.album.clone_from(&base_track.album);
     track.track_no = base_track.track_no;
-    track.duration = entry.duration_ms.map(Duration::from_millis).or(base_track.duration);
+    track.duration = entry
+        .duration_ms
+        .map(Duration::from_millis)
+        .or(base_track.duration);
     if let Some(cover) = base_track.cover_url() {
         track = track.with_cover_url(cover.to_owned());
     }
@@ -727,7 +730,12 @@ mod tests {
         );
         assert_ne!(lossless_a, vip_trial, "试听版与完整版必须对应不同缓存键");
 
-        let hls = plugin_hls_cache_key("community.netease", "song:12345", Some("m4a"), Some(240_000));
+        let hls = plugin_hls_cache_key(
+            "community.netease",
+            "song:12345",
+            Some("m4a"),
+            Some(240_000),
+        );
         assert_ne!(lossless_a, hls);
     }
 }

@@ -169,7 +169,7 @@ fn clear_dir_contents(dir: &Path, report: &mut ClearReport) {
 pub fn migrate(from: &Path, to: &Path) -> io::Result<Migration> {
     let mut report = Migration::default();
     // `from == to` 只比较字面量：Windows 盘符大小写、尾部分隔符或符号链接指向同一
-    // 目录时，旧实现会把 `index.log` 追加给自己，再删光所有缓存。
+    // 目录时，会把 `index.log` 追加给自己，再删光所有缓存。
     let from_c = match fs::canonicalize(from) {
         Ok(path) => path,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(report),

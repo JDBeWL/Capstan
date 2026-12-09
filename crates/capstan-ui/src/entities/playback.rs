@@ -538,7 +538,8 @@ impl PlaybackEntity {
             position
         };
         // 同步写入位置与时长，进度条的百分比与时间标签在首帧即精确对齐。
-        self.snapshot.begin_track(pos, duration, PlaybackState::Paused);
+        self.snapshot
+            .begin_track(pos, duration, PlaybackState::Paused);
         self.deferred_plugin_seek = Some(pos);
         self.current = Some(track);
         self.load_epoch = self.load_epoch.wrapping_add(1);

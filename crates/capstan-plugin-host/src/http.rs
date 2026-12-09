@@ -279,7 +279,7 @@ mod tests {
         let response = proxy
             .fetch(HostRequest {
                 method: "GET".to_owned(),
-                // 旧实现无条件挂 PublicOnlyResolver，`localhost` 会在建连解析期被拦下。
+                // 无条件挂 PublicOnlyResolver 会让 `localhost` 在建连解析期被拦下。
                 url: format!("http://localhost:{port}/ping"),
                 headers: Vec::new(),
                 body: None,

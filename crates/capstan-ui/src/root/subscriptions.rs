@@ -446,7 +446,7 @@ impl RootView {
 
         // 正常关窗走这一支。`Alt+F4` 是 WM_CLOSE，最后一个窗口关闭即 quit。
         // 两个入口共享一个标志，但都走同一套收尾：关窗先到时要先存窗口几何，
-        // 退出动作先到时要先停音频/分析线程，旧实现按入口分叉会各漏一半。
+        // 退出动作先到时要先停音频和分析线程，按入口分叉会各漏一半。
         let quit_flushed = Rc::new(Cell::new(false));
         let on_quit = {
             let flushed = Rc::clone(&quit_flushed);
@@ -520,10 +520,9 @@ impl RootView {
             this.refresh_settings_snapshot(cx);
         });
 
-        // 目录元数据、扫描进度与导入结果都由 `CatalogEntity` 发出。`LibraryEntity`
-        // 自身已不再 `notify`，观察它只会得到永不触发的死监听。
-        // 队列增删与排序由 `QueueEntity` 单独订阅；这里统一刷新设置快照，并在队列下标
-        // 变化（如扫描增删曲目）时重下预载。
+        // 目录元数据、扫描进度与导入结果都由 `CatalogEntity` 发出，观察 `LibraryEntity`
+        // 只会得到永不触发的死监听。队列增删与排序由 `QueueEntity` 单独订阅，这里统一
+        // 刷新设置快照，并在队列下标变化（如扫描增删曲目）时重下预载。
         let catalog_signal = library.read(cx).catalog_entity();
         let on_catalog_changed = catalog_signal.map(|catalog| {
             cx.subscribe(&catalog, |this, _, _: &CatalogEvent, cx| {

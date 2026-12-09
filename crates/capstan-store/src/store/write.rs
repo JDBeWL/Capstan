@@ -61,10 +61,10 @@ pub(crate) fn write_track_delta(
     Ok(bytes)
 }
 
-/// 尚未发版：旧测试库缺少结构化列时就地补齐，并从 JSON 回填。
+/// 补齐既有测试库缺失的结构化列，并从 JSON 回填。
 ///
-/// 只有真正新增了列才回填。之前每次 `Store::open` 都无条件全表反序列化并逐行
-/// `UPDATE`，一次封面缓存落盘就会重写整张曲库表。
+/// 只有真正新增了列才回填，避免每次 `Store::open` 都无条件全表反序列化并逐行
+/// `UPDATE`，一次封面缓存落盘就重写整张曲库表。
 pub(crate) fn ensure_track_columns(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let result = (|| {

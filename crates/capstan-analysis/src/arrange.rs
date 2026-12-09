@@ -265,7 +265,7 @@ fn arrange_bucketed(items: &[&ArrangeItem], fixed_head: bool, seed: u64) -> Vec<
     visited[start] = true;
     route.push(start);
     // 桶内只保留未访问索引：每次选中后立即移除，扫描量随剩余量下降，
-    // 避免单个超大桶每步都从头扫一遍（原来的 O(N²) 退化）。
+    // 避免单个超大桶每步都从头扫一遍，否则退化为 O(N²)。
     let start_bucket = bpm_bucket(items[start].bpm);
     if let Some(list) = buckets.get_mut(&start_bucket)
         && let Some(position) = list.iter().position(|&index| index == start)

@@ -554,9 +554,8 @@ impl SymphoniaDecoder {
             let write = frame * expected;
             samples[write..write + expected].copy_from_slice(&aligned);
         };
-        // 方向取决于升/降声道：
-        // - 升声道（expected > actual）目标区间更长，正序会覆盖尚未读取的下一帧，必须倒序；
-        // - 降声道（expected < actual）倒序时后一帧的写入落进前一帧的源区域，必须正序。
+        // 方向取决于升声道或降声道。升声道目标区间更长，正序会覆盖尚未读取的下一帧，
+        // 必须倒序；降声道倒序时后一帧的写入落进前一帧的源区域，必须正序。
         if expected > actual {
             for frame in (0..frames).rev() {
                 convert(samples, frame);

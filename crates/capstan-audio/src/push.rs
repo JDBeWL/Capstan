@@ -311,7 +311,7 @@ mod tests {
         assert_eq!(done.load(Ordering::Acquire), GENERATION, "读到 0 才算完成");
     }
 
-    /// 6 声道下 `16_384 % 6 == 4`，旧实现会在首块 `16_380` 个采样后被当成播完。
+    /// 6 声道下 `16_384 % 6 == 4`，只按整块判结束会在首块 `16_380` 个采样后被当成播完。
     #[test]
     fn a_six_channel_stream_longer_than_one_chunk_is_not_cut_short() {
         const TOTAL: usize = 40_000;

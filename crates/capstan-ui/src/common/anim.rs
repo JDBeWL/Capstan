@@ -674,7 +674,7 @@ pub struct SwapMotion {
     pub offset: f32,
 }
 
-/// 曲目信息换入。下一曲自下而上、上一曲自上而下；终末地改成横向切入。
+/// 曲目信息换入。下一曲自下而上、上一曲自上而下；终末地采用横向切入。
 /// `reduce` 时直接换内容。
 pub fn track_swap<E>(
     id: &'static str,

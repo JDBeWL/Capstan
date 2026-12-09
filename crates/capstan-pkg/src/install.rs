@@ -1654,7 +1654,7 @@ path = "themes/beta"
             release_tag: None,
         };
 
-        // 1. 指定子目录时，即使存在 capstan-repo.toml 也只安装该子目录主题。
+        // 指定子目录时，即使存在 capstan-repo.toml 也只安装该子目录主题。
         let only_alpha_dir = temp.path().join("themes-alpha");
         let installed_alpha = super::install_themes_from_extracted_tree(
             &extracted,
@@ -1666,7 +1666,7 @@ path = "themes/beta"
         let ids: Vec<&str> = installed_alpha.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, ["test.alpha"]);
 
-        // 2. 子目录未列入索引但本身是合法主题目录时，回退单包安装。
+        // 子目录未列入索引但本身是合法主题目录时，回退单包安装。
         let unlisted_dir = temp.path().join("themes-unlisted");
         let installed_unlisted = super::install_themes_from_extracted_tree(
             &extracted,
@@ -1678,7 +1678,7 @@ path = "themes/beta"
         let ids: Vec<&str> = installed_unlisted.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, ["test.unlisted"]);
 
-        // 3. 子目录不存在时直接报错，不得静默安装全仓主题。
+        // 子目录不存在时直接报错，不得静默安装全仓主题。
         let missing_dir = temp.path().join("themes-missing");
         assert!(
             super::install_themes_from_extracted_tree(
@@ -1690,7 +1690,7 @@ path = "themes/beta"
             .is_err()
         );
 
-        // 4. 未指定子目录时保持安装索引内全部主题。
+        // 未指定子目录时保持安装索引内全部主题。
         let all_dir = temp.path().join("themes-all");
         let installed_all = super::install_themes_from_extracted_tree(
             &extracted,

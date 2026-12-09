@@ -370,9 +370,7 @@ impl ShellEntity {
             let replacement = self
                 .plugin_pages
                 .iter()
-                .find(|page| {
-                    page.plugin_id == current.plugin_id && page.page_id == current.page_id
-                })
+                .find(|page| page.plugin_id == current.plugin_id && page.page_id == current.page_id)
                 .cloned()
                 .or_else(|| {
                     self.active_source_info()

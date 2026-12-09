@@ -27,10 +27,9 @@ pub const MAX_STREAM_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 /// 远程封面/头像等小资源的总截止时间。客户端仍按单次读 25 秒兜底半开连接，
 /// 这里再限制整次抓取，避免服务端慢速滴流无限占用调用线程。
 const REMOTE_FETCH_DEADLINE: Duration = Duration::from_secs(60);
-/// 单次读超时。远端响应头正常返回后若在正文传输中途卡死（TCP 半开连接），
-/// 没有读超时时 `read()` 会永久阻塞，`CancelReader` / `DeadlineReader` 的前置检查
-/// 永远等不到下一轮，单线程 `AudioLoader` 与退出流程都会被拖死。25 秒远大于
-/// 正常直播/点播的包间隔，又能在半开连接上及时返回错误。
+/// 单次读超时。响应头正常返回后若正文传输中途卡死（TCP 半开连接），`read()` 会
+/// 永久阻塞，`CancelReader` 与 `DeadlineReader` 的前置检查等不到下一轮，单线程
+/// `AudioLoader` 与退出流程都会被拖死。25 秒远大于正常包间隔，又能及时返回错误。
 const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(25);
 /// 单次下载/拼接的整体截止时间，防止慢速滴流绕过单请求超时。
 pub(crate) const STREAM_DOWNLOAD_DEADLINE: Duration = Duration::from_secs(600);
@@ -109,11 +108,9 @@ pub(crate) struct OpenedMedia {
     pub(crate) reader_abort: Option<crate::progressive::ProgressiveAbort>,
 }
 
-/// 媒体 URL 门控回调。宿主在播放线程上用它复核 HLS 变体/分片与 403 续签地址，
-/// 把插件权限校验覆盖到播放列表文本派生出的每一个请求地址。
-///
-/// `allows_private_network` 必须与构造该门控的权限策略一致：插件拿到
-/// `network.private` 时，抓取客户端不能再挂仅公网 DNS 解析器。
+/// 媒体 URL 门控回调。宿主在播放线程上复核 HLS 变体、分片与 403 续签地址，把插件
+/// 权限校验覆盖到播放列表文本派生出的每个请求地址。`allows_private_network` 必须与
+/// 该门控的权限策略一致；插件拿到 `network.private` 时不能挂仅公网 DNS 解析器。
 #[derive(Clone)]
 pub struct UrlGuard {
     check: Arc<UrlCheck>,
@@ -681,7 +678,9 @@ impl BufferedHttpMediaSource {
         guard: Option<&UrlGuard>,
         cancel: CancelCheck<'_>,
     ) -> Result<Self> {
-        Self::with_options_and_guard_inner(url, cache_dir, None, headers, refresh, guard, cancel, None)
+        Self::with_options_and_guard_inner(
+            url, cache_dir, None, headers, refresh, guard, cancel, None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -924,13 +923,12 @@ impl MediaSource for HlsMediaSource {
     }
 }
 
-/// 下载受大小限制的远程二进制资源（如远程封面）。使用专用的 `reqwest` 客户端：
-/// 默认跟随系统代理，代理主机本身由 `PublicOnlyResolver` 放行；代理模式下连接期
-/// 的 DNS 复核不生效，改由 `UrlGuard` 的本地预检兜底。
+/// 下载受大小限制的远程二进制资源，如远程封面。使用专用的 `reqwest` 客户端，默认
+/// 跟随系统代理，代理主机本身由 `PublicOnlyResolver` 放行；代理模式下连接期的 DNS
+/// 复核不生效，改由 `UrlGuard` 的本地预检兜底。
 ///
-/// 默认按公网 SSRF 策略校验：只允许 `http`/`https`，拒绝回环、私网、链路本地、
-/// 保留段与 IPv4 嵌入型 IPv6，并使用连接期 DNS 复核的专用客户端。插件或主题
-/// 提供的封面地址不可信，不能直接交给 `reqwest`。
+/// 默认按公网 SSRF 策略校验，只允许 `http` 与 `https`，拒绝回环、私网、链路本地、
+/// 保留段与 IPv4 嵌入型 IPv6。插件或主题提供的封面地址不可信，不能直接交给 `reqwest`。
 pub fn fetch_remote_bytes(
     url: &str,
     headers: &[(String, String)],
@@ -1601,8 +1599,8 @@ struct MediaClients {
 
 static MEDIA_CLIENTS: OnceLock<std::result::Result<MediaClients, String>> = OnceLock::new();
 
-/// 按「是否 VOD 下载 + 是否授权局域网」复用四个客户端。旧实现每次开远程轨
-/// 都新建 `reqwest::blocking::Client`，重复建连接池与内部运行时。
+/// 按 VOD 下载与局域网授权两个维度复用四个客户端；每次开远程轨都新建
+/// `reqwest::blocking::Client` 会重复建连接池与内部运行时。
 fn media_client(download: bool, allow_private: bool) -> Result<&'static Client> {
     let clients = MEDIA_CLIENTS
         .get_or_init(|| build_media_clients().map_err(|error| error.to_string()))

@@ -349,11 +349,9 @@ impl PersistenceHandle {
         })
     }
 
-    /// 生产入口：把句柄的写线程安装为进程级共享写入器。
-    ///
-    /// 设置、队列、简历等旧 JSON API 仍通过自由函数写入；它们必须和曲库 SQLite
-    /// 共用同一条 `capstan-persist` 线程，否则一次启动会留下两个写线程与两套队列。
-    /// 测试与需要隔离根目录的调用方继续使用 [`Self::open`]。
+    /// 生产入口：把句柄的写线程安装为进程级共享写入器。设置、队列、简历等旧 JSON API
+    /// 仍通过自由函数写入，必须和曲库 SQLite 共用同一条 `capstan-persist` 线程，否则
+    /// 一次启动会留下两个写线程与两套队列；测试与隔离根目录的调用方改用 [`Self::open`]。
     pub fn open_shared(root: PathBuf) -> Result<Self, PersistError> {
         let handle = Self::open(root)?;
         if WRITER.set(Arc::clone(&handle.writer)).is_err() {
@@ -888,11 +886,10 @@ fn apply_pending(pending: &mut HashMap<&'static str, SaveJob>, root: Option<&Pat
     }
 }
 
-/// 给整批待写任务累计一次瞬态失败，超限的直接放弃；返回是否仍有任务值得重试。
-///
-/// 事务控制语句（`BEGIN`/`SAVEPOINT`/`RELEASE`/`COMMIT`）与 `Store::open`
-/// 都可能因外部进程锁库而失败，这些错误同样必须计入 `DB_MAX_RETRIES`，
-/// 否则共享写线程会永久空转，把 JSON 落盘一起饿死。
+/// 给整批待写任务累计一次瞬态失败，超限的直接放弃，返回是否仍有任务值得重试。
+/// 事务控制语句（`BEGIN`/`SAVEPOINT`/`RELEASE`/`COMMIT`）与 `Store::open` 都可能
+/// 因外部进程锁库而失败，同样须计入 `DB_MAX_RETRIES`，否则共享写线程会永久空转，
+/// 把 JSON 落盘一起饿死。
 fn count_transient_failure(pending: &mut HashMap<DbKey, DbJob>, context: &str) -> bool {
     pending.retain(|key, job| {
         job.attempts += 1;

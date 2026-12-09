@@ -459,8 +459,8 @@ impl RootView {
                     }
                 })
                 .collect();
-            let source_cache = (!host_for_cache.safe_mode().enabled)
-                .then(|| build_plugin_source_cache(&sources));
+            let source_cache =
+                (!host_for_cache.safe_mode().enabled).then(|| build_plugin_source_cache(&sources));
             let avatar_urls: Vec<(String, String)> = sources
                 .iter()
                 .filter(|source| source.connected)

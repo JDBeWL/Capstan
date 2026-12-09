@@ -344,8 +344,8 @@ mod tests {
         out
     }
 
-    /// 跨帧解码必须在当前帧耗尽后推进到下一帧，直到整首结束。
-    /// 旧实现 `pump()` 只判 `!self.frame.is_empty()`，第一帧耗尽后直接死循环。
+    /// 跨帧解码必须在当前帧耗尽后推进到下一帧，直到整首结束；只判
+    /// `!self.frame.is_empty()` 会在第一帧耗尽后死循环。
     #[test]
     fn iterates_across_multiple_frames_and_terminates_cleanly() {
         let dir = tempfile::tempdir().expect("建临时目录");

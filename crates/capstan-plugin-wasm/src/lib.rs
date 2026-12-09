@@ -2126,7 +2126,7 @@ default = "lossless"
             None,
         );
 
-        // 12 KiB 的消息体：旧实现先按 8192 截断再拼 "[info] " 前缀，稳定超限后整条丢弃。
+        // 12 KiB 的消息体不能先按 8192 截断再拼 "[info] " 前缀，否则稳定超限后整条丢弃。
         LogHost::log(&mut state, "info".to_owned(), "汉".repeat(4096));
         let logs = state.logs();
         assert_eq!(logs.len(), 1, "超长日志应截断保留，而不是整条丢弃");

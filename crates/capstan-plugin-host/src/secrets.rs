@@ -33,7 +33,7 @@ pub fn record_secret_key(plugin_data_dir: &Path, key: &str) -> Result<(), String
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let path = plugin_data_dir.join(SECRET_KEY_INDEX);
-    // 读失败必须上抛：旧实现会从空集合开始重写，把此前记录的所有键悄悄抹掉。
+    // 读失败必须上抛；若从空集合开始重写，会把已记录的所有键抹掉。
     let mut keys = read_index_locked(plugin_data_dir)?;
     if keys.contains(key) {
         return Ok(());

@@ -165,12 +165,10 @@ pub fn stripe_fill(angle: f32, width: f32, gap: f32, color: Rgba) -> AnyElement 
     .into_any_element()
 }
 
-/// 两角各一片极淡的等高线，不闭合。几何由 [`crate::common::contour`] 生成，坡度
-/// 叠加涟漪，只留横穿整片的开放线。纹理主题已有贴图背景，不再叠加等高线；切换
-/// 主题时旧背景若被 GPUI 复用，这里的短路也能避免旧主题的细线残留。
-///
-/// `ink` 为主题槽位给出的颜色引用，缺省沿用正文墨色；`inset` 收紧绘制区域，
-/// `density` 控制等值线密度（1.0 为基准）。
+/// 两角各一片极淡的等高线，不闭合。几何由 [`crate::common::contour`] 生成，坡度叠加
+/// 涟漪，只留横穿整片的开放线。纹理主题已有贴图背景，不再叠加；切换主题时旧背景
+/// 若被 GPUI 复用，短路也能避免旧主题的细线残留。`ink` 是主题槽位给出的颜色引用，
+/// 缺省沿用正文墨色；`inset` 收紧绘制区域，`density` 控制等值线密度（1.0 为基准）。
 pub fn contour_fill(ink: Option<Rgba>, inset: f32, density: f32) -> AnyElement {
     if theme::is_textured() {
         return div().absolute().into_any_element();

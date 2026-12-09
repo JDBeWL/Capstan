@@ -3,7 +3,7 @@
 //! 点播流拿到 `Content-Length` 后起后台线程顺序写入临时文件，读取端通过 `Mutex + Condvar`
 //! 跟踪已写入偏移 `written`：首包满 256 KiB 即可交由解码器探测并开播，后台继续下满整首后
 //! 原子转正为 `streams/<hash>.media`。同路径在途下载通过弱引用表复用，播放中拖动进度条
-//! 不会重复建连，切歌/停止时立即唤醒并中止。
+//! 不会重复建连，切歌或停止时立即唤醒并中止。
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -173,9 +173,9 @@ fn remove_active_if_same(final_path: &Path, target: *const ProgressiveDownload) 
     let mut map = active_downloads()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let should_remove = map.get(final_path).is_some_and(|weak| {
-        weak.as_ptr() == target || weak.strong_count() == 0
-    });
+    let should_remove = map
+        .get(final_path)
+        .is_some_and(|weak| weak.as_ptr() == target || weak.strong_count() == 0);
     if should_remove {
         map.remove(final_path);
     }
@@ -185,7 +185,11 @@ fn remove_active_if_same(final_path: &Path, target: *const ProgressiveDownload) 
 pub(crate) fn attach_in_flight(
     final_path: &Path,
     prepare_token: Option<PrepareToken>,
-) -> Option<(Box<dyn MediaSource>, Arc<ProgressiveDownload>, ProgressiveAbort)> {
+) -> Option<(
+    Box<dyn MediaSource>,
+    Arc<ProgressiveDownload>,
+    ProgressiveAbort,
+)> {
     let download = {
         let mut map = active_downloads()
             .lock()
@@ -495,7 +499,9 @@ impl ProgressiveHttpMediaSource {
         download: Arc<ProgressiveDownload>,
         prepare_token: Option<PrepareToken>,
     ) -> Result<(Self, ProgressiveAbort)> {
-        let file = download.open_readable_file().map_err(AudioError::FileOpen)?;
+        let file = download
+            .open_readable_file()
+            .map_err(AudioError::FileOpen)?;
         let aborted = Arc::new(AtomicBool::new(false));
         let in_prepare = Arc::new(AtomicBool::new(prepare_token.is_some()));
         let handle = ProgressiveAbort {
@@ -560,7 +566,10 @@ impl ProgressiveHttpMediaSource {
         while guard.written <= self.pos && !guard.completed && guard.error.is_none() {
             if self.is_aborted() {
                 wait_guard.exit(&mut guard);
-                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "读取已取消"));
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "读取已取消",
+                ));
             }
             let (next, _) = self
                 .download
@@ -572,7 +581,10 @@ impl ProgressiveHttpMediaSource {
         wait_guard.exit(&mut guard);
 
         if self.is_aborted() {
-            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "读取已取消"));
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "读取已取消",
+            ));
         }
         if guard.written > self.pos {
             return Ok(guard.written);
@@ -661,9 +673,8 @@ mod tests {
             };
             let mut req_buf = [0u8; 1024];
             let _ = stream.read(&mut req_buf);
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
-            );
+            let header =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n");
             if stream.write_all(header.as_bytes()).is_err() {
                 return;
             }
@@ -770,8 +781,16 @@ mod tests {
         let mut rest = Vec::new();
         source.read_to_end(&mut rest).unwrap();
         assert_eq!(rest.len(), (first.len() - 256 * 1024) + second.len());
-        assert!(rest[..(first.len() - 256 * 1024)].iter().all(|&b| b == 0x11));
-        assert!(rest[(first.len() - 256 * 1024)..].iter().all(|&b| b == 0x22));
+        assert!(
+            rest[..(first.len() - 256 * 1024)]
+                .iter()
+                .all(|&b| b == 0x11)
+        );
+        assert!(
+            rest[(first.len() - 256 * 1024)..]
+                .iter()
+                .all(|&b| b == 0x22)
+        );
 
         drop(source);
         drop(download);
@@ -818,7 +837,9 @@ mod tests {
             panic!("应进入渐进下载态");
         };
 
-        source.seek(SeekFrom::Start((first.len() + 1024) as u64)).unwrap();
+        source
+            .seek(SeekFrom::Start((first.len() + 1024) as u64))
+            .unwrap();
         let path_for_cancel = final_path.clone();
         let canceller = thread::spawn(move || {
             thread::sleep(Duration::from_millis(40));
@@ -839,8 +860,7 @@ mod tests {
         drop(download);
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while std::fs::read_dir(temp.path()).unwrap().next().is_some()
-            && Instant::now() < deadline
+        while std::fs::read_dir(temp.path()).unwrap().next().is_some() && Instant::now() < deadline
         {
             thread::sleep(Duration::from_millis(10));
         }

@@ -452,8 +452,7 @@ impl PluginHostManager {
     #[must_use]
     pub fn stream_cache_epoch(&self, plugin_id: &str) -> u64 {
         let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        PluginId::parse(plugin_id)
-            .map_or(guard.global_stream_epoch, |id| guard.stream_epoch(&id))
+        PluginId::parse(plugin_id).map_or(guard.global_stream_epoch, |id| guard.stream_epoch(&id))
     }
 
     #[must_use]
@@ -1469,9 +1468,10 @@ impl PluginHostManager {
         let result = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.watchdogs.remove(id);
-            let outcome = guard
-                .registry
-                .uninstall_with_cleanup(id, Some(&self.data_dir), clear_secrets);
+            let outcome =
+                guard
+                    .registry
+                    .uninstall_with_cleanup(id, Some(&self.data_dir), clear_secrets);
             if outcome.is_ok() {
                 guard.bump_stream_epoch(id);
             }
@@ -2200,14 +2200,9 @@ entrypoint = "plugin.wasm"
     fn stream_cache_epoch_advances_on_config_and_lifecycle_changes() {
         let temp = tempfile::tempdir().expect("临时目录");
         seed_plugin(temp.path());
-        let manager = PluginHostManager::open(
-            temp.path(),
-            "0.1.0",
-            "0.9.0",
-            SafeMode::default(),
-            None,
-        )
-        .expect("管理器");
+        let manager =
+            PluginHostManager::open(temp.path(), "0.1.0", "0.9.0", SafeMode::default(), None)
+                .expect("管理器");
         let id = PluginId::parse("com.example.demo").expect("插件 ID");
 
         let e0 = manager.stream_cache_epoch(id.as_str());

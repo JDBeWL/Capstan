@@ -353,7 +353,10 @@ fn smart_mix_toggle_is_ignored_while_remote_queue_is_active(cx: &mut TestAppCont
             lib.toggle_smart_mix(cx);
             assert!(!lib.is_smart_mix(), "插件播放队列中 Auto-Mix 开关必须无效");
             lib.set_smart_mix(true, cx);
-            assert!(!lib.is_smart_mix(), "插件播放队列中直接开启智能混排必须无效");
+            assert!(
+                !lib.is_smart_mix(),
+                "插件播放队列中直接开启智能混排必须无效"
+            );
             lib.reroll_smart_mix(cx);
             assert!(!lib.is_smart_mix(), "插件播放队列中重排智能混排必须无效");
         });

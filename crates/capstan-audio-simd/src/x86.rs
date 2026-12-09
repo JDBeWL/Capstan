@@ -37,7 +37,6 @@ pub(super) fn sse2_available() -> bool {
 }
 
 /// 将样本量化为 32 位整数并追加到 `out`。
-///
 /// # Safety
 /// `samples.len()` 必须为 [`AVX2_LANES`] 的整数倍；调用方须确认 CPU 支持 AVX2。
 #[target_feature(enable = "avx2")]
@@ -76,7 +75,6 @@ pub(super) unsafe fn i32(samples: &[f32], out: &mut Vec<u8>) {
 }
 
 /// 将样本量化为 16 位整数并追加到 `out`。
-///
 /// # Safety
 /// `samples.len()` 必须为 [`AVX2_LANES`] 的整数倍；调用方须确认 CPU 支持 AVX2。
 #[target_feature(enable = "avx2")]
@@ -116,7 +114,6 @@ pub(super) unsafe fn i16(samples: &[f32], out: &mut Vec<u8>) {
 }
 
 /// 将样本量化为 32 位整数并追加到 `out`，作为 AVX2 不可用时的退路。
-///
 /// # Safety
 /// `samples.len()` 必须为 [`SSE2_LANES`] 的整数倍；调用方须确认 CPU 支持 SSE2。
 #[target_feature(enable = "sse2")]
@@ -157,7 +154,6 @@ pub(super) unsafe fn i32_sse2(samples: &[f32], out: &mut Vec<u8>) {
 }
 
 /// 将样本量化为 16 位整数并追加到 `out`，作为 AVX2 不可用时的退路。
-///
 /// # Safety
 /// `samples.len()` 必须为 [`SSE2_LANES`] 的整数倍；调用方须确认 CPU 支持 SSE2。
 #[target_feature(enable = "sse2")]

@@ -486,8 +486,8 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
         }
         WM_NCDESTROY => {
             lock(subclasses()).remove(&key);
-            // Win32 文档要求子类化过程在 `WM_NCDESTROY` 时自行摘链：窗口销毁后
-            // ComCtl32 不会替调用方清理这条记录，不摘会让回调指针随已销毁句柄残留。
+            // Win32 文档要求子类化过程在 `WM_NCDESTROY` 时自行摘链，否则回调指针会随
+            // 已销毁的窗口句柄残留，ComCtl32 不会替调用方清理。
             // SAFETY: `hwnd` 是当前回调收到的窗口句柄；使用与安装时相同的回调与 ID，
             // 只移除本实例的链节点。
             unsafe {
@@ -538,12 +538,10 @@ fn fallback_preview(shared: &Shared, width: u32, height: u32) -> Option<HBITMAP>
         .and_then(|art| compose_bitmap(art, width, height))
 }
 
-/// 失焦或最小化前留一帧。窗口一旦最小化，PrintWindow 就抓不到画面了；
-/// 抓不到时保留上一张，不能拿空白覆盖。
-///
-/// `force` 区分两种入口：最小化前必须刷新那一帧，而 Alt-Tab 失焦只是兜底。
-/// 兜底时不重复抓图——快照只在「窗口已最小化」时才被回放，而最小化走的是强制刷新，
-/// 每次切窗都在 UI 线程同步 `PrintWindow` 并拷贝整窗 DIB（4K 下一张约 33 MiB）纯属白烧。
+/// 失焦或最小化前留一帧。窗口最小化后 `PrintWindow` 抓不到画面，抓不到时保留上一张，
+/// 不得以空白覆盖。`force` 区分两种入口：最小化前必须刷新那一帧，Alt-Tab 失焦只是
+/// 兜底；兜底不重复抓图，因为快照只在窗口已最小化时回放，而最小化走强制刷新，每次
+/// 切窗都在 UI 线程同步 `PrintWindow` 并拷贝整窗 DIB，4K 下一张约 33 MiB。
 fn remember_snapshot(hwnd: HWND, shared: &Shared, force: bool) {
     if unsafe { IsIconic(hwnd) }.as_bool() {
         return;

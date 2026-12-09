@@ -86,9 +86,7 @@ impl Sidebar {
             .flex_col()
             .bg(theme::sidebar_bg())
             // 默认主题下右侧内嵌圆角画布自带表面层级，侧栏不再叠加硬边线。
-            .when(!plain, |col| {
-                col.border_r_1().border_color(theme::border())
-            })
+            .when(!plain, |col| col.border_r_1().border_color(theme::border()))
             .child(middle)
             .when(!plain, |col| col.child(sidebar_divider()))
             .child(bottom)
@@ -448,9 +446,7 @@ impl Sidebar {
             .pt(px(if plain { 4.0 } else { ICONS_TOP_PAD }))
             .pb(px(ICONS_TOP_PAD))
             .bg(theme::sidebar_bg())
-            .when(!plain, |col| {
-                col.border_r_1().border_color(theme::border())
-            })
+            .when(!plain, |col| col.border_r_1().border_color(theme::border()))
             .when_some(search_btn, |col, btn| {
                 col.child(btn).child(if plain {
                     div().flex_none().h(px(theme::GAP_SM)).into_any_element()
@@ -713,11 +709,7 @@ fn source_switcher_card(
         theme::panel()
     };
     // 头像角标外环需要不透明底色遮住头像边缘；默认主题与侧栏同色，工业与贴图沿用卡片底色。
-    let ring_bg = if plain {
-        theme::sidebar_bg()
-    } else {
-        bg
-    };
+    let ring_bg = if plain { theme::sidebar_bg() } else { bg };
 
     let (leading, name, subtitle, tip) =
         if let (MusicSource::Plugin { .. }, Some(source)) = (active, info) {

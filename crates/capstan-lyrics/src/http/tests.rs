@@ -466,7 +466,7 @@ fn production_endpoints_are_https_and_test_endpoints_are_injectable() {
     );
 }
 
-/// `host_str()` 对 IPv6 返回 `[::1]`，旧实现 `parse::<IpAddr>()` 必然失败，
+/// `host_str()` 对 IPv6 返回 `[::1]`，直接调 `parse::<IpAddr>()` 必然失败，
 /// 使整段 IPv6 重定向过滤从未生效。
 #[test]
 fn bracketed_ipv6_and_embedded_ipv4_targets_are_private() {

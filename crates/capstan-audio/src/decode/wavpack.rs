@@ -124,9 +124,9 @@ fn load_package(path: &Path) -> Result<Arc<Package>> {
         return Err(AudioError::NoAudioData);
     }
 
-    // `oxideav-wavpack` 的 `decode_range` 保留容器原生位宽：
-    // - `FLOAT_DATA` 为真时，`i32` 槽位里直接是 IEEE-754 `f32` 位模式；
-    // - 整数流按 `bytes_per_sample` 分别落在 8 / 16 / 24 / 32 位有符号区间内。
+    // `oxideav-wavpack` 的 `decode_range` 保留容器原生位宽。`FLOAT_DATA` 为真时，
+    // `i32` 槽位直接承载 IEEE-754 `f32` 位模式；整数流按 `bytes_per_sample` 落在
+    // 8、16、24 或 32 位有符号区间内。
     let sample_format = if is_float {
         SampleFormat::Float
     } else {

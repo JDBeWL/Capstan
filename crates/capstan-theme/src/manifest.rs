@@ -813,11 +813,9 @@ impl ThemeManifest {
         Ok(())
     }
 
-    /// 关键前景/背景组合的最低对比度。避免主题作者把正文或按钮文字写成
-    /// 同色系而直到运行期才发现读不清。
-    ///
-    /// 基础色板与每个变体的浅/深配色都要体检；带透明度的令牌先压到纸色上再算，
-    /// 否则半透明遮罩会被当成纯色误判。
+    /// 关键前景与背景组合的最低对比度，避免主题作者把正文或按钮文字写成同色系，
+    /// 直到运行期才发现读不清。基础色板与每个变体的明暗配色都要体检；带透明度的
+    /// 令牌先压到纸色上再算，否则半透明遮罩会被当成纯色误判。
     fn validate_contrast(&self) -> Result<(), ThemeError> {
         let mut combinations = Vec::with_capacity(2 * (self.variants.len() + 1));
         for appearance in [Appearance::Light, Appearance::Dark] {

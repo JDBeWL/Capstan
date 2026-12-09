@@ -1,8 +1,8 @@
 //! 供各网络客户端复用的 SSRF 守卫与公网 DNS 解析器。
 //!
-//! 音频流、歌词、插件网络与安装器此前各自维护一份等价实现，IPv6 NAT64 策略还不一致。
-//! 这里收敛为单一判定：NAT64（`64:ff9b::/96`）按嵌入的 IPv4 地址判断，
-//! 既不会在 IPv6-only/TUN 网络里误杀正常公网访问，也仍拦截嵌入内网地址的绕过写法。
+//! 音频流、歌词、插件网络与安装器共用这一份判定，避免各自的等价实现分叉。NAT64
+//! （`64:ff9b::/96`）按嵌入的 IPv4 地址判断，既不会在 IPv6-only/TUN 网络里误杀
+//! 正常公网访问，也仍拦截嵌入内网地址的绕过写法。
 
 use std::collections::HashMap;
 use std::fmt;
@@ -114,10 +114,10 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
         || is_benchmarking)
 }
 
-/// 代理软件 TUN Fake-IP 虚拟网段（Clash / Mihomo / sing-box / Surge 默认使用
-/// IPv4 `198.18.0.0/15` 与 IPv6 `fc00::/18`）。仅对域名 DNS 解析结果放行，
-/// 字面量 URL（如 `http://198.18.0.1/`）仍会被拦截；真实局域网 IPv6 ULA（`fd00::/8`）
-/// 与回环/私网/链路本地段不受影响。
+/// 代理软件 TUN Fake-IP 虚拟网段，Clash、Mihomo、sing-box、Surge 默认使用 IPv4
+/// `198.18.0.0/15` 与 IPv6 `fc00::/18`。仅对域名 DNS 解析结果放行，字面量 URL
+/// 如 `http://198.18.0.1/` 仍会被拦截；真实局域网 IPv6 ULA（`fd00::/8`）与回环、
+/// 私网、链路本地段不受影响。
 #[must_use]
 pub fn is_tun_fake_ip(ip: IpAddr) -> bool {
     match ip {
@@ -143,11 +143,9 @@ pub fn is_allowed_resolved_ip(ip: IpAddr) -> bool {
     is_public_ip(ip) || is_tun_fake_ip(ip)
 }
 
-/// 给阻塞读取套一个总截止时间。
-///
-/// `reqwest::blocking` 的 `.timeout()` 只限制响应头等待与**单次** `read()`；
-/// 服务端每隔十余秒发 1 字节即可无限占用调用线程。包装后每次读前检查总截止
-/// 时间，慢速滴流会在窗口结束时以 `TimedOut` 失败。
+/// 给阻塞读取套一个总截止时间。`reqwest::blocking` 的 `.timeout()` 只限制响应头
+/// 等待与单次 `read()`，服务端每隔十余秒发 1 字节即可无限占用调用线程；包装后
+/// 每次读前检查总截止时间，慢速滴流会在窗口结束时以 `TimedOut` 失败。
 pub struct DeadlineReader<R> {
     inner: R,
     deadline: Instant,
@@ -244,9 +242,9 @@ pub fn is_private_or_local_host(host: &str) -> bool {
 
 /// 对域名做本地 DNS 复核，返回第一个既非公网也非 TUN Fake-IP 的地址。
 ///
-/// - 字面量 IP 返回 `None`（由 [`is_private_or_local_host`] 覆盖）。
-/// - 解析失败返回 `None`：仅供只需「字面量 + 已知恶意解析」预检的调用方使用。
-/// - 正向结果缓存 60 秒；系统代理生效时不缓存正向结果，消除 DNS Rebinding 窗口。
+/// 字面量 IP 返回 `None`，由 [`is_private_or_local_host`] 覆盖；解析失败同样返回
+/// `None`，仅供只需「字面量 + 已知恶意解析」预检的调用方使用。正向结果缓存 60 秒，
+/// 系统代理生效时不缓存正向结果，消除 DNS Rebinding 窗口。
 #[must_use]
 pub fn first_blocked_ip(host: &str) -> Option<IpAddr> {
     match resolve_host(host, false) {
@@ -270,10 +268,11 @@ pub fn verify_host_resolution(host: &str) -> Result<(), GuardError> {
     verify_host_resolution_with_proxy(host, proxy_resolution_active())
 }
 
-/// 域名解析复核，允许调用方显式指定代理是否生效（例如显式注入代理或测试直连客户端）。
+/// 域名解析复核，允许调用方显式指定代理是否生效，例如显式注入代理或测试直连客户端。
 ///
-/// - `proxy_active = true`：目标由代理端解析，本地解析失败按 fail-closed 拒绝，且不复用/写入公网正向缓存；
-/// - `proxy_active = false`：直连模式，连接期 [`PublicOnlyResolver`] 仍会做最终复核。
+/// `proxy_active = true` 时目标由代理端解析，本地解析失败按 fail-closed 拒绝，且不
+/// 复用或写入公网正向缓存；`proxy_active = false` 时直连模式，连接期
+/// [`PublicOnlyResolver`] 仍会做最终复核。
 pub fn verify_host_resolution_with_proxy(host: &str, proxy_active: bool) -> Result<(), GuardError> {
     verdict_result(host, resolve_host(host, proxy_active), proxy_active)
 }
@@ -626,14 +625,12 @@ async fn resolve_public_host(
     Ok(Box::new(addrs.into_iter()) as Addrs)
 }
 
-/// 连接阶段的 DNS 解析器：在真正建立 TCP 连接前过滤所有非公网地址（兼容 TUN Fake-IP）。
+/// 连接阶段的 DNS 解析器：建立 TCP 连接前过滤所有非公网地址，兼容 TUN Fake-IP。
 ///
-/// 仅靠请求前的字符串/DNS 预检无法防住 DNS Rebinding：预检时域名指向公网，
-/// `reqwest` 建连时再解析一次可能已变回 `127.0.0.1`。把过滤放在 `Resolve`
-/// 内部，预检与建连使用同一套判定，攻击窗口随之消失。
-///
-/// 系统代理生效时，代理主机名本身会被放行：它通常就是 `localhost` 或局域网域名，
-/// 不放行会让所有经代理的请求都连不上代理。
+/// 仅靠请求前的字符串或 DNS 预检防不住 DNS Rebinding：预检时域名指向公网，
+/// `reqwest` 建连时再解析一次可能已变回 `127.0.0.1`。把过滤放在 `Resolve` 内部后，
+/// 预检与建连共用同一套判定，攻击窗口随之消失。系统代理生效时代理主机名本身会被
+/// 放行，否则所有经代理的请求都连不上代理。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PublicOnlyResolver;
 
