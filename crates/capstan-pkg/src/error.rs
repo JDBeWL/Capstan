@@ -29,6 +29,10 @@ pub enum PkgError {
     DigestMismatch { expected: String, actual: String },
     #[error("更新包 ID 不匹配：期望 {expected}，实际 {actual}")]
     PackageIdMismatch { expected: String, actual: String },
+    #[error("版本号不合法：{0}")]
+    Version(String),
+    #[error("拒绝降级安装：已安装 {installed}，待安装 {incoming}")]
+    Downgrade { installed: String, incoming: String },
     #[error("找不到包根目录（缺少 {0}）")]
     MissingRoot(String),
     #[error("找到多个包根目录，请在链接里指定子目录：{0:?}")]

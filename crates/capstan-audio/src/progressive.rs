@@ -1,9 +1,9 @@
 //! 渐进式 HTTP 磁盘流（边缓冲边播放 + 完整落盘缓存）。
 //!
-//! 点播流拿到 `Content-Length` 后起后台线程顺序写入临时文件，读取端通过 `Mutex + Condvar`
-//! 跟踪已写入偏移 `written`：首包满 256 KiB 即可交由解码器探测并开播，后台继续下满整首后
-//! 原子转正为 `streams/<hash>.media`。同路径在途下载通过弱引用表复用，播放中拖动进度条
-//! 不会重复建连，切歌或停止时立即唤醒并中止。
+//! 点播流拿到 `Content-Length` 后起后台线程顺序写入临时文件，读取端通过
+//! `Mutex + Condvar` 跟踪已写入偏移 `written`。首包满 256 KiB 即可交由解码器探测
+//! 并开播，后台继续下满整首后原子转正为 `streams/<hash>.media`。同路径在途下载
+//! 通过弱引用表复用，播放中拖动进度条不会重复建连，切歌或停止时立即唤醒并中止。
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -22,7 +22,7 @@ use crate::error::{AudioError, Result};
 use crate::net::{
     BufferedHttpMediaSource, CancelCheck, CancelReader, MAX_STREAM_DOWNLOAD_BYTES,
     ProgressCallback, STREAM_DOWNLOAD_DEADLINE, download_ratio, map_stream_error,
-    prune_stream_cache, stream_cache_budget, temp_cache_path,
+    prune_stream_cache_keeping, stream_cache_budget, temp_cache_path,
 };
 
 /// 交给 Symphonia 探测与预填前的最小首包预热字节数（256 KiB）。
@@ -49,7 +49,7 @@ pub(crate) struct DownloadSnapshot {
     pub(crate) cancelled: bool,
 }
 
-/// 装载/跳转准备期的世代令牌：在 `AudioLoader` 探测、跳转或预填阻塞等待网络字节期间，
+/// 装载与跳转准备期的世代令牌。在 `AudioLoader` 探测、跳转或预填阻塞等待网络字节期间，
 /// 一旦用户再次拖动进度条推进 `latest` 世代，旧准备任务会在 25ms 内被唤醒让路，
 /// 同时不打断正在播放的推送线程也不中止后台下载。
 #[derive(Clone)]
@@ -68,10 +68,10 @@ impl PrepareToken {
     }
 }
 
-/// 单个读端的独立中止句柄：用于同曲 Seek 或换曲时立即唤醒旧 `PushThread` 的阻塞读，
+/// 单个读端的独立中止句柄，用于同曲 Seek 或换曲时立即唤醒旧 `PushThread` 的阻塞读，
 /// 而不破坏正在复用的后台下载任务。
-#[derive(Clone)]
-pub(crate) struct ProgressiveAbort {
+#[derive(Clone, Debug)]
+pub struct ProgressiveAbort {
     aborted: Arc<AtomicBool>,
     in_prepare: Arc<AtomicBool>,
     download: Arc<ProgressiveDownload>,
@@ -90,6 +90,7 @@ impl ProgressiveAbort {
     }
 }
 
+#[derive(Debug)]
 struct DownloadState {
     written: u64,
     completed: bool,
@@ -99,7 +100,8 @@ struct DownloadState {
     stall_since: Option<Instant>,
 }
 
-pub(crate) struct ProgressiveDownload {
+#[derive(Debug)]
+pub struct ProgressiveDownload {
     cache_dir: PathBuf,
     final_path: PathBuf,
     temp_path: PathBuf,
@@ -146,7 +148,12 @@ impl ProgressiveDownload {
 
     fn try_commit_temp(&self) -> bool {
         if fs::rename(&self.temp_path, &self.final_path).is_ok() {
-            prune_stream_cache(&self.cache_dir, stream_cache_budget());
+            // 保护刚转正的文件，单曲大于预算时不能让它被自己触发的这次淘汰立刻删掉。
+            prune_stream_cache_keeping(
+                &self.cache_dir,
+                stream_cache_budget(),
+                Some(&self.final_path),
+            );
             return true;
         }
         if self.final_path.is_file() {
@@ -241,7 +248,7 @@ pub(crate) enum ProgressiveStart {
     },
 }
 
-/// 从已建立连接的点播响应启动渐进下载：先等到首包预热完成即可返回解码，
+/// 从已建立连接的点播响应启动渐进下载，先等到首包预热完成即可返回解码，
 /// 后台继续把剩余字节落盘并在完成后原子转正为 `.media` 缓存文件。
 pub(crate) fn start_progressive(
     response: Response,
@@ -259,6 +266,10 @@ pub(crate) fn start_progressive(
         return Err(AudioError::Network(format!(
             "远程媒体超过 {MAX_STREAM_DOWNLOAD_BYTES} 字节上限"
         )));
+    }
+    // 建连与预热期间用户可能已经切歌，启动后台线程前先检查一次，避免为废弃曲目开下载。
+    if cancel.is_some_and(|check| check()) {
+        return Err(AudioError::Network("下载已取消".to_owned()));
     }
 
     let temp_path = temp_cache_path(final_path);
@@ -341,6 +352,12 @@ pub(crate) fn start_progressive(
         report(1.0);
     }
     drop(guard);
+
+    // 预热等待期间世代可能已经推进，退出前再确认一次，别把废弃下载交给推送线程。
+    if cancel.is_some_and(|check| check()) {
+        download.cancel();
+        return Err(AudioError::Network("下载已取消".to_owned()));
+    }
 
     if already_cached {
         let source = BufferedHttpMediaSource::from_cache(final_path)?;
@@ -484,9 +501,11 @@ impl Drop for WaitingGuard<'_> {
 
 /// 面向 Symphonia 的可 seek 渐进流读取端。
 /// 所有位置计算以已知 `total_len` 为准，不会因底层临时文件尚未写满而算错 `SeekFrom::End`。
+/// 字段顺序即析构顺序，`file` 必须在 `download` 之前，确保 Windows 上先关闭读句柄，
+/// `ProgressiveDownload::drop` 再去 rename/remove 临时文件时不会被自身句柄阻塞。
 pub(crate) struct ProgressiveHttpMediaSource {
-    download: Arc<ProgressiveDownload>,
     file: File,
+    download: Arc<ProgressiveDownload>,
     file_pos: u64,
     pos: u64,
     aborted: Arc<AtomicBool>,
@@ -541,7 +560,7 @@ impl ProgressiveHttpMediaSource {
             .unwrap_or_else(PoisonError::into_inner);
 
         if self.pos >= self.download.total_len {
-            // 已读到文件末尾：短暂等待后台线程把最后一次转正收尾，再返回 EOF。
+            // 已读到文件末尾，短暂等待后台线程把最后一次转正收尾，再返回 EOF。
             let finish_deadline = Instant::now() + Duration::from_secs(2);
             while !guard.completed
                 && guard.error.is_none()
@@ -590,7 +609,9 @@ impl ProgressiveHttpMediaSource {
             return Ok(guard.written);
         }
         if let Some(err) = &guard.error {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, err.clone()));
+            // 不能用 `UnexpectedEof`，解码器会把它当成正常播完，进而自动跳下一首。
+            // 下载中途失败必须当作连接中断上报，才能让 UI 停在错误态而不是切歌。
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.clone()));
         }
         Ok(guard.written)
     }
@@ -655,7 +676,7 @@ mod tests {
 
     use super::{ProgressiveStart, attach_in_flight, cancel_for_path, start_progressive};
 
-    /// 启动一个可控分两段吐数据的本地 HTTP 服务：第一段发完后停在门闩上，
+    /// 启动一个可控分两段吐数据的本地 HTTP 服务，第一段发完后停在门闩上，
     /// 用来严格证明「第二段还没发完之前，渐进流就已经可以打开并读取播放」。
     fn spawn_gated_http_server(
         first_chunk: Vec<u8>,
@@ -739,7 +760,7 @@ mod tests {
         source.read_exact(&mut head).unwrap();
         assert!(head.iter().all(|&b| b == 0x11));
 
-        // 同时验证同路径在途复用与读端独立中止：新开第二个读端跳到尾部等待，然后中止它不影响下载。
+        // 同时验证同路径在途复用与读端独立中止，新开第二个读端跳到尾部等待，然后中止它不影响下载。
         let (mut second_reader, _dl2, abort2) =
             attach_in_flight(&final_path, None).expect("同路径应复用在途下载");
         second_reader.seek(SeekFrom::End(-64)).unwrap();

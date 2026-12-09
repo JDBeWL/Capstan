@@ -35,7 +35,7 @@ pub use version::{API_VERSION, check_api_compat, check_host_version};
 /// 编译进宿主的 WIT 契约。发布 SDK 时按同一份文件生成各语言绑定。
 pub const WIT_SOURCE: &str = include_str!("../wit/capstan-plugin.wit");
 
-/// 契约自检：WIT 文件必须包含计划的六个扩展接口与宿主能力接口。
+/// 契约自检要求 WIT 文件包含计划的六个扩展接口与宿主能力接口。
 ///
 /// 单独抽成函数，既能在测试里断言，也能在宿主启动诊断里复用。
 #[must_use]

@@ -40,9 +40,10 @@ pub use net::{
     stream_cache_budget,
 };
 pub use pipeline::{
-    LoadedTrack, MixPipeline, OutputFormat, PreparedNext, PreparedTrack, ProducerSync,
-    resolve_effective_plan,
+    LoadedTrack, MixPipeline, OutputFormat, PreparedNext, PreparedSegment, PreparedTrack,
+    ProducerSync, resolve_effective_plan,
 };
+pub use progressive::{ProgressiveAbort, ProgressiveDownload};
 pub use push::PushThread;
 pub use ring::{RING_SAMPLES, RingReader, RingWriter, SampleRing};
 pub use shared_backend::{MIN_LEAD_SHARED, SharedBackend};

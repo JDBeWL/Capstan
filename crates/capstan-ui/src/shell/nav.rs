@@ -102,7 +102,7 @@ impl ShellEntity {
 
     /// `set_nav` 的状态变更本体，不 notify。
     /// 换区段顺带收起歌词遮罩。它盖住整块主区，保留会遮挡新区段。
-    /// 保留最近打开的插件页标识：从插件页进设置或搜索后再后退回来时，仍能恢复原插件页。
+    /// 保留最近打开的插件页标识，从插件页进设置或搜索后再后退回来时，仍能恢复原插件页。
     fn apply_nav(&mut self, mut nav: NavSection) -> bool {
         self.source_switcher_open = false;
         if nav == NavSection::PluginPage && self.plugin_page.is_none() {
@@ -124,6 +124,8 @@ impl ShellEntity {
         }
         self.nav = nav;
         self.lyrics = false;
+        // 换区段也是一次导航，作废在途的插件补查，迟到的详情页不得抢回来。
+        self.nav_epoch = self.nav_epoch.wrapping_add(1);
         true
     }
 
@@ -159,6 +161,7 @@ impl ShellEntity {
     pub fn restore_spot(&mut self, spot: NavSpot) {
         self.source_switcher_open = false;
         self.lyrics = false;
+        self.nav_epoch = self.nav_epoch.wrapping_add(1);
         let prev_source = self.active_source.clone();
         self.active_source = match spot.source {
             MusicSource::Plugin { plugin_id }
@@ -276,6 +279,8 @@ pub fn enter_scope(
             shell.active_source = MusicSource::Local;
             shell.pending_source_persist = Some(MusicSource::Local);
         }
+        // 进入本地作用域同样算一次导航，作废在途的插件补查请求。
+        shell.begin_nav_request();
         shell.set_nav(NavSection::Tracks, cx);
     });
 }
@@ -309,6 +314,7 @@ pub fn go_to(
     });
     shell.update(cx, |shell, cx| {
         shell.push_history(here.0, here.1, cx);
+        shell.begin_nav_request();
         shell.set_nav(section, cx);
     });
 }
@@ -419,6 +425,8 @@ mod tests {
             plugin_pages: Vec::new(),
             music_sources: Vec::new(),
             plugin_catalog_revision: 0,
+            nav_epoch: 0,
+            pending_plugin_page_persist: None,
             nav_history: Vec::new(),
             nav_forward: Vec::new(),
             grid_columns: 4,
@@ -771,7 +779,7 @@ mod tests {
             ..Default::default()
         };
 
-        // 首次升级尚无页面缓存：先按 pending_source 暂留默认页，待真实目录到达后直落记住的子页。
+        // 首次升级尚无页面缓存时，先按 pending_source 暂留默认页，待真实目录到达后直落记住的子页。
         shell.apply_settings_state(&settings, Vec::new(), Vec::new());
         assert_eq!(shell.active_source(), &MusicSource::Local);
         assert_eq!(shell.nav_section(), settings.default_view);
@@ -818,5 +826,57 @@ mod tests {
         shell.restore_spot(forward);
         assert_eq!(shell.nav_section(), NavSection::Settings);
         assert_eq!(shell.settings_plugin_target(), Some("community.netease"));
+    }
+
+    /// 只有用户主动进入插件子页才排队落盘；目录刷新回退默认子页不能覆盖记忆。
+    #[test]
+    fn plugin_page_memory_is_persisted_only_for_explicit_visits() {
+        let mut shell = shell_for_history();
+        let page = netease_pages()[0].clone();
+        shell.remember_plugin_page(&page);
+        assert_eq!(
+            shell.take_plugin_page_persist_request(),
+            Some(("community.netease".to_owned(), "home".to_owned()))
+        );
+        assert_eq!(
+            shell.take_plugin_page_persist_request(),
+            None,
+            "请求只能取一次"
+        );
+
+        // 目录刷新把已失效的子页回退到默认页，不产生落盘请求。
+        let pages = netease_pages();
+        shell.plugin_pages = pages.clone();
+        shell.music_sources = vec![netease_source(pages.clone())];
+        shell.active_source = MusicSource::Plugin {
+            plugin_id: "community.netease".to_owned(),
+        };
+        shell.plugin_page = Some(PluginPageRef {
+            plugin_id: "community.netease".to_owned(),
+            plugin_name: "网易云音乐".to_owned(),
+            page_id: "removed".to_owned(),
+            title: "已移除".to_owned(),
+            icon: None,
+        });
+        shell.nav = NavSection::PluginPage;
+        assert!(shell.apply_plugin_catalog(pages.clone(), vec![netease_source(pages)]));
+        assert_eq!(
+            shell.take_plugin_page_persist_request(),
+            None,
+            "回退默认子页不得覆盖用户记住的上次子页"
+        );
+    }
+
+    /// 显式导航推进代次，在途的插件补查请求必须过期，迟到响应不得抢回页面。
+    #[test]
+    fn explicit_navigation_invalidates_in_flight_plugin_requests() {
+        let mut shell = shell_for_history();
+        let ticket = shell.begin_nav_request();
+        assert!(shell.is_current_nav_request(ticket));
+        assert!(shell.apply_nav(NavSection::Albums));
+        assert!(
+            !shell.is_current_nav_request(ticket),
+            "换页后迟到的艺术家/专辑补查结果必须丢弃"
+        );
     }
 }

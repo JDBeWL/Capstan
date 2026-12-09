@@ -91,7 +91,7 @@ impl LyricProvider {
     }
 }
 
-/// 动态歌词提供方标识：内置三源沿用原有字符串，插件源可使用任意非空唯一 ID。
+/// 动态歌词提供方标识，内置三源沿用原有字符串，插件源可使用任意非空唯一 ID。
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct LyricProviderId(String);
@@ -200,7 +200,7 @@ impl DynamicLyricCandidate {
     }
 }
 
-/// 外部/插件歌词提供方契约，通过 [`crate::LyricsService::register_provider`] 动态挂载。
+/// 外部、插件歌词提供方契约，通过 [`crate::LyricsService::register_provider`] 动态挂载。
 pub trait ExternalLyricProvider: Send + Sync {
     fn id(&self) -> &LyricProviderId;
     fn label(&self) -> &str;

@@ -66,6 +66,32 @@ pub enum Cover {
     Pending,
 }
 
+/// 封面来源。无内嵌封面的本地曲目直接落在 `None`，由调用方画占位图。
+enum CoverSource {
+    Local(std::path::PathBuf),
+    Remote {
+        url: String,
+        plugin_id: Option<String>,
+    },
+}
+
+/// 判断一首曲目该从哪里取封面。`has_cover == false` 的本地曲目不再进解析路径，
+/// 避免滚动浏览无封面曲库时反复打开音频文件做 `lofty` 解析。
+fn cover_source(track: &capstan_core::Track) -> Option<CoverSource> {
+    if let Some(url) = track.cover_url() {
+        Some(CoverSource::Remote {
+            url: url.to_owned(),
+            plugin_id: track
+                .plugin_origin()
+                .map(|(plugin_id, _)| plugin_id.to_owned()),
+        })
+    } else if track.has_cover && !track.path.as_os_str().is_empty() {
+        Some(CoverSource::Local(track.path.clone()))
+    } else {
+        None
+    }
+}
+
 /// 取封面。未命中且并非「确定无封面」时发起一次解码请求，返回 [`Cover::Pending`]。
 /// 分组场景必须传该组的 `representative`，即首个带封面的曲目，而非分组首曲。
 /// `size` 是这一格的逻辑像素边长，缓存按它分档取图。
@@ -76,14 +102,6 @@ pub fn cover_state(
     size: f32,
     cx: &mut App,
 ) -> Cover {
-    enum CoverSource {
-        Local(std::path::PathBuf),
-        Remote {
-            url: String,
-            plugin_id: Option<String>,
-        },
-    }
-
     let cached = covers.read(cx).ready(id, size);
     if let Some(image) = cached {
         return Cover::Ready(image);
@@ -99,18 +117,7 @@ pub fn cover_state(
     // 每个可见行都要走一次，所以必须是哈希查表而不是线性扫。
     let source = App::update_entity(cx, library, |library, _| {
         let track = library.playlist().by_id(id)?;
-        if let Some(url) = track.cover_url() {
-            Some(CoverSource::Remote {
-                url: url.to_owned(),
-                plugin_id: track
-                    .plugin_origin()
-                    .map(|(plugin_id, _)| plugin_id.to_owned()),
-            })
-        } else if !track.path.as_os_str().is_empty() {
-            Some(CoverSource::Local(track.path.clone()))
-        } else {
-            None
-        }
+        cover_source(track)
     });
     match source {
         Some(CoverSource::Local(path)) => {
@@ -354,7 +361,39 @@ fn derived_cover(size: f32, radius: f32, _seed: &str) -> AnyElement {
 #[cfg(test)]
 mod tests {
     // 不写 `use super::*`，`platform::*` 里的 gpui `test` 过程宏会遮蔽内置 `#[test]`。
-    use super::initial_of;
+    use super::{CoverSource, cover_source, initial_of};
+
+    fn local_track(has_cover: bool) -> capstan_core::Track {
+        capstan_core::Track {
+            id: capstan_core::TrackId::from_path(std::path::Path::new("song.flac")),
+            path: std::path::PathBuf::from("song.flac"),
+            source: capstan_core::TrackSource::Local,
+            temporary: false,
+            title: "song".to_owned(),
+            artist: None,
+            album: None,
+            track_no: None,
+            duration: None,
+            has_cover,
+            audio: capstan_core::AudioInfo::default(),
+            sources: capstan_core::FieldSources::default(),
+            stamp: capstan_core::FileStamp::default(),
+            bpm_tag: None,
+        }
+    }
+
+    /// 没有内嵌封面的本地曲目必须直接判缺失，不能进入 `lofty` 解析路径。
+    #[test]
+    fn a_local_track_without_an_embedded_cover_skips_the_parse_path() {
+        assert!(
+            cover_source(&local_track(false)).is_none(),
+            "has_cover=false 时不应产生本地封面来源"
+        );
+        assert!(matches!(
+            cover_source(&local_track(true)),
+            Some(CoverSource::Local(_))
+        ));
+    }
 
     #[test]
     fn the_placeholder_letter_skips_leading_brackets() {

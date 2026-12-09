@@ -9,7 +9,7 @@ use crate::persist;
 
 const FILE: &str = "resume.json";
 
-/// 清洗用于落盘的插件曲目快照：剥离有时效性的音频直链，只保留稳定的插件来源标识与展示元数据。
+/// 清洗用于落盘的插件曲目快照，剥离有时效性的音频直链，只保留稳定的插件来源标识与展示元数据。
 #[must_use]
 pub fn sanitize_plugin_track(mut track: Track) -> Option<Track> {
     let (plugin_id, item_id) = track.plugin_origin()?;

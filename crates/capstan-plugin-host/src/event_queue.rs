@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 
 use crate::runtime::PluginHostManager;
 
-/// 256 条足以覆盖播放/曲库的突发通知；慢插件最多让队列短暂堆积。
+/// 256 条足以覆盖播放与曲库的突发通知；慢插件最多让队列短暂堆积。
 const EVENT_QUEUE_CAPACITY: usize = 256;
 
 #[derive(Debug)]

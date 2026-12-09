@@ -31,7 +31,7 @@ jobs:
         run: |
           # gpui 的名字只允许出现在 platform.rs。第二处直接 use gpui 会在换分叉或升级时
           # 解析出两份 gpui 并存、类型对不上，而报错信息指不到根因。
-          bad=$(grep -rnE '\bgpui(_component)?\b' crates --include='*.rs' \
+          bad=$(grep -rnE '\bgpui(_(component|platform|base))?\b' crates --include='*.rs' \
                 | grep -v '^crates/capstan-ui/src/platform.rs:' \
                 | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)
           if [ -n "$bad" ]; then
@@ -96,6 +96,11 @@ jobs:
       - name: Check workspace
         run: cargo check --workspace
 
+      # 三个平台都要过 clippy：大量 `cfg(windows)` / `cfg(unix)` 分支只在单平台跑
+      # clippy 等于从未检查过另一半。
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
       - name: Check public documentation links
         env:
           RUSTDOCFLAGS: "-D rustdoc::broken-intra-doc-links"
@@ -112,4 +117,17 @@ jobs:
           --package capstan-lyrics
           --package capstan-net-guard
           --package capstan-plugin-host
+          --package capstan-plugin-api
+          --package capstan-plugin-wasm
+          --package capstan-analysis
+          --package capstan-theme
           --package capstan-audio-exclusive
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # 依赖安全与许可门禁：已知漏洞直接失败；由 Cargo.lock 决定的锁定版本为准。
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

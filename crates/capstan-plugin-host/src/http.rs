@@ -3,7 +3,7 @@
 
 use std::io::Read;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -58,7 +58,7 @@ impl HttpProxy {
         Self::build(gate, limits, None)
     }
 
-    /// 仅供代理集成测试使用：注入显式代理，避免测试进程修改全局环境变量。
+    /// 仅供代理集成测试使用，注入显式代理，避免测试进程修改全局环境变量。
     #[doc(hidden)]
     pub fn new_with_proxy(
         gate: PermissionGate,
@@ -146,6 +146,11 @@ impl HttpProxy {
         if let Some(body) = request.body {
             builder = builder.body(body);
         }
+        // 从发起请求开始算一个总截止时间，而不是只限制 `read()`。`reqwest` 的
+        // `.timeout()` 仅约束单次读写，服务端先拖 15s 响应头、再慢速滴流正文时，
+        // 单次超时会被反复重置，一次插件 HTTP 调用可占用 60s，突破 18s 的 WASM
+        // epoch 预算，且宿主阻塞调用无法被 epoch 中断。
+        let deadline = Instant::now() + self.limits.timeout;
         let response = builder
             .send()
             .map_err(|error| HostError::Network(error.to_string()))?;
@@ -161,11 +166,9 @@ impl HttpProxy {
             })
             .collect();
         let mut body = Vec::new();
-        // `timeout` 只限制单次 `read()`；再套一个总截止时间，服务端慢速滴流
-        // 就无法长期锁死插件的串行事件线程。
-        let mut reader = DeadlineReader::with_timeout(
+        let mut reader = DeadlineReader::new(
             response.take(self.limits.max_response_bytes as u64 + 1),
-            self.limits.timeout.saturating_mul(4),
+            deadline,
         );
         reader
             .read_to_end(&mut body)
@@ -184,7 +187,7 @@ impl HttpProxy {
     }
 }
 
-/// 插件不能覆写的逐跳/路由头。`Host` 会绕过虚拟主机与 SNI 判定，
+/// 插件不能覆写的逐跳与路由头。`Host` 会绕过虚拟主机与 SNI 判定，
 /// `Proxy-Authorization` 会泄露宿主代理凭据，`Content-Length`/`Transfer-Encoding`
 /// 与 reqwest 自己算出的长度冲突时可能造成请求阱歧义。
 fn is_forbidden_header(name: &str) -> bool {

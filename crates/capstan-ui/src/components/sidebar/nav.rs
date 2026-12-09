@@ -87,7 +87,7 @@ pub(super) struct NavCount {
     pub(super) epoch: u64,
 }
 
-/// 本地来源主导航的当前激活下标：0 首页、1 曲库、2 音乐库。
+/// 本地来源主导航的当前激活下标，其中 0 为首页、1 为曲库、2 为音乐库。
 /// 处于收藏或自建歌单作用域时仍归属「音乐库」，其余曲库切面归属「曲库」。
 pub(super) fn local_active_index(nav: NavSection, scope: &Scope) -> Option<usize> {
     let in_collection = matches!(scope, Scope::Favorites | Scope::Collection(_));
@@ -216,6 +216,8 @@ pub(super) fn nav_row(
         .px(px(theme::GAP_MD))
         .pr(px(theme::GAP_MD + theme::cut_inset(theme::CUT_SM)))
         .cursor_pointer()
+        .tab_index(crate::common::button::TAB_STOP)
+        .focus_visible(theme::focus_ring)
         .role(Role::Tab)
         .aria_selected(selected)
         .when(selected, |el| el.text_color(selected_fg))
@@ -366,6 +368,8 @@ pub(super) fn utility_row(
         .px(px(theme::GAP_MD))
         .pr(px(theme::GAP_MD + theme::cut_inset(theme::CUT_SM)))
         .cursor_pointer()
+        .tab_index(crate::common::button::TAB_STOP)
+        .focus_visible(theme::focus_ring)
         .role(Role::Button)
         .aria_label(label)
         .when(selected, |el| el.bg(active_fill).text_color(active_text))
@@ -461,6 +465,10 @@ pub(super) fn icon_tile(
         .items_center()
         .justify_center()
         .cursor_pointer()
+        .tab_index(crate::common::button::TAB_STOP)
+        .focus_visible(theme::focus_ring)
+        .role(Role::Button)
+        .aria_label(tip.clone())
         .when(selected && draw_bg, |el| el.bg(active_fill))
         .when(selected, |el| el.text_color(active_text))
         .when(!selected, |el| el.text_color(theme::text_muted()))

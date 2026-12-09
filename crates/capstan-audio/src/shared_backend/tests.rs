@@ -67,7 +67,7 @@ fn flush_ignores_a_stale_finished_epoch() {
     state.finished_epoch.store(stale_epoch, Ordering::Release);
     assert!(state.is_finished(), "当前代次排空后应播完");
 
-    // 切歌进入新代次：旧曲的 finished 必须失效。
+    // 切歌进入新代次，旧曲的 finished 必须失效。
     state.flush(true);
     assert!(
         !state.is_finished(),
@@ -190,7 +190,7 @@ fn a_device_switch_that_cannot_reopen_the_track_keeps_the_old_output() {
     backend.load(&path, true).expect("load");
     assert_eq!(backend.current_device().as_deref(), Some("old-device"));
 
-    // 曲目文件被破坏后再切设备：解码器打不开，必须留在旧设备上接着播。
+    // 曲目文件被破坏后再切设备，解码器打不开，必须留在旧设备上接着播。
     std::fs::write(&path, b"not a wav").expect("corrupt");
     let error = backend.set_device(Some("new-device"));
     assert!(error.is_err(), "重开解码器失败必须回报错误");

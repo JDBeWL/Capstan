@@ -1,6 +1,6 @@
 [package]
 name = "capstan-lyrics"
-version = "0.2.6"
+version = "0.2.7"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -25,13 +25,14 @@ reqwest = { version = "0.12", default-features = false, features = [
 ] }
 base64 = "0.22"
 encoding_rs = "0.8"
+# QRC/KRC 解密链内部不带输出上限，先对压缩载荷做限量解压校验，挡住 zlib 炸弹。
+flate2 = "1"
 # 仅用 `spawn_blocking` 把阻塞 DNS 解析移出 reqwest::blocking 的单线程运行时。
 tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]
 wiremock = "0.6"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-flate2 = "1"
 
 [lints]
 workspace = true

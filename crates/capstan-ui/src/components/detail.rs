@@ -250,7 +250,7 @@ pub struct MultiSelectAction {
     pub on_toggle: Rc<dyn Fn(&mut App) + 'static>,
 }
 
-/// 详情页眉标行：返回按钮紧贴内容左缘并与分类眉标同行对齐，供本地与流媒体详情页共用。
+/// 详情页眉标行，返回按钮紧贴内容左缘并与分类眉标同行对齐，供本地与流媒体详情页共用。
 pub(crate) fn eyebrow_row(
     kind_en: &str,
     tag: &str,

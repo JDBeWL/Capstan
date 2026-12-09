@@ -86,7 +86,7 @@ impl PermissionGate {
         }
         // 已获授权的域名再做一次解析结果复核，拦截公网域名 A 记录指向内网的写法；
         // 兼容代理软件 TUN Fake-IP（198.18.0.0/15 与 fc00::/18），不误杀正常公网域名。
-        // 代理生效时解析失败按 fail-closed 处理：目标由代理端解析，本地是唯一预检点。
+        // 代理生效时解析失败按 fail-closed 处理。目标由代理端解析，本地是唯一预检点。
         if !self.permissions.allows_private_network() {
             verify_dns(host)
                 .map_err(|error| HostError::Network(format!("已按防 SSRF 策略拦截：{error}")))?;

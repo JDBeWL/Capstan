@@ -150,7 +150,7 @@ pub(crate) fn rgba8(color: Rgba8) -> Rgba {
     )
 }
 
-/// 内置 Default 的静态色板已移除：内置令牌与主题包统一走 `capstan_theme::default_tokens()`。
+/// 内置 Default 的静态色板已移除，内置令牌与主题包统一走 `capstan_theme::default_tokens()`。
 pub(super) fn c(value: u32) -> Rgba {
     rgb(value)
 }
@@ -168,7 +168,7 @@ pub fn chrome() -> Rgba {
     window_base()
 }
 
-/// 外壳表面色（顶栏、侧栏、底栏与画布外槽）。默认主题中 `paper == panel` 时向深/浅偏移一档，
+/// 外壳表面色（顶栏、侧栏、底栏与画布外槽）。默认主题中 `paper == panel` 时向深或浅偏移一档，
 /// 让内嵌圆角主画布自然浮出；自定义主题若已自行区分 `paper` 与 `panel` 则直接尊重主题色板。
 pub fn sidebar_bg() -> Rgba {
     if is_plain() && tokens().paper == tokens().panel {

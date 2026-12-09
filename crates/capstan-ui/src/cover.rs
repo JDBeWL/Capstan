@@ -70,7 +70,7 @@ enum Slot {
     Missing,
 }
 
-/// 一次封面加载的结果。必须区分「确定没有/坏图」与「网络等暂时失败」：
+/// 一次封面加载的结果。必须区分「确定没有」或「坏图」与「网络等暂时失败」：
 /// 后者若写成 `Slot::Missing` 会被永久钉死，网络恢复后也不再重试。
 pub(in crate::cover) enum LoadResult {
     Ready(Decoded),
@@ -167,10 +167,11 @@ impl CoverCache {
         persistence: Option<crate::persist::PersistenceHandle>,
         plugin_host: Option<Arc<PluginHostManager>>,
     ) -> Self {
-        let index = Arc::new(match &cache_dir {
-            Some(dir) => CoverIndex::load(dir, persistence),
-            None => CoverIndex::default(),
-        });
+        let index = match &cache_dir {
+            // 索引在后台线程载入，加载完成前查不到就按 Miss 走正常缩略图解码，不阻塞首帧。
+            Some(dir) => CoverIndex::load_async(dir.clone(), persistence),
+            None => Arc::new(CoverIndex::default()),
+        };
         if let Some(dir) = &cache_dir {
             // 容量清理放到后台，不阻塞启动。
             let dir = dir.clone();
@@ -209,10 +210,10 @@ impl CoverCache {
         persistence: Option<crate::persist::PersistenceHandle>,
         cx: &mut Context<Self>,
     ) {
-        let index = Arc::new(match &dir {
-            Some(dir) => CoverIndex::load(dir, persistence),
-            None => CoverIndex::default(),
-        });
+        let index = match &dir {
+            Some(dir) => CoverIndex::load_async(dir.clone(), persistence),
+            None => Arc::new(CoverIndex::default()),
+        };
         if let Some(dir) = &dir {
             let dir = dir.clone();
             let _ = std::thread::Builder::new()
@@ -259,10 +260,10 @@ impl CoverCache {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        let index = Arc::new(match &dir {
-            Some(dir) => CoverIndex::load(dir, persistence),
-            None => CoverIndex::default(),
-        });
+        let index = match &dir {
+            Some(dir) => CoverIndex::load_async(dir.clone(), persistence),
+            None => Arc::new(CoverIndex::default()),
+        };
         self.cache_dir = dir.map(Arc::new);
         self.index = index;
         dropped
@@ -286,6 +287,17 @@ impl CoverCache {
     /// 逻辑尺寸到档位的换算。缓存内所有查询与请求都经它计算，键与档位因此始终一致。
     fn bucket(&self, size: f32) -> u32 {
         bucket_for(size, self.scale.get())
+    }
+
+    /// 把槽位置为「加载中」。只有真正从「无请求」变为「加载中」才返回 `true`，
+    /// 同一键重复请求（已在加载、已就绪或已确认缺失）返回 `false`。
+    /// 调用方据此避免反复 `notify` 触发整张列表的无效重绘；加载完成回填时仍会通知。
+    fn begin_loading(&mut self, key: CoverKey) -> bool {
+        if self.slots.contains_key(&key) {
+            return false;
+        }
+        self.slots.insert(key, Slot::Loading);
+        true
     }
 
     /// 远程封面瞬态失败后进入冷却；到点前不再发起请求，避免每帧重试。
@@ -327,7 +339,7 @@ impl CoverCache {
         self.best_ready_for(self.bucket(size), |bucket| CoverKey::Remote(id, bucket))
     }
 
-    /// 远程 URL 封面是否正在下载/解码中。
+    /// 远程 URL 封面是否正在下载或解码中。
     pub fn is_remote_loading(&self, url: &str, size: f32) -> bool {
         matches!(
             self.slots.get(&CoverKey::remote(url, self.bucket(size))),
@@ -386,10 +398,9 @@ impl CoverCache {
             return;
         }
         let key = CoverKey::remote(&url, self.bucket(size));
-        if self.cooling_down(&key) || self.slots.contains_key(&key) {
+        if self.cooling_down(&key) || !self.begin_loading(key) {
             return;
         }
-        self.slots.insert(key, Slot::Loading);
         cx.notify();
 
         let bucket = bucket_of(&key);
@@ -435,10 +446,9 @@ impl CoverCache {
             return;
         }
         let key = CoverKey::Track(id, bucket);
-        if self.cooling_down(&key) || self.slots.contains_key(&key) {
+        if self.cooling_down(&key) || !self.begin_loading(key) {
             return;
         }
-        self.slots.insert(key, Slot::Loading);
         cx.notify();
 
         let generation = self.generation;
@@ -504,10 +514,9 @@ impl CoverCache {
     /// 按需加载一个图片文件。
     pub fn request_file(&mut self, path: PathBuf, size: f32, cx: &mut Context<Self>) {
         let key = CoverKey::File(TrackId::from_path(&path), self.bucket(size));
-        if self.slots.contains_key(&key) {
+        if !self.begin_loading(key) {
             return;
         }
-        self.slots.insert(key, Slot::Loading);
         cx.notify();
 
         let bucket = bucket_of(&key);
@@ -571,10 +580,9 @@ impl CoverCache {
             return;
         }
         let key = CoverKey::Track(id, bucket);
-        if self.slots.contains_key(&key) {
+        if !self.begin_loading(key) {
             return;
         }
-        self.slots.insert(key, Slot::Loading);
         cx.notify();
 
         let generation = self.generation;
@@ -628,7 +636,7 @@ impl CoverCache {
                 let evicted = match result {
                     LoadResult::Ready(decoded) => cache.store_key(key, Some(decoded)),
                     LoadResult::Missing => cache.store_key(key, None),
-                    // 网络等暂时失败：不写死成 Missing，冷却后再重试。
+                    // 网络等暂时失败时，不写死成 Missing，冷却后再重试。
                     LoadResult::Transient => {
                         cache.note_transient(key);
                         Vec::new()
@@ -650,7 +658,7 @@ impl CoverCache {
         .detach();
     }
 
-    /// 远程封面暂时失败：移除 Loading 槽并设置冷却，避免永久钉死或每帧重试。
+    /// 远程封面暂时失败时，移除 Loading 槽并设置冷却，避免永久钉死或每帧重试。
     fn note_transient(&mut self, key: CoverKey) {
         self.slots.remove(&key);
         self.retry_after

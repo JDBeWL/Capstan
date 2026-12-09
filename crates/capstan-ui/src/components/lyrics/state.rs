@@ -164,7 +164,7 @@ pub struct LyricsView {
     pub(super) active_visible: bool,
     /// 上一帧遮罩是否展开。重新打开的那一帧要把滚动直接吸附到当前句，见 [`Self::sync_active`]。
     pub(super) was_open: bool,
-    /// 切歌过渡：封面交叉淡化与信息滑入共用同一份序号与方向。
+    /// 切歌过渡，封面交叉淡化与信息滑入共用同一份序号与方向。
     pub(super) swap: CoverSwap,
     /// 展示曲目的换题序号。混音跨过 `MIX_TITLE_HANDOFF` 时推进一次，点标题的换题动效。
     pub(super) meta: MetaHandoff,
@@ -372,7 +372,7 @@ impl LyricsView {
                 cx.notify();
             }
         });
-        // `LibraryEntity` 不再 `notify`，目录/队列/浏览变化改由子实体转发。
+        // `LibraryEntity` 不再 `notify`，目录、队列、浏览变化改由子实体转发。
         // 红心状态走 `UserDataEntity`，全屏歌词的红心按钮依赖它刷新。
         let lib_subs = LibraryEntity::change_subscriptions(&library, cx);
         let user_sub = library.read(cx).user_data().map(|signal| {
@@ -388,7 +388,7 @@ impl LyricsView {
                 cx.notify();
             }
         });
-        // 混音起止各点燃一帧：开始这一帧之后由 `render` 里的 `on_next_frame` 逐帧接力，
+        // 混音起止各点燃一帧，开始这一帧之后由 `render` 里的 `on_next_frame` 逐帧接力，
         // 结束这一帧负责把胶囊与其音柱动画从树里摘掉。
         let mix_sub = cx.subscribe(&playback, |this, _, event: &PlaybackEvent, cx| {
             // 用户跳转（点歌词行、拖进度条、快进快退）就是把注意力放回这一句，
@@ -513,7 +513,7 @@ impl LyricsView {
         position >= first.start && position < last.end
     }
 
-    /// 当前是否需要连续刷新：滚动缓动未走完，或当前句正在逐字演唱。
+    /// 当前是否需要连续刷新，滚动缓动未走完，或当前句正在逐字演唱。
     pub(super) fn needs_clock(&self, cx: &App) -> bool {
         self.scroll.is_animating() || self.sweep_running(cx)
     }
@@ -772,7 +772,7 @@ impl LyricsView {
             self.word = next_word;
             // 仅当前行高度变化，邻行高度表保持不变。
             self.heights_stale = true;
-            // 手动浏览有保质期：停够 `MANUAL_HOLD` 之后播放翻到下一句，视线就该交还。
+            // 手动浏览有保质期，停够 `MANUAL_HOLD` 之后播放翻到下一句，视线就该交还。
             // 只认换行做触发点，不按时间强行拉回，免得用户正读到一半画面被抽走。
             if self.manual_offset.is_some() && manual_expired(self.manual_at, Instant::now()) {
                 self.resume_follow();

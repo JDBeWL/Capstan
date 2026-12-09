@@ -1,17 +1,87 @@
 //! 设置面板里的插件异步操作与配置落盘，覆盖安装暂存、权限确认、检查更新、启停卸载与账号轮询。
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use capstan_pkg::PluginUpdateCheck;
 use capstan_plugin_api::ui::Block;
 use capstan_plugin_api::{API_VERSION, PluginId, SettingKind, SettingValue};
-use capstan_plugin_host::{KeyringVault, SecretVault};
+use capstan_plugin_host::{
+    KeyringVault, LoadedPlugin, PluginConfig, PluginHostManager, SecretVault,
+};
 
 use super::{HOST_VERSION, PluginDraft, config_path_for, load_rows, plugins_dir};
+
+/// 单插件配置的异步加载状态。render 只读取这里，不再同步调用 `host.load_config`。
+#[derive(Clone)]
+enum DraftConfigState {
+    /// 后台正在读配置；这一帧先不建草稿。
+    Loading,
+    Ready {
+        // 清单结构较大，装箱避免让整个枚举每帧按最大值搬运。
+        plugin: Box<LoadedPlugin>,
+        config: PluginConfig,
+    },
+    /// 上次加载失败。保留「没有草稿」的原行为，等下一次显式刷新再重试。
+    Failed,
+}
+
+static DRAFT_CONFIG_CACHE: OnceLock<Mutex<HashMap<String, DraftConfigState>>> = OnceLock::new();
+/// 缓存代次。任何显式刷新都会推进它，用于丢弃迟到的后台加载结果。
+static DRAFT_CONFIG_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn draft_config_cache() -> &'static Mutex<HashMap<String, DraftConfigState>> {
+    DRAFT_CONFIG_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn draft_config_state(plugin_id: &str) -> Option<DraftConfigState> {
+    draft_config_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(plugin_id)
+        .cloned()
+}
+
+/// 作废缓存。插件安装、卸载、启停或配置落盘后调用，迟到结果会被代次检查丢弃。
+fn clear_draft_config_cache() {
+    DRAFT_CONFIG_EPOCH.fetch_add(1, Ordering::AcqRel);
+    draft_config_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+}
+
+fn store_draft_config(plugin_id: &str, state: DraftConfigState, epoch: u64) {
+    if DRAFT_CONFIG_EPOCH.load(Ordering::Acquire) != epoch {
+        return;
+    }
+    draft_config_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(plugin_id.to_owned(), state);
+}
 use crate::components::settings_panel::{SettingsPanel, SettingsPanelEvent};
 use crate::platform::*;
+
+/// 保存插件配置时优先走宿主 `save_config`，以便同步推进流缓存代次；无宿主时退回直接落盘。
+fn save_plugin_config(
+    host: Option<&PluginHostManager>,
+    plugin_id: &str,
+    config_path: &Path,
+    config: &PluginConfig,
+) -> Result<(), String> {
+    if let Some(host) = host
+        && let Ok(id) = PluginId::parse(plugin_id)
+    {
+        return host
+            .save_config(&id, config)
+            .map_err(|error| error.to_string());
+    }
+    config.save(config_path).map_err(|error| error.to_string())
+}
 
 fn value_text(value: Option<&SettingValue>) -> String {
     match value {
@@ -26,6 +96,13 @@ impl SettingsPanel {
     /// 根视图完成后台插件状态刷新后调用，同步最新插件列表与账号摘要。
     pub fn refresh_plugin_rows(&mut self, cx: &mut Context<Self>) {
         self.plugins.rows = load_rows(self.plugin_host.as_deref());
+        clear_draft_config_cache();
+        // 图标已在装载或刷新阶段确定，这里只投递后台解码，render 之后只读缓存。
+        for row in &self.plugins.rows {
+            if let Some(path) = row.icon_path.as_deref() {
+                crate::components::source_switcher::prefetch_plugin_icon(path, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -52,6 +129,7 @@ impl SettingsPanel {
             return;
         }
         let Some(host) = self.plugin_host.as_ref().map(Arc::clone) else {
+            clear_draft_config_cache();
             self.plugins.rows = load_rows(None);
             self.plugins.status = Some("已刷新插件列表".to_owned());
             cx.emit(SettingsPanelEvent::PluginsChanged);
@@ -70,6 +148,8 @@ impl SettingsPanel {
                 .await;
             let _ = this.update(cx, |panel, cx| {
                 panel.plugins.busy = false;
+                // 清单与配置可能都变了，旧缓存全部作废。
+                clear_draft_config_cache();
                 panel.plugins.rows = load_rows(panel.plugin_host.as_deref());
                 panel.plugins.status = Some("已刷新插件列表".to_owned());
                 cx.emit(SettingsPanelEvent::PluginsChanged);
@@ -106,6 +186,9 @@ impl SettingsPanel {
         self.stop_plugin_account_poll();
         if !same_target {
             self.plugins.detail_scroll.set_offset(point(px(0.), px(0.)));
+            // 目标已切换时，旧插件草稿立即释放。新目标配置由后台预取，期间宁可显示空态，
+            // 也不能短暂展示上一个插件的设置与账号信息。
+            self.take_plugin_draft_checked(cx);
         }
 
         let Some(host) = self.plugin_host.as_ref().map(Arc::clone) else {
@@ -116,9 +199,19 @@ impl SettingsPanel {
             self.take_plugin_draft_checked(cx);
             return;
         };
-        let Ok((plugin, config)) = host.load_config(&parsed_id) else {
-            self.take_plugin_draft_checked(cx);
-            return;
+        // 配置读取走后台预取缓存。render 命中缓存才建草稿，未命中先返回，
+        // 后台完成后 notify 再由下一帧继续，绝不在渲染路径同步读插件配置。
+        let (plugin, config) = match draft_config_state(&plugin_id) {
+            Some(DraftConfigState::Ready { plugin, config }) => (plugin, config),
+            Some(DraftConfigState::Loading) => return,
+            Some(DraftConfigState::Failed) => {
+                self.take_plugin_draft_checked(cx);
+                return;
+            }
+            None => {
+                Self::start_draft_config_load(plugin_id.clone(), host, parsed_id, cx);
+                return;
+            }
         };
 
         let inputs: Vec<(String, Entity<InputState>)> = plugin
@@ -170,6 +263,41 @@ impl SettingsPanel {
         if has_account_ui {
             self.fetch_plugin_account(plugin_id, true, cx);
         }
+    }
+
+    /// 后台预取单插件配置。缓存先占位为 `Loading`，结果按发起时的代次写回，
+    /// 期间若插件列表被刷新，迟到的结果会被丢弃。
+    fn start_draft_config_load(
+        plugin_id: String,
+        host: Arc<PluginHostManager>,
+        parsed_id: PluginId,
+        cx: &mut Context<Self>,
+    ) {
+        let epoch = DRAFT_CONFIG_EPOCH.load(Ordering::Acquire);
+        draft_config_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(plugin_id.clone(), DraftConfigState::Loading);
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let result = executor
+                .spawn(async move { host.load_config(&parsed_id) })
+                .await;
+            match result {
+                Ok((plugin, config)) => store_draft_config(
+                    &plugin_id,
+                    DraftConfigState::Ready {
+                        plugin: Box::new(plugin),
+                        config,
+                    },
+                    epoch,
+                ),
+                Err(_) => store_draft_config(&plugin_id, DraftConfigState::Failed, epoch),
+            }
+            // 后台结果落地后通知一次，下一帧 render 才会从缓存重建草稿。
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     pub(super) fn fetch_plugin_account(
@@ -301,6 +429,16 @@ impl SettingsPanel {
                 .spawn(async move { host.invoke_ui_action(&plugin_id, &action_id, "") })
                 .await;
             let _ = this.update(cx, |panel, cx| {
+                // 用户已离开该插件的账号页，迟到的结果不得回写状态，更不能触发刷新。
+                if !panel.snapshot.nav_is_settings
+                    || panel
+                        .plugins
+                        .draft
+                        .as_ref()
+                        .is_none_or(|draft| draft.id != target_plugin)
+                {
+                    return;
+                }
                 match result {
                     Ok(()) => {
                         panel.plugins.status = Some(format!("已执行「{label}」"));
@@ -342,6 +480,7 @@ impl SettingsPanel {
                     Ok(()) => format!("已执行「{label}」"),
                     Err(error) => format!("执行「{label}」失败：{error}"),
                 });
+                clear_draft_config_cache();
                 panel.plugins.rows = load_rows(panel.plugin_host.as_deref());
                 cx.emit(SettingsPanelEvent::PluginsChanged);
                 cx.notify();
@@ -375,9 +514,15 @@ impl SettingsPanel {
         let Some(config_path) = config_path_for(self.plugin_host.as_deref(), &draft.id) else {
             return;
         };
-        if let Err(error) = draft.config.save(&config_path) {
+        if let Err(error) = save_plugin_config(
+            self.plugin_host.as_deref(),
+            &draft.id,
+            &config_path,
+            &draft.config,
+        ) {
             self.plugins.status = Some(format!("设置保存失败：{error}"));
         } else {
+            clear_draft_config_cache();
             self.plugins.status = Some(format!("已保存「{}」", schema.label.pick("zh-CN")));
             cx.emit(SettingsPanelEvent::PluginsChanged);
         }
@@ -427,11 +572,18 @@ impl SettingsPanel {
         let Some(config_path) = config_path_for(self.plugin_host.as_deref(), &plugin_id) else {
             return;
         };
-        if let Err(error) = config.save(&config_path) {
+        if let Err(error) = save_plugin_config(
+            self.plugin_host.as_deref(),
+            &plugin_id,
+            &config_path,
+            &config,
+        ) {
             self.plugins.status = Some(format!("设置保存失败：{error}"));
             cx.notify();
             return;
         }
+        // 配置已覆盖磁盘，下一次进入该插件时重新从缓存预取。
+        clear_draft_config_cache();
         if let Some(draft_mut) = self.plugins.draft.as_mut() {
             draft_mut.config = config;
         }
@@ -449,13 +601,22 @@ impl SettingsPanel {
         if secrets.is_empty() {
             return;
         }
+        let host = self.plugin_host.as_ref().map(Arc::clone);
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             let result = executor
                 .spawn(async move {
-                    let vault = KeyringVault::for_plugin(&plugin_id);
-                    for (key, value) in &secrets {
-                        vault.set(key, value)?;
+                    // 走宿主封装才能在写凭据后同步推进流缓存代次；索引记录也由宿主统一完成。
+                    if let Some(host) = host {
+                        let id = PluginId::parse(&plugin_id).map_err(|error| error.to_string())?;
+                        for (key, value) in &secrets {
+                            host.set_secret(&id, key, value)?;
+                        }
+                    } else {
+                        let vault = KeyringVault::for_plugin(&plugin_id);
+                        for (key, value) in &secrets {
+                            vault.set(key, value)?;
+                        }
                     }
                     Ok::<(), String>(())
                 })
@@ -711,6 +872,7 @@ impl SettingsPanel {
                 .await;
             let _ = this.update(cx, |panel, cx| {
                 panel.plugins.busy = false;
+                clear_draft_config_cache();
                 match result {
                     Ok(installed) => {
                         panel.plugins.rows = load_rows(panel.plugin_host.as_deref());
@@ -768,6 +930,7 @@ impl SettingsPanel {
             let _ = this.update(cx, |panel, cx| {
                 panel.plugins.busy = false;
                 let (host, parsed_id, outcome) = result;
+                clear_draft_config_cache();
                 match outcome {
                     Ok(()) => {
                         panel.plugins.status = Some(if enabled {
@@ -817,6 +980,7 @@ impl SettingsPanel {
             let _ = this.update(cx, |panel, cx| {
                 panel.plugins.busy = false;
                 let (host, parsed_id, outcome) = result;
+                clear_draft_config_cache();
                 match outcome {
                     Ok(_) => {
                         panel.plugins.status =
@@ -842,5 +1006,21 @@ impl SettingsPanel {
             });
         }));
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::{DRAFT_CONFIG_EPOCH, clear_draft_config_cache, draft_config_state};
+
+    #[test]
+    fn clearing_config_cache_discards_inflight_results() {
+        let epoch = DRAFT_CONFIG_EPOCH.load(Ordering::Acquire);
+        clear_draft_config_cache();
+        // 代次推进后，此前发起的后台加载结果不会再写回缓存。
+        assert_ne!(epoch, DRAFT_CONFIG_EPOCH.load(Ordering::Acquire));
+        assert!(draft_config_state("community.missing").is_none());
     }
 }

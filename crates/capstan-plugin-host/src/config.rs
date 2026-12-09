@@ -41,7 +41,7 @@ impl PluginConfig {
             || "config".to_owned(),
             |name| name.to_string_lossy().into_owned(),
         );
-        // 临时文件名必须带目标文件名与进程内序号：只用 PID 时，同一父目录下并发保存
+        // 临时文件名必须带目标文件名与进程内序号。只用 PID 时，同一父目录下并发保存
         // 两份配置会写同一个 `.tmp`，互相 rename 后产生 ENOENT 或半截文件。
         let tmp = parent.join(format!(".{name}.{}.tmp", crate::temp_suffix()));
         fs::write(&tmp, json).map_err(|source| HostError::io(&tmp, source))?;

@@ -73,7 +73,7 @@ impl Frame {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 插件图标缓存在渲染线程里淘汰/覆盖时无法直接归还图集，攒到这里统一释放。
+        // 插件图标缓存在渲染线程里淘汰或覆盖时无法直接归还图集，攒到这里统一释放。
         for image in crate::components::source_switcher::drain_plugin_icon_evictions() {
             cx.drop_image(image, None);
         }
@@ -223,7 +223,7 @@ impl Render for RootView {
             // 命中缓存后 `WM_NCHITTEST` 落回 HTCLIENT，窗口无法拖动。
             .child(self.top_bar.clone())
             .child(self.main_content(&frame, cx))
-            // 歌词层排在底栏之前：盖住顶栏与侧栏，同时让底栏上沿探出的进度条滑柄不被削平。
+            // 歌词层排在底栏之前，盖住顶栏与侧栏，同时让底栏上沿探出的进度条滑柄不被削平。
             .children(self.lyrics_layers(&frame, window, cx))
             // 底栏不含窗口控制区，缓存安全；尺寸固定，内容只在自身通知时变化。
             .child(
@@ -339,7 +339,7 @@ impl RootView {
             .left_0()
             .size_full();
         let closing = self.lyrics_closing && !frame.lyrics_open;
-        // 退场期间整块重绘、不挂当前句：外层透明度只在每帧绘制时生效，缓存子树
+        // 退场期间整块重绘、不挂当前句，外层透明度只在每帧绘制时生效，缓存子树
         // （逐字层还走 canvas）会沿用旧画面，表现为整屏淡出而当前句留在最上层。
         // 当前句由歌词屏静态画回列内，见 `lyrics_body`。
         let lyrics = if closing {

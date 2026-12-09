@@ -4,7 +4,7 @@
 
 use capstan_core::{AlbumGroup, ArtistGroup};
 
-use crate::entities::{LibraryEntity, Scope, filter};
+use crate::entities::{BrowseEvent, CatalogEvent, LibraryEntity, Scope, filter};
 use crate::icon::Glyph;
 use crate::platform::*;
 use crate::shell::{MusicSource, ShellEntity};
@@ -94,7 +94,10 @@ pub struct SearchBox {
     /// 键盘选中的候选行。为 `None` 时回车提交框内原文。
     selected: Option<usize>,
     _sub: Subscription,
-    _mirror: Subscription,
+    /// 查询词变化（离开搜索页清空、返回、聚焦重置等）时同步输入框文字。
+    _browse_sub: Option<Subscription>,
+    /// 曲库增删曲目时刷新展开中的候选列表。
+    _catalog_sub: Option<Subscription>,
     _shell_sub: Subscription,
 }
 
@@ -115,13 +118,33 @@ impl SearchBox {
                 .clean_on_escape()
         });
         let sub = cx.subscribe_in(&input, window, on_input_event);
-        let mirror = cx.observe_in(&library, window, |this, _, window, cx| {
-            this.mirror_query(window, cx);
-            // 曲库在面板展开期间可能变化，例如导入或删除，候选需要同步重算。
-            if this.open {
-                this.refresh_candidates(cx);
-                cx.notify();
-            }
+        // `LibraryEntity` 已迁移到细分事件实体，自身不再 `notify()`；
+        // 查询词住在其 `BrowseEntity`，曲库增删住在其 `CatalogEntity`。
+        let browse_sub = library.read(cx).browse_entity().map(|browse| {
+            cx.subscribe_in(
+                &browse,
+                window,
+                |this: &mut Self, _, _: &BrowseEvent, window, cx| {
+                    this.mirror_query(window, cx);
+                    if this.open {
+                        this.refresh_candidates(cx);
+                        cx.notify();
+                    }
+                },
+            )
+        });
+        let catalog_sub = library.read(cx).catalog_entity().map(|catalog| {
+            cx.subscribe_in(
+                &catalog,
+                window,
+                |this: &mut Self, _, _: &CatalogEvent, window, cx| {
+                    this.mirror_query(window, cx);
+                    if this.open {
+                        this.refresh_candidates(cx);
+                        cx.notify();
+                    }
+                },
+            )
         });
         let shell_sub = cx.observe_in(&shell, window, |this, shell, window, cx| {
             let next = shell.read(cx).active_source().clone();
@@ -148,7 +171,8 @@ impl SearchBox {
             candidates: Vec::new(),
             selected: None,
             _sub: sub,
-            _mirror: mirror,
+            _browse_sub: browse_sub,
+            _catalog_sub: catalog_sub,
             _shell_sub: shell_sub,
         }
     }
@@ -317,6 +341,8 @@ impl SearchBox {
     }
 }
 
+/// 细分事件实体变化时同步输入框并重算候选。`LibraryEntity` 自身已不再 `notify()`，
+/// 查询词变化走 `BrowseEvent`，曲库增删走 `CatalogEvent`。
 fn on_input_event(
     this: &mut SearchBox,
     _source: &Entity<InputState>,

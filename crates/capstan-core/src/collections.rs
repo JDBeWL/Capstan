@@ -1,6 +1,7 @@
 //! 用户自建歌单，一组有序的曲目引用。与播放队列 [`crate::Playlist`] 是两件事，后者回答
 //! 「接下来按什么顺序播」，会随切歌、洗牌、排序重排；`Collection` 只回答「在不在、排第几」。
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -54,9 +55,11 @@ impl Collection {
 
     /// 批量加入，返回真正新增的条数。整批插到最前，批内保持传入顺序；已在册的保持原位。
     pub fn add_all(&mut self, ids: impl IntoIterator<Item = TrackId>) -> usize {
+        // 用集合判重把逐条 `contains` 的 O(N²) 降为 O(N)；插入集合即去重。
+        let mut known: HashSet<TrackId> = self.tracks.iter().copied().collect();
         let mut fresh = Vec::new();
         for id in ids {
-            if !self.contains(id) && !fresh.contains(&id) {
+            if known.insert(id) {
                 fresh.push(id);
             }
         }
@@ -82,14 +85,17 @@ impl Collection {
     /// 按 `ordered` 重排歌单中命中的成员；不在 `ordered` 中的其余成员保留原相对顺序附在末尾。
     /// 顺序未变化时返回 `false`。
     pub fn reorder_matching(&mut self, ordered: &[TrackId]) -> bool {
+        // 成员集合与已用集合各判一次，单遍重建即可，避免 `contains` 在两层循环里退化为 O(N²)。
+        let members: HashSet<TrackId> = self.tracks.iter().copied().collect();
+        let mut seen: HashSet<TrackId> = HashSet::with_capacity(self.tracks.len());
         let mut next = Vec::with_capacity(self.tracks.len());
         for &id in ordered {
-            if self.tracks.contains(&id) && !next.contains(&id) {
+            if members.contains(&id) && seen.insert(id) {
                 next.push(id);
             }
         }
         for &id in &self.tracks {
-            if !next.contains(&id) {
+            if seen.insert(id) {
                 next.push(id);
             }
         }
@@ -347,6 +353,66 @@ mod tests {
         assert!(
             !list.reorder_matching(&[TrackId(3), TrackId(1), TrackId(2)]),
             "顺序未变时应返回 false"
+        );
+    }
+
+    /// 万级批量合并时，新成员整批插到最前并保持传入顺序，已在册的原位不动，重复项只计一次。
+    #[test]
+    fn add_all_handles_a_large_batch_in_order() {
+        let mut list = Collection::new(CollectionId(0), "大");
+        list.tracks = (0..5_000u64).map(TrackId).collect();
+
+        // 前半批已在册（0..2_500），后半批是新成员（5_000..7_500）；末尾再叠一遍重复项验证去重。
+        let mut incoming: Vec<TrackId> =
+            (0..2_500u64).chain(5_000..7_500u64).map(TrackId).collect();
+        incoming.extend((5_000..7_500u64).map(TrackId));
+
+        assert_eq!(list.add_all(incoming), 2_500, "重复项不该被重复计数");
+        assert_eq!(list.tracks.len(), 7_500);
+
+        let expected_new: Vec<TrackId> = (5_000..7_500u64).map(TrackId).collect();
+        assert_eq!(
+            &list.tracks[..2_500],
+            expected_new.as_slice(),
+            "新成员整批插到最前且保持传入顺序"
+        );
+        let expected_old: Vec<TrackId> = (0..5_000u64).map(TrackId).collect();
+        assert_eq!(
+            &list.tracks[2_500..],
+            expected_old.as_slice(),
+            "已在册的成员保持原位"
+        );
+    }
+
+    /// 万级重排时，命中成员按目标顺序靠前，幽灵行保持原相对顺序附在末尾。
+    #[test]
+    fn reorder_matching_large_list_keeps_ghosts_in_original_order() {
+        let mut list = Collection::new(CollectionId(0), "大");
+        // 偶数位是幽灵（不在曲库），奇数位是命中成员。
+        let mut tracks = Vec::with_capacity(10_000);
+        for n in 0..5_000u64 {
+            tracks.push(TrackId(10_000 + n));
+            tracks.push(TrackId(n));
+        }
+        list.tracks = tracks;
+
+        let ordered: Vec<TrackId> = (0..5_000u64).rev().map(TrackId).collect();
+        assert!(list.reorder_matching(&ordered));
+
+        assert_eq!(
+            &list.tracks[..5_000],
+            ordered.as_slice(),
+            "命中成员按目标顺序排列"
+        );
+        let expected_ghosts: Vec<TrackId> = (0..5_000u64).map(|n| TrackId(10_000 + n)).collect();
+        assert_eq!(
+            &list.tracks[5_000..],
+            expected_ghosts.as_slice(),
+            "幽灵行保留原相对顺序"
+        );
+        assert!(
+            !list.reorder_matching(&ordered),
+            "顺序已定后再次重排应返回 false"
         );
     }
 }

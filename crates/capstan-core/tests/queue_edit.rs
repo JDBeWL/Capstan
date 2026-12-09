@@ -1,6 +1,7 @@
 //! 队列编辑。队列本来是「跟着你看的列表」的派生状态，手动插删一次就冻结成显式列表；
 //! 这些用例验证冻结之后的那几条不变量。
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use capstan_core::{OrderMode, Playlist, Track, TrackId};
@@ -155,4 +156,64 @@ fn 一路删到只剩正在播的那首() {
 
     assert_eq!(order_ids(&playlist), [id(1)]);
     assert!(!playlist.queue_remove(id(1)), "最后一首就是正在播的那首");
+}
+
+/// 一万条规模下批量挪位仍须按传入顺序落在插入点，且不得留下重复 id。
+#[test]
+fn 大批量挪位保持批次顺序且不产生重复() {
+    let mut playlist = playlist(10_000);
+    let batch: Vec<TrackId> = (0..10_000u64).step_by(7).take(1_000).map(id).collect();
+
+    assert_eq!(
+        playlist.queue_insert(&batch, 0),
+        0,
+        "全部已在队列里，只算挪位"
+    );
+
+    let moved: HashSet<TrackId> = batch.iter().copied().collect();
+    let mut expected = batch.clone();
+    expected.extend(
+        (0..10_000u64)
+            .map(id)
+            .filter(|track| !moved.contains(track)),
+    );
+    assert_eq!(
+        playlist.order(),
+        expected.as_slice(),
+        "批次按传入顺序排在最前，其余保持原序"
+    );
+    assert_eq!(playlist.order().len(), 10_000);
+    assert_eq!(
+        playlist
+            .order()
+            .iter()
+            .copied()
+            .collect::<HashSet<_>>()
+            .len(),
+        10_000,
+        "挪位不该产生重复"
+    );
+}
+
+/// 大批量合并新曲目时，越界的插入点夹到队尾，批次内部顺序保持传入顺序。
+#[test]
+fn 大批量合并新曲目追加在队尾且保持顺序() {
+    let mut playlist = playlist(10_000);
+    let queue: Vec<TrackId> = (0..5_000u64).map(id).collect();
+    playlist.set_queue(Some(queue.clone()), 0);
+    let batch: Vec<TrackId> = (5_000..10_000u64).rev().map(id).collect();
+
+    assert_eq!(
+        playlist.queue_insert(&batch, usize::MAX),
+        5_000,
+        "越界插入点夹到队尾，且全部算新增"
+    );
+
+    let mut expected = queue;
+    expected.extend(batch);
+    assert_eq!(
+        playlist.order(),
+        expected.as_slice(),
+        "新曲目按传入顺序接在队列之后"
+    );
 }

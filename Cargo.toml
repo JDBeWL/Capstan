@@ -25,12 +25,14 @@ rust-version = "1.99.1"
 license = "MIT OR Apache-2.0"
 
 [workspace.metadata.product]
-version = "0.9.1"
+version = "0.9.2"
 
 [workspace.dependencies]
 capstan-core = { path = "crates/capstan-core" }
 capstan-net-guard = { path = "crates/capstan-net-guard" }
 capstan-audio = { path = "crates/capstan-audio" }
+capstan-audio-simd = { path = "crates/capstan-audio-simd" }
+capstan-audio-exclusive = { path = "crates/capstan-audio-exclusive" }
 capstan-analysis = { path = "crates/capstan-analysis" }
 capstan-lyrics = { path = "crates/capstan-lyrics" }
 capstan-ui = { path = "crates/capstan-ui" }

@@ -632,7 +632,7 @@ fn overshoot_samples(
             let numer = u128::from(tb.numer.get());
             let denom = u128::from(tb.denom.get());
             let rate = u128::from(sample_rate);
-            // 用有理数精确四舍五入：`(ticks * numer * rate + denom / 2) / denom`。
+            // 用有理数精确四舍五入，即 `(ticks * numer * rate + denom / 2) / denom`。
             // 当 `time_base == 1/sample_rate` 时恒等于 `ticks`，零精度损失。
             ticks
                 .saturating_mul(numer)
@@ -707,7 +707,7 @@ mod tests {
 
     #[test]
     fn overshoot_converts_container_timebase_ticks_to_interleaved_samples() {
-        // 采样率时基（FLAC / WAV）：1 tick = 1 帧，精确保持原值。
+        // 采样率时基（FLAC 与 WAV）为 1 tick = 1 帧，精确保持原值。
         let sample_tb = TimeBase::try_from_recip(44_100).expect("44.1kHz 时基");
         assert_eq!(
             overshoot_samples(
@@ -720,7 +720,7 @@ mod tests {
             500
         );
 
-        // Matroska / WebM（1/1000）：10 ticks = 10 ms = 480 帧 @48kHz = 960 交错样本。
+        // Matroska 与 WebM（1/1000）中，10 ticks = 10 ms = 480 帧 @48kHz = 960 交错样本。
         let mka_tb = TimeBase::try_from_recip(1_000).expect("1ms 时基");
         assert_eq!(
             overshoot_samples(
@@ -733,7 +733,7 @@ mod tests {
             960
         );
 
-        // MPEG-TS / HLS（1/90000）：900 ticks = 10 ms = 480 帧 @48kHz = 960 交错样本。
+        // MPEG-TS 与 HLS（1/90000）中，900 ticks = 10 ms = 480 帧 @48kHz = 960 交错样本。
         let ts_tb = TimeBase::try_from_recip(90_000).expect("90kHz 时基");
         assert_eq!(
             overshoot_samples(

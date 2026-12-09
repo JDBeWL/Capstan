@@ -21,18 +21,38 @@ const ICON_DECODE_MAX: u32 = 128;
 const MAX_ICON_BYTES: u64 = 4 * 1024 * 1024;
 const POPOVER_W: f32 = 286.0;
 
+/// 图标文件的磁盘指纹。按路径 + 长度 + 修改时间判断是否还是同一张图。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IconFingerprint {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
 #[derive(Clone)]
 struct CachedIcon {
-    modified: Option<SystemTime>,
-    len: u64,
+    /// 最近一次成功读到（或确认读不到）的磁盘指纹。
+    fingerprint: Option<IconFingerprint>,
     image: Option<Arc<RenderImage>>,
     /// 上次校验磁盘指纹的时刻。图标在会话内几乎不变，没有必要每帧 stat。
     checked: Instant,
+    /// 后台解码在途。render 只读缓存，不能每帧重复投递同一个文件。
+    pending: bool,
+}
+
+impl CachedIcon {
+    fn new(fingerprint: Option<IconFingerprint>, image: Option<Arc<RenderImage>>) -> Self {
+        Self {
+            fingerprint,
+            image,
+            checked: Instant::now(),
+            pending: false,
+        }
+    }
 }
 
 static PLUGIN_ICON_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedIcon>>> = OnceLock::new();
 
-/// 缓存淘汰/覆盖时被换下的位图。渲染线程拿不到 `&mut App`，先攒在这里，
+/// 缓存淘汰或覆盖时被换下的位图。渲染线程拿不到 `&mut App`，先攒在这里，
 /// 由根视图在下一帧统一 `cx.drop_image` 归还 GPUI 图集。
 static PENDING_ICON_DROPS: OnceLock<Mutex<Vec<Arc<RenderImage>>>> = OnceLock::new();
 
@@ -59,59 +79,90 @@ pub(crate) fn drain_plugin_icon_evictions() -> Vec<Arc<RenderImage>> {
 /// 图标文件最多每 2 秒复核一次，避免渲染线程每帧对每个插件做一次 `metadata`。
 const ICON_RECHECK: Duration = Duration::from_secs(2);
 
-/// 解码并缓存插件包内的品牌图标（PNG、WebP 或 JPEG），按文件长度与修改时间失效旧图。
+/// 只读缓存里的插件品牌图标。真正的读盘与解码由 [`prefetch_plugin_icon`] 在后台完成，
+/// render 路径不能在这里 stat 或解码文件。
 pub(crate) fn cached_plugin_icon(path: &Path) -> Option<Arc<RenderImage>> {
+    let cache = PLUGIN_ICON_CACHE.get()?;
+    let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.get(path).and_then(|entry| entry.image.clone())
+}
+
+/// 进入来源浮层或插件列表刷新时调用，后台读取并解码图标，完成后刷新窗口。
+/// 同一路径在途时不重复投递；已缓存的指纹在 [`ICON_RECHECK`] 内也不会反复读盘。
+pub(crate) fn prefetch_plugin_icon(path: &Path, cx: &App) {
     let cache = PLUGIN_ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     {
         let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = guard.get(path)
-            && entry.checked.elapsed() < ICON_RECHECK
+            && (entry.pending || entry.checked.elapsed() < ICON_RECHECK)
         {
-            return entry.image.clone();
+            return;
         }
     }
-    let Ok(meta) = std::fs::metadata(path) else {
-        // 文件暂时读不到时保留上一次成功解码的图，不要因为一次 stat 失败让图标闪没。
-        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-        return guard.get(path).and_then(|entry| entry.image.clone());
-    };
-    let len = meta.len();
-    let modified = meta.modified().ok();
     {
         let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = guard.get_mut(path)
-            && entry.len == len
-            && entry.modified == modified
-        {
-            entry.checked = Instant::now();
-            return entry.image.clone();
+        if guard.len() >= 64 && !guard.contains_key(path) {
+            // 清空前把位图攒进待归还队列，不能只靠 `Arc` 释放，否则图集里的纹理一直占着显存。
+            let evicted: Vec<Arc<RenderImage>> =
+                guard.drain().filter_map(|(_, entry)| entry.image).collect();
+            push_pending_drops(evicted);
         }
+        let entry = guard
+            .entry(path.to_path_buf())
+            .or_insert_with(|| CachedIcon::new(None, None));
+        if entry.pending {
+            return;
+        }
+        entry.pending = true;
     }
-    let decoded = decode_icon_file(path);
-    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    if guard.len() >= 64 && !guard.contains_key(path) {
-        // 清空前把位图攒进待归还队列，不能只靠 `Arc` 释放，否则图集里的纹理一直占着显存。
-        let evicted: Vec<Arc<RenderImage>> =
-            guard.drain().filter_map(|(_, entry)| entry.image).collect();
-        push_pending_drops(evicted);
-    }
-    let previous = guard.insert(
-        path.to_path_buf(),
-        CachedIcon {
-            modified,
-            len,
-            image: decoded.clone(),
-            checked: Instant::now(),
-        },
-    );
-    // 图标文件更新时旧图被新图覆盖，同样要归还。
-    if let Some(image) = previous.and_then(|entry| entry.image) {
-        push_pending_drops(std::iter::once(image));
-    }
-    decoded
+
+    let target = path.to_path_buf();
+    let read_target = target.clone();
+    let executor = cx.background_executor().clone();
+    cx.spawn(async move |async_cx| {
+        let loaded = executor
+            .spawn(async move { read_icon_file(&read_target) })
+            .await;
+        let mut evicted = Vec::new();
+        {
+            let cache = PLUGIN_ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = guard.get_mut(&target) {
+                entry.pending = false;
+                entry.checked = Instant::now();
+                match loaded {
+                    (Some(fingerprint), Some(image)) => {
+                        if entry.fingerprint == Some(fingerprint) {
+                            // 指纹未变时不换位图，避免 GPUI 图集白白重新上传一次。
+                            if entry.image.is_none() {
+                                entry.image = Some(image);
+                            }
+                        } else {
+                            entry.fingerprint = Some(fingerprint);
+                            evicted.extend(entry.image.replace(image));
+                        }
+                    }
+                    (Some(fingerprint), None) => {
+                        // 文件还在但已不可解码，丢掉旧图，按新指纹避免反复重试。
+                        if entry.fingerprint != Some(fingerprint) {
+                            entry.fingerprint = Some(fingerprint);
+                            evicted.extend(entry.image.take());
+                        }
+                    }
+                    // 文件暂时读不到时保留上一次成功解码的图，不要因为一次 stat 失败让图标闪没。
+                    (None, _) => {}
+                }
+            }
+        }
+        if !evicted.is_empty() {
+            push_pending_drops(evicted);
+        }
+        async_cx.refresh();
+    })
+    .detach();
 }
 
-/// 插件安装/卸载/升级后取走整张图标表，由持有 `cx` 的调用方归还显存。
+/// 插件安装、卸载、升级后取走整张图标表，由持有 `cx` 的调用方归还显存。
 pub(crate) fn take_plugin_icon_cache() -> Vec<Arc<RenderImage>> {
     let mut out = Vec::new();
     if let Some(cache) = PLUGIN_ICON_CACHE.get() {
@@ -122,13 +173,27 @@ pub(crate) fn take_plugin_icon_cache() -> Vec<Arc<RenderImage>> {
     out
 }
 
-fn decode_icon_file(path: &Path) -> Option<Arc<RenderImage>> {
-    // 给读盘一个硬上限：异常/超大文件不应在 UI 渲染线程一次性读进内存。
-    if std::fs::metadata(path).ok()?.len() > MAX_ICON_BYTES {
-        return None;
+/// 后台读取图标文件并解码。返回磁盘指纹与位图；读盘失败时指纹也是 `None`，调用方保留旧图。
+fn read_icon_file(path: &Path) -> (Option<IconFingerprint>, Option<Arc<RenderImage>>) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (None, None);
+    };
+    let fingerprint = Some(IconFingerprint {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    });
+    // 给读盘一个硬上限，异常或超大文件不应在后台解码线程一次性读进内存。
+    if meta.len() > MAX_ICON_BYTES {
+        return (fingerprint, None);
     }
-    let bytes = std::fs::read(path).ok()?;
-    let dynamic = image::load_from_memory(&bytes).ok()?;
+    let Ok(bytes) = std::fs::read(path) else {
+        return (fingerprint, None);
+    };
+    (fingerprint, decode_icon_bytes(&bytes))
+}
+
+fn decode_icon_bytes(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let dynamic = image::load_from_memory(bytes).ok()?;
     let (w, h) = (dynamic.width(), dynamic.height());
     if w == 0 || h == 0 {
         return None;
@@ -216,7 +281,7 @@ pub(crate) fn local_source_icon(size: f32, radius: f32) -> AnyElement {
         .into_any_element()
 }
 
-/// 渲染插件来源主视觉：已登录且头像就绪时展示用户头像并叠加右下角来源角标，否则回退品牌图标。
+/// 渲染插件来源主视觉，已登录且头像就绪时展示用户头像并叠加右下角来源角标，否则回退品牌图标。
 pub(crate) fn plugin_source_visual(
     source: &MusicSourceInfo,
     avatar: Option<Arc<RenderImage>>,
@@ -290,6 +355,12 @@ pub(crate) fn render_overlay(
             read.sidebar(),
         )
     };
+    // 进入来源浮层时把插件图标交给后台解码；render 只读上面缓存里的位图。
+    for source in &sources {
+        if let Some(path) = source.icon_path.as_deref() {
+            prefetch_plugin_icon(path, cx);
+        }
+    }
     let album_count = library.read(cx).album_count();
     let track_count = library.read(cx).len();
     let local_subtitle = if album_count > 0 || track_count == 0 {
@@ -512,4 +583,41 @@ fn source_row(
             )
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    use super::{IconFingerprint, cached_plugin_icon};
+
+    #[test]
+    fn icon_fingerprint_invalidates_on_size_or_mtime_change() {
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let base = IconFingerprint {
+            len: 128,
+            modified: Some(modified),
+        };
+        assert_ne!(
+            base,
+            IconFingerprint {
+                len: 129,
+                modified: Some(modified),
+            }
+        );
+        assert_ne!(
+            base,
+            IconFingerprint {
+                len: 128,
+                modified: Some(modified + Duration::from_secs(1)),
+            }
+        );
+    }
+
+    #[test]
+    fn cached_icon_reads_memory_without_touching_disk() {
+        // 缓存未命中时直接返回 None，不在 render 路径上读盘。
+        assert!(cached_plugin_icon(Path::new("missing-plugin-icon.png")).is_none());
+    }
 }

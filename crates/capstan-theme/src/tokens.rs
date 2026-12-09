@@ -331,7 +331,7 @@ pub fn default_tokens(appearance: Appearance) -> ThemeTokens {
 }
 
 impl TokenOverrides {
-    /// 给一个默认前景：黑或白，选对比度更高的那个。
+    /// 给一个默认前景，黑或白，选对比度更高的那个。
     /// 社区主题只改强调色时，按钮与色块上的字不会突然读不出来。
     fn readable_on(background: Rgba8) -> Rgba8 {
         let dark = Rgba8::rgb(0x16, 0x16, 0x16);

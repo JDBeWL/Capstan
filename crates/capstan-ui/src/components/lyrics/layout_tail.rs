@@ -9,7 +9,7 @@ impl LyricsView {
     ) -> Div {
         let mut tools = div().flex().items_center().gap(px(theme::GAP_SM));
         if self.manual_offset.is_some() {
-            // 手动浏览中。给一个明确的出口：否则只能靠点歌词行（会跳转）或拖进度条回去。
+            // 手动浏览中。给一个明确的出口，否则只能靠点歌词行（会跳转）或拖进度条回去。
             tools = tools.child(
                 crate::common::button::button_shell(
                     "lyrics-follow-now",
@@ -216,7 +216,7 @@ impl Render for LyricsView {
         let tools = self.lyrics_tools(has_romaji, window, cx);
         let reduce = cx.reduce_motion();
         let closing = !self.shell.read(cx).shows_lyrics();
-        // 滚轮浏览歌词：滚轮向上看更早的句子。手动滚过之后暂停跟随播放，
+        // 滚轮浏览歌词，滚轮向上看更早的句子。手动滚过之后暂停跟随播放，
         // 否则每换一行画面都会被拽回当前句，根本看不了前后文。
         let wheel = cx.listener(|this, event: &ScrollEvent, _window, cx| {
             let delta = match event.delta {
@@ -231,7 +231,7 @@ impl Render for LyricsView {
             let next = (from - delta).clamp(min, max);
             if this.manual_offset != Some(next) {
                 this.manual_offset = Some(next);
-                // 每次滚轮都把保质期重新起算：手一直没停就是还在读。
+                // 每次滚轮都把保质期重新起算，手一直没停就是还在读。
                 this.manual_at = Some(Instant::now());
                 // 当前句挂在兄弟视图上，手动滚动是瞬时的，要单独通知它跟到新位置。
                 this.refresh_active_row(cx);

@@ -1,7 +1,18 @@
 // 不用 glob 导入，`platform::*` 里的 gpui `test` 宏会遮蔽内置 `#[test]`，导致无限递归。
+use super::view::queue_accepts_local_drop;
 use super::{QueueEntry, QueueRows, RowKind, build_entries, drop_index, queue_sources};
 use capstan_core::TrackId;
 use std::path::Path;
+
+/// 远程插件队列只承载插件曲目，拖放混入本地曲目与 BPM 展示都要关掉。
+#[test]
+fn remote_plugin_queue_rejects_local_drag_and_bpm_display() {
+    assert!(queue_accepts_local_drop(false), "本地队列照常接受拖放");
+    assert!(
+        !queue_accepts_local_drop(true),
+        "远程插件队列不得接受本地曲目拖入"
+    );
+}
 
 /// 落到下半截要插到这一行后面，上半截插到前面；行消失时按队首算。
 #[test]

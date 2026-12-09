@@ -10,27 +10,46 @@ use crate::entities::{LibraryEntity, PlaybackEntity};
 use crate::platform::*;
 use crate::shell::{NavSection, ShellEntity};
 
+/// 只有停留在设置页时才需要曲库统计。关闭设置页后每次窗口缩放或曲库变更都会走到这里，
+/// 不该再为统计目录根曲目数完整遍历一遍曲库。
+fn should_collect_library(nav: NavSection) -> bool {
+    nav == NavSection::Settings
+}
+
+/// 不在设置页时推入的轻量快照，只保留「已离开设置页」这一信号，
+/// 让面板停掉账号轮询并释放草稿，不读播放、外壳宽度与曲库。
+fn inactive_snapshot() -> SettingsSnapshot {
+    SettingsSnapshot {
+        nav_is_settings: false,
+        ..SettingsSnapshot::default()
+    }
+}
+
 pub(super) fn collect(
     library: &Entity<LibraryEntity>,
     playback: &Entity<PlaybackEntity>,
     shell: &Entity<ShellEntity>,
     cx: &App,
 ) -> SettingsSnapshot {
+    let (center_width, nav, active_plugin_id) = {
+        let shell = shell.read(cx);
+        (
+            shell.center_width(),
+            shell.nav_section(),
+            shell.settings_plugin_target().map(str::to_owned),
+        )
+    };
+
+    if !should_collect_library(nav) {
+        return inactive_snapshot();
+    }
+
     let playback = playback.read(cx);
     let exclusive_output = playback.output_mode() == OutputMode::Exclusive;
     let output_detail = if exclusive_output {
         playback.output_detail().to_owned()
     } else {
         String::new()
-    };
-
-    let (center_width, nav_is_settings, active_plugin_id) = {
-        let shell = shell.read(cx);
-        (
-            shell.center_width(),
-            shell.nav_section() == NavSection::Settings,
-            shell.settings_plugin_target().map(str::to_owned),
-        )
     };
 
     let library = library.read(cx);
@@ -61,8 +80,30 @@ pub(super) fn collect(
         exclusive_output,
         output_detail,
         wide: center_width >= WIDE_MIN,
-        nav_is_settings,
+        nav_is_settings: true,
         active_plugin_id,
         library: library_snapshot,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{inactive_snapshot, should_collect_library};
+    use crate::shell::NavSection;
+
+    #[test]
+    fn library_stats_only_needed_on_settings_page() {
+        assert!(!should_collect_library(NavSection::Home));
+        assert!(!should_collect_library(NavSection::Tracks));
+        assert!(should_collect_library(NavSection::Settings));
+    }
+
+    #[test]
+    fn inactive_snapshot_skips_library_stats() {
+        let snapshot = inactive_snapshot();
+        assert!(!snapshot.nav_is_settings);
+        assert_eq!(snapshot.library.tracks, 0);
+        assert!(snapshot.library.roots.is_empty());
+        assert!(snapshot.active_plugin_id.is_none());
     }
 }

@@ -168,7 +168,7 @@ pub enum Block {
     CardGrid {
         cards: Vec<Card>,
     },
-    /// 二维码区块：插件仅给出二维码内容文本，宿主原生绘制并按需定时轮询状态。
+    /// 二维码区块，插件仅给出二维码内容文本，宿主原生绘制并按需定时轮询状态。
     QrCode {
         data: String,
         #[serde(default)]
@@ -176,7 +176,7 @@ pub enum Block {
         #[serde(default)]
         poll_interval_ms: Option<u32>,
     },
-    /// 图像区块：用于展示平台返回的验证码或二维码图片字节流。
+    /// 图像区块，用于展示平台返回的验证码或二维码图片字节流。
     Image {
         bytes: Vec<u8>,
         mime: String,

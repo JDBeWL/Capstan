@@ -47,7 +47,7 @@ impl Default for QueueState {
     }
 }
 
-/// 播放队列的独立状态实体。目录/扫描与收藏变化不订阅它。
+/// 播放队列的独立状态实体。目录、扫描与收藏变化不订阅它。
 pub struct QueueEntity {
     state: Rc<QueueState>,
 }

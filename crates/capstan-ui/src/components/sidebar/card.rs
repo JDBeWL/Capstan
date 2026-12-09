@@ -95,7 +95,7 @@ impl Sidebar {
             .into_any_element()
     }
 
-    /// 本地来源的展开态主导航：首页、曲库与音乐库。
+    /// 本地来源的展开态主导航包含首页、曲库与音乐库。
     fn local_nav_section(
         &self,
         nav: NavSection,
@@ -244,6 +244,9 @@ impl Sidebar {
                         .font_weight(theme::WEIGHT_BUTTON)
                         .text_color(theme::text())
                         .cursor_pointer()
+                        .tab_index(crate::common::button::TAB_STOP)
+                        .focus_visible(theme::focus_ring)
+                        .role(Role::Button)
                         .hover(|s| s.bg(theme::hover()))
                         .on_click(move |_, _, cx| {
                             shell.update(cx, |shell, cx| {
@@ -647,7 +650,7 @@ impl Sidebar {
     }
 }
 
-/// 展开态底部的「音乐来源」切换入口：已登录时单行展示头像（带来源角标）与账号名，
+/// 展开态底部的「音乐来源」切换入口，已登录时单行展示头像（带来源角标）与账号名，
 /// 未登录或本地曲库时回退来源名称与状态摘要；默认主题采用无边框轻交互行。
 fn source_switcher_card(
     active: &MusicSource,
@@ -758,6 +761,8 @@ fn source_switcher_card(
         .items_center()
         .gap(px(10.))
         .cursor_pointer()
+        .tab_index(crate::common::button::TAB_STOP)
+        .focus_visible(theme::focus_ring)
         .role(Role::Button)
         .aria_label("切换音乐来源")
         .bg(bg);
@@ -847,6 +852,8 @@ fn icon_source_button(
         .items_center()
         .justify_center()
         .cursor_pointer()
+        .tab_index(crate::common::button::TAB_STOP)
+        .focus_visible(theme::focus_ring)
         .role(Role::Button)
         .aria_label("切换音乐来源")
         .bg(if open {

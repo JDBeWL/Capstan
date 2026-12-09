@@ -14,7 +14,7 @@ pub const AUTO_SAFE_MODE_CRASH_THRESHOLD: u32 = 2;
 pub struct SafeMode {
     pub enabled: bool,
     pub reason: Option<String>,
-    /// 是否由连续异常启动自动触发。显式 `--safe-mode` / 环境变量为 `false`，
+    /// 是否由连续异常启动自动触发。显式 `--safe-mode` 或环境变量为 `false`，
     /// 自动触发的安全模式允许在正常退出后清零崩溃计数，否则会永久锁死。
     pub auto: bool,
 }
@@ -24,14 +24,14 @@ struct StartupMarker {
     unclean_starts: u32,
 }
 
-/// 启动期崩溃循环守卫：启动时递增计数，主窗口就绪（或正常退出）后清零。
+/// 启动期崩溃循环守卫。启动时递增计数，主窗口就绪（或正常退出）后清零。
 #[derive(Clone, Debug)]
 pub struct StartupCrashGuard {
     marker_path: PathBuf,
 }
 
 impl StartupCrashGuard {
-    /// 开始一次启动检测：结合 CLI 参数、环境变量与上次未清零的异常启动次数决定是否进安全模式。
+    /// 开始一次启动检测，结合 CLI 参数、环境变量与上次未清零的异常启动次数决定是否进安全模式。
     pub fn begin_startup<I, S>(data_dir: &Path, args: I) -> (Self, SafeMode)
     where
         I: IntoIterator<Item = S>,

@@ -314,7 +314,7 @@ fn a_cold_start_hits_the_disk_thumbnail_without_opening_the_audio_container() {
     );
 }
 
-/// 缩略图头部的宽高来自磁盘文件：损坏到 `u32::MAX` 时 `width * height * 4` 会乘法溢出
+/// 缩略图头部的宽高来自磁盘文件，损坏到 `u32::MAX` 时 `width * height * 4` 会乘法溢出
 /// （debug 下直接 panic）。必须用 checked 运算挡掉，让调用方回退到重新解码音频。
 #[test]
 fn a_corrupt_thumbnail_header_is_rejected_instead_of_overflowing() {
@@ -428,7 +428,7 @@ fn cached_remote_source_scales_to_new_bucket_without_refetching() {
     index.record(capstan_core::TrackId::from_remote(url), None, None, hash);
     super::write_source(dir.path(), hash, &png);
 
-    // 传入带旧缩略参数的同封面地址并请求 512 档：应直接命中本地原图缓存并缩放，不访问网络。
+    // 传入带旧缩略参数的同封面地址并请求 512 档，应直接命中本地原图缓存并缩放，不访问网络。
     let super::LoadResult::Ready(decoded) = super::load_remote(
         "https://p1.music.126.net/demo/cover.jpg?param=300y300",
         512,
@@ -476,4 +476,54 @@ fn clear_memory_drops_images_resets_slots_and_bumps_generation() {
         cache.registry.lock().expect("registry 锁").is_empty(),
         "后台共享位图表应同步清空"
     );
+}
+
+/// 同一张封面被反复请求时只能从「无请求」进入一次「加载中」，
+/// 否则每个新露出的行都会 notify 整棵树，滚动时压不住重绘。
+#[test]
+fn repeated_requests_for_the_same_cover_only_enter_loading_once() {
+    let mut cache = super::CoverCache::default();
+    let key = super::CoverKey::Track(capstan_core::TrackId(1), 64);
+
+    assert!(cache.begin_loading(key), "首次请求应从无请求进入加载中");
+    assert!(
+        !cache.begin_loading(key),
+        "同一键重复请求不得再次通知，避免重绘风暴"
+    );
+    assert!(cache.slots.contains_key(&key));
+
+    // 已确认缺失的键同理，重复请求不再触发新的加载。
+    cache.slots.insert(key, super::Slot::Missing);
+    assert!(!cache.begin_loading(key));
+}
+
+/// 后台索引回填完成前必须按 Miss 处理，让缩略图走正常解码；
+/// 回填完成后才命中，且不阻塞 UI 首帧。
+#[test]
+fn a_background_index_reports_miss_before_backfill_and_hits_after() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let id = capstan_core::TrackId(7);
+    std::fs::write(
+        dir.path().join("index.log"),
+        format!("{id} 1 2 {:016x}\n", 0xabc),
+    )
+    .expect("写索引日志");
+
+    // 空索引（后台回填完成前）一律 Miss。
+    assert_eq!(
+        super::CoverIndex::default().lookup(id, Some(1), Some(2)),
+        None,
+        "索引未载入时不得命中"
+    );
+
+    let index = super::CoverIndex::load_async(dir.path().to_path_buf(), None);
+    let mut loaded = false;
+    for _ in 0..400 {
+        if index.lookup(id, Some(1), Some(2)) == Some(0xabc) {
+            loaded = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(loaded, "后台索引应在超时前完成回填");
 }

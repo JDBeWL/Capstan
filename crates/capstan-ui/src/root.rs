@@ -2,6 +2,7 @@
 //! 不 `observe` 播放实体仅省去根视图自身那份重算，高频组件各自订阅 `PlaybackEntity`。
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,6 +45,14 @@ pub use nav::{
     BACK_INSET_TOP, NavDirection, back_btn, back_hint_for, header_back_inset, inline_back_button,
     nav_click, toggle_settings,
 };
+
+/// 一条在途的插件红心同步任务。`desired` 是用户最新意图：
+/// 等待期间再点同一首只更新它，请求完成后再补发一次，避免同曲并发与乱序回滚。
+struct PluginLikeJob {
+    plugin_id: String,
+    item_id: String,
+    desired: bool,
+}
 
 pub struct RootView {
     playback: Entity<PlaybackEntity>,
@@ -113,7 +122,7 @@ pub struct RootView {
     window_title: String,
     /// 播放中兜底写 `resume.json` 的节拍任务，持有它才不会被提前回收。
     _resume_watcher: Option<Task<()>>,
-    /// 续播任务是否已启动。暂停/停止时必须立即取消，空闲态不留定时器。
+    /// 续播任务是否已启动。暂停或停止时必须立即取消，空闲态不留定时器。
     resume_live: bool,
     /// 分析结果先攒在这里，由 `bpm_flush` 合并成一次曲库通知。
     pending_bpms: Vec<(TrackId, f32)>,
@@ -123,16 +132,18 @@ pub struct RootView {
     _bpm_sort_task: Option<Task<()>>,
     /// 智能混排下待播曲目分析完成时的防抖重排任务。
     _smart_mix_task: Option<Task<()>>,
-    /// 预载键、当前曲/下一曲判断与混音计划下发收在无视图协调层。
+    /// 预载键、当前曲与下一曲判断、混音计划下发收在无视图协调层。
     controller: AppController,
     /// 插件宿主管理器（由二进制装配层注入 WASM 后端；安全模式或降级时仍可用于查看与管理）。
     plugin_host: Option<Arc<capstan_plugin_host::PluginHostManager>>,
     /// 有界、串行的插件生命周期事件队列；UI 线程只投递，不直接进入 WASM。
     plugin_events: Option<capstan_plugin_host::EventDispatcher>,
-    /// 启动/安装后刷新插件导航页的后台任务。
+    /// 启动或安装后刷新插件导航页的后台任务。
     plugin_pages_task: Option<Task<()>>,
-    /// 上次触发预载的播放队列代次。收藏/关注等通知不再无条件重算预载。
+    /// 上次触发预载的播放队列代次。收藏或关注等通知不再无条件重算预载。
     last_queue_revision: u64,
+    /// 插件红心同步时，按曲目去重并串行，连点只保留最新意图。
+    plugin_like_jobs: HashMap<TrackId, PluginLikeJob>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -148,7 +159,7 @@ impl RootView {
         let stored = Settings::load();
         // 网络客户端是进程级缓存，必须先于任何请求把代理策略写入 net-guard。
         capstan_net_guard::set_follow_system_proxy(stored.follow_system_proxy);
-        // 缓存根目录必须先落定：封面缓存与流媒体缓存都按它取路径。
+        // 缓存根目录必须先落定，封面缓存与流媒体缓存都按它取路径。
         crate::persist::set_cache_root(stored.cache_dir.clone());
         let sys_appearance = crate::platform::window_appearance(window);
         // 主题风格与明暗必须在建控件之前确定，组件库浮层按创建时的主题取色。
@@ -356,6 +367,7 @@ impl RootView {
             plugin_events,
             plugin_pages_task: None,
             last_queue_revision: 0,
+            plugin_like_jobs: HashMap::new(),
             _subscriptions: Vec::new(),
         };
 
@@ -389,10 +401,22 @@ impl RootView {
         view
     }
 
-    /// 把用户选择的统一缓存上限同步到封面内存/磁盘缓存与流媒体磁盘缓存。
+    /// 把用户选择的统一缓存上限同步到封面内存、磁盘缓存与流媒体磁盘缓存。
     fn apply_cache_budget(&self, cx: &mut Context<Self>) {
-        let budget = self.settings.read(cx).settings().cache_budget;
+        let budget = self.settings.read(cx).settings_ref().cache_budget;
         capstan_audio::set_stream_cache_budget(budget.stream_disk_bytes());
+        // 启动或调整预算时顺带清理超出预算的旧缓存与崩溃留下的过期 `.tmp`。
+        // 目录扫描不能放 UI 线程，丢到后台执行。
+        if let Some(dir) = crate::persist::stream_dir() {
+            let limit = capstan_audio::stream_cache_budget();
+            let executor = cx.background_executor().clone();
+            cx.spawn(async move |_, _| {
+                executor
+                    .spawn(async move { capstan_audio::prune_stream_cache(&dir, limit) })
+                    .await;
+            })
+            .detach();
+        }
         self.covers.update(cx, |covers, cx| {
             covers.set_budget(budget.cover_memory_bytes(), budget.cover_disk_bytes(), cx);
         });
@@ -578,7 +602,8 @@ impl RootView {
                 });
             }
             SettingsPanelEvent::CacheDirChanged => {
-                // 迁移已由面板做完，这里只把封面缓存改指新位置。流媒体缓存按需取路径，无需处理。
+                // 迁移已由面板做完，这里把封面缓存改指新位置，并丢弃指向旧目录的会话流缓存条目。
+                crate::components::plugin_page::clear_session_stream_cache();
                 let dir = crate::persist::cover_dir();
                 let persistence = self.persistence.clone();
                 self.covers.update(cx, |covers, cx| {
@@ -613,6 +638,10 @@ impl RootView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if scope.includes_streams() {
+                    // 磁盘流缓存已清空，会话缓存里的条目与缓存键全部失效。
+                    crate::components::plugin_page::clear_session_stream_cache();
+                }
                 if scope.includes_covers() {
                     let dir = crate::persist::cover_dir();
                     let persistence = this.persistence.clone();
@@ -810,7 +839,7 @@ const WINDOW_SAVE_DELAY_MS: u64 = 600;
 
 /// 窗口在窗口态下的位置与尺寸。最大化与全屏时 gpui 报的是还原尺寸，存下来会让下次
 /// 以窗口态开局，与用户关窗时的状态不符，因此只认窗口态。
-/// 副标题里的一份迷你信息被点了一下：封面与歌名进歌词，艺术家名与专辑名按来源进对应详情。
+/// 副标题里的一份迷你信息被点了一下，封面与歌名进歌词，艺术家名与专辑名按来源进对应详情。
 fn handle_mini_player_event(this: &mut RootView, event: &MiniPlayerEvent, cx: &mut App) {
     match event {
         MiniPlayerEvent::OpenNowPlaying => open_lyrics(this, cx),

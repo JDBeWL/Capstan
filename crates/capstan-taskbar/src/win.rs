@@ -7,7 +7,10 @@ use std::{
     mem::size_of,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use image::RgbaImage;
@@ -26,7 +29,10 @@ use windows::{
             },
         },
         Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
-        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+        System::{
+            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+            Threading::GetCurrentThreadId,
+        },
         UI::{
             HiDpi::GetDpiForWindow,
             Shell::{
@@ -35,10 +41,11 @@ use windows::{
                 TaskbarList,
             },
             WindowsAndMessaging::{
-                CreateIconIndirect, DestroyIcon, GetClientRect, HICON, HTMINBUTTON, ICONINFO,
-                IsIconic, RegisterWindowMessageW, SC_MINIMIZE, SetWindowTextW, WA_INACTIVE,
-                WM_ACTIVATE, WM_COMMAND, WM_DWMSENDICONICLIVEPREVIEWBITMAP,
-                WM_DWMSENDICONICTHUMBNAIL, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_SIZE, WM_SYSCOMMAND,
+                CreateIconIndirect, DestroyIcon, GetClientRect, GetWindowThreadProcessId, HICON,
+                HTMINBUTTON, ICONINFO, IsIconic, IsWindow, RegisterWindowMessageW, SC_MINIMIZE,
+                SetWindowTextW, WA_INACTIVE, WM_ACTIVATE, WM_COMMAND,
+                WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL, WM_NCDESTROY,
+                WM_NCLBUTTONDOWN, WM_SIZE, WM_SYSCOMMAND,
             },
         },
     },
@@ -88,6 +95,13 @@ impl Taskbar {
         if hwnd.is_invalid() {
             return None;
         }
+        // 子类化与 `SetWindowTextW` 只对当前线程创建的窗口安全；跨线程挂载会破坏消息泵。
+        let owner = unsafe { GetWindowThreadProcessId(hwnd, None) };
+        let current = unsafe { GetCurrentThreadId() };
+        if owner == 0 || owner != current {
+            log::warn!("任务栏集成：窗口不属于当前线程，跳过挂载");
+            return None;
+        }
 
         let list: ITaskbarList3 =
             unsafe { CoCreateInstance(&TaskbarList, None::<&IUnknown>, CLSCTX_INPROC_SERVER) }
@@ -109,6 +123,7 @@ impl Taskbar {
             (rect.right.max(1) as u32, rect.bottom.max(1) as u32)
         };
         let shared = Arc::new(Shared {
+            alive: AtomicBool::new(true),
             art: Mutex::new(None),
             actions: action_tx,
             last_client: Mutex::new(initial_client),
@@ -118,27 +133,10 @@ impl Taskbar {
                 current: [THUMBBUTTON::default(); 4],
             }),
         });
-        // 先登记再安装子类化：窗口过程一旦可达，任何一步失败都必须能通过 `Drop` 撤销。
+        // 重复挂载会让子类化链自我递归，必须在创建实例前拦截。
         let key = hwnd.0 as isize;
-        {
-            let mut classes = lock(subclasses());
-            if classes.contains_key(&key) {
-                log::warn!("任务栏集成：窗口已挂载，忽略重复 attach");
-                return None;
-            }
-            classes.insert(
-                key,
-                Subclass {
-                    shared: Arc::clone(&shared),
-                },
-            );
-        }
-        // SAFETY: `hwnd` 已校验有效；`taskbar_proc` 是 `extern "system"` 回调，签名与
-        // `SUBCLASSPROC` 一致；`SUBCLASS_ID` 在进程内唯一，重复挂载已在上面拦截。
-        let installed = unsafe { SetWindowSubclass(hwnd, Some(taskbar_proc), SUBCLASS_ID, 0) };
-        if !installed.as_bool() {
-            lock(subclasses()).remove(&key);
-            log::warn!("任务栏集成：安装窗口子类化失败");
+        if lock(subclasses()).contains_key(&key) {
+            log::warn!("任务栏集成：窗口已挂载，忽略重复 attach");
             return None;
         }
 
@@ -151,7 +149,26 @@ impl Taskbar {
             actions: action_rx,
             shared,
         };
+        // 先把按钮快照填好再安装子类化，否则 `TaskbarButtonCreated` 一旦提前到达，
+        // 窗口过程会用默认的空按钮重新登记。
         let buttons = taskbar.buttons();
+
+        // 先登记再安装子类化，窗口过程一旦可达，任何一步失败都必须能通过 `Drop` 撤销。
+        lock(subclasses()).insert(
+            key,
+            Subclass {
+                shared: Arc::clone(&taskbar.shared),
+            },
+        );
+        // SAFETY: `hwnd` 已校验有效且属于当前线程；`taskbar_proc` 是 `extern "system"`
+        // 回调，签名与 `SUBCLASSPROC` 一致；`SUBCLASS_ID` 在进程内唯一，重复挂载已拦截。
+        let installed = unsafe { SetWindowSubclass(hwnd, Some(taskbar_proc), SUBCLASS_ID, 0) };
+        if !installed.as_bool() {
+            lock(subclasses()).remove(&key);
+            log::warn!("任务栏集成：安装窗口子类化失败");
+            return None;
+        }
+
         if let Err(err) = unsafe { taskbar.list.ThumbBarAddButtons(hwnd, &buttons) } {
             log::warn!("任务栏集成：添加缩略图按钮失败：{err}");
             return None;
@@ -183,6 +200,9 @@ impl Taskbar {
 
     /// 换缩略图内容。`None` 会退回纯色底，调用方应传品牌标当兜底。
     pub fn set_art(&self, art: Option<Art>) {
+        if !self.alive() {
+            return;
+        }
         *lock(&self.shared.art) = art.map(Arc::new);
         unsafe {
             let _ = DwmInvalidateIconicBitmaps(self.hwnd);
@@ -191,6 +211,9 @@ impl Taskbar {
 
     /// 窗口标题、缩略图 tooltip 与按钮可用状态。标题同时是预览头部的名字。
     pub fn set_track(&self, title: &str, enabled: bool) {
+        if !self.alive() {
+            return;
+        }
         let wide = HSTRING::from(title);
         unsafe {
             if let Err(err) = SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr())) {
@@ -224,6 +247,9 @@ impl Taskbar {
     }
 
     fn update_state(&self, next: State) {
+        if !self.alive() {
+            return;
+        }
         if next == self.state.get() {
             return;
         }
@@ -232,6 +258,11 @@ impl Taskbar {
         if let Err(err) = unsafe { self.list.ThumbBarUpdateButtons(self.hwnd, &buttons) } {
             log::debug!("任务栏集成：更新缩略图按钮失败：{err}");
         }
+    }
+
+    /// 窗口销毁后 `hwnd` 可能失效甚至被系统复用，所有下发前都要确认仍属于本实例。
+    fn alive(&self) -> bool {
+        window_alive(self.hwnd, &self.shared.alive)
     }
 
     fn buttons(&self) -> [THUMBBUTTON; 4] {
@@ -290,6 +321,8 @@ struct State {
 }
 
 struct Shared {
+    /// 窗口是否仍存活。`WM_NCDESTROY` 置 false，之后所有任务栏调用直接短路。
+    alive: AtomicBool,
     art: Mutex<Option<Arc<Art>>>,
     actions: async_channel::Sender<TaskbarAction>,
     /// 最小化后 `GetClientRect` 为 0×0，速览要用最小化前的客户区尺寸。
@@ -322,6 +355,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// 存活标志与 `IsWindow` 必须同时成立。窗口销毁后句柄可能被系统复用给别的窗口，
+/// 仅靠 `IsWindow` 会把新窗口误认成本实例。
+fn window_alive(hwnd: HWND, alive: &AtomicBool) -> bool {
+    // SAFETY: `IsWindow` 只查询句柄状态，对已销毁或无效句柄返回 FALSE，不会解引用。
+    alive.load(Ordering::Acquire) && unsafe { IsWindow(Some(hwnd)) }.as_bool()
+}
+
 fn button(id: u32, icon: HICON, tip: &str, enabled: bool) -> THUMBBUTTON {
     THUMBBUTTON {
         dwMask: THB_ICON | THB_TOOLTIP | THB_FLAGS,
@@ -335,8 +375,16 @@ fn button(id: u32, icon: HICON, tip: &str, enabled: bool) -> THUMBBUTTON {
 
 fn wide_tip(text: &str) -> [u16; 260] {
     let mut tip = [0u16; 260];
-    for (slot, unit) in tip.iter_mut().zip(text.encode_utf16().take(259)) {
-        *slot = unit;
+    // 按 `char` 累加 UTF-16 单元，宁短勿在代理对中间截断；剩余位置保持 NUL。
+    let mut written = 0;
+    for ch in text.chars() {
+        let mut buf = [0u16; 2];
+        let units = ch.encode_utf16(&mut buf);
+        if written + units.len() > 259 {
+            break;
+        }
+        tip[written..written + units.len()].copy_from_slice(units);
+        written += units.len();
     }
     tip
 }
@@ -410,7 +458,7 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
             // 方形位图才能保持封面区为正方形。取两个上限的短边以符合 DWM 限制。
             let side = max_width.min(max_height).max(1);
             let art = lock(&shared.art).clone();
-            // 没有封面也必须回一张纯色底位图：不调用 `DwmSetIconicThumbnail`，
+            // 没有封面也必须回一张纯色底位图，不调用 `DwmSetIconicThumbnail`，
             // Windows 任务栏悬停预览会一直转圈。
             if let Some(bitmap) = compose_pixels(art.as_deref(), side, side)
                 .and_then(|pixels| create_dib(side, side, &pixels))
@@ -467,7 +515,7 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
         }
         WM_ACTIVATE => {
             if (wparam.0 as u32) & 0xFFFF == WA_INACTIVE {
-                // 只是兜底：还没有任何快照时抓一张，有就不再为每次 Alt-Tab 付整窗拷贝。
+                // 只是兜底，还没有任何快照时抓一张，有就不再为每次 Alt-Tab 付整窗拷贝。
                 remember_snapshot(hwnd, &shared, false);
             } else {
                 // 窗口重新激活通常意味着已从最小化恢复，速览不再需要那张整窗快照；
@@ -485,6 +533,7 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
             None
         }
         WM_NCDESTROY => {
+            shared.alive.store(false, Ordering::Release);
             lock(subclasses()).remove(&key);
             // Win32 文档要求子类化过程在 `WM_NCDESTROY` 时自行摘链，否则回调指针会随
             // 已销毁的窗口句柄残留，ComCtl32 不会替调用方清理。
@@ -539,7 +588,7 @@ fn fallback_preview(shared: &Shared, width: u32, height: u32) -> Option<HBITMAP>
 }
 
 /// 失焦或最小化前留一帧。窗口最小化后 `PrintWindow` 抓不到画面，抓不到时保留上一张，
-/// 不得以空白覆盖。`force` 区分两种入口：最小化前必须刷新那一帧，Alt-Tab 失焦只是
+/// 不得以空白覆盖。`force` 区分两种入口，最小化前必须刷新那一帧，Alt-Tab 失焦只是
 /// 兜底；兜底不重复抓图，因为快照只在窗口已最小化时回放，而最小化走强制刷新，每次
 /// 切窗都在 UI 线程同步 `PrintWindow` 并拷贝整窗 DIB，4K 下一张约 33 MiB。
 fn remember_snapshot(hwnd: HWND, shared: &Shared, force: bool) {
@@ -564,7 +613,7 @@ fn compose_bitmap(art: &Art, width: u32, height: u32) -> Option<HBITMAP> {
 /// 把当前窗口画到一张 32 位 DIB 上，供速览预览使用。
 fn capture_window(hwnd: HWND, width: u32, height: u32) -> Option<HBITMAP> {
     unsafe {
-        let (bitmap, _) = create_blank_dib(width, height)?;
+        let (bitmap, bits) = create_blank_dib(width, height)?;
         let memory = CreateCompatibleDC(None);
         if memory.is_invalid() {
             let _ = DeleteObject(bitmap.into());
@@ -578,7 +627,22 @@ fn capture_window(hwnd: HWND, width: u32, height: u32) -> Option<HBITMAP> {
             let _ = DeleteObject(bitmap.into());
             return None;
         }
+        // PrintWindow 不写 alpha，DWM 会把 0 当成透明，速览会出现局部黑洞；
+        // 与 `capture_art` 一致统一压成不透明。
+        if let Some(length) = dib_len(width, height) {
+            // SAFETY: `create_blank_dib` 按 `width * height * 4` 分配，`dib_len` 用
+            // checked 乘法验证长度一致，切片不越界。
+            let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), length);
+            force_opaque(pixels);
+        }
         Some(bitmap)
+    }
+}
+
+/// 把 BGRA 缓冲的 alpha 压成不透明。PrintWindow 不保证 alpha，DWM 会把它当透明度。
+fn force_opaque(bgra: &mut [u8]) {
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel[3] = 255;
     }
 }
 
@@ -603,9 +667,7 @@ fn capture_art(hwnd: HWND, width: u32, height: u32) -> Option<Art> {
         let mut bgra = std::slice::from_raw_parts(bits.cast::<u8>(), length).to_vec();
         let _ = DeleteObject(bitmap.into());
         // PrintWindow 不保证 alpha，DWM 会把它当透明度，统一压成不透明。
-        for pixel in bgra.as_chunks_mut::<4>().0 {
-            pixel[3] = 255;
-        }
+        force_opaque(&mut bgra);
         Some(Art {
             width,
             height,

@@ -125,7 +125,7 @@ impl NowPlaying {
             this.refresh_covers(cx);
         });
 
-        // 关注状态、艺术家统计、下一首都来自曲库；目录/队列/浏览子实体统一在
+        // 关注状态、艺术家统计、下一首都来自曲库；目录、队列、浏览子实体统一在
         // `change_subscriptions` 里订阅，曲库自身不再 `notify`。
         let user_sub = library
             .read(cx)

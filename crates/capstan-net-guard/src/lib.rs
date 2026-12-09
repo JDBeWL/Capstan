@@ -33,7 +33,7 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
     let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
     let is_benchmark = octets[0] == 198 && matches!(octets[1], 18 | 19);
-    // 0.0.0.0/8 整段都是“本网络”，不只是 0.0.0.0 本身。
+    // 0.0.0.0/8 整段都是「本网络」，不只是 0.0.0.0 本身。
     let is_this_network = octets[0] == 0;
     // 192.0.0.0/24 是 IETF 协议专用段，常被内网设备误用。
     let is_ietf_protocol = octets[0] == 192 && octets[1] == 0 && octets[2] == 0;
@@ -60,58 +60,46 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
         return is_public_ipv4(v4);
     }
     let segments = ip.segments();
-    let is_unique_local = (segments[0] & 0xfe00) == 0xfc00;
-    let is_link_local = (segments[0] & 0xffc0) == 0xfe80;
-    let is_site_local = (segments[0] & 0xffc0) == 0xfec0;
-    let is_documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
     // NAT64 64:ff9b::/96 内嵌一个 IPv4 地址，按内嵌地址判定而不是整段拦截。
-    let nat64_v4 = (segments[0] == 0x0064
+    // 它不在下面的 2000::/3 白名单里，必须在白名单之前处理。
+    if segments[0] == 0x0064
         && segments[1] == 0xff9b
         && segments[2] == 0
         && segments[3] == 0
         && segments[4] == 0
-        && segments[5] == 0)
-        .then(|| {
-            Ipv4Addr::new(
-                (segments[6] >> 8) as u8,
-                segments[6] as u8,
-                (segments[7] >> 8) as u8,
-                segments[7] as u8,
-            )
-        });
-    if let Some(v4) = nat64_v4 {
+        && segments[5] == 0
+    {
+        let v4 = Ipv4Addr::new(
+            (segments[6] >> 8) as u8,
+            segments[6] as u8,
+            (segments[7] >> 8) as u8,
+            segments[7] as u8,
+        );
         return is_public_ipv4(v4);
     }
-    // 6to4 2002::/16 已废弃，且可嵌入内网 IPv4；整段按非公网处理。
-    let is_six_to_four = segments[0] == 0x2002;
+    // 白名单中，只有 2000::/3 是 IANA 分配的全球单播空间。黑名单容易漏掉
+    // 3fff::/20、2001:10::/28、5f00::/16 等保留段，白名单之外一律视为非公网。
+    // 回环、未指定、组播、ULA、链路本地、站点本地、Discard-Only、本地 NAT64
+    // 等也都落在白名单之外，无需再逐段枚举。
+    if (segments[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    let is_documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
+    let is_benchmarking = segments[0] == 0x2001 && segments[1] == 0x0002;
     // Teredo 2001:0000::/32 的客户端地址通常映射到私有 IPv4，整段按非公网处理。
     let is_teredo = segments[0] == 0x2001 && segments[1] == 0;
-    // 本地 NAT64（RFC 8215）64:ff9b:1::/48 与 IPv4-translated ::ffff:0:0:0/96：
-    // 都可能承载内网 IPv4 地址，且无法像 WKP NAT64 那样可靠地拆出嵌入地址，整段拒绝。
-    let is_local_nat64 = segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001;
-    let is_ipv4_translated = segments[0] == 0
-        && segments[1] == 0
-        && segments[2] == 0
-        && segments[3] == 0
-        && segments[4] == 0xffff
-        && segments[5] == 0;
-    // 100::/64（Discard-Only）与 2001:2::/48（Benchmarking）都不是可路由公网地址。
-    let is_discard_only =
-        segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0;
-    let is_benchmarking = segments[0] == 0x2001 && segments[1] == 0x0002;
-    !(ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || is_unique_local
-        || is_link_local
-        || is_site_local
-        || is_documentation
-        || is_six_to_four
+    // ORCHID（2001:10::/28）与 ORCHIDv2（2001:20::/28）不是可路由地址。
+    let is_orchid = segments[0] == 0x2001 && matches!(segments[1] & 0xfff0, 0x0010 | 0x0020);
+    // 6to4 2002::/16 已废弃，且可嵌入内网 IPv4；整段按非公网处理。
+    let is_six_to_four = segments[0] == 0x2002;
+    // 3fff::/20 是 RFC 9637 预留的文档段。
+    let is_documentation_3fff = segments[0] == 0x3fff && (segments[1] & 0xf000) == 0;
+    !(is_documentation
+        || is_benchmarking
         || is_teredo
-        || is_local_nat64
-        || is_ipv4_translated
-        || is_discard_only
-        || is_benchmarking)
+        || is_orchid
+        || is_six_to_four
+        || is_documentation_3fff)
 }
 
 /// 代理软件 TUN Fake-IP 虚拟网段，Clash、Mihomo、sing-box、Surge 默认使用 IPv4
@@ -136,7 +124,7 @@ pub fn is_tun_fake_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// DNS 解析结果放行判定：允许公网单播与 TUN Fake-IP，仍严格拒绝回环、私网、
+/// DNS 解析结果放行判定，允许公网单播与 TUN Fake-IP，仍严格拒绝回环、私网、
 /// 链路本地、CGNAT 与真实 ULA（`fd00::/8`）。
 #[must_use]
 pub fn is_allowed_resolved_ip(ip: IpAddr) -> bool {
@@ -181,14 +169,14 @@ impl<R: Read> Read for DeadlineReader<R> {
 /// 请求出口复核选项。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GuardOptions {
-    /// 调用方已授予局域网/回环访问权限（插件 `network.private`）时跳过 DNS 公网判定。
+    /// 调用方已授予局域网与回环访问权限（插件 `network.private`）时跳过 DNS 公网判定。
     /// 权限与白名单校验仍由调用方在任何 DNS 查询之前完成。
     pub allow_private_network: bool,
 }
 
 /// 是否跟随系统代理。默认开启，对应设置项 `network.follow_system_proxy`。
 ///
-/// 各客户端只在构建时读取：关闭后会在 `ClientBuilder` 上显式 `.no_proxy()`。
+/// 各客户端只在构建时读取，关闭后会在 `ClientBuilder` 上显式 `.no_proxy()`。
 /// 运行中切换需要重启应用才能让已缓存的客户端生效。
 pub fn follow_system_proxy() -> bool {
     FOLLOW_SYSTEM_PROXY.load(Ordering::Relaxed)
@@ -273,6 +261,11 @@ pub fn verify_host_resolution(host: &str) -> Result<(), GuardError> {
 /// `proxy_active = true` 时目标由代理端解析，本地解析失败按 fail-closed 拒绝，且不
 /// 复用或写入公网正向缓存；`proxy_active = false` 时直连模式，连接期
 /// [`PublicOnlyResolver`] 仍会做最终复核。
+///
+/// 残余风险无法消除。跟随系统代理时，连接期解析器只能看到代理主机，无法对真实目标
+/// 做 IP 钉扎，代理建连前的短 TTL DNS Rebinding 仍可能把域名指向内网地址。这一段由
+/// 代理端行为决定，需要严格隔离时应关闭系统代理直连；这里不做 IP 钉扎，以免为此改造
+/// 网络栈。
 pub fn verify_host_resolution_with_proxy(host: &str, proxy_active: bool) -> Result<(), GuardError> {
     verdict_result(host, resolve_host(host, proxy_active), proxy_active)
 }
@@ -289,7 +282,7 @@ fn verdict_result(host: &str, verdict: DnsVerdict, proxy_active: bool) -> Result
     }
 }
 
-/// 请求发送前的统一复核：协议、字面量主机与本地 DNS 解析结果。
+/// 请求发送前的统一复核，包括协议、字面量主机与本地 DNS 解析结果。
 ///
 /// 代理模式下连接期 DNS 复核不可用，调用方必须在首跳与每次重定向发送前调用本函数。
 pub fn check_url(raw: &str, options: GuardOptions) -> Result<(), GuardError> {
@@ -381,7 +374,7 @@ where
             }
         }
     };
-    // 代理生效时，本地解析结果只是预检参考：若缓存为「公网」，短 TTL 的
+    // 代理生效时，本地解析结果只是预检参考，若缓存为「公网」，短 TTL 的
     // DNS Rebinding 域名可以在 60 秒窗口内被代理导向内网，因此不缓存正向结果。
     if !(verdict == DnsVerdict::Public && proxy_active)
         && let Ok(mut entries) = cache.lock()
@@ -423,7 +416,7 @@ struct ProxyCache {
 }
 
 /// 系统代理是否实际配置（环境变量、Windows 注册表或 macOS 系统代理）。
-/// 只用于决定连接期 DNS 复核能否生效：代理生效时目标地址由代理端解析，本地解析失败必须 fail-closed。
+/// 只用于决定连接期 DNS 复核能否生效，代理生效时目标地址由代理端解析，本地解析失败必须 fail-closed。
 fn proxy_resolution_active() -> bool {
     follow_system_proxy() && !system_proxy_hosts().is_empty()
 }
@@ -474,10 +467,6 @@ where
     for value in values {
         // Windows 的 `ProxyServer` 可能是 `http=host:port;https=host:port`。
         for entry in value.split(';') {
-            let entry = entry
-                .rsplit_once('=')
-                .map_or(entry, |(_, proxy)| proxy)
-                .trim();
             if let Some(host) = proxy_entry_host(entry)
                 && !hosts
                     .iter()
@@ -490,8 +479,23 @@ where
     hosts
 }
 
+/// 从一条代理配置里取出主机名。
+///
+/// 只在 `=` 左边是裸 scheme（如 Windows 注册表的 `http=host:port`）时才把它当键值
+/// 分割；否则整条交给 URL 解析器。按最后一个 `=` 切分会把
+/// `http://u:a=b@proxy:8080`、`http://proxy:8080/?x=1` 这类写法的代理主机切丢，
+/// 导致代理主机未被豁免、所有经代理的请求被自己的守卫拦下。
 fn proxy_entry_host(entry: &str) -> Option<String> {
     let entry = entry.trim();
+    if entry.is_empty() {
+        return None;
+    }
+    let entry = match entry.split_once('=') {
+        Some((key, proxy)) if !key.contains("://") && !key.contains('@') && !key.contains('/') => {
+            proxy.trim()
+        }
+        _ => entry,
+    };
     if entry.is_empty() {
         return None;
     }
@@ -599,7 +603,7 @@ async fn resolve_public_host(
     extra_exempt: Vec<String>,
 ) -> Result<Addrs, Box<dyn std::error::Error + Send + Sync>> {
     // `reqwest::blocking` 的运行时是单线程的，future 内同步解析会阻塞同一客户端上
-    // 的所有并发请求，也让连接/总超时无法在 DNS 阶段生效。解析放到阻塞线程池执行。
+    // 的所有并发请求，也让连接与总超时无法在 DNS 阶段生效。解析放到阻塞线程池执行。
     let resolve_host = host.clone();
     let addrs = tokio::task::spawn_blocking(move || -> Result<Vec<SocketAddr>, String> {
         let addrs: Vec<SocketAddr> = (resolve_host.as_str(), 0u16)
@@ -625,9 +629,9 @@ async fn resolve_public_host(
     Ok(Box::new(addrs.into_iter()) as Addrs)
 }
 
-/// 连接阶段的 DNS 解析器：建立 TCP 连接前过滤所有非公网地址，兼容 TUN Fake-IP。
+/// 连接阶段的 DNS 解析器，建立 TCP 连接前过滤所有非公网地址，兼容 TUN Fake-IP。
 ///
-/// 仅靠请求前的字符串或 DNS 预检防不住 DNS Rebinding：预检时域名指向公网，
+/// 仅靠请求前的字符串或 DNS 预检防不住 DNS Rebinding。预检时域名指向公网，
 /// `reqwest` 建连时再解析一次可能已变回 `127.0.0.1`。把过滤放在 `Resolve` 内部后，
 /// 预检与建连共用同一套判定，攻击窗口随之消失。系统代理生效时代理主机名本身会被
 /// 放行，否则所有经代理的请求都连不上代理。
@@ -745,6 +749,37 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_public_check_uses_the_global_unicast_whitelist() {
+        for raw in [
+            // 全球单播 2000::/3 内的正常地址。
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "2a00:1450:4001:81b::200e",
+        ] {
+            let ip: Ipv6Addr = raw.parse().expect("IPv6 地址");
+            assert!(is_public_ip(IpAddr::V6(ip)), "{raw} 应判定为公网");
+        }
+        for raw in [
+            // RFC 9637 文档段 3fff::/20。
+            "3fff::1",
+            "3fff:0:0:1::1",
+            // ORCHID / ORCHIDv2。
+            "2001:10::1",
+            "2001:20::1",
+            // 保留段，不在 2000::/3。
+            "5f00::1",
+            // 6to4、文档、基准测试、Teredo。
+            "2002:7f00:1::",
+            "2001:db8::1",
+            "2001:2::1",
+            "2001::1",
+        ] {
+            let ip: Ipv6Addr = raw.parse().expect("IPv6 地址");
+            assert!(!is_public_ip(IpAddr::V6(ip)), "{raw} 应判定为非公网");
+        }
+    }
+
+    #[test]
     fn deadline_reader_stops_slow_drip_reads() {
         use std::io::Read;
         use std::time::Duration;
@@ -772,10 +807,27 @@ mod tests {
         );
         assert_eq!(proxy_entry_host("  "), None);
 
-        // Windows 注册表常见写法：`http=host:port;https=host:port`。
+        // Windows 注册表常见写法为 `http=host:port;https=host:port`。
         let hosts =
             proxy_hosts_from_values(["http=localhost:7890;https=localhost:7891".to_owned()]);
         assert_eq!(hosts, ["localhost"]);
+    }
+
+    #[test]
+    fn proxy_hosts_survive_credentials_and_query_strings() {
+        // 密码里带 `=`、URL 带 query 时，不能按 `=` 切分把代理主机切丢。
+        let hosts = proxy_hosts_from_values(["http://u:a=b@proxy.lan:8080".to_owned()]);
+        assert_eq!(hosts, ["proxy.lan"]);
+        let hosts = proxy_hosts_from_values(["http://proxy.lan:8080/path?u=a=b".to_owned()]);
+        assert_eq!(hosts, ["proxy.lan"]);
+        // Windows 注册表的 `scheme=host:port` 写法仍然正常。
+        let hosts =
+            proxy_hosts_from_values(["http=proxy.lan:8080;https=proxy.lan:8081".to_owned()]);
+        assert_eq!(hosts, ["proxy.lan"]);
+        assert_eq!(
+            proxy_entry_host("socks5h://user:pa=ss@proxy.lan:1080").as_deref(),
+            Some("proxy.lan")
+        );
     }
 
     #[test]

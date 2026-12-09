@@ -290,6 +290,15 @@ impl WindowsWindowInner {
         // 渲染器尺寸推迟到绘制之前再提交。拖动边框时每条 `WM_SIZE` 都经过这里，
         // 约 90 次/秒，而画面每秒仅四十余帧，中间那几十次 `ResizeBuffers` 重建后
         // 立即作废。见 `draw_window` 里的 `apply_pending_size`。
+        // 合并而不是覆盖：上一个待处理项若要求重建 swap chain，在被消费前到来的
+        // `false`（如最小化还原）不能把 `true` 抹掉，否则这次尺寸永远不会交给渲染器。
+        // 尺寸始终取最新值，待处理项在 `apply_pending_size` 里消费后自然清零。
+        let should_resize_renderer = should_resize_renderer
+            || self
+                .state
+                .pending_renderer_size
+                .get()
+                .is_some_and(|(_, pending)| pending);
         self.state
             .pending_renderer_size
             .set(Some((device_size, should_resize_renderer)));
@@ -1496,6 +1505,11 @@ impl WindowsWindowInner {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        // 记录绘制起点而不是结束点：`request_frame` 同步绘制一帧要 2.5–6 ms，若在
+        // 绘制结束后记 `last_draw`，下一拍 vsync 的 `elapsed()` 只剩 10–14 ms，恒小于
+        // 16 ms 而被跳过，60 Hz 会被压成 30 fps（120 Hz 只剩 40–48 fps）。按起点计时，
+        // 下一拍间隔就是完整 vsync 周期，60 Hz 每拍画、120 Hz 两拍画一次，上限不变。
+        self.state.last_draw.set(Some(std::time::Instant::now()));
         // 先应用待处理的尺寸再请求帧：反过来的话，本帧仍按上一拍的 SwapChain
         // 尺寸绘制，拖边缩放期间会持续闪一帧。
         self.apply_pending_size();
@@ -1506,7 +1520,6 @@ impl WindowsWindowInner {
             signal_source,
         });
 
-        self.state.last_draw.set(Some(std::time::Instant::now()));
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
         unsafe { ValidateRect(Some(handle), None).ok().log_err() };

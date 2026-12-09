@@ -290,7 +290,7 @@ pub struct Settings {
     pub lyric_size: LyricSize,
     /// 本地缺失时是否自动从已选来源查找严格匹配的歌词。
     pub lyrics_auto_fetch: bool,
-    /// 自动/手动搜索的来源，顺序也是自动查找的优先级。
+    /// 自动或手动搜索的来源，顺序也是自动查找的优先级。
     pub lyrics_providers: Vec<LyricProvider>,
     /// 下载的歌词是否保存为音频旁的侧文件。
     pub lyrics_save_to_disk: bool,
@@ -298,7 +298,7 @@ pub struct Settings {
     pub lyrics_show_romaji: bool,
     /// 记住上次播放的位置，下次启动装回同一首的同一秒（落盘见 [`crate::resume`]）。
     pub resume_position: bool,
-    /// 统一缓存上限（封面内存/磁盘缓存 + 远程流媒体缓存），默认 1 GB。
+    /// 统一缓存上限（封面内存与磁盘缓存 + 远程流媒体缓存），默认 1 GB。
     pub cache_budget: CacheBudget,
     /// 缓存根目录。`None` 表示跟随数据目录；改动时旧位置上的封面与流媒体缓存整体搬过去。
     pub cache_dir: Option<std::path::PathBuf>,
@@ -445,7 +445,7 @@ impl Settings {
         }
     }
 
-    /// 设置变更与旧配置兼容共用同一套约束：来源去重保序，自动获取不能没有来源。
+    /// 设置变更与旧配置兼容共用同一套约束。来源去重保序，自动获取不能没有来源。
     pub(crate) fn normalize_lyrics(&mut self) {
         let mut seen = std::collections::HashSet::new();
         self.lyrics_providers

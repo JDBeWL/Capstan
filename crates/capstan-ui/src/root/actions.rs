@@ -1,11 +1,13 @@
 //! 根视图上的动作。一次用户意图落到多个实体上，这里不持有状态。
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use capstan_core::{CollectionId, SortKey, Track, TrackId};
 
 use crate::entities::{LibraryEntity, PlaybackEntity, PlaybackState, Step};
 use crate::platform::*;
+use crate::shell::ShellEntity;
 
 use super::RootView;
 
@@ -72,7 +74,7 @@ impl RootView {
         }
     }
 
-    /// 统一播放入口：本地曲目直交播放实体，插件队列曲目在后台解析最新流地址后交由原生音频引擎。
+    /// 统一播放入口，本地曲目直交播放实体，插件队列曲目在后台解析最新流地址后交由原生音频引擎。
     pub(super) fn play_track_or_plugin(&mut self, track: Track, cx: &mut Context<Self>) {
         if track.plugin_origin().is_some() {
             self.play_plugin_track_at(track, Duration::ZERO, cx);
@@ -327,5 +329,76 @@ impl RootView {
                 cx,
             );
         });
+    }
+
+    /// 按曲目串行同步插件红心。等待期间用户再次点击只更新任务里的最新意图，
+    /// 本次请求完成后再补发一次，保证远端最终状态与界面一致。
+    pub(super) fn spawn_plugin_like_sync(&mut self, id: TrackId, cx: &mut Context<Self>) {
+        let Some(job) = self.plugin_like_jobs.get(&id) else {
+            return;
+        };
+        let plugin_id = job.plugin_id.clone();
+        let item_id = job.item_id.clone();
+        let initial = job.desired;
+        let Some(host) = self.plugin_host.clone() else {
+            self.plugin_like_jobs.remove(&id);
+            return;
+        };
+        let source_name = crate::components::plugin_page::plugin_display_name(&host, &plugin_id);
+        let library = self.library.clone();
+        let shell = self.shell.clone();
+        let toast = self.toast.clone();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let mut desired = initial;
+            loop {
+                let sent = desired;
+                let sync_host = Arc::clone(&host);
+                let sync_plugin = plugin_id.clone();
+                let sync_item = item_id.clone();
+                let result = executor
+                    .spawn(async move { sync_host.sync_like(&sync_plugin, &sync_item, sent) })
+                    .await;
+                let next = this.update(cx, |this, cx| match result {
+                    Ok(()) => {
+                        let _ = shell.update(cx, ShellEntity::bump_plugin_catalog);
+                        let msg = if sent {
+                            format!("已同步到{source_name}「我喜欢的音乐」")
+                        } else {
+                            format!("已从{source_name}「我喜欢的音乐」移除")
+                        };
+                        toast.update(cx, |toast, cx| toast.show_plain(msg, cx));
+                        // 请求期间用户又改了回去，保留任务并补发最新意图。
+                        if let Some(job) = this.plugin_like_jobs.get(&id)
+                            && job.desired != sent
+                        {
+                            desired = job.desired;
+                            return Some(());
+                        }
+                        this.plugin_like_jobs.remove(&id);
+                        None
+                    }
+                    Err(error) => {
+                        // 失败时远端仍是本轮请求前的状态，界面回滚到 `!sent` 即与之一致；
+                        // 期间积攒的新意图不再补发，避免基于错误前提继续翻转。
+                        library.update(cx, |lib, cx| {
+                            lib.set_remote_like(id, !sent, cx);
+                        });
+                        let reason =
+                            crate::components::plugin_page::format_plugin_host_error(&error);
+                        toast.update(cx, |toast, cx| {
+                            toast.show_plain(format!("同步到{source_name}喜欢失败：{reason}"), cx);
+                        });
+                        this.plugin_like_jobs.remove(&id);
+                        None
+                    }
+                });
+                match next {
+                    Ok(Some(())) => {}
+                    _ => break,
+                }
+            }
+        })
+        .detach();
     }
 }

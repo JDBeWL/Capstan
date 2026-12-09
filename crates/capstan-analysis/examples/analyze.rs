@@ -1,5 +1,5 @@
 //! 单首曲目分析诊断工具。
-//! 用法：`cargo run -p capstan-analysis --release --example analyze -- <audio-file>`
+//! 用法为 `cargo run -p capstan-analysis --release --example analyze -- <audio-file>`
 
 use std::path::PathBuf;
 use std::time::Instant;

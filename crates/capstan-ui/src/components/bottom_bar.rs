@@ -43,7 +43,7 @@ impl BottomBar {
         volume: Entity<VolumeControl>,
         cx: &mut Context<Self>,
     ) -> Self {
-        // 模式按钮、播放模式与队列状态都由 `change_subscriptions` 里的目录/队列/浏览
+        // 模式按钮、播放模式与队列状态都由 `change_subscriptions` 里的目录、队列、浏览
         // 子实体通知；曲库自身不再 `notify`，无需再观察它。
         let shell_sub = cx.observe(&shell, |_, _, cx| cx.notify());
         // 设备变化、换曲与缓冲状态变化时刷新底栏（驱动 LIVE 与缓冲状态徽章），仍避开 10Hz 进度通知。
@@ -58,7 +58,7 @@ impl BottomBar {
                 cx.notify();
             }
         });
-        // 收藏/关注走独立信号，避免扫描或队列通知牵连底栏。
+        // 收藏与关注走独立信号，避免扫描或队列通知牵连底栏。
         let user_sub = library
             .read(cx)
             .user_data()
@@ -184,7 +184,7 @@ impl Render for BottomBar {
                 theme::chrome()
             })
             .when(theme::is_industrial(), |bar| {
-                // 用绝对定位的细线，不用 `border_t_1`：边框占掉的是 64px 高度里的 1px，
+                // 用绝对定位的细线，不用 `border_t_1`，因为边框占掉的是 64px 高度里的 1px，
                 // 底栏内容（进度条、封面、播控）会整体下移，和另外两套风格对不齐。
                 bar.child(
                     div()
@@ -209,7 +209,7 @@ impl Render for BottomBar {
             remote: is_remote,
         };
 
-        // 视图类操作：歌词、队列、正在播放、设备。单行与两行布局都摆在右端。
+        // 视图类操作包括歌词、队列、正在播放、设备。单行与两行布局都摆在右端。
         let actions = |window: &mut Window, cx: &mut App| {
             let lyrics = crate::common::button::IconButton::new("bar-lyrics", Glyph::Lyrics)
                 .label(if lyrics_open {
@@ -275,41 +275,7 @@ impl Render for BottomBar {
                 .items_center()
                 .justify_end()
                 .gap(px(4.))
-                .when(buffering, |row| {
-                    let label = match buffered_ratio
-                        .map(|ratio| (ratio.clamp(0.0, 1.0) * 100.0).round() as u32)
-                    {
-                        Some(pct) if pct > 0 => format!("缓冲 {pct}%"),
-                        _ => "缓冲中".to_owned(),
-                    };
-                    row.child(
-                        div()
-                            .flex_none()
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(px(theme::radius_sm()))
-                            .bg(theme::elevated())
-                            .border_1()
-                            .border_color(theme::border())
-                            .text_color(theme::text_muted())
-                            .text_size(px(theme::FONT_CAPTION - 1.0))
-                            .child(label),
-                    )
-                })
-                .when(live, |row| {
-                    row.child(
-                        div()
-                            .flex_none()
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(px(theme::radius_sm()))
-                            .bg(theme::accent())
-                            .text_color(theme::text_on_accent())
-                            .text_size(px(theme::FONT_CAPTION - 1.0))
-                            .font_weight(theme::WEIGHT_BUTTON)
-                            .child("LIVE"),
-                    )
-                })
+                .children(status_badges(buffering, buffered_ratio, live))
                 .child(lyrics)
                 .child(queue)
                 .child(now_playing)
@@ -325,13 +291,15 @@ impl Render for BottomBar {
             .child(self.seek.clone());
 
         if compact {
-            // 精简版：左侧曲目身份（点一下进歌词页），中间三个播控，右侧音量、队列与「更多」。
+            // 精简版左侧放曲目身份（点一下进歌词页），中间三个播控，右侧音量、队列与「更多」。
             // 左右两侧都是等宽的弹性区，播控因此严格居中；低频开关仍在「更多」里。
             let right = div()
                 .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(theme::GAP_XS))
+                // 精简布局同样要显示缓冲进度与 LIVE，否则窄窗下看不出播放状态。
+                .children(status_badges(buffering, buffered_ratio, live))
                 .child(self.volume.clone())
                 .child(queue_button(
                     self.shell.clone(),
@@ -448,7 +416,7 @@ fn transport_mode_button(
     active: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    // 开启态用 trace 而不是 accent：终末地浅色下 accent 是纯信号黄，压在近白底栏上看不清；
+    // 开启态用 trace 而不是 accent。终末地浅色下 accent 是纯信号黄，压在近白底栏上看不清；
     // trace 在浅色取墨、深色取黄，另外两套主题与 accent 同色。
     let active_color = theme::trace();
     let mut button = div()
@@ -506,6 +474,55 @@ fn transport_mode_button(
         .aria_label(label)
         .tooltip(crate::common::tooltip::builder(label))
         .into_any_element()
+}
+
+/// 缓冲进度与 LIVE 徽标。完整布局与精简布局共用，窄窗下也必须能看出正在缓冲
+/// 还是直播。两者都不显示时返回 `None`，避免空元素在 flex 间距里占位。
+fn status_badges(buffering: bool, buffered_ratio: Option<f32>, live: bool) -> Option<AnyElement> {
+    if !buffering && !live {
+        return None;
+    }
+    let label = match buffered_ratio.map(|ratio| (ratio.clamp(0.0, 1.0) * 100.0).round() as u32) {
+        Some(pct) if pct > 0 => format!("缓冲 {pct}%"),
+        _ => "缓冲中".to_owned(),
+    };
+    Some(
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .when(buffering, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(theme::radius_sm()))
+                        .bg(theme::elevated())
+                        .border_1()
+                        .border_color(theme::border())
+                        .text_color(theme::text_muted())
+                        .text_size(px(theme::FONT_CAPTION - 1.0))
+                        .child(label),
+                )
+            })
+            .when(live, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(theme::radius_sm()))
+                        .bg(theme::accent())
+                        .text_color(theme::text_on_accent())
+                        .text_size(px(theme::FONT_CAPTION - 1.0))
+                        .font_weight(theme::WEIGHT_BUTTON)
+                        .child("LIVE"),
+                )
+            })
+            .into_any_element(),
+    )
 }
 
 /// 底栏模式键的当前状态。
@@ -582,7 +599,7 @@ fn smart_mix_button(
     })
 }
 
-/// 单行布局的居中播控组：模式键分列播控两侧，整组左右对称，播放键落在正中。
+/// 单行布局的居中播控组，模式键分列播控两侧，整组左右对称，播放键落在正中。
 fn center_transport_group(
     transport: Entity<Transport>,
     library: &Entity<LibraryEntity>,
@@ -660,7 +677,7 @@ fn more_button(
     })
 }
 
-/// 「更多」面板：随机、循环、智能混排、收藏、音量与输出设备。
+/// 「更多」面板包含随机、循环、智能混排、收藏、音量与输出设备。
 /// 音量不拆成几个档位，直接把底栏那份滑杆搬进来，手感与宽屏一致。
 fn more_menu(
     menu: PopupMenu,

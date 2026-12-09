@@ -76,7 +76,20 @@ impl TrackDecoder {
             return Ok((Self::open(path)?, None, None));
         }
         let opened = input.open_progressive_hooks(cancel, on_progress, prepare_token)?;
-        let decoder = SymphoniaDecoder::new_with_opened_source(input, opened.source)?;
+        let decoder = match SymphoniaDecoder::new_with_opened_source(input, opened.source) {
+            Ok(decoder) => decoder,
+            Err(err) => {
+                // 探测失败通常意味着 CDN 返回了 HTML 错误页等脏响应。必须立刻取消后台下载，
+                // 否则整个错误页面会被下完并原子转正成 `.media`，污染缓存。
+                if let Some(download) = &opened.download {
+                    download.cancel();
+                }
+                if let Some(abort) = &opened.reader_abort {
+                    abort.abort();
+                }
+                return Err(err);
+            }
+        };
         Ok((
             Self::Symphonia(decoder),
             opened.download,

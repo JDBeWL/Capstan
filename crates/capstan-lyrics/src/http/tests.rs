@@ -354,6 +354,31 @@ fn timeout_and_connection_errors_are_distinct() {
     ));
 }
 
+/// 默认 `RequestControl` 没有截止时间，但响应体读取仍必须有总时长兜底；
+/// 调用方给了更早的截止时间时以调用方为准。
+#[test]
+fn slow_response_is_cut_by_the_request_deadline() {
+    let server = TestServer::start();
+    Mock::given(path("/slow-drip"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("{}")
+                .set_delay(Duration::from_millis(800)),
+        )
+        .mount_sync(&server);
+    let client = HttpClient::for_test(&server.uri());
+    let control = RequestControl::with_deadline(Instant::now() + Duration::from_millis(100));
+    let started = Instant::now();
+    let result = client.bytes_with_control(
+        LyricProvider::QqMusic,
+        client.client.get(format!("{}/slow-drip", server.uri())),
+        SEARCH_CAP,
+        &control,
+    );
+    assert!(matches!(result, Err(LyricsError::Timeout)));
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
 #[derive(Default)]
 struct Traffic {
     starts: Mutex<Vec<Instant>>,

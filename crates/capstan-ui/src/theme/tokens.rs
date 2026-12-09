@@ -205,7 +205,7 @@ fn with_fonts<R>(read: impl FnOnce(&FontBundle) -> R) -> R {
     })
 }
 
-/// 界面字体。两套风格共用内置 Saira 静态字重，Shittim 中文优先回退圆体/静宽黑体。
+/// 界面字体。两套风格共用内置 Saira 静态字重，Shittim 中文优先回退圆体或静宽黑体。
 pub fn ui_font() -> Font {
     with_fonts(|fonts| fonts.ui.clone())
 }
@@ -303,7 +303,7 @@ pub fn radius_sm() -> f32 {
     }
 }
 
-/// 高频工具栏、分段器与色票使用的正交圆角：常规主题 8px，Endfield 保持直角。
+/// 高频工具栏、分段器与色票使用的正交圆角，常规主题 8px，Endfield 保持直角。
 pub fn radius_controls() -> f32 {
     if is_industrial() {
         0.0

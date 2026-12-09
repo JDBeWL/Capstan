@@ -24,7 +24,7 @@ const CONTROL_BLOCK_FRAMES: u64 = 64;
 const SLOT_POLL_FRAMES: u64 = 64;
 
 /// 预载的一段音源。已按输出设备的采样率与声道数对齐；
-/// 携带非零长度混音计划时，在构造阶段（控制/加载线程）即预构建全部双轨 DSP 与缓冲，
+/// 携带非零长度混音计划时，在构造阶段（控制与加载线程）即预构建全部双轨 DSP 与缓冲，
 /// 避免到达触发帧时在播放链路上临时分配。
 pub struct Segment {
     kind: SegmentKind,
@@ -607,7 +607,7 @@ impl GaplessSource {
                 mix.b_trim.is_active().then_some(mix.b_trim),
             ),
             SegmentKind::Overlap(mut overlap) => {
-                // A 轨在到达触发帧之前已耗尽：直接进入 B 轨并立即释放变速适配器。
+                // A 轨在到达触发帧之前已耗尽，直接进入 B 轨并立即释放变速适配器。
                 if let TrackSource::Stretched(ref mut adapter) = overlap.next {
                     adapter.begin_release();
                 }
@@ -790,7 +790,7 @@ impl PcmStream for GaplessSource {
     fn read_interleaved(&mut self, out: &mut [f32]) -> usize {
         let mut written = 0;
         while written < out.len() {
-            // 单轨直通快路径：无重叠、无响度补偿、对齐帧边界时按块拉取，减少每样本分支与虚分发。
+            // 单轨直通快路径，无重叠、无响度补偿、对齐帧边界时按块拉取，减少每样本分支与虚分发。
             if self.overlap.is_none()
                 && self.active_trim.is_none()
                 && self.channel_index == 0

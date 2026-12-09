@@ -26,7 +26,7 @@ const MAX_ASSET_DEPTH: usize = 4;
 static ACTIVE: RwLock<Option<Arc<ActiveTheme>>> = RwLock::new(None);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static ASSETS: RwLock<BTreeMap<String, Arc<[u8]>>> = RwLock::new(BTreeMap::new());
-/// 当前资产表对应的包指纹。根目录、清单大小/修改时间或 assets 目录变化时才重载。
+/// 当前资产表对应的包指纹。根目录、清单大小与修改时间或 assets 目录变化时才重载。
 type AssetStamp = (PathBuf, u64, u128, u128);
 static ASSET_STAMP: RwLock<Option<AssetStamp>> = RwLock::new(None);
 
@@ -45,7 +45,7 @@ pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// 一次切换后的完整主题状态。克隆成本很低：令牌是 `Copy`，几何/动效是小结构体。
+/// 一次切换后的完整主题状态。克隆成本很低，令牌是 `Copy`，几何、动效是小结构体。
 #[derive(Clone, Debug)]
 pub struct ActiveTheme {
     pub id: String,
@@ -356,7 +356,7 @@ fn theme_appearance(mode: Appearance) -> capstan_theme::Appearance {
     }
 }
 
-/// 主题包资产指纹：根目录、清单大小/修改时间、assets 目录修改时间。
+/// 主题包资产指纹，包含根目录、清单大小与修改时间、assets 目录修改时间。
 fn asset_stamp(root: &Path) -> AssetStamp {
     let manifest = root.join("theme.toml");
     let manifest_len = fs::metadata(&manifest).map_or(0, |metadata| metadata.len());
@@ -382,7 +382,7 @@ fn install_assets(root: &Path) {
         Ok(guard) => guard.as_ref() == Some(&stamp),
         Err(poison) => poison.into_inner().as_ref() == Some(&stamp),
     };
-    // 切变体/明暗会重复调用激活，但资产与这两者无关；包没变化就直接复用，
+    // 切变体或明暗会重复调用激活，但资产与这两者无关；包没变化就直接复用，
     // 避免每次重新读盘并让所有贴图缓存失效重建。
     if unchanged {
         return;

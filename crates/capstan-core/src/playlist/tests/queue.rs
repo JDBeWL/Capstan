@@ -442,6 +442,38 @@ fn sorting_by_bpm_prefers_analyzed_over_tag_and_puts_unknown_last() {
     );
 }
 
+/// 同 BPM 平局按标题大小写不敏感比较；未知 BPM 一律排最后，彼此之间也按折叠标题决序。
+#[test]
+fn sorting_by_bpm_breaks_ties_case_insensitively_and_keeps_unknown_last() {
+    let with_bpm = |n: usize, title: &str, bpm: Option<f32>| {
+        let mut t = titled(n, title);
+        t.bpm_tag = bpm;
+        t
+    };
+
+    // 索引依次为 0=zeta(120)、1=Alpha(120)、2=beta(120)、3=Charlie(未知)、4=delta(未知)、5=Echo(90)。
+    let tracks = vec![
+        with_bpm(0, "zeta", Some(120.0)),
+        with_bpm(1, "Alpha", Some(120.0)),
+        with_bpm(2, "beta", Some(120.0)),
+        with_bpm(3, "Charlie", None),
+        with_bpm(4, "delta", None),
+        with_bpm(5, "Echo", Some(90.0)),
+    ];
+    let ids: Vec<TrackId> = tracks.iter().map(|t| t.id).collect();
+
+    let mut playlist = Playlist::new();
+    playlist.push(tracks);
+    playlist.sort_by(SortKey::Bpm);
+
+    let ordered: Vec<TrackId> = playlist.tracks().iter().map(|t| t.id).collect();
+    assert_eq!(
+        ordered,
+        vec![ids[5], ids[1], ids[2], ids[0], ids[3], ids[4]],
+        "90 最前；120 三首按折叠标题 alpha/beta/zeta；未知按 charlie/delta 排在最后"
+    );
+}
+
 /// 文件被换掉之后，上一份音频的分析 BPM 必须能整条丢掉，
 /// 否则 BPM 排序会按一首已经不存在的节奏排位置。
 #[test]

@@ -50,7 +50,7 @@ struct AssetMeta {
     bytes: Arc<[u8]>,
     w: u32,
     h: u32,
-    /// 9-slice / 3-slice 边框像素：`[left, top, right, bottom]`。
+    /// 9-slice 与 3-slice 边框像素，顺序为 `[left, top, right, bottom]`。
     borders: [u32; 4],
 }
 
@@ -377,7 +377,7 @@ pub(crate) fn bake_pixels(rgba: &mut [u8], mode: BakeMode) {
             }
             BakeMode::SurfaceAdaptive { dark } => {
                 if dark {
-                    // 将浅灰/纯白面板晶格映射至 Plana 深炭灰区间，去除蓝偏并避免纯黑。
+                    // 将浅灰与纯白面板晶格映射至 Plana 深炭灰区间，去除蓝偏并避免纯黑。
                     let luma =
                         (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b))
                             / 255.0;
@@ -589,7 +589,7 @@ fn get_theme_image_scaled(
         (snap(width), snap(height))
     });
     let generation = crate::theme::runtime::generation();
-    // 与 `ASSET_CACHE` 同理：旧代次的缩放/切片结果在换主题后不会再被命中。
+    // 与 `ASSET_CACHE` 同理，旧代次的缩放、切片结果在换主题后不会再被命中。
     let stale = THEME_ASSET_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let mut stale = Vec::new();
@@ -942,8 +942,8 @@ pub fn plate_bake() -> BakeMode {
     }
 }
 
-/// 当前主题是否能为该内置贴图提供可绘制来源：优先同名槽位，其次包内同名资产。
-/// 第三方贴图主题不一定携带 Shittim 的整套贴图，调用方据此退回纯色/描边样式。
+/// 当前主题是否能为该内置贴图提供可绘制来源，优先同名槽位，其次包内同名资产。
+/// 第三方贴图主题不一定携带 Shittim 的整套贴图，调用方据此退回纯色或描边样式。
 #[must_use]
 pub fn available(asset: AssetId) -> bool {
     asset
@@ -1117,7 +1117,7 @@ pub fn icon_asset(asset: AssetId, bake: BakeMode, size_px: f32) -> AnyElement {
     .into_any_element()
 }
 
-/// 在绝对定位区域右侧靠底/靠边按纵横比铺入斜切晶格浪纹（`BG2`）。
+/// 在绝对定位区域右侧靠底或靠边按纵横比铺入斜切晶格浪纹（`BG2`）。
 pub fn wave_overlay(dark: bool, alpha: u8) -> AnyElement {
     let bake = if dark {
         BakeMode::Tint {

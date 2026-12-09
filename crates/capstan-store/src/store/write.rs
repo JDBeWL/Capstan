@@ -1,4 +1,4 @@
-//! 曲库 SQLite 写路径：曲目增量、关联表与封面索引。
+//! 曲库 SQLite 写路径，涉及曲目增量、关联表与封面索引。
 
 use super::*;
 
@@ -8,7 +8,7 @@ pub(crate) fn write_track_delta(
     deletes: &[TrackId],
 ) -> Result<usize, StoreError> {
     let mut bytes = 0usize;
-    // 先删后写：`tracks.path` 有 UNIQUE 约束，同一路径换了 TrackId（远程曲目身份升级、
+    // 先删后写，因为 `tracks.path` 有 UNIQUE 约束，同一路径换了 TrackId（远程曲目身份升级、
     // 文件改名后重新导入）时，先 upsert 会撞上旧行的 path，导致整批写入失败。
     if !deletes.is_empty() {
         let mut delete = conn.prepare("DELETE FROM tracks WHERE id = ?1")?;
@@ -17,24 +17,13 @@ pub(crate) fn write_track_delta(
         }
     }
     if !upserts.is_empty() {
+        // `INSERT OR REPLACE`。同一批里两首曲目互换 `path` 时，按 id 的 UPDATE 会先撞上
+        // 对方仍占着的旧路径，触发 UNIQUE 失败并丢掉整批保存。REPLACE 先删冲突行再插入，
+        // 冲突行仍在同一批里稍后写回，因此互换也能一次成功。
         let mut insert = conn.prepare(
-            "INSERT INTO tracks
+            "INSERT OR REPLACE INTO tracks
                  (id, path, import_seq, payload, title, artist, album, duration_ms, stamp_mtime, stamp_size, bpm_tag, source_kind, source_url, is_live)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-             ON CONFLICT(id) DO UPDATE SET
-                 path = excluded.path,
-                 import_seq = excluded.import_seq,
-                 payload = excluded.payload,
-                 title = excluded.title,
-                 artist = excluded.artist,
-                 album = excluded.album,
-                 duration_ms = excluded.duration_ms,
-                 stamp_mtime = excluded.stamp_mtime,
-                 stamp_size = excluded.stamp_size,
-                 bpm_tag = excluded.bpm_tag,
-                 source_kind = excluded.source_kind,
-                 source_url = excluded.source_url,
-                 is_live = excluded.is_live",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         )?;
         for (track, seq) in upserts {
             let payload = serde_json::to_string(track)?;
@@ -96,7 +85,7 @@ pub(crate) fn ensure_track_columns(conn: &Connection) -> Result<(), StoreError> 
             }
         }
 
-        // 新库建表时已带全部列，或旧库已补过列：不需要读取/回写任何曲目。
+        // 新库建表时已带全部列，或旧库已补过列。不需要读取或回写任何曲目。
         if !added_any {
             conn.execute_batch(
                 "CREATE INDEX IF NOT EXISTS tracks_artist_idx ON tracks(artist);
@@ -199,24 +188,11 @@ pub(crate) fn write_tracks(
 
     let mut bytes = 0usize;
     {
+        // 同批互换 `path` 同样依赖 REPLACE 先删冲突行，见 `write_track_delta`。
         let mut insert = conn.prepare(
-            "INSERT INTO tracks
+            "INSERT OR REPLACE INTO tracks
                  (id, path, import_seq, payload, title, artist, album, duration_ms, stamp_mtime, stamp_size, bpm_tag, source_kind, source_url, is_live)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-             ON CONFLICT(id) DO UPDATE SET
-                 path = excluded.path,
-                 import_seq = excluded.import_seq,
-                 payload = excluded.payload,
-                 title = excluded.title,
-                 artist = excluded.artist,
-                 album = excluded.album,
-                 duration_ms = excluded.duration_ms,
-                 stamp_mtime = excluded.stamp_mtime,
-                 stamp_size = excluded.stamp_size,
-                 bpm_tag = excluded.bpm_tag,
-                 source_kind = excluded.source_kind,
-                 source_url = excluded.source_url,
-                 is_live = excluded.is_live",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         )?;
         for (seq, id) in import_seq.iter().enumerate() {
             let Some(track) = by_id.get(id).copied() else {
@@ -258,7 +234,8 @@ pub(crate) fn write_tracks(
 
 pub(crate) fn write_likes(conn: &Connection, ids: &[TrackId]) -> Result<usize, StoreError> {
     conn.execute("DELETE FROM likes", [])?;
-    let mut insert = conn.prepare("INSERT INTO likes (track_id) VALUES (?1)")?;
+    // 内存侧可能因为重复点击带上重复 id；OR IGNORE 让整批继续，而不是撞主键后清空入库失败。
+    let mut insert = conn.prepare("INSERT OR IGNORE INTO likes (track_id) VALUES (?1)")?;
     for id in ids {
         insert.execute([id_to_sql(*id)])?;
     }
@@ -267,7 +244,7 @@ pub(crate) fn write_likes(conn: &Connection, ids: &[TrackId]) -> Result<usize, S
 
 pub(crate) fn write_follows(conn: &Connection, names: &[String]) -> Result<usize, StoreError> {
     conn.execute("DELETE FROM follows", [])?;
-    let mut insert = conn.prepare("INSERT INTO follows (name) VALUES (?1)")?;
+    let mut insert = conn.prepare("INSERT OR IGNORE INTO follows (name) VALUES (?1)")?;
     for name in names {
         insert.execute([name])?;
     }
@@ -276,7 +253,8 @@ pub(crate) fn write_follows(conn: &Connection, names: &[String]) -> Result<usize
 
 pub(crate) fn write_recents(conn: &Connection, ids: &[TrackId]) -> Result<usize, StoreError> {
     conn.execute("DELETE FROM recents", [])?;
-    let mut insert = conn.prepare("INSERT INTO recents (track_id, position) VALUES (?1, ?2)")?;
+    let mut insert =
+        conn.prepare("INSERT OR IGNORE INTO recents (track_id, position) VALUES (?1, ?2)")?;
     for (position, id) in ids.iter().enumerate() {
         let Ok(position) = i64::try_from(position) else {
             continue;
@@ -371,7 +349,30 @@ pub(crate) fn prune_analysis<S: std::hash::BuildHasher>(
     Ok(0)
 }
 
-/// 封面缩略图索引：按曲目指纹查内容哈希。冷启动命中时免开音频容器。
+/// 删除没有对应曲目的封面索引与分析行。读取路径永远先查 `tracks`/`analysis_summary`，
+/// 这些行只会一直占空间。曲库为空时不按 id 清理，避免把整张表当成孤儿。
+pub(crate) fn prune_orphan_rows(conn: &Connection) -> Result<usize, StoreError> {
+    // `analysis_detail` 没有 summary 就无法被 JOIN 读到，无论曲库是否为空都可删。
+    let mut removed = conn.execute(
+        "DELETE FROM analysis_detail
+         WHERE track_id NOT IN (SELECT track_id FROM analysis_summary)",
+        [],
+    )?;
+    let known: i64 = conn.query_row("SELECT count(*) FROM tracks", [], |row| row.get(0))?;
+    if known == 0 {
+        return Ok(removed);
+    }
+    for sql in [
+        "DELETE FROM cover_index WHERE track_id NOT IN (SELECT id FROM tracks)",
+        "DELETE FROM analysis_summary WHERE track_id NOT IN (SELECT id FROM tracks)",
+        "DELETE FROM analysis_detail WHERE track_id NOT IN (SELECT id FROM tracks)",
+    ] {
+        removed += conn.execute(sql, [])?;
+    }
+    Ok(removed)
+}
+
+/// 封面缩略图索引按曲目指纹查内容哈希。冷启动命中时免开音频容器。
 #[allow(dead_code)]
 pub fn cover_index_lookup(
     track_id: TrackId,
@@ -423,7 +424,7 @@ pub(crate) fn cover_index_lookup_in(
     Ok(raw.map(|value| u64::from_ne_bytes(value.to_ne_bytes())))
 }
 
-/// 封面索引的一行：曲目、修改时间、文件大小与内容哈希。
+/// 封面索引的一行由曲目、修改时间、文件大小与内容哈希组成。
 pub(crate) type CoverIndexRow = (TrackId, Option<u64>, Option<u64>, u64);
 
 pub(crate) fn cover_index_load_all_in(conn: &Connection) -> Result<Vec<CoverIndexRow>, StoreError> {

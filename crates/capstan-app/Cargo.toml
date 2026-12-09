@@ -13,11 +13,14 @@ path = "src/main.rs"
 [dependencies]
 capstan-ui = { workspace = true }
 capstan-audio = { workspace = true }
-capstan-audio-exclusive = { path = "../capstan-audio-exclusive" }
+capstan-audio-exclusive = { workspace = true }
 capstan-plugin-api = { workspace = true }
 capstan-plugin-host = { workspace = true }
 capstan-plugin-wasm = { workspace = true }
 log = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
 
 [build-dependencies]
 toml = { workspace = true }

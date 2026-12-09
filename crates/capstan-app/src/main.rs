@@ -3,6 +3,7 @@
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
 mod keymap;
+mod single_instance;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -64,7 +65,33 @@ fn main() {
             return;
         };
 
-        // 安全模式与启动崩溃循环保护：连续异常退出或 `--safe-mode` 自动停用全部第三方插件。
+        // 「用本应用打开」传入的路径。必须在单实例判断前收集，第二实例要把它转交给主实例。
+        let initial: Vec<PathBuf> = std::env::args_os()
+            .skip(1)
+            .filter(|arg| arg != "--safe-mode")
+            .map(PathBuf::from)
+            .filter(|path| path.exists())
+            .collect();
+
+        // 单实例互斥。两个进程共享同一数据目录会并发争抢 SQLite 与 JSON 状态。
+        // 主实例的互斥句柄必须活到进程结束，因此 `instance` 留在本作用域（不能移进
+        // 开窗闭包，闭包返回即 drop）。第二实例的路径已投递，直接退出。
+        let instance = match single_instance::SingleInstance::acquire(&data_dir, &initial) {
+            single_instance::Acquire::Primary(instance) => Some(instance),
+            single_instance::Acquire::AlreadyRunning => {
+                log::info!("已有 Capstan 实例在运行，已将启动参数转交给它");
+                return;
+            }
+            single_instance::Acquire::Unavailable(error) => {
+                log::warn!("单实例锁不可用（{error}），按无保护方式继续启动");
+                None
+            }
+        };
+        let import_queue = instance
+            .as_ref()
+            .map(|instance| instance.queue_dir().to_owned());
+
+        // 安全模式与启动崩溃循环保护，连续异常退出或 `--safe-mode` 自动停用全部第三方插件。
         let (startup_guard, safe_mode) =
             StartupCrashGuard::begin_startup(&data_dir, std::env::args_os());
         let safe_mode_enabled = safe_mode.enabled;
@@ -118,14 +145,28 @@ fn main() {
             });
 
             // 命令行给的路径直接导入，也是「用本应用打开」的落点。
-            let initial: Vec<PathBuf> = std::env::args_os()
-                .skip(1)
-                .filter(|arg| arg != "--safe-mode")
-                .map(PathBuf::from)
-                .filter(|path| path.exists())
-                .collect();
             if !initial.is_empty() {
                 view.update(cx, |view, cx| view.import(initial, cx));
+            }
+
+            // 已有实例时，后启动的进程把路径写进投递目录。这里轮询取回并导入；
+            // 读目录放到后台线程，UI 线程只做合并与重绘。
+            if let Some(queue_dir) = import_queue {
+                let weak = view.downgrade();
+                let executor = cx.background_executor().clone();
+                cx.spawn(async move |async_cx| {
+                    loop {
+                        let dir = queue_dir.clone();
+                        let paths = executor
+                            .spawn(async move { single_instance::drain_queue(&dir) })
+                            .await;
+                        if !paths.is_empty() {
+                            let _ = weak.update(async_cx, |view, cx| view.import(paths, cx));
+                        }
+                        executor.timer(single_instance::POLL_INTERVAL).await;
+                    }
+                })
+                .detach();
             }
 
             // 窗口根必须包一层组件库的 Root，否则主题、浮层、焦点陷阱拿不到 Context。
@@ -133,7 +174,7 @@ fn main() {
         });
         match open_result {
             Ok(_) => {
-                // 自动安全模式只是临时降级：插件已被全部停用，若本次启动能正常退出，
+                // 自动安全模式只是临时降级，插件已被全部停用，若本次启动能正常退出，
                 // 就清零崩溃计数，下次启动重新尝试正常模式。显式 `--safe-mode` 则保留
                 // 计数，避免一次安全模式下的正常退出掩盖上一轮插件崩溃。
                 if !safe_mode_enabled || safe_mode_auto {
@@ -147,7 +188,7 @@ fn main() {
                         close_guard.mark_healthy();
                     }));
 
-                    // 窗口打开不等于启动稳定：插件宿主的后台实例化、首屏渲染与网络探测仍在进行。
+                    // 窗口打开不等于启动稳定，插件宿主的后台实例化、首屏渲染与网络探测仍在进行。
                     // 给一段观察期后再清零崩溃计数，后台线程导致的崩溃仍然计入下次安全模式判定。
                     std::thread::spawn(move || {
                         std::thread::sleep(std::time::Duration::from_secs(10));
@@ -194,6 +235,9 @@ fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
         // 焦点在别处时混音过渡与滚动会掉到 30 fps，与「歌词页开着就满帧」不符，故关掉这条限制。
         // 绘制仍由脏标记与逐帧回调驱动，窗口没有变化时不会凭空出帧，关掉限流不等于空转。
         inactive_frame_interval: None,
+        // Linux 的窗口管理器默认画服务端标题栏，会和自绘顶栏叠成两条。请求客户端
+        // 装饰；Windows / macOS 会忽略这个字段，各自沿用透明标题栏方案。
+        window_decorations: Some(WindowDecorations::Client),
         titlebar: Some(TitlebarOptions {
             // `appears_transparent: true` 关闭系统标题栏，仅 macOS 与 Windows 支持。
             // 拖拽与窗口控件仍由 GPUI 应答。
@@ -224,7 +268,7 @@ fn visible_areas(cx: &App) -> Vec<(f32, f32, f32, f32)> {
 
 #[cfg(test)]
 mod tests {
-    // 不用 `use super::*`：`platform::*` 里带进来的 gpui `test` 宏会遮蔽内置 `#[test]`。
+    // 不用 `use super::*`，`platform::*` 里带进来的 gpui `test` 宏会遮蔽内置 `#[test]`。
     use super::window_options;
     use capstan_ui::platform::{Bounds, point, px, size};
 

@@ -191,11 +191,11 @@ pub(crate) fn fetch(
 
     let mut original = None;
     let mut source_format = SourceFormat::Qrc;
-    if let Some(content) = envelope
+    if let Some(text) = envelope
         .content
         .as_deref()
-        .filter(|text| !text.trim().is_empty() && text.len() <= MAX_ENCRYPTED_QRC_BYTES)
-        && let Some(text) = lyrics_helper::decrypt_qrc(content)
+        .filter(|text| !text.trim().is_empty())
+        .and_then(decrypt_qrc_bounded)
     {
         if contains_forbidden_xml(&text) {
             return Err(forbidden_xml_error());
@@ -317,13 +317,21 @@ fn decode_lrc_payload(raw: &str) -> Result<Lyrics, LyricsError> {
     parse_helper(&text, lyrics_helper::LyricsRawTypes::Lrc)
 }
 
+/// 解开 QRC 压缩载荷并校验解压结果上限。
+///
+/// QRC 载荷依次经过十六进制解码、3DES 解密与 zlib 解压。这里用带输出上限的
+/// 本实现替代 `lyrics_helper::decrypt_qrc`，避免恶意高压缩比载荷在读入内存后
+/// 才被判断超限。
+fn decrypt_qrc_bounded(raw: &str) -> Option<String> {
+    if raw.len() > MAX_ENCRYPTED_QRC_BYTES {
+        return None;
+    }
+    crate::decompress::qrc_decrypt_limited(raw).ok()
+}
+
 fn parse_auxiliary(raw: &str, encrypted: bool) -> Option<Lyrics> {
     let text = if encrypted {
-        // 压缩载荷先限长：base64 解压后可膨胀数百倍，是典型的资源耗尽点。
-        if raw.len() > MAX_ENCRYPTED_QRC_BYTES {
-            return None;
-        }
-        lyrics_helper::decrypt_qrc(raw)?
+        decrypt_qrc_bounded(raw)?
     } else {
         raw.to_owned()
     };
@@ -497,6 +505,17 @@ mod tests {
             assert!(body.contains(field), "missing form field {field}: {body}");
         }
         assert!(!body.contains("songmid"));
+    }
+
+    #[test]
+    fn qrc_payload_beyond_input_cap_is_dropped() {
+        let oversized = "ab".repeat(MAX_ENCRYPTED_QRC_BYTES / 2 + 1);
+        assert!(super::decrypt_qrc_bounded(&oversized).is_none());
+    }
+
+    #[test]
+    fn qrc_sample_decrypts_within_the_size_limit() {
+        assert!(super::decrypt_qrc_bounded(crate::test_fixtures::QRC_SAMPLE).is_some());
     }
 
     #[test]

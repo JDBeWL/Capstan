@@ -74,7 +74,7 @@ impl QueuePanel {
         plugin_host: Option<Arc<PluginHostManager>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        // 队列增删与定位由 `QueueEntity` 订阅处理；目录/浏览变化由
+        // 队列增删与定位由 `QueueEntity` 订阅处理；目录、浏览变化由
         // `change_subscriptions` 覆盖。曲库自身不再 `notify`。
         let queue_sub = library.read(cx).queue_entity().map(|signal| {
             cx.subscribe(&signal, |this, _, _, cx| {

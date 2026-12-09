@@ -33,12 +33,12 @@ impl SnapshotView {
 }
 
 /// 播放状态的无锁快照。音频线程写入，渲染线程随时无锁读取。
-/// 内部使用偶数/奇数序列号（seqlock）保护多字段联动写入，并带单调递增的 `track_epoch`。
+/// 内部使用偶数与奇数序列号（seqlock）保护多字段联动写入，并带单调递增的 `track_epoch`。
 #[derive(Debug)]
 pub struct Snapshot {
-    /// 序列锁：偶数为稳定态，奇数为写入中。单写多读无需互斥量。
+    /// 序列锁，偶数为稳定态，奇数为写入中。单写多读无需互斥量。
     seq: AtomicU64,
-    /// 曲目代次：每次装载新曲、试听混音或无缝/混音换段时递增。
+    /// 曲目代次，每次装载新曲、试听混音或无缝与混音换段时递增。
     track_epoch: AtomicU64,
     position_ms: AtomicU64,
     duration_ms: AtomicU64,
@@ -49,7 +49,7 @@ pub struct Snapshot {
     mixing: AtomicBool,
     /// 混音已走比例，千分比存整数，`0..=1000`。未混音时为 0。
     mix_progress_milli: AtomicU16,
-    /// 当前是否正在缓冲远程/慢速媒体。
+    /// 当前是否正在缓冲远程与慢速媒体。
     buffering: AtomicBool,
     /// 缓冲比例千分比，`0..=1000`；[`BUFFERED_UNKNOWN`] 表示不确定。
     buffered_milli: AtomicU16,

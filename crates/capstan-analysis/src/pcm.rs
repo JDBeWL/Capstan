@@ -87,8 +87,14 @@ where
             let mut read = 0usize;
             for slot in &mut frame_buf {
                 if let Some(sample) = samples.next() {
-                    *slot = sample;
-                    sum += sample;
+                    // 32-bit float 解码可能产出 NaN 与 Inf；直接参与响度计与前缀和会把整段分析
+                    // 污染成非有限值。按静音处理，保证后续 clamp 与评分不会 panic。
+                    if sample.is_finite() {
+                        *slot = sample;
+                        sum += sample;
+                    } else {
+                        *slot = 0.0;
+                    }
                     read += 1;
                 } else {
                     eof = true;

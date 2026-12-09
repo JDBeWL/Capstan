@@ -218,8 +218,8 @@ pub(super) fn toolbar(
     )
 }
 
-/// 轻量 Toggle Pill：关闭态透明底、悬停浮现；开启态学院色柔底 + 描边 + 文字，右侧一点圆灯。
-/// 状态色用 `trace`：终末地浅色下 accent 是纯黄，压在白底上看不清。
+/// 轻量 Toggle Pill。关闭态透明底、悬停浮现；开启态学院色柔底、描边与文字，右侧一点圆灯。
+/// 状态色用 `trace`，终末地浅色下 accent 是纯黄，压在白底上看不清。
 fn toggle_pill(
     id: &'static str,
     glyph: Glyph,
@@ -350,7 +350,7 @@ fn scan_indicator(progress: ScanProgress) -> impl IntoElement {
         div()
             .flex_none()
             .size(px(8.))
-            // trace：终末地浅色取墨，深色取黄；accent 的纯黄在浅色底上是一个看不见的方块。
+            // trace 在终末地浅色取墨、深色取黄；accent 的纯黄在浅色底上是一个看不见的方块。
             .bg(theme::trace())
             .into_any_element()
     };

@@ -180,7 +180,7 @@ impl TrackList {
         // 封面解码完成时要重绘，否则行首占位图一直挂着。
         let observe_covers = cx.observe(&covers, |_, _, cx| cx.notify());
         let observe_settings = cx.observe(&settings, |_, _, cx| cx.notify());
-        // 仅在 BPM/调性列可见时响应分析落地，避免平时产生额外重绘。
+        // 仅在 BPM 与调性列可见时响应分析落地，避免平时产生额外重绘。
         let observe_analysis = cx.observe(&analysis, |this, _, cx| {
             if this.settings.read(cx).settings().auto_mix.enabled
                 || this.library.read(cx).sort_key() == capstan_core::SortKey::Bpm

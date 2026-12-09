@@ -48,7 +48,7 @@ impl UserDataEntity {
         self.followed.merge(follows);
         self.liked_fingerprint = self.liked.fingerprint();
         // 全项目消费方都监听 `UserDataEvent`，这里不能只 `notify` 自身（无人 observe），
-        // 否则首屏读回收藏/关注后各缓存视图不会刷新。
+        // 否则首屏读回收藏与关注后各缓存视图不会刷新。
         cx.emit(UserDataEvent::LikesChanged);
         cx.emit(UserDataEvent::FollowsChanged);
     }

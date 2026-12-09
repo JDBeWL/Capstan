@@ -341,7 +341,7 @@ fn image_fill(image: Arc<RenderImage>, radius: f32) -> AnyElement {
 
 /// 展示曲目的换题时刻。混音跨过一半时展示曲目从 A 换成 B，键随之推进一次，
 /// 视图以它作为曲目信息动画的键；底栏与歌词页因此能在同一拍换题。
-/// 普通切歌同样会推进：那时展示曲目也真的换了。
+/// 普通切歌同样会推进，那时展示曲目也真的换了。
 #[derive(Default)]
 pub struct MetaHandoff {
     shown: Option<TrackId>,
@@ -378,7 +378,7 @@ pub(crate) fn smoothstep(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// 混音期的换碟：前曲保持清晰、缓慢左退并在后半程微暗，后曲从右侧整张推入盖住它。
+/// 混音期的换碟，前曲保持清晰、缓慢左退并在后半程微暗，后曲从右侧整张推入盖住它。
 /// 两张封面始终各自锐利，不叠成脏重影；后曲左缘带一层投影，交接时有明确的层次。
 /// 只由传入的进度驱动，视图不持动画状态；`reduce` 时直接显示后曲。
 pub fn mix_blend_cover(
@@ -494,7 +494,7 @@ impl MixPresence {
     }
 }
 
-/// 混音期悬浮在封面内的玻璃胶囊：三根呼吸音柱 + 极简文案。
+/// 混音期悬浮在封面内的玻璃胶囊，由三根呼吸音柱与极简文案组成。
 /// 文案只在前后 BPM 都已知且不同时展开，避免把工具百分比写进画面。
 /// `compact` 用于底栏那种小封面，只留音柱。
 pub fn mix_capsule(
@@ -649,7 +649,7 @@ pub fn mix_halo(progress: f32, radius: f32, reduce: bool, mixing: bool) -> AnyEl
     .into_any_element()
 }
 
-/// 只淡入、不位移的换内容过渡。歌词列必须用它：正文列矩形被当前句层按帧读取，
+/// 只淡入、不位移的换内容过渡。歌词列必须用它，正文列矩形被当前句层按帧读取，
 /// 纵向位移会让当前句与静态列错位。
 pub fn swap_fade<E>(id: &'static str, seq: u64, duration_ms: u64, reduce: bool, el: E) -> AnyElement
 where

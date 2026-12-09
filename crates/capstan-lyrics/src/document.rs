@@ -166,7 +166,7 @@ fn original_ass_text(line: &LyricLine) -> String {
         return escape_ass(&line.text);
     }
     let start_centis = ass_centis(line.start);
-    // 与 `ass_time` 同源：行尾向下取整，这就是 `Dialogue` 真实的长度。
+    // 与 `ass_time` 同源，行尾向下取整，这就是 `Dialogue` 真实的长度。
     let span = ass_centis(line.end.max(line.start)).saturating_sub(start_centis);
     let offset = |time: Duration| ass_centis(time).saturating_sub(start_centis).min(span);
 

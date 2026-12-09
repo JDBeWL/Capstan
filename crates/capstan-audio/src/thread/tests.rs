@@ -165,7 +165,7 @@ fn a_lost_remote_stream_is_rebuilt_from_media_input() {
 
 #[test]
 fn restoring_a_remote_stream_hands_the_download_to_the_background_loader() {
-    // 远程流重开要下载、解析容器。控制线程上同步做会把暂停/音量/退出命令一起堵住，
+    // 远程流重开要下载、解析容器。控制线程上同步做会把暂停、音量与退出命令一起堵住，
     // 所以这里只发一个装载请求，真正打开交给后台 loader 线程。
     struct AsyncBackend {
         loads: Arc<AtomicUsize>,
@@ -241,7 +241,7 @@ fn restoring_a_remote_stream_hands_the_download_to_the_background_loader() {
     assert_eq!(snapshot.position(), Duration::from_millis(250));
 }
 
-/// 远程输入测试桩：每次打开都返回同一段 1 秒静音 WAV。
+/// 远程输入测试桩，每次打开都返回同一段 1 秒静音 WAV。
 fn remote_wav_input() -> MediaInput {
     struct MemSource(std::io::Cursor<Vec<u8>>);
     impl Read for MemSource {
@@ -452,6 +452,8 @@ fn an_advanced_notice_moves_metadata_without_ending_playback() {
             path: std::path::PathBuf::from("/music/b.flac"),
             duration: Duration::from_secs(42),
             start: Duration::from_secs(4),
+            download: None,
+            reader_abort: None,
         });
     thread.tick();
 

@@ -208,7 +208,7 @@ impl Render for ToastEntity {
                 .pr(px(theme::GAP_LG + 4.))
                 // ToastBg 是 320×80，可见胶囊只占 2..65 行，下方 15 行是烘死的投影。
                 // 三切片把整张图拉满盒子，盒子中心比可见胶囊低约 8% 高度，
-                // 所以上下内边距不对称：内容整体上移 4px 才落在胶囊正中。
+                // 所以上下内边距不对称，内容整体上移 4px 才落在胶囊正中。
                 .pt(px(theme::GAP_MD + 2. - 4.))
                 .pb(px(theme::GAP_MD + 2. + 4.))
                 .text_size(px(theme::FONT_CAPTION))

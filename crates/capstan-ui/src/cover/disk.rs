@@ -106,77 +106,122 @@ pub(super) struct IndexEntry {
 }
 
 /// 曲目指纹 → 封面内容哈希的轻量索引。冷启动命中时可直接读磁盘缩略图，
-/// 不必打开音频容器、解内嵌大图。生产环境以 SQLite 为源，启动时一次性载入内存；
-/// `index.log` 仅作为无数据库场景（临时目录/测试）的旧格式兜底。
+/// 不必打开音频容器、解内嵌大图。生产环境以 SQLite 为源，启动时在后台线程一次性载入内存；
+/// `index.log` 仅作为无数据库场景（临时目录或测试）的旧格式兜底。
 #[derive(Default)]
 pub(super) struct CoverIndex {
-    /// 无数据库场景（临时目录/测试）下的旧格式追加日志。生产环境为 `None`，只写 SQLite。
+    /// 无数据库场景（临时目录或测试）下的旧格式追加日志。生产环境为 `None`，只写 SQLite。
     path: Option<PathBuf>,
     entries: Mutex<HashMap<TrackId, IndexEntry>>,
-    /// 真实数据目录下同步写 SQLite `cover_index`；临时目录/测试为 `None`。
+    /// 真实数据目录下同步写 SQLite `cover_index`；临时目录或测试为 `None`。
     persistence: Option<crate::persist::PersistenceHandle>,
 }
 
+/// 无数据库场景（临时目录或测试）下索引追加日志的位置；生产环境为 `None`，只写 SQLite。
+fn index_log_path(
+    dir: &Path,
+    persistence: Option<&crate::persist::PersistenceHandle>,
+) -> Option<PathBuf> {
+    persistence.is_none().then(|| dir.join("index.log"))
+}
+
+/// 读索引条目。有数据库时读整张 SQLite `cover_index`，无数据库时回退旧格式追加日志。
+fn read_entries(
+    dir: &Path,
+    persistence: Option<&crate::persist::PersistenceHandle>,
+) -> HashMap<TrackId, IndexEntry> {
+    let mut entries = HashMap::new();
+    if let Some(persistence) = persistence {
+        // 冷启动一次性载入，之后 `lookup` 只查内存，不再每次打开数据库。
+        for (id, modified, size, hash) in persistence.cover_index_entries() {
+            entries.insert(
+                id,
+                IndexEntry {
+                    modified,
+                    size,
+                    hash,
+                },
+            );
+        }
+        // 有数据库时，即便当前为空，也不再读取遗留日志，避免旧哈希让已失效的图继续命中。
+        return entries;
+    }
+    if let Ok(text) = std::fs::read_to_string(dir.join("index.log")) {
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(id), Some(modified), Some(size), Some(hash)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let Ok(id) = u64::from_str_radix(id, 16) else {
+                continue;
+            };
+            let Ok(hash) = u64::from_str_radix(hash, 16) else {
+                continue;
+            };
+            entries.insert(
+                TrackId(id),
+                IndexEntry {
+                    modified: modified.parse().ok(),
+                    size: size.parse().ok(),
+                    hash,
+                },
+            );
+        }
+    }
+    entries
+}
+
 impl CoverIndex {
+    /// 同步载入（测试等需要确定性完成的场景）。生产入口走 [`Self::load_async`]。
+    #[cfg(test)]
     pub(super) fn load(dir: &Path, persistence: Option<crate::persist::PersistenceHandle>) -> Self {
         if std::fs::create_dir_all(dir).is_err() {
             return Self::default();
         }
-        let mut entries = HashMap::new();
-        let mut loaded_from_db = false;
-        if let Some(persistence) = &persistence {
-            // 冷启动一次性载入，之后 `lookup` 只查内存，不再每次打开数据库。
-            let rows = persistence.cover_index_entries();
-            if !rows.is_empty() {
-                loaded_from_db = true;
-                for (id, modified, size, hash) in rows {
-                    entries.insert(
-                        id,
-                        IndexEntry {
-                            modified,
-                            size,
-                            hash,
-                        },
-                    );
-                }
-            }
-        }
-        // 有数据库时，即便当前为空，也不再读取遗留日志，避免旧哈希让已失效的图继续命中。
-        // 无数据库时才回退到追加日志，并继续维护它作为该场景下的唯一持久化。
-        let path = if loaded_from_db || persistence.is_some() {
-            None
-        } else {
-            if let Ok(text) = std::fs::read_to_string(dir.join("index.log")) {
-                for line in text.lines() {
-                    let mut parts = line.split_whitespace();
-                    let (Some(id), Some(modified), Some(size), Some(hash)) =
-                        (parts.next(), parts.next(), parts.next(), parts.next())
-                    else {
-                        continue;
-                    };
-                    let Ok(id) = u64::from_str_radix(id, 16) else {
-                        continue;
-                    };
-                    let Ok(hash) = u64::from_str_radix(hash, 16) else {
-                        continue;
-                    };
-                    entries.insert(
-                        TrackId(id),
-                        IndexEntry {
-                            modified: modified.parse().ok(),
-                            size: size.parse().ok(),
-                            hash,
-                        },
-                    );
-                }
-            }
-            Some(dir.join("index.log"))
-        };
+        let entries = read_entries(dir, persistence.as_ref());
         Self {
-            path,
+            path: index_log_path(dir, persistence.as_ref()),
             entries: Mutex::new(entries),
             persistence,
         }
+    }
+
+    /// 后台载入索引时立即返回空表，由后台线程读完整张 SQLite `cover_index` 后回填。
+    /// 回填完成前 [`Self::lookup`] 一律按 Miss 处理，缩略图走正常解码链路；
+    /// 启动首帧与切换缓存目录都不会在 UI 线程同步读整表。
+    pub(super) fn load_async(
+        dir: PathBuf,
+        persistence: Option<crate::persist::PersistenceHandle>,
+    ) -> Arc<Self> {
+        let index = Arc::new(Self {
+            path: index_log_path(&dir, persistence.as_ref()),
+            entries: Mutex::new(HashMap::new()),
+            persistence: persistence.clone(),
+        });
+        let worker = Arc::clone(&index);
+        // 线程起不来就保持空索引，全部按 Miss 处理，功能不受影响。
+        let _ = std::thread::Builder::new()
+            .name("cover-index-load".to_owned())
+            .spawn(move || {
+                if std::fs::create_dir_all(&dir).is_err() {
+                    return;
+                }
+                let loaded = read_entries(&dir, persistence.as_ref());
+                if loaded.is_empty() {
+                    return;
+                }
+                let mut entries = worker
+                    .entries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for (id, entry) in loaded {
+                    // 回填期间解码线程可能已写入更新的指纹，旧快照不得覆盖它。
+                    entries.entry(id).or_insert(entry);
+                }
+            });
+        index
     }
 
     pub(super) fn lookup(
@@ -390,7 +435,7 @@ pub(super) fn load_remote(
         }
         None => capstan_audio::fetch_remote_bytes(target, &[], MAX_REMOTE_COVER_BYTES),
     };
-    // 拉取失败多为网络瞬断/超时，不能当成「确认没有封面」永久缓存。
+    // 拉取失败多为网络瞬断或超时，不能当成「确认没有封面」永久缓存。
     let Some(bytes) = fetch(fetch_url.as_ref()).ok().or_else(|| {
         (fetch_url.as_ref() != url)
             .then(|| fetch(url).ok())
@@ -446,7 +491,7 @@ pub(super) fn thumb_path(dir: &Path, hash: u64, bucket: u32) -> PathBuf {
     dir.join(format!("{hash:016x}_{bucket}.thumb"))
 }
 
-/// 写缩略图：`CTH1` + 宽高 + BGRA。先写临时文件再 rename，崩溃不会留下半张图。
+/// 写缩略图，格式为 `CTH1`、宽高与 BGRA。先写临时文件再 rename，崩溃不会留下半张图。
 pub(super) fn write_thumb(dir: &Path, hash: u64, bucket: u32, frame: &image::Frame) {
     let buffer = frame.buffer();
     let (width, height) = (buffer.width(), buffer.height());

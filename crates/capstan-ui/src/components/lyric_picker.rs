@@ -575,7 +575,7 @@ fn input_field(label: &str, input: &Entity<InputState>) -> Div {
 }
 
 fn tab(id: &'static str, label: &str, active: bool) -> Stateful<Div> {
-    // 直接用来源标签那套按钮壳：同一种选中态（Secondary + 左侧竖条），
+    // 直接用来源标签那套按钮壳，同一种选中态（Secondary + 左侧竖条），
     // 底色、描边、圆角、高度都从一处来。之前自己画背景，三套风格里总有一两处对不上。
     button_shell(
         id,

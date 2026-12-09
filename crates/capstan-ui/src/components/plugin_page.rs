@@ -33,10 +33,10 @@ const MIN_POLL_MS: u64 = 500;
 const MAX_POLL_MS: u64 = 60_000;
 const QR_DISPLAY_PX: f32 = 196.0;
 const MAX_IMAGE_DIM: u32 = 1024;
-/// 页面可能长时间轮询二维码/图片；缓存必须有上限，否则每张 `RenderImage` 都会长期占着图集。
+/// 页面可能长时间轮询二维码或图片；缓存必须有上限，否则每张 `RenderImage` 都会长期占着图集。
 const QR_CACHE_CAP: usize = 8;
 const IMAGE_CACHE_CAP: usize = 24;
-/// 宽格自适应列封面：宽度 `w_full()`、高度 `height`，内部请求固定档位缩略图避免缩放时重复解码。
+/// 宽格自适应列封面，宽度 `w_full()`、高度 `height`，内部请求固定档位缩略图避免缩放时重复解码。
 fn remote_cover_fill(
     covers: &Entity<CoverCache>,
     plugin_id: Option<&str>,

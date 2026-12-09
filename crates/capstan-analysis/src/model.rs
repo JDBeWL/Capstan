@@ -238,13 +238,19 @@ impl TrackAnalysis {
         } else {
             self.downbeats()
         };
+        let upper = if self.duration.is_finite() && self.duration > 0.0 {
+            self.duration
+        } else {
+            0.0
+        };
+        let time = if time.is_finite() { time } else { 0.0 };
         if grid.is_empty() {
-            return time.clamp(0.0, self.duration);
+            return time.clamp(0.0, upper);
         }
         grid.into_iter()
             .min_by(|a, b| (a - time).abs().total_cmp(&(b - time).abs()))
             .unwrap_or(time)
-            .clamp(0.0, self.duration)
+            .clamp(0.0, upper)
     }
 
     /// 指定小节的总能量（低中高频均分），归一化到 0..=1。

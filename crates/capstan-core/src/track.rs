@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 pub struct TrackId(pub u64);
 
-/// 路径规范化键：Windows 下剥离 `\\?\` verbatim 前缀、统一分隔符并折叠大小写，
+/// 路径规范化键。Windows 下剥离 `\\?\` verbatim 前缀、统一分隔符并折叠大小写，
 /// 其它平台只统一分隔符。键只用于生成 `TrackId`，不改变真实文件路径。
 pub fn normalize_path_key(path: &Path) -> String {
     let mut text = path.to_string_lossy().into_owned();
@@ -143,7 +143,7 @@ impl FileStamp {
         self.modified.is_some() && self.modified == other.modified && self.size == other.size
     }
 
-    /// 确定的「换了一份文件」：两边都读到了时间戳且对不上。与 [`Self::matches`] 的 `false`
+    /// 确定的「换了一份文件」，两边都读到了时间戳且对不上。与 [`Self::matches`] 的 `false`
     /// 不同，这里不把「拿不准」算成变化。旧存档没有指纹，重读一遍不该把整库分析结果作废，
     /// 而那些结果在下次启动读缓存时会因指纹不符被自然丢弃。
     pub fn replaced_by(&self, other: &Self) -> bool {
@@ -326,7 +326,7 @@ impl Track {
         }
     }
 
-    /// 插件来源的远程曲目：使用稳定的 `plugin://<plugin_id>/<item_id>` 派生 `TrackId`，
+    /// 插件来源的远程曲目使用稳定的 `plugin://<plugin_id>/<item_id>` 派生 `TrackId`，
     /// 避免短链签名变化导致队列高亮、封面缓存或歌词缓存错位。
     pub fn remote_plugin(
         plugin_id: impl Into<String>,
@@ -449,7 +449,7 @@ impl Track {
         self.temporary
     }
 
-    /// SQLite `tracks.path` 列的唯一键：本地用路径字符串，远程用 `remote:<url>`，
+    /// SQLite `tracks.path` 列的唯一键，本地用路径字符串，远程用 `remote:<url>`，
     /// 避免多首远程曲目因空 `path` 触发 `UNIQUE` 约束冲突。尚未解析出流地址的
     /// 插件曲目回退为 `plugin:<plugin_id>:<item_id>`，否则它们会全部挤到 `remote:`。
     #[must_use]
@@ -506,11 +506,16 @@ impl Track {
         }
     }
 
-    /// 小写扩展名，用于格式小标签；无扩展名返回 `None`。远程流从 URL 末段取。
+    /// 小写扩展名，用于格式小标签；无扩展名返回 `None`。远程流只从 URL 路径末段取，
+    /// 不能把主机名里的 `.com`/`.fm` 当成音频格式。
     pub fn format(&self) -> Option<String> {
         if let Some(url) = self.stream_url() {
             let path = url.split(['?', '#']).next().unwrap_or(url);
-            let ext = path.rsplit('/').next()?.rsplit_once('.')?.1;
+            // 去掉 scheme 后必须还有 `/` 才说明存在路径；`https://radio.example.com`
+            // 这类无路径地址没有扩展名。
+            let path = path.split_once("://").map_or(path, |(_, rest)| rest);
+            let file = path.rsplit_once('/').map_or("", |(_, file)| file);
+            let ext = file.rsplit_once('.')?.1;
             return (!ext.is_empty()).then(|| ext.to_ascii_lowercase());
         }
         let ext = self.path.extension()?.to_str()?;

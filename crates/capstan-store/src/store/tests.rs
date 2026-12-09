@@ -49,7 +49,7 @@ fn a_single_track_change_writes_only_that_row() {
     assert_eq!(loaded[5_000].title, "改过的标题");
     assert_eq!(loaded.len(), 10_000, "增量写入不能弄丢其他行");
 
-    // 结构化列必须随增量写入同步更新，供后续过滤/轻量读取。
+    // 结构化列必须随增量写入同步更新，供后续过滤与轻量读取。
     let (title, artist, duration): (String, Option<String>, Option<i64>) = store
         .connection()
         .query_row(
@@ -199,6 +199,116 @@ fn likes_follows_and_recents_round_trip() {
         vec!["低苦艾".to_owned(), "陈屿".to_owned()]
     );
     assert_eq!(store.load_recents().unwrap(), vec![TrackId(9), TrackId(2)]);
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 内存侧偶尔会带上重复条目；唯一约束不能让整批保存失败。
+#[test]
+fn duplicate_likes_follows_and_recents_are_ignored() {
+    let dir = temp_dir("duplicate-sets");
+    let path = dir.join("test.db");
+    let mut store = Store::open(&path).unwrap();
+    store
+        .replace_likes(&[TrackId(1), TrackId(1), TrackId(2)])
+        .unwrap();
+    store
+        .replace_follows(&["A".to_owned(), "A".to_owned()])
+        .unwrap();
+    store.replace_recents(&[TrackId(3), TrackId(3)]).unwrap();
+
+    assert_eq!(store.load_likes().unwrap(), vec![TrackId(1), TrackId(2)]);
+    assert_eq!(store.load_follows().unwrap(), vec!["A".to_owned()]);
+    assert_eq!(store.load_recents().unwrap(), vec![TrackId(3)]);
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 同一次保存里两首曲目互换 `path` 时，`path` 的唯一约束不能把整批写丢。
+#[test]
+fn swapping_two_track_paths_in_one_batch_succeeds() {
+    let dir = temp_dir("path-swap");
+    let path = dir.join("test.db");
+    let mut store = Store::open(&path).unwrap();
+    let a = track("/m/a.flac");
+    let b = track("/m/b.flac");
+    store
+        .replace_tracks(&[a.clone(), b.clone()], &[a.id, b.id])
+        .unwrap();
+
+    let mut moved_a = track("/m/b.flac");
+    moved_a.id = a.id;
+    let mut moved_b = track("/m/a.flac");
+    moved_b.id = b.id;
+    store.connection().execute_batch("BEGIN IMMEDIATE").unwrap();
+    write_track_delta(
+        store.connection(),
+        &[(moved_a.clone(), 0), (moved_b.clone(), 1)],
+        &[],
+    )
+    .unwrap();
+    store.connection().execute_batch("COMMIT").unwrap();
+
+    let loaded = store.load_tracks().unwrap();
+    assert_eq!(loaded.len(), 2, "互换 path 不能丢掉任何一首");
+    let a_row = loaded.iter().find(|item| item.id == a.id).expect("a 还在");
+    let b_row = loaded.iter().find(|item| item.id == b.id).expect("b 还在");
+    assert_eq!(a_row.path, PathBuf::from("/m/b.flac"));
+    assert_eq!(b_row.path, PathBuf::from("/m/a.flac"));
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 启动维护要清掉没有曲目认领的封面索引、分析 summary 与无主 detail 行。
+#[test]
+fn orphan_cover_index_and_analysis_rows_are_pruned() {
+    let dir = temp_dir("orphans");
+    let path = dir.join("test.db");
+    let mut store = Store::open(&path).unwrap();
+    let kept = track("/m/kept.flac");
+    store
+        .replace_tracks(std::slice::from_ref(&kept), &[kept.id])
+        .unwrap();
+    let stamp = FileStamp {
+        modified: Some(1),
+        size: Some(2),
+    };
+    store.replace_analysis(kept.id, &analysis(stamp)).unwrap();
+    store
+        .replace_analysis(TrackId(9_999), &analysis(stamp))
+        .unwrap();
+    let conn = store.connection();
+    conn.execute(
+        "INSERT INTO cover_index (track_id, modified, size, hash) VALUES (?1, NULL, NULL, 1)",
+        [id_to_sql(kept.id)],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO cover_index (track_id, modified, size, hash) VALUES (?1, NULL, NULL, 2)",
+        [id_to_sql(TrackId(9_999))],
+    )
+    .unwrap();
+    // 没有 summary 的 detail 行读不到，也属于孤儿。
+    conn.execute(
+        "INSERT INTO analysis_detail (track_id, payload) VALUES (?1, '{}')",
+        [id_to_sql(TrackId(9_998))],
+    )
+    .unwrap();
+
+    store.prune_orphans().unwrap();
+
+    let count = |table: &str| -> i64 {
+        store
+            .connection()
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(count("cover_index"), 1, "有曲目的封面索引要保留");
+    assert_eq!(count("analysis_summary"), 1, "有曲目的分析要保留");
+    assert_eq!(count("analysis_detail"), 1, "无主 detail 行要清掉");
+    assert!(store.load_analysis(kept.id, stamp).is_some());
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
 }

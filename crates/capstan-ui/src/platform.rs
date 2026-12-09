@@ -100,7 +100,7 @@ pub fn apply_theme(
     sync_component_theme(applied, cx);
 }
 
-/// 已注册过的主题字体：路径 + 文件大小 + 修改时间。
+/// 已注册过的主题字体，按路径、文件大小与修改时间记录。
 /// 主题更新后同名文件内容会变，只按路径去重会把旧字体一直留在字体库里。
 type FontFingerprint = (PathBuf, u64, u128);
 static REGISTERED_THEME_FONTS: OnceLock<Mutex<HashSet<FontFingerprint>>> = OnceLock::new();
@@ -120,34 +120,64 @@ fn register_theme_fonts(cx: &mut App) {
     let Some(root) = active.root.as_deref() else {
         return;
     };
-    let fonts = active.typography.fonts.clone();
-    if fonts.is_empty() {
+    let paths: Vec<PathBuf> = active
+        .typography
+        .fonts
+        .iter()
+        .map(|relative| root.join(relative))
+        .collect();
+    if paths.is_empty() {
         return;
     }
 
-    let registered = REGISTERED_THEME_FONTS.get_or_init(|| Mutex::new(HashSet::new()));
-    let mut registered = registered
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for relative in fonts {
-        let path = root.join(&relative);
-        let Some(fingerprint) = font_fingerprint(&path) else {
-            log::warn!("主题字体读取失败：{}", path.display());
-            continue;
-        };
-        if registered.contains(&fingerprint) {
-            continue;
+    // 主题字体按需读取，不能占着切主题的这一帧。指纹校验与读盘都放后台，
+    // 主线程只负责把已经读好的字节交给字体系统，再触发一次重绘。
+    let executor = cx.background_executor().clone();
+    cx.spawn(async move |async_cx| {
+        let loaded = executor
+            .spawn(async move {
+                let registered = REGISTERED_THEME_FONTS.get_or_init(|| Mutex::new(HashSet::new()));
+                let mut pending = Vec::new();
+                for path in paths {
+                    let Some(fingerprint) = font_fingerprint(&path) else {
+                        log::warn!("主题字体读取失败：{}", path.display());
+                        continue;
+                    };
+                    if registered
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .contains(&fingerprint)
+                    {
+                        continue;
+                    }
+                    match fs::read(&path) {
+                        Ok(bytes) => pending.push((fingerprint, bytes)),
+                        Err(_) => log::warn!("主题字体读取失败：{}", path.display()),
+                    }
+                }
+                pending
+            })
+            .await;
+        if loaded.is_empty() {
+            return;
         }
-        let Ok(bytes) = fs::read(&path) else {
-            log::warn!("主题字体读取失败：{}", path.display());
-            continue;
-        };
-        if let Err(error) = cx.text_system().add_fonts(vec![Cow::Owned(bytes)]) {
-            log::error!("加载主题字体 {} 失败：{error}", path.display());
-        } else {
-            registered.insert(fingerprint);
-        }
-    }
+        async_cx.update(|app| {
+            let registered = REGISTERED_THEME_FONTS.get_or_init(|| Mutex::new(HashSet::new()));
+            for (fingerprint, bytes) in loaded {
+                let label = fingerprint.0.display().to_string();
+                if let Err(error) = app.text_system().add_fonts(vec![Cow::Owned(bytes)]) {
+                    log::error!("加载主题字体 {label} 失败：{error}");
+                } else {
+                    registered
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(fingerprint);
+                }
+            }
+        });
+        async_cx.refresh();
+    })
+    .detach();
 }
 
 fn sync_component_theme(appearance: crate::theme::Appearance, cx: &mut App) {

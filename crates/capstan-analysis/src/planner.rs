@@ -200,7 +200,12 @@ pub fn plan(
     }
 
     let min_out_lead = ctx.current_position.as_secs_f32() + ctx.min_lead.as_secs_f32();
-    let audible_end_a = (a.duration - a.tail_silence).clamp(0.0, a.duration);
+    // 非有限时长或尾静音会让 `clamp` 直接 panic；先退化成从头到尾都不可用。
+    let audible_end_a = if a.duration.is_finite() && a.tail_silence.is_finite() {
+        (a.duration - a.tail_silence).clamp(0.0, a.duration)
+    } else {
+        0.0
+    };
     if audible_end_a <= min_out_lead + 0.5 || b.duration < 2.0 {
         return gapless_plan(a);
     }
@@ -378,25 +383,25 @@ pub fn plan(
         ..MixPlan::default()
     };
     apply_style_recipe(&mut built, style, a, b, prefs);
-    // `resolve_style` 可能把 Auto 解析为 Wash：此时必须把重叠限制在 5 秒内，
-    // 否则长拍曲目会出现 15~30 秒的异常长混音。
+    // `resolve_style` 可能把 Auto 解析为 Wash，此时重叠必须限制在 5 秒内，
+    // 否则长拍曲目会出现 15~30 秒的异常长混音。不能把 `out_end` 往前收，
+    // 那会切掉 A 曲尾奏并让 B 的对齐错位；应保持原出点不变，把重叠窗口整体前移。
     if style == MixStyle::Wash {
         let beat = a.beat_period();
-        let cap = if beat.is_finite() {
+        let cap = seconds(if beat.is_finite() {
             (beat * 8.0).clamp(2.4, 5.0)
         } else {
             4.0
-        };
-        let wash_end = built.out_start + seconds(cap);
-        if built.out_end > wash_end {
-            built.out_end = wash_end;
+        });
+        if built.out_end > built.out_start.saturating_add(cap) {
+            built.out_start = built.out_end.saturating_sub(cap);
         }
     }
     built
 }
 
 /// 根据曲目能量走势、速度差、调性兼容度与人声冲突度，决定本次过渡的风格配方。
-/// 把秒数夹成合法 `Duration`：NaN/±Inf/负数一律视为 0，避免 `from_secs_f32` panic。
+/// 把秒数夹成合法 `Duration`，NaN、±Inf、负数一律视为 0，避免 `from_secs_f32` panic。
 fn seconds(value: f32) -> Duration {
     if value.is_finite() && value > 0.0 {
         Duration::from_secs_f32(value)

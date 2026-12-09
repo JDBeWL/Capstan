@@ -53,7 +53,7 @@ impl Roots {
     pub fn remove(&mut self, path: &Path) -> bool {
         let path = normalise(path);
         let before = self.items.len();
-        // Windows 路径大小写不敏感：`D:\\Music` 与 `d:\\music` 是同一根，
+        // Windows 路径大小写不敏感，`D:\\Music` 与 `d:\\music` 是同一根，
         // 只做 `!=` 会导致这里删不掉，但 `add` 与 `root_of` 又能命中。
         self.items.retain(|known| !paths_equal(known, &path));
         self.items.len() != before
@@ -75,7 +75,7 @@ fn normalise(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// 路径相等：Windows 上盘符与目录名大小写不敏感。
+/// 路径相等指 Windows 上盘符与目录名大小写不敏感。
 fn paths_equal(left: &Path, right: &Path) -> bool {
     if cfg!(windows) {
         left.to_string_lossy()

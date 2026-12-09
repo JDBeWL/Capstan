@@ -24,7 +24,7 @@ const CHUNK: usize = 16_384;
 /// 有界通道容量，按块计。约 5 秒 48kHz 立体声 PCM，约 2MB。
 const CHANNEL_CAPACITY_CHUNKS: usize = 30;
 
-/// 回收通道容量：音频通道里的块 + 生产端持有的一块 + 消费端持有的一块。
+/// 回收通道容量，由音频通道里的块、生产端持有的一块与消费端持有的一块组成。
 const RECYCLE_CAPACITY_CHUNKS: usize = CHANNEL_CAPACITY_CHUNKS + 2;
 
 /// 解码线程检查停止标志的间隔，按样本数计。
@@ -34,12 +34,34 @@ const STOP_CHECK_INTERVAL: usize = 256;
 /// 推送线程阻塞于等待中时收不到取消标志，只能等本轮超时；解码停滞亦由静音后备放行，不可无限等待。
 const WAIT_LIMIT: Duration = Duration::from_millis(200);
 
-/// 解码线程池保留常驻的最小工作线程数（覆盖当前曲 + 预载/混音轨双轨并发）。
-const POOL_CORE_WORKERS: usize = 2;
-/// 临时工作线程并发的硬上限，防止大量同时打开的源把线程数无限撑大。
-const POOL_MAX_WORKERS: usize = 8;
+/// 本地文件解码池保留的常驻线程数，保证当前曲 + 预载双轨并发。
+const LOCAL_CORE_WORKERS: usize = 1;
+/// 本地文件解码池的线程上限。独立小池，远程源全部卡死也不会占走本地曲目的工作线程。
+const LOCAL_MAX_WORKERS: usize = 2;
+/// 远程流解码池保留的常驻线程数（覆盖当前曲 + 预载、混音轨双轨并发）。
+const REMOTE_CORE_WORKERS: usize = 2;
+/// 远程流解码池的线程上限，防止大量同时打开的源把线程数无限撑大。
+const REMOTE_MAX_WORKERS: usize = 6;
 /// 超出核心数的临时工作线程空闲超过此时长后自动退出。
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 解码任务所属的线程池分类，本地文件与远程流互不占用工作线程。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DecodeClass {
+    Local,
+    Remote,
+}
+
+/// 判定解码器是否应在本地池执行。本地文件与已落盘缓存都能报出总时长；
+/// 直播流没有总时长，归入远程池，避免连续卡死的直播源占满所有解码线程。
+/// APE/WavPack/Opus 专用解码器只支持本地文件，直接归本地池。
+fn class_for(decoder: &TrackDecoder) -> DecodeClass {
+    if !matches!(decoder, TrackDecoder::Symphonia(_)) || decoder.total_duration().is_some() {
+        DecodeClass::Local
+    } else {
+        DecodeClass::Remote
+    }
+}
 
 struct DecodeJob {
     decoder: TrackDecoder,
@@ -50,33 +72,50 @@ struct DecodeJob {
 }
 
 /// 轻量级可复用解码线程池。切歌、seek、预载不再反复创建与销毁 OS 线程；
-/// 空闲时工作线程阻塞等待任务，零 CPU 唤醒。
+/// 空闲时工作线程阻塞等待任务，零 CPU 唤醒。本地与远程任务分属不同池，
+/// 连续卡死的远程直播源不会连带阻塞本地 FLAC/MP3 解码。
 struct DecoderPool {
     tx: Sender<DecodeJob>,
     rx: Receiver<DecodeJob>,
     idle: Arc<AtomicUsize>,
     total: Arc<AtomicUsize>,
+    class: DecodeClass,
+    core_workers: usize,
+    max_workers: usize,
 }
 
 impl DecoderPool {
-    fn global() -> &'static Self {
-        static POOL: OnceLock<DecoderPool> = OnceLock::new();
-        POOL.get_or_init(|| {
-            let (tx, rx) = unbounded();
-            Self {
-                tx,
-                rx,
-                idle: Arc::new(AtomicUsize::new(0)),
-                total: Arc::new(AtomicUsize::new(0)),
+    fn for_class(class: DecodeClass) -> &'static Self {
+        static LOCAL: OnceLock<DecoderPool> = OnceLock::new();
+        static REMOTE: OnceLock<DecoderPool> = OnceLock::new();
+        match class {
+            DecodeClass::Local => {
+                LOCAL.get_or_init(|| Self::new(class, LOCAL_CORE_WORKERS, LOCAL_MAX_WORKERS))
             }
-        })
+            DecodeClass::Remote => {
+                REMOTE.get_or_init(|| Self::new(class, REMOTE_CORE_WORKERS, REMOTE_MAX_WORKERS))
+            }
+        }
+    }
+
+    fn new(class: DecodeClass, core_workers: usize, max_workers: usize) -> Self {
+        let (tx, rx) = unbounded();
+        Self {
+            tx,
+            rx,
+            idle: Arc::new(AtomicUsize::new(0)),
+            total: Arc::new(AtomicUsize::new(0)),
+            class,
+            core_workers,
+            max_workers,
+        }
     }
 
     fn submit(&self, job: DecodeJob) -> Result<()> {
         // 没有空闲工作线程时按需拉起一条（多为 1–2 条常驻复用）；但并发数触顶后不再增长，
         // 超出部分留在队列里等现有线程空闲后处理，避免把线程数撑爆。
         if self.idle.load(Ordering::Acquire) == 0
-            && self.total.load(Ordering::Acquire) < POOL_MAX_WORKERS
+            && self.total.load(Ordering::Acquire) < self.max_workers
         {
             self.spawn_worker()?;
         }
@@ -88,10 +127,17 @@ impl DecoderPool {
         let rx = self.rx.clone();
         let idle = Arc::clone(&self.idle);
         let total = Arc::clone(&self.total);
-        // 原子地占用一个线程名额：并发提交可能同时读到“未满”，直接 `fetch_add` 会超发线程。
+        let core_workers = self.core_workers;
+        let max_workers = self.max_workers;
+        let pool_name = match self.class {
+            DecodeClass::Local => "local",
+            DecodeClass::Remote => "remote",
+        };
+        // 原子地占用一个线程名额，并发提交可能同时读到「未满」，
+        // 直接 `fetch_add` 会超发线程。
         let mut reserved = self.total.load(Ordering::Acquire);
         loop {
-            if reserved >= POOL_MAX_WORKERS {
+            if reserved >= max_workers {
                 return Ok(());
             }
             match self.total.compare_exchange_weak(
@@ -106,11 +152,11 @@ impl DecoderPool {
         }
         let worker_id = reserved;
         let spawned = thread::Builder::new()
-            .name(format!("capstan-decode-{worker_id}"))
+            .name(format!("capstan-decode-{pool_name}-{worker_id}"))
             .spawn(move || {
                 loop {
                     idle.fetch_add(1, Ordering::AcqRel);
-                    let is_core = total.load(Ordering::Acquire) <= POOL_CORE_WORKERS;
+                    let is_core = total.load(Ordering::Acquire) <= core_workers;
                     let next = if is_core {
                         rx.recv().ok()
                     } else {
@@ -121,10 +167,10 @@ impl DecoderPool {
                     if let Some(job) = next {
                         run_decode_job(job);
                     } else {
-                        // 空闲超时。用一次原子扣减判定是否真的多余：扣减后剩余数仍不少于
+                        // 空闲超时。用一次原子扣减判定是否真的多余，扣减后剩余数仍不少于
                         // 核心数才退出并保留扣减；否则说明别的临时线程已先退出，把自己加回来常驻，
                         // 避免并发超时把所有工作线程一起清空。
-                        if total.fetch_sub(1, Ordering::AcqRel) > POOL_CORE_WORKERS {
+                        if total.fetch_sub(1, Ordering::AcqRel) > core_workers {
                             return;
                         }
                         total.fetch_add(1, Ordering::AcqRel);
@@ -177,7 +223,7 @@ pub enum WhenEmpty {
     /// 立即输出静音。
     PadWithSilence,
     /// 先等待真实样本，最长 `WAIT_LIMIT`；超时后以静音填补。
-    /// 供非实时推送线程使用：它快过解码线程属常态，补白进入环便成为曲目中的静音段。
+    /// 供非实时推送线程使用，它快过解码线程属常态，补白进入环便成为曲目中的静音段。
     Wait,
 }
 
@@ -219,7 +265,8 @@ impl LockFreeSource {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let producer_finished = Arc::new(AtomicBool::new(false));
 
-        DecoderPool::global().submit(DecodeJob {
+        let class = class_for(&decoder);
+        DecoderPool::for_class(class).submit(DecodeJob {
             decoder,
             sender,
             recycle_rx,
@@ -395,21 +442,17 @@ impl PcmStream for LockFreeSource {
                 Fetched::Done => break,
                 Fetched::Starved => {
                     self.stalled = true;
-                    // 欠载补静音必须补完整帧。只写 1 个采样会让后续整首歌的交错
-                    // 数据偏移一个声道（立体声即永久 L/R 互换）。
+                    // 欠载补静音必须补完整帧。只写 1 个采样会让后续整首歌的交错数据
+                    // 偏移一个声道（立体声即永久 L/R 互换）。一次补满本次缓冲区剩余
+                    // 空间后立即归还控制权，`fetch()` 单次最多阻塞一个 `WAIT_LIMIT`；
+                    // 在循环里逐帧补静音会让慢速流把 `read_interleaved` 卡住上千秒，
+                    // PushThread 无法检查取消标志。不足一帧的尾部留给下次调用开头补齐。
                     let frame = self.frame_width();
-                    if self.silence_left == 0 {
-                        self.silence_left = frame;
-                    }
                     let room = out.len() - written;
-                    let take = self.silence_left.min(room);
-                    out[written..written + take].fill(0.0);
-                    written += take;
-                    self.silence_left -= take;
-                    if self.silence_left > 0 {
-                        // 缓冲区装不下这一帧的剩余部分，下次调用继续补齐。
-                        break;
-                    }
+                    out[written..].fill(0.0);
+                    written += room;
+                    self.silence_left = (frame - room % frame) % frame;
+                    break;
                 }
             }
         }
@@ -453,6 +496,25 @@ mod tests {
             silence_left: 0,
             when_empty,
         }
+    }
+
+    #[test]
+    fn local_and_remote_decoding_use_separate_pools() {
+        let local = DecoderPool::for_class(DecodeClass::Local);
+        let remote = DecoderPool::for_class(DecodeClass::Remote);
+        assert!(
+            !std::ptr::eq(local, remote),
+            "本地与远程必须使用独立线程池，否则卡死的远程源会占满本地解码线程"
+        );
+        assert_eq!(local.max_workers, LOCAL_MAX_WORKERS);
+        assert_eq!(remote.max_workers, REMOTE_MAX_WORKERS);
+        assert_eq!(
+            LOCAL_MAX_WORKERS + REMOTE_MAX_WORKERS,
+            8,
+            "总线程预算保持 8，不放大整体开销"
+        );
+        assert_eq!(local.core_workers, LOCAL_CORE_WORKERS);
+        assert_eq!(remote.core_workers, REMOTE_CORE_WORKERS);
     }
 
     #[test]

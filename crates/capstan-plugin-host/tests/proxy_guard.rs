@@ -1,4 +1,4 @@
-//! 代理集成测试：证明启用代理后，SSRF 预检仍然在请求发出前生效。
+//! 代理集成测试。证明启用代理后，SSRF 预检仍然在请求发出前生效。
 //!
 //! 这里通过 `HttpProxy::new_with_proxy` 注入一个本地显式代理，避免测试进程修改
 //! 全局环境变量。`new_with_proxy` 与生产环境跟随系统代理时走的是同一套客户端
@@ -131,7 +131,7 @@ fn request(url: &str) -> HostRequest {
     }
 }
 
-/// 最小 HTTP 正向代理：记录请求行并返回固定响应。
+/// 最小 HTTP 正向代理，记录请求行并返回固定响应。
 struct FakeProxy {
     addr: SocketAddr,
     requests: Receiver<String>,

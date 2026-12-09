@@ -350,6 +350,8 @@ mod tests {
             plugin_pages: Vec::new(),
             music_sources: Vec::new(),
             plugin_catalog_revision: 0,
+            nav_epoch: 0,
+            pending_plugin_page_persist: None,
             nav_history: Vec::new(),
             nav_forward: Vec::new(),
             grid_columns: ShellEntity::grid_columns_for(width),

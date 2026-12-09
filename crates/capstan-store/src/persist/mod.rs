@@ -36,7 +36,9 @@ const LEGACY_DIR: &str = "Lyre";
 /// 后台写线程合并连续写入的窗口。UI 线程只入队，磁盘延迟不进入输入路径。
 const COALESCE_WINDOW: Duration = Duration::from_millis(150);
 /// 退出前等待后台刷盘的耐心上限；正常情况下一个 rename 就结束。
-const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+/// 必须大于 [`crate::store::BUSY_TIMEOUT`]，否则一次等锁就能把刷盘预算耗尽，
+/// 退出时明明还有时间落盘却直接放弃。
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(8);
 /// `SQLITE_BUSY` 后的初始退避重试间隔。不能回到阻塞 `recv()` 等新写入，否则重试永不触发。
 const DB_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 /// 指数退避的上限，避免长时间占用写线程空转。
@@ -118,7 +120,7 @@ pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
-    // 唯一临时名：多个进程/线程同时写同一文件时不会互相覆盖半个文件。
+    // 唯一临时名，多个进程与线程同时写同一文件时不会互相覆盖半个文件。
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!(
         ".{}.{}.{seq}.tmp",
@@ -325,9 +327,11 @@ pub(crate) struct Writer {
     stats: Arc<Stats>,
     /// 上一次成功落库的曲库快照，用于 O(Δ) 增量写入。
     library_cache: Arc<Mutex<Option<LibrarySnapshot>>>,
+    /// 后台写线程。`Drop` 时断开通道并等它把剩余队列排空，不能直接丢弃句柄。
+    worker: Option<thread::JoinHandle<()>>,
 }
 
-/// 持久化句柄：数据目录与写线程都由装配层创建后注入，不再依赖进程级单例。
+/// 持久化句柄的数据目录与写线程都由装配层创建后注入，不再依赖进程级单例。
 /// `Clone` 是廉价的；测试可直接指向 `TempDir`。
 #[derive(Clone)]
 pub struct PersistenceHandle {
@@ -349,7 +353,7 @@ impl PersistenceHandle {
         })
     }
 
-    /// 生产入口：把句柄的写线程安装为进程级共享写入器。设置、队列、简历等旧 JSON API
+    /// 生产入口，把句柄的写线程安装为进程级共享写入器。设置、队列、简历等旧 JSON API
     /// 仍通过自由函数写入，必须和曲库 SQLite 共用同一条 `capstan-persist` 线程，否则
     /// 一次启动会留下两个写线程与两套队列；测试与隔离根目录的调用方改用 [`Self::open`]。
     pub fn open_shared(root: PathBuf) -> Result<Self, PersistError> {
@@ -442,7 +446,12 @@ impl PersistenceHandle {
     /// 建库建表。失败只记日志，界面继续以内存状态运行。
     pub fn init(&self) {
         match store::Store::open(&self.db_path()) {
-            Ok(_) => {}
+            Ok(store) => {
+                // 启动维护时清掉没有曲目认领的封面索引与分析行，避免它们长期占空间。
+                if let Err(err) = store.prune_orphans() {
+                    log::warn!("清理 SQLite 孤儿行失败：{err}");
+                }
+            }
             Err(err) => log::warn!("初始化 SQLite 曲库失败（本次运行不落盘）：{err}"),
         }
     }
@@ -462,7 +471,7 @@ impl PersistenceHandle {
         }
     }
 
-    /// 分析 worker / 启动恢复共用的批量读取。
+    /// 分析 worker 与启动恢复共用的批量读取。
     pub fn load_analysis_batch(
         &self,
         tracks: &[(TrackId, FileStamp)],
@@ -514,7 +523,7 @@ impl PersistenceHandle {
         size: Option<u64>,
         hash: u64,
     ) {
-        // 走写线程而不是每次 `Store::open`：后者会补列/建索引，一次封面 miss 就变成
+        // 走写线程而不是每次 `Store::open`。后者会补列、建索引，一次封面 miss 就变成
         // 一次完整建库流程，也是全表重写的放大器。
         self.writer.enqueue_db(
             DbKey::CoverIndex(id),
@@ -526,7 +535,7 @@ impl PersistenceHandle {
 
     /// 清空 SQLite 封面内容哈希索引，供主动清理封面缓存时同步失效旧映射。
     pub fn clear_cover_index(&self) {
-        // 先排空前面的逐条记录，避免队列里“新记录 + 清空”无序执行后留下旧行。
+        // 先排空前面的逐条记录，避免队列里「新记录 + 清空」无序执行后留下旧行。
         // 这是用户主动清缓存的低频路径，短暂阻塞可以接受。
         self.writer.flush();
         self.writer.enqueue_db(
@@ -570,7 +579,7 @@ enum DbKey {
     CoverIndexClear,
 }
 
-/// `FnMut` 而非 `FnOnce`：任务在事务提交成功前不能被消耗掉，失败时还要重试。
+/// `FnMut` 而非 `FnOnce`，任务在事务提交成功前不能被消耗掉，失败时还要重试。
 type DbTask = Box<dyn FnMut(&Connection) -> Result<usize, StoreError> + Send>;
 
 struct DbJob {
@@ -604,20 +613,24 @@ impl Writer {
         let spawned = thread::Builder::new()
             .name("capstan-persist".to_owned())
             .spawn(move || run_writer(&rx, worker_root.as_deref(), &worker_stats));
-        if let Err(err) = spawned {
-            log::error!("持久化线程启动失败，改用同步写入：{err}");
-            return Self {
-                tx: None,
+        match spawned {
+            Ok(worker) => Self {
+                tx: Some(tx),
                 root,
                 stats,
                 library_cache: Arc::new(Mutex::new(None)),
-            };
-        }
-        Self {
-            tx: Some(tx),
-            root,
-            stats,
-            library_cache: Arc::new(Mutex::new(None)),
+                worker: Some(worker),
+            },
+            Err(err) => {
+                log::error!("持久化线程启动失败，改用同步写入：{err}");
+                Self {
+                    tx: None,
+                    root,
+                    stats,
+                    library_cache: Arc::new(Mutex::new(None)),
+                    worker: None,
+                }
+            }
         }
     }
 
@@ -632,7 +645,7 @@ impl Writer {
             Box::new(move |conn| {
                 let previous = cache.lock().unwrap_or_else(PoisonError::into_inner);
                 match previous.as_ref() {
-                    // 首次写入（本次运行还没写过曲库）走完整路径：它本身会与库内行比对，未变则不写。
+                    // 首次写入（本次运行还没写过曲库）走完整路径，它本身会与库内行比对，未变则不写。
                     None => store::write_tracks(conn, &tracks, &import_seq),
                     Some((old_tracks, old_seq)) => {
                         let (upserts, deletes) =
@@ -711,17 +724,30 @@ impl Writer {
                 return;
             };
             match store::Store::open(&path) {
-                Ok(store) => match (job.apply)(store.connection()) {
-                    Ok(bytes) => {
-                        self.stats.writes.fetch_add(1, Ordering::Relaxed);
-                        self.stats.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
-                        // 同步回退路径没有事务，但写入已直接落盘，可视为已提交。
-                        if let Some(on_commit) = job.on_commit.take() {
-                            on_commit();
+                Ok(store) => {
+                    let conn = store.connection();
+                    // 回退路径也必须整批成事务，`write_likes` 之类先清表再插入，
+                    // 中途失败不能把清空后的半截数据留在库里。
+                    let result = (|| -> Result<usize, store::StoreError> {
+                        conn.execute_batch("BEGIN IMMEDIATE")?;
+                        let bytes = (job.apply)(conn)?;
+                        conn.execute_batch("COMMIT")?;
+                        Ok(bytes)
+                    })();
+                    match result {
+                        Ok(bytes) => {
+                            self.stats.writes.fetch_add(1, Ordering::Relaxed);
+                            self.stats.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+                            if let Some(on_commit) = job.on_commit.take() {
+                                on_commit();
+                            }
+                        }
+                        Err(err) => {
+                            let _ = conn.execute_batch("ROLLBACK");
+                            log::warn!("写入数据库失败：{err}");
                         }
                     }
-                    Err(err) => log::warn!("写入数据库失败：{err}"),
-                },
+                }
                 Err(err) => log::warn!("打开数据库失败：{err}"),
             }
         }
@@ -747,6 +773,18 @@ impl Writer {
     }
 }
 
+/// 写线程不持有进程生命周期。句柄释放时必须主动收尾，否则最后一批写入会随通道断开
+/// 一起丢掉。这里先断开通道（后台线程收到 `Disconnected` 后有界排空队列），再等它退出。
+/// 等待上限由 `flush_pending_db` 的 `FLUSH_TIMEOUT` 决定，不会无限阻塞。
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// 后台单写线程。JSON 按文件、SQLite 按逻辑键合并，窗口结束统一落盘。
 fn run_writer(rx: &Receiver<Command>, root: Option<&Path>, stats: &Stats) {
     let mut pending: HashMap<&'static str, SaveJob> = HashMap::new();
@@ -761,7 +799,7 @@ fn run_writer(rx: &Receiver<Command>, root: Option<&Path>, stats: &Stats) {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(command) => command,
                 Err(RecvTimeoutError::Timeout) => {
-                    // 事务仍被其他连接占用：按指数退避定时重试，不能阻塞等新写入。
+                    // 事务仍被其他连接占用，按指数退避定时重试，不能阻塞等新写入。
                     if apply_pending_db(&mut db, root, &mut pending_db, stats) {
                         retry_backoff = (retry_backoff * 2).min(DB_RETRY_BACKOFF_MAX);
                         retry_at = Some(Instant::now() + retry_backoff);
@@ -771,15 +809,16 @@ fn run_writer(rx: &Receiver<Command>, root: Option<&Path>, stats: &Stats) {
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => {
+                    // 通道已断开，不会再有新命令；把剩余任务退避重试到排空为止。
                     apply_pending(&mut pending, root, stats);
-                    let _ = apply_pending_db(&mut db, root, &mut pending_db, stats);
+                    flush_pending_db(&mut db, root, &mut pending_db, stats);
                     return;
                 }
             }
         } else {
             let Ok(command) = rx.recv() else {
                 apply_pending(&mut pending, root, stats);
-                let _ = apply_pending_db(&mut db, root, &mut pending_db, stats);
+                flush_pending_db(&mut db, root, &mut pending_db, stats);
                 return;
             };
             command
@@ -841,7 +880,7 @@ fn run_writer(rx: &Receiver<Command>, root: Option<&Path>, stats: &Stats) {
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => {
                     apply_pending(&mut pending, root, stats);
-                    let _ = apply_pending_db(&mut db, root, &mut pending_db, stats);
+                    flush_pending_db(&mut db, root, &mut pending_db, stats);
                     return;
                 }
             }
@@ -856,20 +895,26 @@ fn run_writer(rx: &Receiver<Command>, root: Option<&Path>, stats: &Stats) {
     }
 }
 
-/// 退出/显式 flush 时的有界重试。仍失败时留下明确日志，不静默丢写。
+/// 退出或显式 flush 时的有界重试，按指数退避反复尝试，直到队列排空或耗尽
+/// `FLUSH_TIMEOUT`。仍失败时留下明确日志，不静默丢写。
 fn flush_pending_db(
     slot: &mut Option<store::Store>,
     root: Option<&Path>,
     pending: &mut HashMap<DbKey, DbJob>,
     stats: &Stats,
 ) {
-    for attempt in 0..3 {
+    let deadline = Instant::now() + FLUSH_TIMEOUT;
+    let mut backoff = DB_RETRY_BACKOFF;
+    loop {
         if !apply_pending_db(slot, root, pending, stats) {
             return;
         }
-        if attempt < 2 {
-            std::thread::sleep(DB_RETRY_BACKOFF);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
         }
+        std::thread::sleep(backoff.min(remaining));
+        backoff = (backoff * 2).min(DB_RETRY_BACKOFF_MAX);
     }
     log::error!("数据库持续被占用，仍有 {} 项写入未能落盘", pending.len());
 }
@@ -888,8 +933,8 @@ fn apply_pending(pending: &mut HashMap<&'static str, SaveJob>, root: Option<&Pat
 
 /// 给整批待写任务累计一次瞬态失败，超限的直接放弃，返回是否仍有任务值得重试。
 /// 事务控制语句（`BEGIN`/`SAVEPOINT`/`RELEASE`/`COMMIT`）与 `Store::open` 都可能
-/// 因外部进程锁库而失败，同样须计入 `DB_MAX_RETRIES`，否则共享写线程会永久空转，
-/// 把 JSON 落盘一起饿死。
+/// 因外部进程锁库而失败，同样计入 `DB_MAX_RETRIES`；漏计会让共享写线程永久空转，
+/// JSON 落盘也随之停摆。
 fn count_transient_failure(pending: &mut HashMap<DbKey, DbJob>, context: &str) -> bool {
     pending.retain(|key, job| {
         job.attempts += 1;
@@ -955,7 +1000,7 @@ fn apply_pending_db(
         return false;
     }
 
-    // 不先 `drain`：任务只有在事务真正提交成功后才从队列移除。否则单个 job 的
+    // 不先 `drain`，因为任务只有在事务真正提交成功后才从队列移除。否则单个 job 的
     // 瞬态失败或 COMMIT 失败会让已经取出的写入永久丢失，内存与磁盘彻底分叉。
     let mut keys: Vec<DbKey> = pending.keys().copied().collect();
     keys.sort_by_key(|key| (db_key_phase(key), format!("{key:?}")));
@@ -1028,7 +1073,7 @@ fn apply_pending_db(
                 applied.push(key);
             }
             Err(err) => {
-                // 局部失败只回滚该 job：`write_likes` 之类先 DELETE 再 INSERT 的写法
+                // 局部失败只回滚该 job。`write_likes` 之类先 DELETE 再 INSERT 的写法
                 // 不会把清空后的半截数据提交进库。
                 log::warn!("写入数据库 {key:?} 失败，已回滚该任务：{err}");
                 let _ = db
@@ -1091,7 +1136,7 @@ fn apply_pending_db(
     !pending.is_empty()
 }
 
-/// 清表/裁剪类任务必须先于增量写入执行。
+/// 清表、裁剪类任务必须先于增量写入执行。
 fn db_key_phase(key: &DbKey) -> u8 {
     match key {
         DbKey::CoverIndexClear | DbKey::PruneAnalysis => 0,

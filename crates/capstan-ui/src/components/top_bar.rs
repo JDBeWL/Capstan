@@ -70,7 +70,7 @@ impl Render for TopBar {
         };
 
         // 展开态左段按侧栏宽度（232px）排布字标与折叠键；折叠态左段（52px）居中放品牌 C 标，
-        // 折叠键挪到右侧与前进/后退并排，避免与下方线框导航图标竖直混成一列。
+        // 折叠键挪到右侧与前进、后退并排，避免与下方线框导航图标竖直混成一列。
         let sidebar_slot = (sidebar != SidebarState::Hidden).then(|| {
             let mut slot = div()
                 .flex_none()
@@ -181,6 +181,9 @@ impl Render for TopBar {
             .relative()
             .w_full()
             .h(px(theme::TOP_BAR_H))
+            // macOS 透明标题栏下系统红绿灯占住左侧约 76px，不让开就会压在品牌标与
+            // 折叠键上。其它平台没有系统按钮，保持零内缩。
+            .pl(px(TRAFFIC_LIGHTS_INSET))
             .flex()
             .items_center()
             .bg(if plain {
@@ -244,6 +247,8 @@ fn sidebar_toggle_button(
         .flex()
         .items_center()
         .justify_center()
+        .tab_index(crate::common::button::TAB_STOP)
+        .focus_visible(theme::focus_ring)
         .role(Role::Button)
         .aria_label(tip)
         .bg(theme::transparent())
@@ -307,6 +312,10 @@ fn nav_button(
         .flex()
         .items_center()
         .justify_center()
+        .tab_index(crate::common::button::TAB_STOP)
+        .focus_visible(theme::focus_ring)
+        .role(Role::Button)
+        .aria_label(label)
         .bg(theme::transparent())
         .text_color(if enabled {
             theme::text()
@@ -334,6 +343,11 @@ fn nav_button(
 type NavClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 const TOP_NAV_BTN: f32 = 32.0;
+/// macOS 系统红绿灯的横向占位；其它平台的自绘控件在右侧，无需让位。
+#[cfg(target_os = "macos")]
+const TRAFFIC_LIGHTS_INSET: f32 = 76.0;
+#[cfg(not(target_os = "macos"))]
+const TRAFFIC_LIGHTS_INSET: f32 = 0.0;
 
 #[cfg(test)]
 mod tests {
@@ -364,7 +378,7 @@ mod tests {
         assert!(top_bar_shows_search(COMPACT_BOTTOM_MIN));
         assert!(top_bar_shows_search(MEDIUM_MIN));
         let search_w = (MEDIUM_MIN - 2.0 * (theme::SIDEBAR_W + 84.0)).clamp(210.0, 380.0);
-        // 中档展开态左段与侧栏同宽（232px）加前进/后退两键。
+        // 中档展开态左段与侧栏同宽（232px）加前进、后退两键。
         let expanded_left = theme::SIDEBAR_W + 2.0 * TOP_NAV_BTN + theme::GAP_XS;
         let drag_space = MEDIUM_MIN - expanded_left - search_w - RIGHT_MIN;
         assert!(

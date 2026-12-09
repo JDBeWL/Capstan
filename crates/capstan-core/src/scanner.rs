@@ -466,7 +466,7 @@ mod tests {
     fn normal_headers_are_never_recognised() {
         let mut ogg_vorbis = b"OggS".to_vec();
         ogg_vorbis.resize(OGG_FIRST_PACKET_OFFSET, 0);
-        ogg_vorbis.push(0x01); // 段表：包长
+        ogg_vorbis.push(0x01); // 段表，包长
         ogg_vorbis.extend_from_slice(b"vorbis");
 
         for head in [

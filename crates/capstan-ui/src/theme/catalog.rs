@@ -142,14 +142,14 @@ impl ThemeCatalog {
         self.themes.iter().find(|theme| theme.id().as_str() == id)
     }
 
-    /// 卸载或删除后刷新用：只保留仍然存在的目录。
+    /// 卸载或删除后刷新用，只保留仍然存在的目录。
     pub fn retain_existing(&mut self) {
         self.themes.retain(|theme| theme.package.root().is_dir());
     }
 }
 
 /// 判断主题包是否支持指定明暗模式。
-/// 若主题未显式配置任何浅/深覆写（纯几何/动效主题），则两者均视为支持；
+/// 若主题未显式配置任何浅、深覆写（纯几何、动效主题），则两者均视为支持；
 /// 若仅配置了其中一侧色板，则另一侧视为不支持。
 #[must_use]
 pub fn theme_supports_mode(

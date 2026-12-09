@@ -17,7 +17,8 @@ use crate::device;
 use crate::error::{AudioError, Result};
 use crate::mix::{MixPlan, NextTrack};
 use crate::pipeline::{
-    LoadedTrack, MixPipeline, OutputFormat, PreparedNext, PreparedTrack, ProducerSync,
+    LoadedTrack, MixPipeline, OutputFormat, PreparedNext, PreparedSegment, PreparedTrack,
+    ProducerSync,
 };
 use crate::push::PushThread;
 use crate::ring::{RingReader, SampleRing};
@@ -91,7 +92,7 @@ impl SharedSinkState {
 
     fn flush(&self, autoplay: bool) {
         self.written.store(0, Ordering::SeqCst);
-        // 先清「已播完」，再推进代次：即使回调恰好在这两步之间写入旧代次，
+        // 先清「已播完」，再推进代次，即使回调恰好在这两步之间写入旧代次，
         // `finished_epoch != flush_epoch` 也会让新曲继续被判定为未播完。
         self.finished_epoch.store(0, Ordering::SeqCst);
         self.playing.store(autoplay, Ordering::Release);
@@ -168,7 +169,7 @@ impl CallbackRender {
         };
 
         // 完全静默且增益已归零时直接输出静音，不消费采样环，暂停位置精确不动。
-        // 但仍要丢弃上一世代的残留样本：seek/切歌时暂停态不会读环，残留会一直占着
+        // 但仍要丢弃上一世代的残留样本，seek、切歌时暂停态不会读环，残留会一直占着
         // 水位，让新推送线程误判环已满而停止推送，恢复播放瞬间出现 underrun。
         if target_gain == 0.0 && self.gain == 0.0 {
             self.reader.discard_stale();
@@ -203,11 +204,9 @@ impl CallbackRender {
             }
 
             let producer_done = self.state.sync.is_producer_done();
-            let progress = if producer_done {
-                filled as u64
-            } else {
-                chunk as u64
-            };
+            // 只把真实读到的样本计入播放位置。非 EOF 欠载时补的静音不能推进 `written`，
+            // 否则网络卡顿 4 秒后进度条、无缝与混音边界都会提前 4 秒。
+            let progress = filled as u64;
             if progress > 0 {
                 self.state.written.fetch_add(progress, Ordering::Release);
             }
@@ -217,7 +216,7 @@ impl CallbackRender {
                 let left = self.drain_remaining.get_or_insert(self.drain_frames_total);
                 *left = left.saturating_sub(frames_in_chunk.max(1));
                 if *left == 0 {
-                    // 写前复核代次：旧曲排空后控制线程可能已 flush 切入新曲，
+                    // 写前复核代次，旧曲排空后控制线程可能已 flush 切入新曲，
                     // 此时不能把 `finished` 标到新代次上。
                     let current_epoch = self.state.flush_epoch.load(Ordering::Acquire);
                     if current_epoch == flush_epoch {
@@ -414,7 +413,7 @@ pub struct SharedBackend {
     device_id: Option<String>,
     pipeline: MixPipeline,
     pending: Option<PendingHandoff>,
-    wanted_next: Option<(NextTrack, Option<(TrackDecoder, Duration)>)>,
+    wanted_next: Option<(NextTrack, Option<PreparedSegment>)>,
     previous: Option<PreviousOutput>,
     volume: f32,
     smooth_switch: bool,
@@ -466,6 +465,11 @@ impl SharedBackend {
             && let Err(err) = self.apply_handoff(pending.action)
         {
             log::warn!("共享后端挂起交接失败：{err}");
+            // 交接失败必须让上层重建输出流，不能只记日志后把播放停在半坏状态。
+            self.notices
+                .push_back(BackendNotice::Lost(AudioError::Decode(format!(
+                    "切换播放失败：{err}"
+                ))));
         }
 
         if self
@@ -540,6 +544,28 @@ impl SharedBackend {
         }
     }
 
+    /// 若挂起交接的目标与即将操作的曲目一致（或未指定目标），立即落地交接。
+    /// 否则淡出窗口内的 seek 会作用在旧曲上，或因为 `pipeline.current` 仍是旧路径被静默丢弃。
+    fn settle_pending_for(&mut self, path: Option<&Path>) {
+        let matches = self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| match &pending.action {
+                Handoff::Swap(payload) => path.is_none_or(|path| payload.path == path),
+                Handoff::Stop => false,
+            });
+        let Some(pending) = self.pending.take().filter(|_| matches) else {
+            return;
+        };
+        if let Err(err) = self.apply_handoff(pending.action) {
+            log::warn!("共享后端挂起交接失败：{err}");
+            self.notices
+                .push_back(BackendNotice::Lost(AudioError::Decode(format!(
+                    "切换播放失败：{err}"
+                ))));
+        }
+    }
+
     fn hand_off(&mut self, action: Handoff) -> Result<()> {
         if let Some(pending) = self.pending.as_mut() {
             pending.action = action;
@@ -577,7 +603,7 @@ impl SharedBackend {
         self.wanted_next = None;
         self.pending = None;
 
-        // 先把续播要用的解码器开好再动输出流：`TrackDecoder::open` 会碰磁盘，
+        // 先把续播要用的解码器开好再动输出流，`TrackDecoder::open` 会碰磁盘，
         // 失败时必须停在旧设备上接着播，否则就违背了 `set_device` 的回滚承诺。
         let current_track = self.pipeline.current().map(|c| (c.path.clone(), c.playing));
         let position = self.pipeline.current().map(|_| self.position());
@@ -710,22 +736,28 @@ impl AudioBackend for SharedBackend {
             if let Handoff::Swap(payload) = &pending.action
                 && payload.path == after
             {
-                self.wanted_next = prepared.map(|p| (p.next, Some((p.decoder, p.in_start))));
+                self.wanted_next = prepared.map(|p| {
+                    let (next, segment) = p.split();
+                    (next, Some(segment))
+                });
             }
             return Ok(());
         }
 
         let finished = self.is_finished();
         match prepared {
-            Some(p) => self.pipeline.set_next(
-                self.format,
-                after,
-                Some(&p.next),
-                Some((p.decoder, p.in_start)),
-                written,
-                finished,
-                &mut self.notices,
-            ),
+            Some(p) => {
+                let (next, segment) = p.split();
+                self.pipeline.set_next(
+                    self.format,
+                    after,
+                    Some(&next),
+                    Some(segment),
+                    written,
+                    finished,
+                    &mut self.notices,
+                )
+            }
             None => self.pipeline.set_next(
                 self.format,
                 after,
@@ -823,7 +855,7 @@ impl AudioBackend for SharedBackend {
 
     fn play(&mut self) -> Result<()> {
         self.sweep();
-        // 50ms 淡出窗口内的 stop→play：取消挂起的 Stop 并恢复播放状态，否则会真的停在静音。
+        // 50ms 淡出窗口内出现 stop→play 时取消挂起的 Stop 并恢复播放状态，否则会停在静音。
         // `stop()` 已经提前把 `playing`/`stopped` 置为停止态，这里必须一并恢复；
         // `current.base` 在 Stop 真正落地前不被清零，因此无需重开就能接着原位置播放。
         if self
@@ -896,6 +928,8 @@ impl AudioBackend for SharedBackend {
     }
 
     fn seek(&mut self, position: Duration) -> Result<()> {
+        self.sweep();
+        self.settle_pending_for(None);
         let Some(current) = self.pipeline.current() else {
             return Ok(());
         };
@@ -912,6 +946,9 @@ impl AudioBackend for SharedBackend {
     }
 
     fn seek_prepared(&mut self, prepared: PreparedTrack) -> Result<()> {
+        self.sweep();
+        // 切换淡出窗口内的 seek 目标就是挂起的新曲，立刻落地交接再按目标位置重建。
+        self.settle_pending_for(Some(&prepared.path));
         let Some(current) = self.pipeline.current() else {
             return Ok(());
         };
@@ -943,7 +980,7 @@ impl AudioBackend for SharedBackend {
     }
 
     fn is_finished(&self) -> bool {
-        // 淡出/交接进行中不能算“播完”，否则上层会提前进入 Ended→Play 分支。
+        // 淡出与交接进行中不能算「播完」，否则上层会提前进入 Ended→Play 分支。
         self.pending.is_none() && self.sink.is_finished()
     }
 

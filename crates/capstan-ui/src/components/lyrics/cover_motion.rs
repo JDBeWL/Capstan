@@ -75,7 +75,7 @@ pub(super) fn dual_cover_layout(stage: f32, p: f32) -> DualCoverLayout {
     let pair = ((s - PAIR_GAP) / 2.0).floor().max(1.0);
     let pair_y = ((s - pair) / 2.0).floor();
     let p = p.clamp(0.0, 1.0);
-    // 连线的呼吸：两端熄灭、正中过半时最亮，与重心交接同步。
+    // 连线的呼吸，两端熄灭、正中过半时最亮，与重心交接同步。
     let glow = (std::f32::consts::PI * p).sin() * 0.7;
 
     if p <= SPLIT_END {

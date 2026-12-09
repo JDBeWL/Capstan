@@ -41,12 +41,12 @@ impl DeviceMonitor {
     }
 }
 
-/// Windows：事件线程 + `IMMNotificationClient`。
+/// Windows 使用事件线程与 `IMMNotificationClient`。
 #[cfg(windows)]
 fn start_platform(signals: Sender<DeviceSignal>, stop: Arc<AtomicBool>) -> DeviceMonitor {
     use std::sync::mpsc;
     let (wake, wake_rx) = mpsc::channel();
-    // COM 回调与 `Drop` 的退出唤醒共用同一条通道：若线程内部另建一条通道，
+    // COM 回调与 `Drop` 的退出唤醒共用同一条通道。若线程内部另建一条通道，
     // `Drop` 发出的唤醒没人接收，每次退出都要空等最多 1 秒。
     let callback_wake = wake.clone();
     let thread_stop = Arc::clone(&stop);
@@ -61,7 +61,7 @@ fn start_platform(signals: Sender<DeviceSignal>, stop: Arc<AtomicBool>) -> Devic
     }
 }
 
-/// 其它平台：保留降频轮询兜底。
+/// 其它平台保留降频轮询兜底。
 #[cfg(not(windows))]
 fn start_platform(signals: Sender<DeviceSignal>, stop: Arc<AtomicBool>) -> DeviceMonitor {
     let thread_stop = Arc::clone(&stop);

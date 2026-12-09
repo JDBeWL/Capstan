@@ -35,7 +35,7 @@ fn a_track_imported_while_loading_refreshes_the_loaded_label() {
     );
 }
 
-/// 行被剔掉时它的分析 BPM 也必须走：BPM 排序不能按一首不存在的曲目排，
+/// 行被剔掉时它的分析 BPM 也必须走，BPM 排序不能按一首不存在的曲目排，
 /// 重新导入同名文件更不该继承上一份音频的节奏。
 #[ui_test]
 fn 剔掉消失的曲目会连带作废分析结果(cx: &mut TestAppContext) {

@@ -1,4 +1,7 @@
-use super::{Art, BACKGROUND, clamp_preview, clamp_request, compose_pixels, wide_tip};
+use super::{
+    Art, BACKGROUND, clamp_preview, clamp_request, compose_pixels, force_opaque, wide_tip,
+    window_alive,
+};
 
 fn art(width: u32, height: u32, color: [u8; 4]) -> Art {
     Art {
@@ -70,6 +73,43 @@ fn tips_are_nul_terminated_and_truncated() {
     let tip = wide_tip(&"字".repeat(300));
     assert_eq!(tip[258], 0x5B57, "第 259 个字符应保留");
     assert_eq!(tip[259], 0, "超长 tooltip 必须留 NUL");
+}
+
+#[test]
+fn tips_never_split_a_surrogate_pair() {
+    // 259 个 UTF-16 单元只装得下 129 个完整字符（258 单元），第 130 个代理对整体丢弃，
+    // 不能留下孤立的高位代理。
+    let tip = wide_tip(&"😀".repeat(200));
+    assert_eq!(tip[256], 0xD83D, "第 129 个字符的高位代理");
+    assert_eq!(tip[257], 0xDE00, "第 129 个字符的低位代理");
+    assert_eq!(tip[258], 0, "剩余位置必须是 NUL");
+    assert_eq!(tip[259], 0);
+
+    // 带奇数长度前缀时，后续代理对同样保持完整。
+    let tip = wide_tip(&format!("a{}", "😀".repeat(200)));
+    assert_eq!(tip[1], 0xD83D);
+    assert_eq!(tip[2], 0xDE00);
+}
+
+#[test]
+fn printed_pixels_are_forced_opaque() {
+    let mut bgra = vec![0u8, 0, 0, 0, 9, 9, 9, 128, 7, 7, 7, 1];
+    force_opaque(&mut bgra);
+    assert_eq!(&bgra, &[0, 0, 0, 255, 9, 9, 9, 255, 7, 7, 7, 255]);
+}
+
+#[test]
+fn destroyed_or_reused_handles_are_not_alive() {
+    use std::{ptr, sync::atomic::AtomicBool};
+
+    use windows::Win32::Foundation::HWND;
+
+    let null = HWND(ptr::null_mut());
+    let dead = AtomicBool::new(false);
+    let live = AtomicBool::new(true);
+    assert!(!window_alive(null, &dead), "已销毁的窗口必须短路");
+    // 存活标志为真但句柄无效（已销毁或从未创建）时，`IsWindow` 仍要拒绝。
+    assert!(!window_alive(null, &live));
 }
 
 #[test]

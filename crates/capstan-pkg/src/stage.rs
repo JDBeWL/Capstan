@@ -214,7 +214,7 @@ fn stage_inner(
     })
 }
 
-/// 从本地目录安装：先把包根复制进隔离暂存目录，再走与 ZIP 相同的验收。
+/// 从本地目录安装时，先把包根复制进隔离暂存目录，再走与 ZIP 相同的验收。
 /// 不移动用户目录，安装失败时源文件夹保持原样。
 pub fn stage_dir(
     root: &Path,
@@ -333,7 +333,7 @@ fn copy_tree_inner(
     files: &mut usize,
     total: &mut u64,
 ) -> Result<(), PkgError> {
-    // 本地目录导入与 ZIP 解压用同一条限深策略：嵌套目录过深时两边结论必须一致。
+    // 本地目录导入与 ZIP 解压用同一条限深策略。嵌套目录过深时两边结论必须一致。
     if depth > limits.max_depth {
         return Err(PkgError::ZipLimit(format!(
             "{} 的目录深度超过 {}",
@@ -438,18 +438,15 @@ pub fn commit(staged: &StagedPackage, dest_root: &Path) -> Result<PathBuf, PkgEr
     Ok(dest)
 }
 
-/// 提交并写入 `source.json`。溯源写入失败时回滚整个目录。
+/// 提交并写入 `source.json`。先在暂存根内写好溯源记录，再一次性改名进目标目录，
+/// 避免「目录已可见但缺少 source.json」的中间态；改名失败时暂存目录由调用方清理。
 pub fn commit_with_source(
     staged: &StagedPackage,
     dest_root: &Path,
     record: &SourceRecord,
 ) -> Result<PathBuf, PkgError> {
-    let dest = commit(staged, dest_root)?;
-    if let Err(error) = record.write_to(&dest) {
-        let _ = fs::remove_dir_all(&dest);
-        return Err(error);
-    }
-    Ok(dest)
+    record.write_to(&staged.root)?;
+    commit(staged, dest_root)
 }
 
 #[cfg(test)]

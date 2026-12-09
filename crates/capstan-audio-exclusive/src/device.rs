@@ -11,8 +11,8 @@ use wasapi::{
 
 use crate::error::{ExclusiveError, Result};
 
-/// 候选位宽：(容器位宽, 有效位宽, 样本类型)，按优先级降序。
-/// 24-in-32 单列一档：不少 USB DAC 在独占模式下只认这种「容器 32 位、24 位有效」的排布，
+/// 候选位宽为（容器位宽, 有效位宽, 样本类型），按优先级降序。
+/// 24-in-32 单列一档，不少 USB DAC 在独占模式下只认这种「容器 32 位、24 位有效」的排布，
 /// 不给它这一档就只能退到 16-bit。
 const BIT_DEPTHS: [(usize, usize, SampleType); 5] = [
     (32, 32, SampleType::Float),
@@ -306,7 +306,7 @@ fn interpret(accepted: &WaveFormat) -> Option<ExclusiveFormat> {
     let bits = accepted.get_bitspersample();
     let valid = accepted.get_validbitspersample();
     let sample_type = accepted.get_subformat().ok()?;
-    // 24-in-32（WAVEFORMATEXTENSIBLE）是 MSB 对齐：24 位有效样本占容器高位、低 8 位补零，
+    // 24-in-32（WAVEFORMATEXTENSIBLE）是 MSB 对齐，24 位有效样本占容器高位、低 8 位补零，
     // 满度电平与 32-bit 完全一致，按 I32 写满即可。这类设备不能因为「有效位宽小于容器」
     // 就被拒绝，否则会无谓地退化到 16-bit。
     let narrow_in_wide = bits == 32 && valid == 24 && sample_type == SampleType::Int;

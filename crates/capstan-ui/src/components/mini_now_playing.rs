@@ -56,7 +56,7 @@ pub struct MiniNowPlaying {
     analysis: Entity<AnalysisEntity>,
     /// 封面边长。紧凑模式用小图，整条信息压到一行高。
     cover_px: f32,
-    /// 紧凑模式：不显示音质徽章，间距收紧。窄窗口底栏没有多余宽度。
+    /// 紧凑模式不显示音质徽章，间距收紧。窄窗口底栏没有多余宽度。
     compact: bool,
     /// 是否画爱心。精简底栏把收藏收进了「更多」菜单，不再重复放一颗心。
     show_like: bool,
@@ -91,7 +91,7 @@ impl MiniNowPlaying {
         Self::build(false, true, playback, covers, library, analysis, cx)
     }
 
-    /// 窄窗口底栏用的紧凑版本：小封面、单行信息、不要音质徽章。
+    /// 窄窗口底栏用的紧凑版本，小封面、单行信息、不要音质徽章。
     pub fn compact(
         playback: Entity<PlaybackEntity>,
         covers: Entity<CoverCache>,
@@ -160,7 +160,7 @@ impl MiniNowPlaying {
             this.refresh_cover(cx);
         });
 
-        // 收藏态走独立用户数据信号；扫描/队列通知不再触发这里的重绘。
+        // 收藏态走独立用户数据信号；扫描或队列通知不再触发这里的重绘。
         let user_signal = library.read(cx).user_data();
         let mut user_subs: Vec<Subscription> = Vec::new();
         if let Some(signal) = user_signal {
@@ -256,7 +256,7 @@ impl MiniNowPlaying {
 impl Render for MiniNowPlaying {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let reduce = cx.reduce_motion();
-        // 暂停时不展示双轨融合：合成画面会停在半透明中间态，读作「卡住了」。
+        // 暂停时不展示双轨融合，合成画面会停在半透明中间态，读作「卡住了」。
         // 曲目信息不受此约束；混音暂停时，展示曲目保持为前曲。
         let (display, current, mixing, prev_track) = {
             let playback = self.playback.read(cx);
@@ -269,7 +269,7 @@ impl Render for MiniNowPlaying {
             )
         };
         let shown_id = display.as_ref().map(|track| track.id);
-        // 展示曲目换了：封面与歌名必须同一拍翻。旧图留作交叉淡化的底层。
+        // 展示曲目换了，封面与歌名必须同一拍翻。旧图留作交叉淡化的底层。
         if self.shown != shown_id {
             self.shown = shown_id;
             let dir = self.library.read(cx).switch_dir();
@@ -318,7 +318,7 @@ impl Render for MiniNowPlaying {
                 theme::radius_sm(),
             )
         };
-        // 底栏不做图片级混音过渡：封面照常切歌，混音只由 MIX 胶囊提示。
+        // 底栏不做图片级混音过渡，封面照常切歌，混音只由 MIX 胶囊提示。
         let cover_layer = crate::common::anim::cover_crossfade(
             "mini-cover",
             &mut self.swap,

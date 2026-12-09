@@ -1,10 +1,10 @@
-//! 设置实体：偏好、主题目录与主题应用的唯一持有者。
+//! 设置实体是偏好、主题目录与主题应用的唯一持有者。
 //! 从 `settings_panel` 抽出后，面板只负责收集意图，不再把业务状态埋在视图文件底部。
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::platform::Context;
+use crate::platform::{Context, Task};
 
 use crate::components::sidebar::Listing;
 use crate::entities::RepeatState;
@@ -20,22 +20,34 @@ use capstan_lyrics::LyricProvider;
 /// 设置的持有者。改动一律经 `update_and_save` 落盘，绕过它就等于改了不保存。
 pub struct SettingsEntity {
     settings: Settings,
-    /// 启动时扫描一次已安装主题包；安装/卸载后由 `refresh_themes` 重建。
+    /// 已安装主题包。启动与刷新都在后台扫描，扫描完成前先展示上一次的结果。
     catalog: crate::theme::catalog::ThemeCatalog,
+    /// 主题目录扫描代次。后台结果只接受最新一代，避免连续刷新时旧结果覆盖新结果。
+    catalog_scan_seq: u64,
     /// 最近一次观测到的系统明暗档，用于「跟随系统」模式。
     system_appearance: theme::Appearance,
+    /// 卸载主题必需的后台任务，持有它才不会被提前回收。
+    theme_task: Option<Task<()>>,
 }
 
 impl SettingsEntity {
     pub fn new(settings: Settings, cx: &mut Context<Self>) -> Self {
-        let _ = cx;
-        let catalog =
-            crate::theme::catalog::ThemeCatalog::scan_many(&crate::theme::runtime::theme_roots());
-        Self {
+        let mut entity = Self {
             settings,
-            catalog,
+            catalog: crate::theme::catalog::ThemeCatalog::default(),
+            catalog_scan_seq: 0,
             system_appearance: theme::Appearance::Light,
-        }
+            theme_task: None,
+        };
+        // 主题目录扫描要读多个包清单，不能占着启动帧；先空目录，扫完再通知刷新。
+        entity.scan_theme_catalog(cx);
+        entity
+    }
+
+    /// 借用完整设置。热路径只读几个字段时不要走 `settings()`，那份会深克隆整张表。
+    #[must_use]
+    pub fn settings_ref(&self) -> &Settings {
+        &self.settings
     }
 
     pub fn settings(&self) -> Settings {
@@ -46,29 +58,57 @@ impl SettingsEntity {
         &self.catalog
     }
 
+    /// 后台重新扫描主题目录。旧目录继续展示，扫描完成后再通知重绘。
+    fn scan_theme_catalog(&mut self, cx: &mut Context<Self>) {
+        self.catalog_scan_seq = self.catalog_scan_seq.wrapping_add(1);
+        let seq = self.catalog_scan_seq;
+        let roots = crate::theme::runtime::theme_roots();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let catalog = executor
+                .spawn(async move { crate::theme::catalog::ThemeCatalog::scan_many(&roots) })
+                .await;
+            let _ = this.update(cx, |entity, cx| {
+                // 期间又发起过一次扫描时，这一份结果已经过期。
+                if entity.catalog_scan_seq != seq {
+                    return;
+                }
+                entity.catalog = catalog;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn refresh_theme_catalog(&mut self, cx: &mut Context<Self>) {
-        self.catalog =
-            crate::theme::catalog::ThemeCatalog::scan_many(&crate::theme::runtime::theme_roots());
-        cx.notify();
+        self.scan_theme_catalog(cx);
     }
 
     /// 卸载主题包。若删的是当前主题，自动回退 Default。
     pub fn uninstall_theme(&mut self, id: &str, cx: &mut Context<Self>) {
-        match crate::theme::runtime::uninstall(id) {
-            Ok(was_active) => {
-                if was_active {
-                    self.update_and_save(cx, |settings| {
-                        settings.theme_id = crate::theme::runtime::BUILTIN_ID.into();
-                        settings.theme_variant = None;
-                    });
+        let id = id.to_owned();
+        let executor = cx.background_executor().clone();
+        // 删除目录与定位包都要扫盘，放到后台；完成后回主线程落盘并刷新目录。
+        self.theme_task = Some(cx.spawn(async move |this, cx| {
+            let result = executor
+                .spawn(async move { crate::theme::runtime::uninstall(&id) })
+                .await;
+            let _ = this.update(cx, |entity, cx| match result {
+                Ok(was_active) => {
+                    if was_active {
+                        entity.update_and_save(cx, |settings| {
+                            settings.theme_id = crate::theme::runtime::BUILTIN_ID.into();
+                            settings.theme_variant = None;
+                        });
+                    }
+                    entity.refresh_theme_catalog(cx);
+                    if was_active {
+                        entity.apply_and_refresh(cx);
+                    }
                 }
-                self.refresh_theme_catalog(cx);
-                if was_active {
-                    self.apply_and_refresh(cx);
-                }
-            }
-            Err(error) => log::warn!("{error}"),
-        }
+                Err(error) => log::warn!("{error}"),
+            });
+        }));
     }
 
     /// 歌词字号。换档时只取一个枚举，不必为此把整份设置克隆一遍。
@@ -399,5 +439,28 @@ impl SettingsEntity {
     /// 列宽拖动时列表只在停手后调一次，这里落盘的也就是最终值。
     pub fn set_track_columns(&mut self, columns: TrackColumns, cx: &mut Context<Self>) {
         self.update_and_save(cx, |settings| settings.track_columns = columns.clamped());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::platform::{AppContext as _, TestAppContext, test as ui_test};
+    use crate::settings::Settings;
+
+    use super::SettingsEntity;
+
+    #[ui_test]
+    fn settings_ref_borrows_instead_of_cloning(cx: &mut TestAppContext) {
+        let entity = cx.update(|cx| cx.new(|cx| SettingsEntity::new(Settings::default(), cx)));
+        cx.update(|cx| {
+            let entity = entity.read(cx);
+            // 两次借用必须指向同一份设置；`settings()` 才应产生独立副本。
+            assert!(std::ptr::eq(entity.settings_ref(), entity.settings_ref()));
+            let cloned = entity.settings();
+            assert!(!std::ptr::eq(
+                entity.settings_ref(),
+                std::ptr::addr_of!(cloned)
+            ));
+        });
     }
 }

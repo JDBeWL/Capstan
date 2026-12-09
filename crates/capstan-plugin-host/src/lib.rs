@@ -26,12 +26,12 @@ pub use runtime::{
     CallError, CallErrorKind, CustomByteStreamReader, OpenedCustomStream, OpenedStream, PluginCall,
     PluginHostManager, PluginLyricDocument, PluginLyricLine, PluginLyricWord, PluginPageEntry,
     PluginRuntimeBackend, PluginRuntimeState, PluginSearchGroup, PluginSourceEntry,
-    PluginStatusOverview, PluginSummary, StreamFailureHook,
+    PluginStatusOverview, PluginSummary, SecretChangeHook, StreamFailureHook,
 };
 pub use safe_mode::{SafeMode, StartupCrashGuard};
 pub use secrets::{
-    KeyringVault, MemoryVault, SecretVault, record_secret_key, recorded_secret_keys,
-    remove_secret_key,
+    KeyringVault, MAX_SECRET_VALUE_BYTES, MemoryVault, SecretVault, record_secret_key,
+    recorded_secret_keys, remove_secret_key,
 };
 pub use storage::PluginStorage;
 pub use watchdog::{Watchdog, WatchdogConfig};

@@ -24,7 +24,7 @@ impl Follows {
         }
     }
 
-    /// 与启动加载合并：加载期间用户新点的关注不能丢。
+    /// 与启动加载合并，加载期间用户新点的关注不能丢。
     pub fn merge(&mut self, other: &Self) {
         self.names.extend(other.names.iter().cloned());
     }

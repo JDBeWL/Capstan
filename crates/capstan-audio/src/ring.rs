@@ -15,10 +15,10 @@ pub struct SampleRing {
     producer: Mutex<Producer<f32>>,
     /// 世代号，[`SampleRing::invalidate`] 每调用一次加一。
     epoch: AtomicU64,
-    /// 累计写入的样本数（绝对游标）。作废时用它算出“读端还欠多少样本”。
+    /// 累计写入的样本数（绝对游标）。作废时用它算出「读端还欠多少样本」。
     total_pushed: AtomicU64,
-    /// 作废时刻的绝对写入位置：读端需要丢弃到该位置为止。
-    /// 不能用“相对积压量”，否则会与实时消费线程的并发弹出重复扣减。
+    /// 作废时刻的绝对写入位置，读端需要丢弃到该位置为止。
+    /// 不能用「相对积压量」，否则会与实时消费线程的并发弹出重复扣减。
     discard_until: AtomicU64,
 }
 
@@ -70,7 +70,7 @@ impl SampleRing {
     /// 作废之后写进来的属于新世代，照常交付。
     pub fn invalidate(&self) {
         let _producer = self.lock();
-        // 与写入端共用同一把生产者锁：拿到的 `total_pushed` 与环内实际样本严格对应。
+        // 与写入端共用同一把生产者锁，拿到的 `total_pushed` 与环内实际样本严格对应。
         let total = self.total_pushed.load(Ordering::Acquire);
         self.discard_until.store(total, Ordering::Release);
         self.epoch.fetch_add(1, Ordering::Release);
@@ -151,7 +151,7 @@ impl RingReader {
             return;
         }
         self.epoch = epoch;
-        // 绝对游标：只丢弃“作废点 - 已消费量”，不会重复丢弃上一轮已经丢过的样本，
+        // 绝对游标，只丢弃「作废点减已消费量」，不会重复丢弃上一轮已经丢过的样本，
         // 也不会把作废后新写入的新世代样本吞掉。
         let until = self.ring.discard_until.load(Ordering::Acquire);
         let stale = usize::try_from(until.saturating_sub(self.total_read)).unwrap_or(usize::MAX);

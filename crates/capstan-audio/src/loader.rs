@@ -236,7 +236,7 @@ fn run_loader(
                 if latest_load.load(Ordering::Acquire) != generation {
                     continue;
                 }
-                // 把世代检查传给下载层：切歌或退出时正在进行的远程缓存下载能立刻中断，
+                // 把世代检查传给下载层，切歌或退出时正在进行的远程缓存下载能立刻中断，
                 // 不必等 300s/600s 超时。
                 let cancel = || latest_load.load(Ordering::Acquire) != generation;
                 let progress = |ratio: f32| {
@@ -300,7 +300,7 @@ fn run_loader(
                 if latest_preload.load(Ordering::Acquire) != generation {
                     continue;
                 }
-                // 预载同样要能随切歌/退出中断：远程流的下载会阻塞在解码器里。
+                // 预载同样要能随切歌与退出中断，远程流的下载会阻塞在解码器里。
                 let cancel = || latest_preload.load(Ordering::Acquire) != generation;
                 let token = PrepareToken::new(Arc::clone(latest_preload), generation);
                 // 有完整媒体入口时按入口打开，保留请求头、格式提示与续签回调；
@@ -322,11 +322,16 @@ fn run_loader(
                     Box::new(PreparedNext {
                         next,
                         decoder: prepared.decoder,
-                        duration: prepared.duration,
                         in_start: prepared.start,
+                        download: loaded.download,
+                        reader_abort: loaded.reader_abort,
                     })
                 });
                 if latest_preload.load(Ordering::Acquire) != generation {
+                    // 预载过期时，中止其读端并取消后台下载，别让已废弃的曲目继续下载。
+                    if let Ok(prepared) = result {
+                        prepared.cancel_handles();
+                    }
                     continue;
                 }
                 let _ = tx.send(LoadResponse::Preloaded {

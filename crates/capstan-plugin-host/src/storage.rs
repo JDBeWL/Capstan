@@ -3,8 +3,14 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use crate::error::HostError;
+
+/// 所有插件存储读改写共用的进程内锁。插件会同时持有控制面与 `#stream` 两个
+/// WASM 实例，二者各开一个 [`PluginStorage`] 指向同一目录；没有这把锁时，
+/// 配额检查（读）与实际写入（写）会互相穿插，多个实例可一起绕过键数与总字节上限。
+static STORAGE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug)]
 pub struct PluginStorage {
@@ -43,6 +49,11 @@ impl PluginStorage {
     }
 
     pub fn read(&self, key: &str) -> Result<Option<Vec<u8>>, HostError> {
+        let _guard = STORAGE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        self.read_unlocked(key)
+    }
+
+    fn read_unlocked(&self, key: &str) -> Result<Option<Vec<u8>>, HostError> {
         let path = self.path_for(key)?;
         match fs::read(&path) {
             Ok(bytes) => Ok(Some(bytes)),
@@ -52,6 +63,11 @@ impl PluginStorage {
     }
 
     pub fn write(&self, key: &str, value: &[u8]) -> Result<(), HostError> {
+        let _guard = STORAGE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        self.write_unlocked(key, value)
+    }
+
+    fn write_unlocked(&self, key: &str, value: &[u8]) -> Result<(), HostError> {
         let path = self.path_for(key)?;
         let tmp = self
             .root
@@ -64,7 +80,45 @@ impl PluginStorage {
         })
     }
 
+    /// 在同一把锁内完成配额检查与写入，保证多实例并发写入不会一起越过上限。
+    /// 调用方传入宿主当前策略中的单值、键数与总字节上限。
+    pub fn write_checked(
+        &self,
+        key: &str,
+        value: &[u8],
+        max_value_bytes: usize,
+        max_keys: usize,
+        max_total_bytes: u64,
+    ) -> Result<(), HostError> {
+        let _guard = STORAGE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        if value.len() > max_value_bytes {
+            return Err(HostError::Config(format!(
+                "单个存储值超过 {max_value_bytes} 字节上限"
+            )));
+        }
+        let path = self.path_for(key)?;
+        let exists = path.is_file();
+        if !exists && self.list_unlocked()?.len() >= max_keys {
+            return Err(HostError::Config(format!("存储键数量超过 {max_keys} 上限")));
+        }
+        let existing = if exists {
+            fs::metadata(&path)
+                .map_err(|source| HostError::io(path.clone(), source))?
+                .len()
+        } else {
+            0
+        };
+        let used = self.used_bytes_unlocked()?.saturating_sub(existing);
+        if used.saturating_add(value.len() as u64) > max_total_bytes {
+            return Err(HostError::Config(format!(
+                "插件存储总占用超过 {max_total_bytes} 字节上限"
+            )));
+        }
+        self.write_unlocked(key, value)
+    }
+
     pub fn remove(&self, key: &str) -> Result<(), HostError> {
+        let _guard = STORAGE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let path = self.path_for(key)?;
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
@@ -74,6 +128,11 @@ impl PluginStorage {
     }
 
     pub fn list(&self) -> Result<Vec<String>, HostError> {
+        let _guard = STORAGE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        self.list_unlocked()
+    }
+
+    fn list_unlocked(&self) -> Result<Vec<String>, HostError> {
         let entries =
             fs::read_dir(&self.root).map_err(|source| HostError::io(&self.root, source))?;
         let mut keys = Vec::new();
@@ -93,6 +152,7 @@ impl PluginStorage {
 
     /// 单个键已占用的字节数；键不存在时返回 0。
     pub fn size(&self, key: &str) -> Result<u64, HostError> {
+        let _guard = STORAGE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let path = self.path_for(key)?;
         match fs::metadata(&path) {
             Ok(meta) => Ok(meta.len()),
@@ -103,11 +163,17 @@ impl PluginStorage {
 
     /// 键是否已存在（空文件也算存在）。
     pub fn exists(&self, key: &str) -> Result<bool, HostError> {
+        let _guard = STORAGE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(self.path_for(key)?.is_file())
     }
 
     /// 目录内所有有效键的字节总和，用于写入前的配额判断。
     pub fn used_bytes(&self) -> Result<u64, HostError> {
+        let _guard = STORAGE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        self.used_bytes_unlocked()
+    }
+
+    fn used_bytes_unlocked(&self) -> Result<u64, HostError> {
         let entries =
             fs::read_dir(&self.root).map_err(|source| HostError::io(&self.root, source))?;
         let mut total = 0u64;
@@ -129,7 +195,7 @@ impl PluginStorage {
     }
 }
 
-/// Windows 设备名对扩展名不敏感：`CON.txt` 与 `CON` 等价。
+/// Windows 设备名对扩展名不敏感，`CON.txt` 与 `CON` 等价。
 fn is_reserved_device_name(stem: &str) -> bool {
     let upper = stem.trim().to_ascii_uppercase();
     if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
@@ -185,5 +251,37 @@ mod tests {
         // 含点但不是保留名的普通键仍可用。
         storage.write("state.v1.json", b"{}").expect("普通键");
         assert_eq!(storage.used_bytes().expect("占用"), 2);
+    }
+
+    #[test]
+    fn checked_writes_are_atomic_across_instances() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let storage = PluginStorage::open(temp.path()).expect("存储");
+        // 模拟控制面与 `#stream` 两个实例共享同一目录，同时抢最后一个写入名额。
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for index in 0..8 {
+            let storage = storage.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                storage.write_checked(
+                    &format!("blob{index}"),
+                    &[0u8; 80],
+                    4 * 1024 * 1024,
+                    512,
+                    100,
+                )
+            }));
+        }
+        let succeeded = handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("线程"))
+            .count();
+        assert_eq!(succeeded, 1, "总配额 100 字节时只能有一个 80 字节写入成功");
+        assert!(
+            storage.used_bytes().expect("占用") <= 100,
+            "并发写入不能突破总字节配额"
+        );
     }
 }

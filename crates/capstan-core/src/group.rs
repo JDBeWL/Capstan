@@ -656,8 +656,8 @@ mod tests {
         // UI 用 album_key 筛选组内曲目，两侧一旦漂移就表现为「少了几首」而不是报错。
         let mut tracks = vec![
             with("a", Some("陈屿"), Some("城市漫游")),
-            with("b", Some("陈屿"), Some("  城市漫游  ")), // 标签脏：前后空格
-            with("c", Some("陈屿"), Some("  ")),           // 标签脏：纯空格
+            with("b", Some("陈屿"), Some("  城市漫游  ")), // 标签脏，前后空格
+            with("c", Some("陈屿"), Some("  ")),           // 标签脏，纯空格
             with("d", None, None),
         ];
         tracks[1].artist = Some("陈屿".into());

@@ -42,7 +42,7 @@ pub fn fetch_expected_sha256(
     asset_name: &str,
 ) -> Result<Option<String>, PkgError> {
     let text = fetch_text(checksum_url, MAX_METADATA_BYTES)?;
-    // 清单存在却找不到目标资产时必须 fail-closed：否则发布方（或被篡改的响应）
+    // 清单存在却找不到目标资产时必须 fail-closed，否则发布方或被篡改的响应
     // 只要删掉一行，安装就会静默降级为「无校验」。
     extract_expected_sha256(&text, asset_name)
         .map(Some)

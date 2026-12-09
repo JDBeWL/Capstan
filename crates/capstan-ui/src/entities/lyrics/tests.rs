@@ -484,7 +484,7 @@ fn corrupt_and_missing_local_sidecars_remain_distinct() {
     ));
 }
 
-/// 「直接替换」按用户在确认框里的选择走：旧侧文件当场删掉，不留备份。
+/// 「直接替换」按用户在确认框里的选择走，旧侧文件当场删掉，不留备份。
 #[test]
 fn manual_write_can_replace_without_backup() {
     let dir = TempDir::new("manual-overwrite");

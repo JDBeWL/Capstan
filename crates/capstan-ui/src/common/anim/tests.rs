@@ -28,7 +28,7 @@ fn 骨架期间不启动释放计时() {
     assert!(swap.release_at.is_none());
 }
 
-/// 胶囊的显隐是系数，不是动画：混音中恒为 1，收尾只往下走，窗口过后彻底归零。
+/// 胶囊的显隐是系数，不是动画。混音中恒为 1，收尾只往下走，窗口过后彻底归零。
 #[test]
 fn 混音胶囊的余辉只减不增() {
     let mut presence = super::MixPresence::new();

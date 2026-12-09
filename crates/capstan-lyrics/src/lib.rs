@@ -22,7 +22,7 @@ pub enum LyricsError {
     InvalidPayload(String),
     #[error("provider response exceeded the size limit")]
     ResponseTooLarge,
-    /// 生成的歌词文档没有通过回读校验。与 [`Self::WriteFailed`] 分开：那是磁盘没写成，
+    /// 生成的歌词文档没有通过回读校验。与 [`Self::WriteFailed`] 分开。那是磁盘没写成，
     /// 这里是数据本身有问题，提示用户去查权限只会把人引偏。
     #[error("generated lyrics document is invalid: {0}")]
     InvalidDocument(String),
@@ -30,6 +30,7 @@ pub enum LyricsError {
     WriteFailed(String),
 }
 
+mod decompress;
 pub mod document;
 pub mod http;
 mod kugou;
@@ -38,6 +39,7 @@ mod netease;
 pub mod normalize;
 pub mod provider;
 mod qq;
+mod qrc_des;
 pub mod romanize;
 pub mod service;
 pub mod sidecar;

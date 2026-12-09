@@ -1,6 +1,6 @@
 //! 根视图的订阅装配。
 //!
-//! 从 `RootView::new` 拆出，保持构造顺序：实体与视图先就位，再统一挂监听。
+//! 从 `RootView::new` 拆出，保持构造顺序。实体与视图先就位，再统一挂监听。
 
 use super::*;
 
@@ -42,7 +42,7 @@ impl RootView {
         let settings_panel = self.settings_panel.clone();
         let search_page = self.search_page.clone();
 
-        // 首次渲染前先把播放/外壳/曲库的只读状态推给设置面板。
+        // 首次渲染前先把播放、外壳、曲库的只读状态推给设置面板。
         self.refresh_settings_snapshot(cx);
 
         // 拖边与拖标题栏都经由这里。回调本身不立刻落盘，见 `remember_window`。
@@ -118,7 +118,7 @@ impl RootView {
                 // 音频已无缝或混音接入下一首。先提交曲库光标与高亮，再由播放实体接管元信息；
                 // 这条路径不得走 `load`，否则会重新装载并破坏接缝。
                 PlaybackEvent::TrackStarted { path, duration, .. } => {
-                    // 远程曲线目没有本地路径：插件自定义流用 `plugin://` 稳定键，HTTP/HLS
+                    // 远程曲线目没有本地路径，插件自定义流用 `plugin://` 稳定键，HTTP/HLS
                     // 用队列中同 URL 的曲目回查。直接 `from_path` 会让高亮与元信息全部失配。
                     let matched = {
                         let library = this.library.read(cx);
@@ -241,7 +241,7 @@ impl RootView {
                     .to_string();
                     this.dispatch_plugin_event("library_updated", payload);
                 }
-                // 这些曲目的分析结果过期了：文件被换过，或者行已经被剔出曲库。
+                // 这些曲目的分析结果过期了，文件被换过，或者行已经被剔出曲库。
                 // 内存结果按 id 缓存，不丢掉的话同一首歌会一直显示上一份音频的 BPM 与调性。
                 LibraryEvent::AnalysisDropped(ids) => {
                     let ids = ids.clone();
@@ -258,49 +258,22 @@ impl RootView {
                     liked,
                 } => {
                     let id = *id;
-                    let plugin_id = plugin_id.clone();
-                    let item_id = item_id.clone();
                     let liked = *liked;
-                    if let Some(host) = this.plugin_host.clone() {
-                        let source_name =
-                            crate::components::plugin_page::plugin_display_name(&host, &plugin_id);
-                        let library = this.library.clone();
-                        let shell = this.shell.clone();
-                        let toast = this.toast.clone();
-                        let executor = cx.background_executor().clone();
-                        cx.spawn(async move |_, cx| {
-                            let result = executor
-                                .spawn(async move { host.sync_like(&plugin_id, &item_id, liked) })
-                                .await;
-                            cx.update(|cx| match result {
-                                Ok(()) => {
-                                    let _ = shell.update(cx, ShellEntity::bump_plugin_catalog);
-                                    let msg = if liked {
-                                        format!("已同步到{source_name}「我喜欢的音乐」")
-                                    } else {
-                                        format!("已从{source_name}「我喜欢的音乐」移除")
-                                    };
-                                    toast.update(cx, |toast, cx| toast.show_plain(msg, cx));
-                                }
-                                Err(error) => {
-                                    library.update(cx, |lib, cx| {
-                                        lib.set_remote_like(id, !liked, cx);
-                                    });
-                                    let reason =
-                                        crate::components::plugin_page::format_plugin_host_error(
-                                            &error,
-                                        );
-                                    toast.update(cx, |toast, cx| {
-                                        toast.show_plain(
-                                            format!("同步到{source_name}喜欢失败：{reason}"),
-                                            cx,
-                                        );
-                                    });
-                                }
-                            });
-                        })
-                        .detach();
+                    // 同一曲目已有同步在途时只记下最新意图，由在途任务收尾后补发，
+                    // 避免连点产生同曲并发请求、响应乱序把远端状态改回旧值。
+                    if let Some(job) = this.plugin_like_jobs.get_mut(&id) {
+                        job.desired = liked;
+                        return;
                     }
+                    this.plugin_like_jobs.insert(
+                        id,
+                        PluginLikeJob {
+                            plugin_id: plugin_id.clone(),
+                            item_id: item_id.clone(),
+                            desired: liked,
+                        },
+                    );
+                    this.spawn_plugin_like_sync(id, cx);
                 }
                 // 导入链路的失败，如对话框开不了、扫描线程起不来。
                 LibraryEvent::Failed(message) => {
@@ -440,11 +413,11 @@ impl RootView {
             }
         });
 
-        // 兜底落盘任务只在播放中运行；暂停/停止由 `sync_resume_watcher` 立即取消。
+        // 兜底落盘任务只在播放中运行；暂停或停止由 `sync_resume_watcher` 立即取消。
         self.sync_resume_watcher(cx);
 
         // 正常关窗走这一支。`Alt+F4` 是 WM_CLOSE，最后一个窗口关闭即 quit。
-        // 两个入口共享一个标志，但都走同一套收尾：关窗先到时要先存窗口几何，
+        // 两个入口共享一个标志，但都走同一套收尾。关窗先到时要先存窗口几何，
         // 退出动作先到时要先停音频和分析线程，按入口分叉会各漏一半。
         let quit_flushed = Rc::new(Cell::new(false));
         let on_quit = {
@@ -488,14 +461,13 @@ impl RootView {
         };
 
         let on_shell = cx.observe(&shell, |this, shell, cx| {
-            let (panel, panel_overlay, lyrics, nav, active_plugin_page) = {
+            let (panel, panel_overlay, lyrics, nav) = {
                 let shell = shell.read(cx);
                 (
                     shell.right_panel(),
                     shell.right_panel_overlays(),
                     shell.shows_lyrics(),
                     shell.nav_section(),
-                    shell.active_plugin_page_key(),
                 )
             };
             let persist_source = shell.update(cx, |shell, _| shell.take_source_persist_request());
@@ -503,7 +475,10 @@ impl RootView {
                 this.settings
                     .update(cx, |settings, cx| settings.set_active_source(source, cx));
             }
-            if let Some((plugin_id, page_id)) = active_plugin_page {
+            // 只有用户主动进入插件子页才写回记忆；目录刷新回退的默认子页不覆盖偏好。
+            let persist_page =
+                shell.update(cx, |shell, _| shell.take_plugin_page_persist_request());
+            if let Some((plugin_id, page_id)) = persist_page {
                 this.settings.update(cx, |settings, cx| {
                     settings.set_plugin_last_page(&plugin_id, &page_id, cx);
                 });
@@ -534,7 +509,7 @@ impl RootView {
             })
         });
 
-        // 收藏/关注使用独立实体通知，任务栏与根视图只在这里同步。
+        // 收藏与关注使用独立实体通知，任务栏与根视图只在这里同步。
         let on_user_data = cx.subscribe(
             &user_data,
             |this, _, event: &crate::entities::UserDataEvent, cx| {
@@ -677,7 +652,7 @@ impl RootView {
         self._subscriptions = subscriptions;
     }
 
-    /// 退出前的统一收尾：保存续播与窗口几何，停掉音频/分析/任务栏，再刷写持久化队列。
+    /// 退出前的统一收尾，保存续播与窗口几何，停掉音频、分析、任务栏，再刷写持久化队列。
     /// 关窗与退出动作的先后顺序因平台而异，两个入口都只调这里一次，避免各跑一半。
     fn shutdown_and_flush(&mut self, cx: &mut Context<Self>) {
         log::info!("退出中，正在刷写持久化队列");

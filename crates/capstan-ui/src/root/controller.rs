@@ -19,7 +19,7 @@ use crate::shell::ShellEntity;
 
 type PreloadKey = (TrackId, Option<TrackId>, Option<u64>);
 
-/// 预载去重状态。单独成结构，便于不依赖窗口验证“同键不重发、换曲或失效重发”。
+/// 预载去重状态。单独成结构，便于不依赖窗口验证「同键不重发、换曲或失效重发」。
 #[derive(Default)]
 struct PreloadState {
     key: Option<PreloadKey>,
@@ -40,7 +40,7 @@ impl PreloadState {
     }
 }
 
-/// 智能混排的重排窗口：`upcoming_only` 时锁住已播段与当前曲，只排后续。
+/// 智能混排的重排窗口，`upcoming_only` 时锁住已播段与当前曲，只排后续。
 fn smart_mix_prefix(
     order: &[TrackId],
     cursor: usize,
@@ -107,13 +107,6 @@ impl AppController {
         }
     }
 
-    /// 队列自然播完后的自动步进。
-    #[allow(dead_code)]
-    pub(super) fn handle_finished(&mut self, cx: &mut App) {
-        let step = self.library.update(cx, |library, _| library.step_on_end());
-        self.apply_step(step, cx);
-    }
-
     /// 队列推进时同步 `now_playing`，否则高亮停在上一首。
     pub(super) fn apply_step(&mut self, step: Step, cx: &mut App) {
         match step {
@@ -135,7 +128,7 @@ impl AppController {
         }
     }
 
-    /// 续播位置落盘：设置关着时由 `resume` 模块直接跳过。
+    /// 续播位置落盘，设置关着时由 `resume` 模块直接跳过。
     pub(super) fn save_resume(&self, cx: &mut App) {
         super::resume::save_resume(&self.playback, &self.settings, cx);
     }

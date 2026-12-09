@@ -202,7 +202,7 @@ impl IconButton {
 pub const TAB_STOP: isize = 0;
 
 /// 按钮的几何规格，尺寸与字级只有这一个来源。
-/// 横向内边距左右一致：右边多留 `CUT` 给切角是多余的，切角最宽 8px，这里已经留了 16。
+/// 横向内边距左右一致，右边多留 `CUT` 给切角是多余的，切角最宽 8px，这里已经留了 16。
 pub const BTN_PX: f32 = theme::GAP_LG;
 /// 外框高度。三种风格、四种规格共用这一个值。高度一旦由「行高 + 内边距」算出来，
 /// 各风格的中文回退字体行高不同，同一排的两个按钮就会一高一矮。
@@ -210,7 +210,7 @@ pub const BTN_H: f32 = 36.0;
 pub const BTN_FONT: f32 = theme::FONT_BODY;
 
 // 边框算在 `BTN_H` 里面（gpui 的尺寸是 border-box），所以最厚的规格吃掉最多的文字空间。
-// 最厚的是 Shittim 的 Secondary：上下 1 + 2 px。这条在编译期挡着，防止日后把高度调小。
+// 最厚的是 Shittim 的 Secondary，上下 1 + 2 px。这条在编译期校验，防止日后把高度调小。
 const _: () = assert!(BTN_H - 3.0 >= BTN_FONT);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -313,7 +313,7 @@ fn button_shell_with_hover(
         .items_center()
         .gap(px(theme::GAP_XS))
         .px(px(BTN_PX))
-        // 高度直接给 `BTN_H`：gpui 的尺寸是 border-box，描边已经算在里面。
+        // 高度直接给 `BTN_H`，gpui 的尺寸是 border-box，描边已经算在里面。
         // 之前按 `BTN_H - 边框厚度` 写，带描边的规格反而比无描边的矮 1–3px。
         .h(px(BTN_H))
         .when(plain, |el| el.rounded(px(theme::radius_sm())))
@@ -411,7 +411,7 @@ fn shittim_button_shell(
         .role(Role::Button)
         .active(|style| style.top(px(1.)).opacity(0.94));
 
-    // 底部 2px 压边做微立体。用底边框而不是绝对定位的色条：边框随圆角收口，
+    // 底部 2px 压边做微立体。用底边框而不是绝对定位的色条，边框随圆角收口，
     // 不会在圆角外露出细线。Primary 只留底边，Secondary/Outline 再套一圈 1px 描边。
     if kind == ButtonKind::Primary {
         shell = shell.border_b(px(2.0)).border_color(press_edge);
@@ -481,7 +481,7 @@ pub fn toggle_chip(
         .gap(px(theme::GAP_SM))
         .pl(px(BTN_PX))
         .pr(px(BTN_PX + if plain { 0.0 } else { theme::CUT }))
-        // 定高而不是行高 + 纵向内边距：三套风格的中文回退字行高不同，
+        // 定高而不是行高 + 纵向内边距，三套风格的中文回退字行高不同，
         // 同一颗胶囊会一高一矮，和旁边的「播放」按钮并排就对不齐。
         .h(px(BTN_H))
         .when(plain, |el| el.rounded(px(theme::radius_sm())))
@@ -504,7 +504,7 @@ pub fn toggle_chip(
         .child(div().min_w_0().truncate().child(label))
 }
 
-/// 关注/羁绊开关小块。Shittim 下激活态呈现 `MomoTalk` 玫瑰粉羁绊胶囊，Endfield 与常规 chip 一致。
+/// 关注与羁绊开关小块。Shittim 下激活态呈现 `MomoTalk` 玫瑰粉羁绊胶囊，Endfield 与常规 chip 一致。
 pub fn bond_chip(
     id: impl Into<ElementId>,
     glyph: Glyph,
@@ -555,7 +555,7 @@ fn shittim_chip_shell(
         .items_center()
         .gap(px(theme::GAP_SM))
         .px(px(BTN_PX))
-        // 胶囊和文字按钮同高。详情页头图里「关注 / 随机播放」就挨着「播放」按钮，
+        // 胶囊和文字按钮同高。详情页头图里「关注」与「随机播放」就挨着「播放」按钮，
         // 矮 4px 会在同一行里显出一高一矮。
         .h(px(BTN_H))
         .rounded(px(theme::radius_controls()))

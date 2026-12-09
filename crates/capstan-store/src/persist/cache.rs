@@ -168,7 +168,7 @@ fn clear_dir_contents(dir: &Path, report: &mut ClearReport) {
 /// 「先复制、核对大小、再删源」，中途失败时源文件都还在，重跑一次即可接着搬。
 pub fn migrate(from: &Path, to: &Path) -> io::Result<Migration> {
     let mut report = Migration::default();
-    // `from == to` 只比较字面量：Windows 盘符大小写、尾部分隔符或符号链接指向同一
+    // `from == to` 只比较字面量，Windows 盘符大小写、尾部分隔符或符号链接指向同一
     // 目录时，会把 `index.log` 追加给自己，再删光所有缓存。
     let from_c = match fs::canonicalize(from) {
         Ok(path) => path,
@@ -206,17 +206,54 @@ pub fn migrate(from: &Path, to: &Path) -> io::Result<Migration> {
         }
         fs::create_dir_all(&dst)?;
         move_files(&src, &dst, &mut report)?;
-        // 搬空之后源目录只剩删不掉的残留，留个空壳不影响下次迁移。
-        let _ = fs::remove_dir_all(&src);
+        // 只回收已经搬空的目录，迁移过程中可能还有新缓存写进源目录，
+        // `remove_dir_all` 会把它们一并误删。
+        remove_empty_dirs(&src);
     }
     Ok(report)
 }
 
-/// 规范化目标路径，允许它尚不存在：对最近的已存在祖先做 `canonicalize`，再把
-/// 还没创建的组件拼回去。这样在 `create_dir_all` 之前就能按真实路径判断父子关系。
+/// 词法折叠 `.` 与 `..`，不要求路径存在。Unix 上 `std::path::absolute` 不会折叠
+/// 尚未创建路径里的 `..`，直接拿来做父子判断会被这类写法绕过。
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match normalized.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    normalized.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                // 相对路径开头的 `..` 无法回退，保留原样。
+                _ => normalized.push(component.as_os_str()),
+            },
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// 递归删除已经搬空的子目录；非空目录（并发新写入、删不掉的残留）原样保留。
+fn remove_empty_dirs(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            remove_empty_dirs(&entry.path());
+        }
+    }
+    let _ = fs::remove_dir(dir);
+}
+
+/// 规范化目标路径，允许它尚不存在。先词法折叠 `.`/`..`，再对最近的已存在祖先做
+/// `canonicalize`，最后把还没创建的组件拼回去。这样在 `create_dir_all` 之前就能按
+/// 真实路径判断父子关系，而不会被未创建路径里的 `..` 绕过。
 fn canonicalize_existing_ancestor(path: &Path) -> io::Result<PathBuf> {
     let mut missing = Vec::new();
-    let mut cursor = std::path::absolute(path)?;
+    let mut cursor = lexical_normalize(&std::path::absolute(path)?);
     loop {
         match fs::canonicalize(&cursor) {
             Ok(mut resolved) => {
@@ -244,7 +281,7 @@ fn measure(dir: &Path) -> (u64, u64) {
         return (0, 0);
     };
     for entry in entries.flatten() {
-        // 用 `file_type` 而不是 `metadata`：后者会跟随符号链接，环会无限递归。
+        // 用 `file_type` 而不是 `metadata`，后者会跟随符号链接，环会无限递归。
         let Ok(kind) = entry.file_type() else {
             continue;
         };
@@ -261,7 +298,7 @@ fn measure(dir: &Path) -> (u64, u64) {
     (files, bytes)
 }
 
-/// 规范化后的路径键：Windows 上大小写与 `/`、`\` 都不敏感。
+/// 规范化后的路径键在 Windows 上对大小写与 `/`、`\` 都不敏感。
 fn path_key(path: &Path) -> String {
     let mut text = path.to_string_lossy().into_owned();
     if cfg!(windows) {
@@ -333,7 +370,10 @@ fn move_files(src: &Path, dst: &Path, report: &mut Migration) -> io::Result<()> 
 
 #[cfg(test)]
 mod tests {
-    use super::{COVER_SUBDIR, STREAM_SUBDIR, measure, migrate, move_files, root, set_root};
+    use super::{
+        COVER_SUBDIR, STREAM_SUBDIR, lexical_normalize, measure, migrate, move_files,
+        remove_empty_dirs, root, set_root,
+    };
     use std::path::{Path, PathBuf};
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -398,6 +438,64 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert!(!to.exists(), "被拒绝的迁移不能在源目录下留下空文件夹");
         std::fs::remove_dir_all(&from).unwrap();
+    }
+
+    /// 未创建路径里的 `..` 必须在比较前折叠，否则可以绕道兄弟目录名进到子目录。
+    #[test]
+    fn a_child_target_hidden_behind_dotdot_is_rejected() {
+        let root_dir = temp_dir("migrate-dotdot");
+        let from = root_dir.join("cache");
+        std::fs::create_dir_all(&from).unwrap();
+        write(&from.join(COVER_SUBDIR).join("a.thumb"), "thumb");
+        // `cache-missing` 不存在时 `std::path::absolute` 不会折叠 `..`。
+        let to = root_dir
+            .join("cache-missing")
+            .join("..")
+            .join("cache")
+            .join("nested");
+
+        let error = migrate(&from, &to).expect_err("绕道 `..` 进入子目录必须被拒绝");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            !from.join("nested").exists(),
+            "被拒绝的迁移不能创建任何目录"
+        );
+        std::fs::remove_dir_all(&root_dir).unwrap();
+    }
+
+    #[test]
+    fn lexical_normalization_folds_dot_and_dotdot() {
+        let separator = std::path::MAIN_SEPARATOR;
+        let raw = PathBuf::from(format!(
+            "a{separator}missing{separator}..{separator}b{separator}.{separator}c"
+        ));
+        assert_eq!(
+            lexical_normalize(&raw),
+            PathBuf::from(format!("a{separator}b{separator}c")),
+            "`.` 与 `..` 必须在路径比较前折叠"
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("..")),
+            PathBuf::from(".."),
+            "相对路径开头的 `..` 不能丢"
+        );
+    }
+
+    /// 迁移结束只回收空目录。并发写入源目录的新文件不能被整体删除。
+    #[test]
+    fn cleanup_only_removes_directories_that_are_already_empty() {
+        let dir = temp_dir("cleanup-dirs");
+        std::fs::create_dir_all(dir.join("nested").join("deeper")).unwrap();
+        write(&dir.join("late.thumb"), "late");
+
+        remove_empty_dirs(&dir);
+        assert!(dir.join("late.thumb").is_file(), "并发新写入的文件不能被删");
+        assert!(dir.is_dir(), "非空目录必须原样保留");
+
+        std::fs::remove_file(dir.join("late.thumb")).unwrap();
+        remove_empty_dirs(&dir);
+        assert!(!dir.exists(), "搬空后的目录才允许收走");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

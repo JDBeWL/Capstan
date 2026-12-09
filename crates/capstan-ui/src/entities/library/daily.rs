@@ -21,13 +21,13 @@ const ARTIST_CAP: usize = 3;
 /// 收藏池与拓展池各占约 35%，剩下约 30% 给长尾。
 const FAVORITE_PERCENT: usize = 35;
 const AFFINITY_PERCENT: usize = 35;
-/// 「久未播放」的窗口：最近这么多首播放史里的曲目不算长尾。
+/// 「久未播放」的窗口内，最近这么多首播放史里的曲目不算长尾。
 pub(crate) const RECENT_WINDOW: usize = 30;
 /// 最近这么多首刚播过的歌降权，避免每天推刚听过的。
 const RECENT_HEAVY: usize = 10;
 
 /// 当日推荐缓存。曲目集合与收藏都没变时直接复用。
-/// 刻意不看播放记录：刚播过一首就让整份歌单重排，会影响正在听的列表。
+/// 刻意不看播放记录，刚播过一首就让整份歌单重排，会影响正在听的列表。
 #[derive(Clone, Debug)]
 pub struct DailyCache {
     pub date: u32,
@@ -129,7 +129,7 @@ pub fn daily_ids(
     let heavy: HashSet<TrackId> = recent.iter().take(RECENT_HEAVY).copied().collect();
     let recently: HashSet<TrackId> = recent.iter().take(RECENT_WINDOW).copied().collect();
 
-    // 拓展池的种子：收藏曲目的艺术家与专辑。
+    // 拓展池的种子取自收藏曲目的艺术家与专辑。
     let mut liked_artists: HashSet<&str> = HashSet::new();
     let mut liked_albums: HashSet<&str> = HashSet::new();
     for track in &playable {
@@ -171,7 +171,7 @@ pub fn daily_ids(
             } else if recently.contains(&track.id) {
                 score -= 0.8;
             }
-            // 确定性抖动：同一份曲库与日期下逐首稳定，同时让分档之间互相穿插。
+            // 确定性抖动，同一份曲库与日期下逐首稳定，同时让分档之间互相穿插。
             score += rng.next_unit() * 0.75;
             Candidate {
                 id: track.id,
@@ -189,7 +189,7 @@ pub fn daily_ids(
     let mut per_pool = [0usize; 4];
     let quotas = [favorite_quota, affinity_quota, limit, limit];
 
-    // 第一轮：守住配比与艺术家上限。
+    // 第一轮守住配比与艺术家上限。
     for candidate in &candidates {
         if picks.len() == limit {
             break;
@@ -208,7 +208,7 @@ pub fn daily_ids(
         }
     }
 
-    // 第二轮：某池凑不满（收藏太少、长尾不可用）时按分数补齐；先不放松艺术家上限。
+    // 第二轮在某池凑不满（收藏太少、长尾不可用）时按分数补齐；先不放松艺术家上限。
     for candidate in &candidates {
         if picks.len() == limit {
             break;
@@ -222,7 +222,7 @@ pub fn daily_ids(
         }
     }
 
-    // 第三轮：曲库太小、艺术家上限挡死了补充，才放开上限把名额填满。
+    // 第三轮，曲库太小、艺术家上限挡死了补充，才放开上限把名额填满。
     for candidate in &candidates {
         if picks.len() == limit {
             break;

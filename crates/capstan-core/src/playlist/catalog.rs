@@ -1,4 +1,3 @@
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -6,13 +5,6 @@ use serde::{Deserialize, Serialize};
 
 use super::SortKey;
 use crate::track::{Track, TrackId};
-
-/// 大小写不敏感比较，且不分配内存；`to_lowercase()` 会让每次比较都新建 String。
-fn cmp_ci(a: &str, b: &str) -> Ordering {
-    a.chars()
-        .flat_map(char::to_lowercase)
-        .cmp(b.chars().flat_map(char::to_lowercase))
-}
 
 /// 排序键的折叠形式。每次比较都跑 `char::to_lowercase` 的代价会乘上 O(n log n)，
 /// 先为每首算一次，排序阶段只比字符串。
@@ -30,41 +22,16 @@ fn effective_bpm_in(analyzed: &HashMap<TrackId, f32>, track: &Track) -> Option<f
 }
 
 /// 缺失字段排在前面；BPM 例外，已知 BPM 升序排在前，尚未分析的排在末尾。
-fn compare_by(
-    key: SortKey,
-    a: &Track,
-    b: &Track,
-    analyzed_bpm: &HashMap<TrackId, f32>,
-) -> Ordering {
-    match key {
-        SortKey::ImportOrder => Ordering::Equal,
-        SortKey::Title => cmp_ci(&a.title, &b.title),
-        SortKey::Artist => cmp_ci(
-            a.artist.as_deref().unwrap_or(""),
-            b.artist.as_deref().unwrap_or(""),
-        ),
-        SortKey::Album => cmp_ci(
-            a.album.as_deref().unwrap_or(""),
-            b.album.as_deref().unwrap_or(""),
-        ),
-        SortKey::Duration => a
-            .duration
-            .unwrap_or_default()
-            .cmp(&b.duration.unwrap_or_default()),
-        SortKey::Bpm => {
-            let bpm_a = effective_bpm_in(analyzed_bpm, a);
-            let bpm_b = effective_bpm_in(analyzed_bpm, b);
-            match (bpm_a, bpm_b) {
-                (Some(x), Some(y)) => x.total_cmp(&y).then_with(|| cmp_ci(&a.title, &b.title)),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => cmp_ci(&a.title, &b.title),
-            }
-        }
+/// 排序键的折叠结果只算一次。已分析 BPM 记 `(0, 位模式)`，未分析记 `(1, 0)`，末尾再比折叠标题。
+fn bpm_sort_key(track: &Track, analyzed_bpm: &HashMap<TrackId, f32>) -> (u8, u32, String) {
+    match effective_bpm_in(analyzed_bpm, track) {
+        // BPM 已过滤为正的有限值，正浮点数的位模式序与数值序一致。
+        Some(bpm) => (0, bpm.to_bits(), fold_ci(&track.title)),
+        None => (1, 0, fold_ci(&track.title)),
     }
 }
 
-/// 曲目目录：只负责曲目存储、`TrackId` 索引、导入顺序、排序键与离线分析 BPM。
+/// 曲目目录只负责曲目存储、`TrackId` 索引、导入顺序、排序键与离线分析 BPM。
 /// 播放顺序与游标由 [`super::PlaybackQueue`] 持有，两边通过 `TrackId` 关联，不互相打乱。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(from = "TrackCatalogWire")]
@@ -302,7 +269,7 @@ impl TrackCatalog {
                 SortKey::Bpm => {
                     let analyzed_bpm = &self.analyzed_bpm;
                     Arc::make_mut(&mut self.tracks)
-                        .sort_by(|a, b| compare_by(key, a, b, analyzed_bpm));
+                        .sort_by_cached_key(|track| bpm_sort_key(track, analyzed_bpm));
                 }
                 SortKey::ImportOrder => {}
             }

@@ -64,7 +64,7 @@ pub fn parse_sha256sums(text: &str) -> BTreeMap<String, String> {
     out
 }
 
-/// 目录包的确定性摘要：按相对路径排序，把路径、长度与内容依次喂给 SHA-256。
+/// 目录包的确定性摘要，按相对路径排序，把路径、长度与内容依次喂给 SHA-256。
 /// 跳过 `source.json`，重复安装同一目录时摘要保持稳定。
 pub fn sha256_tree(root: &Path) -> Result<String, PkgError> {
     let mut files = Vec::new();
@@ -137,7 +137,7 @@ pub fn verify_sha256(path: &Path, expected: &str) -> Result<(), PkgError> {
 mod tests {
     use super::{parse_sha256sums, sha256_bytes, sha256_file, verify_sha256};
 
-    /// NIST 示例：`abc` 的 SHA-256。
+    /// NIST 示例中 `abc` 的 SHA-256。
     const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
     #[test]

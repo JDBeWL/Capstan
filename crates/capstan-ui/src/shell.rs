@@ -133,6 +133,10 @@ pub struct ShellEntity {
     music_sources: Vec<MusicSourceInfo>,
     /// 插件歌单封面、曲目数或红心同步后的目录代次；首页、详情与侧栏据此做无闪烁静默刷新。
     plugin_catalog_revision: u64,
+    /// 导航代次。每次显式导航或新发起的插件导航请求都推进；异步补查迟到的结果据此丢弃。
+    nav_epoch: u64,
+    /// 由用户显式进入插件子页触发的子页记忆落盘请求；目录回退默认子页不设置，避免覆盖偏好。
+    pending_plugin_page_persist: Option<(String, String)>,
     /// 导航历史栈，非空就画返回按钮。
     nav_history: Vec<NavSpot>,
     /// 「后退」弹出的落点，供「前进」取用；任何新导航都会清空它。
@@ -190,6 +194,8 @@ impl ShellEntity {
             plugin_pages: Vec::new(),
             music_sources: Vec::new(),
             plugin_catalog_revision: 0,
+            nav_epoch: 0,
+            pending_plugin_page_persist: None,
             nav_history: Vec::new(),
             nav_forward: Vec::new(),
             grid_columns,
@@ -262,7 +268,37 @@ impl ShellEntity {
         self.pending_source_persist.take()
     }
 
-    /// 为指定插件来源挑选落点子页：优先上次停留的子页 ID，找不到再退回首页（第一页）。
+    /// 当前导航代次。异步补查在发起时取票据，回写前用它核对是否已被新的导航顶掉。
+    #[must_use]
+    pub const fn nav_epoch(&self) -> u64 {
+        self.nav_epoch
+    }
+
+    /// 开始一次导航请求并返回票据。任何显式导航也会推进同一代次，使在途请求过期。
+    pub fn begin_nav_request(&mut self) -> u64 {
+        self.nav_epoch = self.nav_epoch.wrapping_add(1);
+        self.nav_epoch
+    }
+
+    /// 异步导航结果写回前核对票据，防止迟到响应抢占用户当前看到的页面。
+    #[must_use]
+    pub const fn is_current_nav_request(&self, ticket: u64) -> bool {
+        self.nav_epoch == ticket
+    }
+
+    /// 取出「用户主动进入插件子页」的落盘请求。目录回退默认子页不设置它。
+    pub fn take_plugin_page_persist_request(&mut self) -> Option<(String, String)> {
+        self.pending_plugin_page_persist.take()
+    }
+
+    /// 记住用户显式进入的插件子页，并排队一次落盘请求。
+    fn remember_plugin_page(&mut self, page: &PluginPageRef) {
+        self.last_plugin_pages
+            .insert(page.plugin_id.clone(), page.page_id.clone());
+        self.pending_plugin_page_persist = Some((page.plugin_id.clone(), page.page_id.clone()));
+    }
+
+    /// 为指定插件来源挑选落点子页，优先上次停留的子页 ID，找不到再退回首页（第一页）。
     pub(crate) fn preferred_page_for(&self, source: &MusicSourceInfo) -> Option<PluginPageRef> {
         if let Some(wanted) = self.last_plugin_pages.get(&source.plugin_id)
             && let Some(found) = source.pages.iter().find(|page| page.page_id == *wanted)
@@ -394,6 +430,11 @@ impl ShellEntity {
             changed = true;
         }
 
+        if changed {
+            // 目录回退默认子页同样算一次导航，作废在途的插件补查请求，
+            // 但不写 `pending_plugin_page_persist`，避免把回退页覆盖用户的上次子页。
+            self.nav_epoch = self.nav_epoch.wrapping_add(1);
+        }
         changed
     }
 
@@ -401,6 +442,7 @@ impl ShellEntity {
     pub fn select_source(&mut self, source: MusicSource, cx: &mut Context<Self>) {
         self.pending_source = None;
         self.source_switcher_open = false;
+        self.nav_epoch = self.nav_epoch.wrapping_add(1);
         self.lyrics = false;
         let spot = self.capture_spot(Scope::All);
         match source {
@@ -450,8 +492,8 @@ impl ShellEntity {
     /// 打开插件页；若该插件是已启用的音乐来源，同步更新当前激活音源并记住上次停留的子页。
     pub fn open_plugin_page(&mut self, page: PluginPageRef, cx: &mut Context<Self>) {
         self.source_switcher_open = false;
-        self.last_plugin_pages
-            .insert(page.plugin_id.clone(), page.page_id.clone());
+        self.nav_epoch = self.nav_epoch.wrapping_add(1);
+        self.remember_plugin_page(&page);
         let is_music_source = self
             .music_sources
             .iter()
@@ -482,6 +524,7 @@ impl ShellEntity {
     /// 打开流媒体来源的原生合集、歌单或专辑详情页，并压入导航历史。
     pub fn open_plugin_detail(&mut self, detail: PluginDetailRef, cx: &mut Context<Self>) {
         self.source_switcher_open = false;
+        self.nav_epoch = self.nav_epoch.wrapping_add(1);
         if self.nav == NavSection::PluginDetail && self.plugin_detail.as_ref() == Some(&detail) {
             self.lyrics = false;
             cx.notify();
@@ -511,6 +554,7 @@ impl ShellEntity {
     /// 进入设置总览，清空可能残留的单插件子目标；历史落点由调用方决定是否压栈。
     pub fn open_settings_overview(&mut self, cx: &mut Context<Self>) {
         self.source_switcher_open = false;
+        self.nav_epoch = self.nav_epoch.wrapping_add(1);
         let changed = self.nav != NavSection::Settings
             || self.settings_plugin_target.is_some()
             || self.lyrics;
@@ -525,6 +569,7 @@ impl ShellEntity {
     /// 打开设置页；传入 `Some(plugin_id)` 时直达该插件的设置详情子页。
     pub fn open_plugin_settings(&mut self, plugin_id: Option<String>, cx: &mut Context<Self>) {
         self.source_switcher_open = false;
+        self.nav_epoch = self.nav_epoch.wrapping_add(1);
         if self.nav == NavSection::Settings && self.settings_plugin_target == plugin_id {
             self.lyrics = false;
             cx.notify();
@@ -547,6 +592,7 @@ impl ShellEntity {
         if self.nav == NavSection::Settings && self.settings_plugin_target == plugin_id {
             return;
         }
+        self.nav_epoch = self.nav_epoch.wrapping_add(1);
         let spot = self.capture_spot(Scope::All);
         self.push_spot(spot);
         self.settings_plugin_target = plugin_id;
@@ -616,7 +662,7 @@ impl ShellEntity {
         self.apply_settings_with_seed(settings, Vec::new(), Vec::new(), cx);
     }
 
-    /// 启动时应用落盘偏好并结合注册表/缓存播种音源与上次插件子页：
+    /// 启动时应用落盘偏好并结合注册表或缓存播种音源与上次插件子页：
     /// 若上次音源仍在启用且已有页面缓存，首帧直接落到目标插件子页，不先渲染本地首页也不触发二次切页动画。
     pub fn apply_settings_with_seed(
         &mut self,

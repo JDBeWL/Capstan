@@ -181,7 +181,7 @@ impl ExclusiveBackend {
                     self.stream_alive = false;
                     return Err(ExclusiveError::Unsupported(message));
                 }
-                // 已超时那一轮的迟到回执：丢弃，继续等本轮结果，不能错配给本轮。
+                // 已超时那一轮的迟到回执，丢弃后继续等本轮结果，不能错配给本轮。
                 Ok(RenderResponse::Configured { .. } | RenderResponse::Failed { .. }) => {}
                 Ok(RenderResponse::DeviceLost { message }) => self.note_lost(message),
                 Err(RecvTimeoutError::Timeout) => {
@@ -270,13 +270,17 @@ impl ExclusiveBackend {
 
         if autoplay {
             let _ = self.commands.send(RenderCommand::Start);
+        } else {
+            // 非自动播放的新曲只发 Flush 会把增益清零但 `playing` 仍为真，
+            // 渲染线程继续静音消费样本，进度条会自己走到结尾。必须显式暂停。
+            let _ = self.commands.send(RenderCommand::Pause);
         }
         Ok(duration)
     }
 
     fn shutdown(&mut self) {
         // 渲染线程用阻塞 `send` 发回执；通道满时它会卡在发送上，永远读不到 Shutdown。
-        // 先排空再 join，避免关窗/退出时死等。
+        // 先排空再 join，避免关窗与退出时死等。
         self.drain_responses();
         let _ = self.commands.send(RenderCommand::Shutdown);
         self.pipeline.stop_push();
@@ -445,15 +449,18 @@ impl AudioBackend for ExclusiveBackend {
         let written = self.shared.written.load(Ordering::Acquire);
         let finished = self.shared.is_finished();
         match prepared {
-            Some(p) => self.pipeline.set_next(
-                format,
-                after,
-                Some(&p.next),
-                Some((p.decoder, p.in_start)),
-                written,
-                finished,
-                &mut self.notices,
-            ),
+            Some(p) => {
+                let (next, segment) = p.split();
+                self.pipeline.set_next(
+                    format,
+                    after,
+                    Some(&next),
+                    Some(segment),
+                    written,
+                    finished,
+                    &mut self.notices,
+                )
+            }
             None => self.pipeline.set_next(
                 format,
                 after,

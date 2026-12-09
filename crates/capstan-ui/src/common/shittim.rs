@@ -303,7 +303,7 @@ pub fn halo_spinner(id: impl Into<ElementId>, size_px: f32, animated: bool) -> A
     }
 }
 
-/// 主区页面背景：柔和三角晶格底纹、顶部渐变与右上角夏莱徽章水印。
+/// 主区页面背景由柔和三角晶格底纹、顶部渐变与右上角夏莱徽章水印组成。
 pub fn backdrop() -> AnyElement {
     let dark = theme::mode().is_dark();
     let top_alpha = if dark { 0.06 } else { 0.045 };

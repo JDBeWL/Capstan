@@ -25,7 +25,7 @@ impl PluginPageView {
             cx.notify();
         });
         let cover_sub = cx.subscribe(&covers, |_, _, _: &CoverCacheEvent, cx| cx.notify());
-        // 曲库自身不再 `notify`；目录/队列变化走 `change_subscriptions`，
+        // 曲库自身不再 `notify`；目录、队列变化走 `change_subscriptions`，
         // 红心状态走 `UserDataEntity`，两者都要订阅才能让插件曲目行保持新鲜。
         let change_subs = LibraryEntity::change_subscriptions(&library, cx);
         let user_sub = library
@@ -231,7 +231,7 @@ impl PluginPageView {
         }));
     }
 
-    /// 清空二维码/图片缓存并把位图归还 GPUI 图集。只 `clear()` 不够：
+    /// 清空二维码、图片缓存并把位图归还 GPUI 图集。只 `clear()` 不够：
     /// `RenderImage` 上传到图集后必须显式 `drop_image` 才会释放显存。
     pub(super) fn clear_image_caches(&mut self, cx: &mut Context<Self>) {
         let dropped: Vec<Arc<RenderImage>> = self
@@ -359,6 +359,12 @@ impl PluginPageView {
         let Some(host) = self.host.clone() else {
             return;
         };
+        // 拉取合集也要先占票据，期间用户切去别的歌，迟到的列表不得把播放劫持回来。
+        // 同时放弃在途的延迟续播解析，避免旧曲的缓冲态一直挂着。
+        let ticket = self.playback.update(cx, |playback, cx| {
+            playback.abort_plugin_resolve(cx);
+            playback.begin_async_load()
+        });
         let executor = cx.background_executor().clone();
         let library = self.library.clone();
         let playback = self.playback.clone();
@@ -372,22 +378,27 @@ impl PluginPageView {
                     host_for_browse.browse_items(&plugin_for_browse, &node_for_browse, 0)
                 })
                 .await;
-            let _ = this.update(cx, |_, cx| match result {
-                Ok(items) if !items.is_empty() => {
-                    let first = items[0].clone();
-                    play_plugin_item_in_queue(
-                        host, plugin_id, &first, &items, &library, playback, toast, cx,
-                    );
+            let _ = this.update(cx, |_, cx| {
+                if !playback.read(cx).is_current_async_load(ticket) {
+                    return;
                 }
-                Ok(_) => {
-                    toast.update(cx, |toast, cx| {
-                        toast.show_plain("该合集暂时没有可播放的曲目", cx);
-                    });
-                }
-                Err(error) => {
-                    toast.update(cx, |toast, cx| {
-                        toast.show_plain(format!("加载播放队列失败：{error}"), cx);
-                    });
+                match result {
+                    Ok(items) if !items.is_empty() => {
+                        let first = items[0].clone();
+                        play_plugin_item_in_queue(
+                            host, plugin_id, &first, &items, &library, playback, toast, cx,
+                        );
+                    }
+                    Ok(_) => {
+                        toast.update(cx, |toast, cx| {
+                            toast.show_plain("该合集暂时没有可播放的曲目", cx);
+                        });
+                    }
+                    Err(error) => {
+                        toast.update(cx, |toast, cx| {
+                            toast.show_plain(format!("加载播放队列失败：{error}"), cx);
+                        });
+                    }
                 }
             });
         })

@@ -9,6 +9,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 const SECRET_KEY_INDEX: &str = ".secret-keys.json";
 /// 单插件允许记录的凭据键上限。恶意插件不能向系统凭据库无限灌入条目。
 const MAX_SECRET_KEYS: usize = 64;
+/// 单条凭据值的上限。Windows Credential Manager 的 `CredentialBlob` 上限为
+/// 2560 字节（`CRED_MAX_CREDENTIAL_BLOB_SIZE = 5 * 512`），这里取 1024 字节
+/// 留足安全余量，避免宿主接受后系统凭据库写入失败并留下索引配额泄漏。
+pub const MAX_SECRET_VALUE_BYTES: usize = 1024;
 /// 索引是共享文件的读-改-写，必须串行；否则两个线程各读到旧集合，
 /// 后写者会静静覆盖掉另一个刚记录的键。
 static SECRET_INDEX_LOCK: Mutex<()> = Mutex::new(());
@@ -141,7 +145,7 @@ impl SecretVault for MemoryVault {
     }
 }
 
-/// OS 凭据库：Windows Credential Manager / macOS Keychain / Secret Service。
+/// OS 凭据库包括 Windows Credential Manager、macOS Keychain 与 Secret Service。
 /// 每个插件使用独立的 service 前缀，键名只作为用户名，避免跨插件读取。
 #[derive(Clone, Debug)]
 pub struct KeyringVault {

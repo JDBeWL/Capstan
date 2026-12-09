@@ -550,7 +550,7 @@ fn run_auto_network(
                 },
             }));
         }
-        // 搜索期间用户或另一实体可能已经写入侧文件：优先采用它，不覆盖。
+        // 搜索期间用户或另一实体可能已经写入侧文件，优先采用它，不覆盖。
         if let Some((document, path)) = load_local(track)? {
             return Ok(Some(ResolvedLyrics {
                 track_id: track.id,
@@ -615,7 +615,7 @@ fn try_direct_plugin_lyrics(
     })
 }
 
-/// 歌词任务唯一所有者。网络、本地解析和磁盘写入都不在 UI/音频线程执行。
+/// 歌词任务唯一所有者。网络、本地解析和磁盘写入都不在 UI 与音频线程执行。
 pub struct LyricsEntity {
     service: Option<Arc<LyricsService>>,
     service_error: Option<String>,
@@ -757,7 +757,7 @@ impl LyricsEntity {
         self.current_track_id
     }
 
-    /// Picker 用它在持久写入期间阻止关闭/返回。
+    /// Picker 用它在持久写入期间阻止关闭或返回。
     pub const fn is_applying(&self) -> bool {
         self.applying
     }
@@ -842,7 +842,7 @@ impl LyricsEntity {
                 cx.notify();
             });
         }));
-        // 远程/插件曲目跳过本地侧文件扫描与本地音乐歌词开关，直接向来源插件请求歌词。
+        // 远程或插件曲目跳过本地侧文件扫描与本地音乐歌词开关，直接向来源插件请求歌词。
         if track.is_remote() {
             self.start_auto_network(track, generation, started, write_started, cx);
             return;
@@ -912,7 +912,7 @@ impl LyricsEntity {
         let service_error = self.service_error.clone();
         let plugin_host = self.plugin_host.clone();
         let write_lock = Arc::clone(&self.write_lock);
-        // 复用 `begin_track` 创建的取消标志：预算超时定时器持有的是同一个 Arc，
+        // 复用 `begin_track` 创建的取消标志，预算超时定时器持有的是同一个 Arc，
         // 这里重建一个新实例会让超时后的取消永远传不到后台请求。
         let cancel = self
             .auto_cancel
@@ -1255,7 +1255,7 @@ fn playback_current_track(playback: &Entity<PlaybackEntity>, cx: &App) -> Option
     playback.read(cx).current().cloned()
 }
 
-/// 视图/Picker 共用的简短中文错误文案；技术细节只进日志。
+/// 视图与 Picker 共用的简短中文错误文案；技术细节只进日志。
 pub fn error_message(error: &LyricsError) -> &'static str {
     match error {
         LyricsError::Offline => "网络离线",

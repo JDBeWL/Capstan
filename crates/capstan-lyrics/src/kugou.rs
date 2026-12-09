@@ -39,7 +39,7 @@ pub(crate) fn search(
     let duration = query
         .duration
         .ok_or_else(|| LyricsError::InvalidPayload("酷狗歌词搜索需要曲目时长".into()))?;
-    // 主路径：先在曲库里找到这首歌，拿它的音源 hash，再按 hash 取歌词。
+    // 主路径先在曲库里找到这首歌，拿它的音源 hash，再按 hash 取歌词。
     // 歌词接口只对「官方推荐」那一小部分词条建了关键词索引，日文歌、OST、翻唱几乎
     // 只有 UGC 词条，不带 hash 一律返回空数组。不管换什么关键词都搜不到。
     let mut candidates = match by_hash(http, query, duration, control) {
@@ -175,7 +175,7 @@ fn artist_list(singer: Option<&str>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// 歌词接口。`keyword` 与 `hash` 二选一：有关键词走关键词索引，有 hash 走词条定位。
+/// 歌词接口。`keyword` 与 `hash` 二选一。有关键词走关键词索引，有 hash 走词条定位。
 fn request(
     http: &HttpClient,
     query: &SearchQuery,
@@ -335,6 +335,7 @@ fn decode_krc(content: &str) -> Result<Lyrics, LyricsError> {
             "KRC payload exceeds size limit".into(),
         ));
     }
+    ensure_krc_output_bounded(content)?;
     let text = lyrics_helper::decrypt_krc(content)
         .ok_or_else(|| LyricsError::InvalidPayload("cannot decrypt KRC payload".into()))?;
     let lyrics = parse_helper(&text, lyrics_helper::LyricsRawTypes::Krc)?;
@@ -343,6 +344,33 @@ fn decode_krc(content: &str) -> Result<Lyrics, LyricsError> {
     } else {
         Ok(lyrics)
     }
+}
+
+/// KRC 的解密链是 Base64 → 跳过 `krc1` 魔数 → XOR → zlib。`lyrics_helper` 解压时
+/// 不带输出上限，所以先按同一流程做一次限量解压，把 zlib 炸弹挡在解密之前。
+fn ensure_krc_output_bounded(content: &str) -> Result<(), LyricsError> {
+    const MAGIC_LEN: usize = 4;
+    const KEY: [u8; 16] = [
+        0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47, 0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e,
+        0x69,
+    ];
+    let encrypted = base64::engine::general_purpose::STANDARD
+        .decode(content.trim())
+        .map_err(|_| LyricsError::InvalidPayload("invalid KRC payload".into()))?;
+    let body = encrypted
+        .get(MAGIC_LEN..)
+        .filter(|body| !body.is_empty())
+        .ok_or_else(|| LyricsError::InvalidPayload("truncated KRC payload".into()))?;
+    let compressed: Vec<u8> = body
+        .iter()
+        .zip(KEY.iter().cycle())
+        .map(|(byte, key)| byte ^ key)
+        .collect();
+    crate::decompress::zlib_decompress_limited(
+        &compressed,
+        crate::decompress::MAX_DECOMPRESSED_LYRICS_BYTES,
+    )?;
+    Ok(())
 }
 
 fn decode_lrc(content: &str) -> Result<Lyrics, LyricsError> {
@@ -572,6 +600,21 @@ mod tests {
         assert_eq!(hits[0].duration, Some(Duration::from_secs(261)));
         assert_eq!(hits[0].artists, ["YOASOBI"]);
         assert!(song_hits_from(&json!({"data": {}})).is_empty());
+    }
+
+    /// 高压缩比的 KRC 正文在解密前必须被拦下，不能等 `read_to_end` 把整段膨胀完。
+    #[test]
+    fn decompression_bomb_is_rejected_before_krc_decryption() {
+        let body = "a".repeat(17 * 1024 * 1024);
+        let encoded = crate::test_fixtures::encode_krc(&body);
+        assert!(
+            encoded.len() < MAX_ENCRYPTED_KRC_BYTES,
+            "压缩后仍应小于密文上限"
+        );
+        assert!(matches!(
+            super::decode_krc(&encoded),
+            Err(LyricsError::InvalidPayload(_))
+        ));
     }
 
     #[test]

@@ -14,7 +14,7 @@ pub fn load() -> Vec<Track> {
     crate::store::load_tracks()
 }
 
-/// 接收曲目快照与导入顺序：UI 线程只做 Arc 递增和 id 列表复制，按导入顺序重排在写线程完成。
+/// 接收曲目快照与导入顺序，UI 线程只做 Arc 递增和 id 列表复制，按导入顺序重排在写线程完成。
 pub fn save(tracks: Arc<Vec<Track>>, import_seq: Vec<TrackId>) {
     persist::save_library(tracks, import_seq);
 }

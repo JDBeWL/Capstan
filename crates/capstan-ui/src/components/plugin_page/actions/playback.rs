@@ -1,4 +1,4 @@
-//! 插件页播放与喜欢动作：构造播放条目、队列播放、后台流解析与喜欢同步。
+//! 插件页播放与喜欢动作，包括构造播放条目、队列播放、后台流解析与喜欢同步。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -42,11 +42,19 @@ fn session_stream_cache() -> &'static Mutex<HashMap<(String, String), CachedPlug
     SESSION_STREAM_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 清空会话内插件流缓存。切换缓存目录或清理流媒体缓存后，旧条目已不代表磁盘现状。
+pub(crate) fn clear_session_stream_cache() {
+    session_stream_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+}
+
 fn next_session_tick() -> u64 {
     SESSION_STREAM_TICK.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-/// 生成 HTTP 插件点播流的稳定磁盘缓存键：隔离易变的签名 URL，同时按音质、格式与时长区分版本。
+/// 生成 HTTP 插件点播流的稳定磁盘缓存键，隔离易变的签名 URL，同时按音质、格式与时长区分版本。
 pub(crate) fn plugin_http_cache_key(
     plugin_id: &str,
     item_id: &str,
@@ -172,7 +180,7 @@ fn record_session_stream(
     cache.insert(key, entry);
 }
 
-/// 同会话快速复用：若该曲目已完整落盘且插件配置/登录态未变化，直接走本地缓存，
+/// 同会话快速复用，若该曲目已完整落盘且插件配置、登录态未变化，直接走本地缓存，
 /// 免去切回上一首时的重复 `/song/url` 解析与网络等待。
 fn try_cached_plugin_playback(
     host: &Arc<PluginHostManager>,
@@ -263,7 +271,7 @@ pub(crate) fn build_plugin_playback(
     let title = item.title.clone();
     let live_hint = item.is_live;
 
-    // 播放线程上复核 HLS 变体/分片与续签地址，避免播放列表文本里的内网地址绕过权限门控。
+    // 播放线程上复核 HLS 变体、分片与续签地址，避免播放列表文本里的内网地址绕过权限门控。
     // 插件拿到局域网授权时同步放行抓取客户端的 DNS 解析，否则内网域名永远连不上。
     let url_guard = build_plugin_url_guard(host, plugin_id);
 
@@ -406,7 +414,7 @@ pub(crate) fn sync_likes_from_plugin_items<V: 'static>(
     sync_likes_from_plugin_items_app(plugin_id, items, library, cx);
 }
 
-/// 统一的插件曲目播放入口（`&mut App` 版本）：用当前插件列表整体替换播放队列，再解析并播放选中曲目。
+/// 统一的插件曲目播放入口（`&mut App` 版本），用当前插件列表整体替换播放队列，再解析并播放选中曲目。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn play_plugin_item_in_queue_app(
     host: Arc<PluginHostManager>,
@@ -444,7 +452,7 @@ pub(crate) fn play_plugin_item_in_queue_app(
     );
 }
 
-/// 统一的插件曲目播放入口：用当前插件列表整体替换播放队列，再解析并播放选中曲目。
+/// 统一的插件曲目播放入口，用当前插件列表整体替换播放队列，再解析并播放选中曲目。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn play_plugin_item_in_queue<V: 'static>(
     host: Arc<PluginHostManager>,
@@ -502,11 +510,18 @@ pub(crate) fn resolve_and_play_plugin_track_at_app(
     toast: Entity<ToastEntity>,
     cx: &mut App,
 ) {
+    // 先领票据再解析，同曲目连点直接复用在途请求，任何其它装载都会推进代次使其失效。
+    // 返回的起播进度取最新目标，解析期间拖动进度条会覆盖这里的初始值。
+    let Some((ticket, mut target)) = playback.update(cx, |playback, cx| {
+        playback.begin_plugin_resolve(&plugin_id, &item_id, start_position, cx)
+    }) else {
+        return;
+    };
     if let Some((track, input)) =
         try_cached_plugin_playback(&host, &plugin_id, &item_id, base_track)
     {
         playback.update(cx, |playback, cx| {
-            playback.load_with_input_at(track, input, start_position, true, cx);
+            playback.load_with_input_at(track, input, target, true, cx);
         });
         return;
     }
@@ -523,6 +538,8 @@ pub(crate) fn resolve_and_play_plugin_track_at_app(
     let Ok(parsed_id) = capstan_plugin_api::MediaItemId::parse(item_id)
         .or_else(|_| capstan_plugin_api::MediaItemId::parse("track"))
     else {
+        // 连兜底 ID 都解析不了时清掉在途标记，避免该曲目之后一直点不动。
+        playback.update(cx, |playback, cx| playback.fail_plugin_resolve(ticket, cx));
         return;
     };
     let synthetic = MediaItem {
@@ -542,8 +559,6 @@ pub(crate) fn resolve_and_play_plugin_track_at_app(
         is_live: base_track.is_live(),
         extra: std::collections::BTreeMap::new(),
     };
-    // 领取本次后台解析的代次。后续任何一次装载都会推进代次，使旧结果失效。
-    let ticket = playback.update(cx, |playback, _| playback.begin_async_load());
     cx.spawn(async move |cx| {
         let result = executor
             .spawn(async move { host_for_open.open_stream(&plugin_for_open, &item_for_open, true) })
@@ -570,11 +585,18 @@ pub(crate) fn resolve_and_play_plugin_track_at_app(
                         duration_ms,
                         &input,
                     );
+                    // 解析期间用户可能拖动过进度条，完成时一律以最新目标起播。
+                    if let Some(latest) = playback.read(cx).resolved_plugin_target(ticket) {
+                        target = latest;
+                    }
                     playback.update(cx, |playback, cx| {
-                        playback.load_with_input_at(track, input, start_position, true, cx);
+                        playback.load_with_input_at(track, input, target, true, cx);
                     });
                 }
                 Err(error) => {
+                    playback.update(cx, |playback, cx| {
+                        playback.fail_plugin_resolve(ticket, cx);
+                    });
                     toast.update(cx, |toast, cx| {
                         toast.show_plain(format!("解析播放地址失败：{error}"), cx);
                     });

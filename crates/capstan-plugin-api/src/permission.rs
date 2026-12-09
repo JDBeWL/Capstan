@@ -224,7 +224,7 @@ impl DomainPattern {
         })
     }
 
-    /// 精确规则比较宽松：忽略大小写与末尾的点。
+    /// 精确规则比较宽松，忽略大小写与末尾的点。
     #[must_use]
     pub fn matches(&self, host: &str) -> bool {
         let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -263,11 +263,11 @@ impl fmt::Display for DomainPattern {
 pub struct PermissionSpec {
     /// 允许 `host-http` 主动访问的 API 域名。空列表表示不申请 API 网络权限。
     pub network: Vec<String>,
-    /// 允许宿主音频/封面引擎拉取公开媒体 CDN 地址（强制防 SSRF 拦截回环/私网）。
+    /// 允许宿主音频与封面引擎拉取公开媒体 CDN 地址（强制防 SSRF 拦截回环与私网）。
     pub media_cdn: bool,
-    /// 允许宿主音频/封面引擎拉取的显式媒体域名通配列表（与 `media_cdn` 互补）。
+    /// 允许宿主音频与封面引擎拉取的显式媒体域名通配列表（与 `media_cdn` 互补）。
     pub media_domains: Vec<String>,
-    /// 显式放行局域网 / 本机自建服务（如 Navidrome / Jellyfin），否则一律防 SSRF 拦截。
+    /// 显式放行局域网与本机自建服务（如 Navidrome / Jellyfin），否则一律防 SSRF 拦截。
     pub allow_private_network: bool,
     pub secrets: bool,
     pub storage: bool,
@@ -423,7 +423,7 @@ impl PermissionSet {
         self.public_media_cdn
     }
 
-    /// 是否允许访问局域网 / 本机自建服务。
+    /// 是否允许访问局域网与本机自建服务。
     #[must_use]
     pub fn allows_private_network(&self) -> bool {
         self.granted.contains(&Permission::PrivateNetwork)
@@ -435,7 +435,7 @@ impl PermissionSet {
         self.network_domains.iter().any(|rule| rule.matches(host))
     }
 
-    /// 宿主媒体引擎（音频流 / 封面层）的域名匹配：命中 API 白名单、媒体白名单或公开 CDN 开关。
+    /// 宿主媒体引擎（音频流与封面层）的域名匹配，命中 API 白名单、媒体白名单或公开 CDN 开关。
     #[must_use]
     pub fn allows_media_host(&self, host: &str) -> bool {
         self.public_media_cdn

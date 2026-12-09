@@ -386,7 +386,7 @@ pub(super) fn rows_in_band(heights: &[f32], band_top: f32, band_bottom: f32) -> 
     (first.unwrap_or(last_index), last)
 }
 
-/// 手动滚动的可用范围：首行居中到末行居中。再往外没有内容可看。
+/// 手动滚动的可用范围是首行居中到末行居中。再往外没有内容可看。
 pub(super) fn scroll_bounds(heights: &[f32]) -> (f32, f32) {
     let Some(last) = heights.last() else {
         return (0.0, 0.0);
@@ -588,7 +588,7 @@ impl ActiveRow {
     ) -> Duration {
         let now = Instant::now();
         if !playing {
-            // 暂停：进度就是快照值。顺便把“上一帧在播放”清掉，恢复时强制换锚。
+            // 暂停时进度就是快照值。顺便把「上一帧在播放」清掉，恢复时强制换锚。
             self.pos_anchor = Some((raw, now));
             self.was_playing = false;
             return raw.min(duration);

@@ -221,7 +221,11 @@ fn arrange_dense(items: &[&ArrangeItem], fixed_head: bool, seed: u64) -> Vec<usi
 
     for step in 1..count {
         let prev = route[step - 1];
-        let mut best_idx = 0usize;
+        // 初值必须是一个尚未访问的节点。若评分出现 NaN，所有 `>` 比较都为 false，
+        // 固定用 0 会把已访问节点再次压入路线并丢掉其余曲目。
+        let Some(mut best_idx) = (0..count).find(|&cand| !visited[cand]) else {
+            break;
+        };
         let mut best_val = f32::NEG_INFINITY;
         for cand in 0..count {
             if visited[cand] {
@@ -229,7 +233,7 @@ fn arrange_dense(items: &[&ArrangeItem], fixed_head: bool, seed: u64) -> Vec<usi
             }
             let jitter = tie_jitter(items[prev].id, items[cand].id, seed);
             let val = pair_score(items[prev], items[cand]) + jitter;
-            if val > best_val {
+            if val.is_finite() && val > best_val {
                 best_val = val;
                 best_idx = cand;
             }
@@ -264,13 +268,14 @@ fn arrange_bucketed(items: &[&ArrangeItem], fixed_head: bool, seed: u64) -> Vec<
     let mut route = Vec::with_capacity(count);
     visited[start] = true;
     route.push(start);
-    // 桶内只保留未访问索引：每次选中后立即移除，扫描量随剩余量下降，
+    // 桶内只保留未访问索引，每次选中后立即移除，扫描量随剩余量下降，
     // 避免单个超大桶每步都从头扫一遍，否则退化为 O(N²)。
+    // 桶内顺序只影响候选打分，不承载稳定序，故用 swap_remove 把移除压到 O(1)。
     let start_bucket = bpm_bucket(items[start].bpm);
     if let Some(list) = buckets.get_mut(&start_bucket)
         && let Some(position) = list.iter().position(|&index| index == start)
     {
-        list.remove(position);
+        list.swap_remove(position);
     }
 
     for step in 1..count {
@@ -339,7 +344,7 @@ fn arrange_bucketed(items: &[&ArrangeItem], fixed_head: bool, seed: u64) -> Vec<
         let chosen_bucket = bpm_bucket(items[chosen].bpm);
         if let Some(list) = buckets.get_mut(&chosen_bucket) {
             if let Some(position) = list.iter().position(|&index| index == chosen) {
-                list.remove(position);
+                list.swap_remove(position);
             }
             if list.is_empty() {
                 buckets.remove(&chosen_bucket);
@@ -620,6 +625,26 @@ mod tests {
 
         let order = arrange_queue(&items, Some(TrackId(1)), 5);
         assert_eq!(order, vec![TrackId(1), TrackId(3), TrackId(2), TrackId(4)]);
+    }
+
+    /// 单桶超大队列，桶内候选用 `swap_remove` 移除，但每个候选都必须被尝试到，路线不得丢歌或重复。
+    #[test]
+    fn single_large_bucket_visits_every_candidate() {
+        let mut items = Vec::with_capacity(700);
+        for idx in 0..700u64 {
+            items.push(item(
+                idx + 1,
+                Some(128.0),
+                Some((((idx % 12) + 1) as u8, 'B')),
+                Some(0.5),
+            ));
+        }
+
+        let order = arrange_queue(&items, Some(TrackId(1)), 13);
+        assert_eq!(order.len(), 700);
+        let unique: HashSet<TrackId> = order.iter().copied().collect();
+        assert_eq!(unique.len(), 700, "单桶大量候选也必须全部进入路线且不重复");
+        assert_eq!(order[0], TrackId(1), "锚点仍在队首");
     }
 
     #[test]

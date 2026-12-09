@@ -30,8 +30,7 @@ pub const BUILTIN_THEME_ID: &str = "builtin.default";
 /// 主题包宿主兼容基线。安装器与运行时共用同一条基线，保证同一份包在两处
 /// 得到一致结论。取值由 `build.rs` 在构建时从 workspace 的
 /// `[workspace.metadata.product] version` 烘焙而来，不随 crate 自身版本变化，
-/// 也不需要在发版时手工同步，否则主题会以为自己跑在更高的宿主上，
-/// `min_capstan_version` 形同虚设。
+/// 无需在发版时手工同步；同步一旦遗漏，`min_capstan_version` 就会失效。
 pub const THEME_HOST_COMPAT: &str = env!("CAPSTAN_PRODUCT_VERSION");
 
 /// 内置主题的显示名。

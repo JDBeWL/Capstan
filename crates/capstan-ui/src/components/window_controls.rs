@@ -91,6 +91,10 @@ fn control_button(control: Control) -> impl IntoElement {
         .justify_center()
         .text_color(theme::text())
         .cursor_pointer()
+        // 自绘按钮同样要进 Tab 序列，否则纯键盘用户无法关闭或最大化窗口。
+        .tab_index(crate::common::button::TAB_STOP)
+        .focus_visible(theme::focus_ring)
+        .role(Role::Button)
         .hover(move |style| {
             if is_close {
                 style
@@ -102,10 +106,16 @@ fn control_button(control: Control) -> impl IntoElement {
         })
         .active(|style| style.top(px(1.)).opacity(0.9))
         .tooltip(crate::common::tooltip::builder(control.tooltip()))
-        .on_click(move |_, window, _| match control {
+        .on_click(move |_, window, cx| match control {
             Control::Minimize => window.minimize_window(),
             Control::Maximize | Control::Restore => window.zoom_window(),
-            Control::Close => window.remove_window(),
+            Control::Close => {
+                // 自绘关闭直接 `remove_window`，不走 `WM_CLOSE` 的移动落定补发；且窗口
+                // 会先被移出 `App`，销毁阶段再补发已找不到窗口。这里先同步刷一次 bounds，
+                // 让 `observe_window_bounds` 把最新位置写进退出时要保存的窗口几何。
+                window.bounds_changed(cx);
+                window.remove_window();
+            }
         })
         .aria_label(control.tooltip())
         .child(icon_inherit(control.glyph(), GLYPH_PX))

@@ -26,7 +26,7 @@ impl Likes {
         }
     }
 
-    /// 与启动加载合并：加载期间用户新点的收藏不能丢。
+    /// 与启动加载合并，加载期间用户新点的收藏不能丢。
     pub fn merge(&mut self, other: &Self) {
         self.ids.extend(other.ids.iter().copied());
     }

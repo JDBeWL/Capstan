@@ -1,8 +1,8 @@
 //! 把 workspace 的产品版本烘焙成 `CAPSTAN_PRODUCT_VERSION`，供 `THEME_HOST_COMPAT` 使用。
 //!
-//! 主题包清单里的 `min_capstan_version` 要和真实宿主比，硬编码一个常量迟早会忘记随发版同步，
-//! 而版本对不上时报错指向主题包本身，很难查回这里。解析逻辑与 `capstan-app/build.rs` 保持一致，
-//! 两处都读 `[workspace.metadata.product] version`。
+//! 主题包清单里的 `min_capstan_version` 要和真实宿主比。硬编码常量容易在发版时
+//! 漏改，而版本对不上时报错指向主题包本身，难以定位到此处。解析逻辑与
+//! `capstan-app/build.rs` 保持一致，两处都读 `[workspace.metadata.product] version`。
 
 use std::path::Path;
 

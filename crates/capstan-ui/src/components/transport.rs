@@ -68,7 +68,7 @@ impl Render for Transport {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = self.has_track;
 
-        // 次级控件：透明底 + 主题文字色，悬停才浮出一层极淡底色。
+        // 次级控件用透明底 + 主题文字色，悬停才浮出一层极淡底色。
         let secondary = |id: &'static str, glyph: Glyph| {
             let mut button = div()
                 .id(id)

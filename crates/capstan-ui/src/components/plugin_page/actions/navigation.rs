@@ -1,4 +1,4 @@
-//! 插件页导航动作：打开艺术家、专辑与曲目详情。
+//! 插件页导航动作，用于打开艺术家、专辑与曲目详情。
 
 use std::sync::Arc;
 
@@ -80,6 +80,8 @@ pub(crate) fn open_plugin_artist(
     let pid = plugin_id.clone();
     let pname = plugin_name.clone();
     let query = title.clone();
+    // 领取导航票据，期间用户切页、切插件或另点了别的艺术家、专辑，迟到的补查结果直接丢弃。
+    let ticket = shell.update(cx, |shell, _| shell.begin_nav_request());
     cx.spawn(async move |cx| {
         let resolved: Option<(String, String, Option<String>, Option<String>)> = executor
             .spawn(async move {
@@ -116,8 +118,11 @@ pub(crate) fn open_plugin_artist(
                 None
             })
             .await;
-        cx.update(|cx| match resolved {
-            Some((node_id, resolved_title, subtitle, cover_url)) => {
+        cx.update(|cx| {
+            if !shell.read(cx).is_current_nav_request(ticket) {
+                return;
+            }
+            if let Some((node_id, resolved_title, subtitle, cover_url)) = resolved {
                 shell.update(cx, |shell, cx| {
                     shell.open_plugin_detail(
                         PluginDetailRef {
@@ -132,13 +137,10 @@ pub(crate) fn open_plugin_artist(
                         cx,
                     );
                 });
-            }
-            None => {
-                if let Some(toast) = toast {
-                    toast.update(cx, |toast, cx| {
-                        toast.show_plain(format!("未在 {pname} 中找到艺术家「{title}」"), cx);
-                    });
-                }
+            } else if let Some(toast) = toast {
+                toast.update(cx, |toast, cx| {
+                    toast.show_plain(format!("未在 {pname} 中找到艺术家「{title}」"), cx);
+                });
             }
         });
     })
@@ -195,6 +197,8 @@ pub(crate) fn open_plugin_album(
     let query = title.clone();
     let hint_artist = artist_hint.clone();
     let hint_cover = cover_hint.clone();
+    // 同艺术家入口先领票据，过期结果不得抢占当前页面。
+    let ticket = shell.update(cx, |shell, _| shell.begin_nav_request());
     cx.spawn(async move |cx| {
         let resolved: Option<(String, String, Option<String>, Option<String>)> = executor
             .spawn(async move {
@@ -246,8 +250,11 @@ pub(crate) fn open_plugin_album(
                 None
             })
             .await;
-        cx.update(|cx| match resolved {
-            Some((node_id, resolved_title, subtitle, cover_url)) => {
+        cx.update(|cx| {
+            if !shell.read(cx).is_current_nav_request(ticket) {
+                return;
+            }
+            if let Some((node_id, resolved_title, subtitle, cover_url)) = resolved {
                 shell.update(cx, |shell, cx| {
                     shell.open_plugin_detail(
                         PluginDetailRef {
@@ -262,20 +269,17 @@ pub(crate) fn open_plugin_album(
                         cx,
                     );
                 });
-            }
-            None => {
-                if let Some(toast) = toast {
-                    toast.update(cx, |toast, cx| {
-                        toast.show_plain(format!("未在 {pname} 中找到专辑《{title}》"), cx);
-                    });
-                }
+            } else if let Some(toast) = toast {
+                toast.update(cx, |toast, cx| {
+                    toast.show_plain(format!("未在 {pname} 中找到专辑《{title}》"), cx);
+                });
             }
         });
     })
     .detach();
 }
 
-/// 统一的曲目艺术家导航入口：本地曲目进本地曲库艺术家页，插件曲目进对应插件的艺术家详情页。
+/// 统一的曲目艺术家导航入口，本地曲目进本地曲库艺术家页，插件曲目进对应插件的艺术家详情页。
 pub(crate) fn open_track_artist(
     track: Option<&Track>,
     artist_name: &str,
@@ -311,7 +315,7 @@ pub(crate) fn open_track_artist(
     );
 }
 
-/// 统一的曲目专辑导航入口：本地曲目进本地曲库专辑页，插件曲目进对应插件的专辑详情页。
+/// 统一的曲目专辑导航入口，本地曲目进本地曲库专辑页，插件曲目进对应插件的专辑详情页。
 pub(crate) fn open_track_album(
     track: Option<&Track>,
     album_title: &str,

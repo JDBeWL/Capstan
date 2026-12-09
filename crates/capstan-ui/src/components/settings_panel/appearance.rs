@@ -94,7 +94,7 @@ pub(super) fn header(panel: &Entity<SettingsPanel>) -> impl IntoElement {
                         .gap(px(theme::GAP_MD))
                         .child(
                             crate::common::section::field(concat!("v", env!("CARGO_PKG_VERSION")))
-                                // 只动位置，不跟着按钮一起改字号：版本号仍是页头里最轻的一档。
+                                // 只动位置，不跟着按钮一起改字号，版本号仍是页头里最轻的一档。
                                 .relative()
                                 .top(px(VERSION_DROP)),
                         )
@@ -430,7 +430,7 @@ pub(super) fn open_theme_dir(path: &std::path::Path) {
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
 }
 
-/// 外观页的主题选择网格：内置 Default + 已安装主题包。
+/// 外观页的主题选择网格，包含内置 Default 与已安装主题包。
 /// 标题右侧提供 `[ + 安装主题 ]` 入口；卡片上半区用主题 Token 画微型骨架预览。
 pub(super) fn installed_theme_grid(
     catalog: &theme::catalog::ThemeCatalog,
@@ -641,7 +641,7 @@ fn theme_card(
         geometry.radius.sm.min(5.0)
     };
 
-    // 微型骨架预览区：左侧迷你导航条 + 右侧表面色块与强调色条，直观区分主题色板与圆角/切角特征。
+    // 微型骨架预览区，左侧迷你导航条 + 右侧表面色块与强调色条，直观区分主题色板与圆角、切角特征。
     let mut preview = div()
         .relative()
         .w_full()
@@ -971,7 +971,7 @@ fn theme_card(
         )
 }
 
-/// 当前主题配置子卡片：紧跟在主题网格下方，收归「色彩模式（浅色 | 深色 | 跟随系统）」与「主题变体」。
+/// 当前主题配置子卡片紧跟在主题网格下方，收归「色彩模式（浅色 | 深色 | 跟随系统）」与「主题变体」。
 pub(super) fn theme_config_card(
     settings_data: &Settings,
     catalog: &theme::catalog::ThemeCatalog,

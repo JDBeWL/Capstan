@@ -92,6 +92,12 @@ pub(crate) fn parse_download_url(raw: &str, allow_private: bool) -> Result<reqwe
             "下载地址只允许 http/https：{raw}"
         )));
     }
+    // URL userinfo 会把凭据写进日志与重定向目标，且常用于伪装主机，一律拒绝。
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(PkgError::Network(format!(
+            "下载地址不允许包含 userinfo（user:password@host）：{raw}"
+        )));
+    }
     if allow_private {
         return Ok(url);
     }
@@ -202,5 +208,20 @@ mod tests {
         assert!(parse_download_url("https://1.1.1.1/x", false).is_ok());
         // 测试构建允许 wiremock 的本地 HTTP。
         assert!(parse_download_url("http://127.0.0.1:1234/x", true).is_ok());
+    }
+
+    /// 下载地址里的 userinfo 会泄漏凭据并常用于伪装主机，必须拒绝。
+    #[test]
+    fn download_urls_with_userinfo_are_rejected() {
+        for raw in [
+            "https://user:secret@127.0.0.1/x",
+            "https://user@example.com/x",
+            "http://user:pass@example.com/x",
+        ] {
+            assert!(
+                parse_download_url(raw, true).is_err(),
+                "{raw} 必须拒绝 userinfo"
+            );
+        }
     }
 }

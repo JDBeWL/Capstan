@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,18 @@ use crate::url::{PackageKind, Provider};
 pub const SOURCE_FILE: &str = "source.json";
 /// 当前溯源格式版本。
 pub const SOURCE_SCHEMA_VERSION: u32 = 1;
+
+/// 进程内递增序号。仅用 PID 时，并发写同一目录会撞上同一个临时文件名，
+/// 互相截断或删掉对方正在准备的内容。
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_suffix() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
 
 /// 一个已安装包的来源。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,7 +108,7 @@ impl SourceRecord {
         let json =
             serde_json::to_vec_pretty(self).map_err(|error| PkgError::Source(error.to_string()))?;
         let target = Self::path_in(package_dir);
-        let tmp = package_dir.join(format!(".{SOURCE_FILE}.{}.tmp", std::process::id()));
+        let tmp = package_dir.join(format!(".{SOURCE_FILE}.{}.tmp", temp_suffix()));
         fs::write(&tmp, json).map_err(|source| PkgError::Io {
             path: tmp.clone(),
             source,
@@ -170,10 +183,17 @@ mod tests {
         assert_eq!(loaded.version, "1.1.0");
         assert!(dir.join(SOURCE_FILE).is_file());
         assert!(
-            !dir.join(format!(".{SOURCE_FILE}.{}.tmp", std::process::id()))
-                .exists(),
+            std::fs::read_dir(&dir)
+                .expect("目录")
+                .flatten()
+                .all(|entry| !entry.file_name().to_string_lossy().ends_with(".tmp")),
             "临时文件不能残留"
         );
+    }
+
+    #[test]
+    fn temp_names_are_unique_within_a_process() {
+        assert_ne!(super::temp_suffix(), super::temp_suffix());
     }
 
     #[test]

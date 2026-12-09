@@ -702,6 +702,7 @@ pub(super) fn pretty_keys(raw: &str) -> String {
     raw.split('-')
         .map(|part| match part {
             "ctrl" => "Ctrl".to_owned(),
+            "cmd" => "Cmd".to_owned(),
             "alt" => "Alt".to_owned(),
             "shift" => "Shift".to_owned(),
             "up" => "↑".to_owned(),

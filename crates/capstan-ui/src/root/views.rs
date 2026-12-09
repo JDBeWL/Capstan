@@ -82,7 +82,7 @@ pub(super) fn build_views(
             cx,
         )
     });
-    // 窄窗口的堆叠底栏另用一份紧凑实例：同一个视图换尺寸会牵动封面缓存与切换动画。
+    // 窄窗口的堆叠底栏另用一份紧凑实例，同一个视图换尺寸会牵动封面缓存与切换动画。
     let mini_compact = cx.new(|cx| {
         MiniNowPlaying::compact(
             playback.clone(),
@@ -92,7 +92,7 @@ pub(super) fn build_views(
             cx,
         )
     });
-    // 精简底栏用：小尺寸且不画爱心，收藏收在「更多」菜单里。
+    // 精简底栏使用小尺寸且不画爱心，收藏收在「更多」菜单里。
     let mini_plain = cx.new(|cx| {
         MiniNowPlaying::compact_plain(
             playback.clone(),

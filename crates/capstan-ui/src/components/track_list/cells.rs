@@ -55,7 +55,7 @@ pub(super) fn check_cell(
                 } else {
                     theme::transparent()
                 })
-                // 选中态用圆点而不是勾号：勾在这套细字重的界面里像数学符号，
+                // 选中态用圆点而不是勾号，勾在这套细字重的界面里像数学符号，
                 // 圆点与界面别处的标记语言一致。方框本身仍然是「可勾选」的形状。
                 .when(picked, |frame| {
                     frame.child(

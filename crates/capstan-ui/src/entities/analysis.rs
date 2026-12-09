@@ -159,7 +159,7 @@ impl AnalysisEntity {
             .ok();
 
         let pump = cx.spawn(async move |this, cx| {
-            // 结果通道是异步的：没有结果时协程挂起，不再每 100ms 唤醒一次。
+            // 结果通道是异步的，没有结果时协程挂起，不再每 100ms 唤醒一次。
             while let Ok(first) = rx.recv().await {
                 let mut batch = vec![first];
                 while let Ok(item) = rx.try_recv() {

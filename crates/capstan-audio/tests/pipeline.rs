@@ -614,7 +614,7 @@ fn the_backend_output_detail_is_announced_after_every_load() {
     }
 }
 
-/// 异步准备后端：测试 `AudioLoader` 在后台打开 WAV、`Load + Seek` 合并及 `Snapshot::track_epoch`。
+/// 异步准备后端，测试 `AudioLoader` 在后台打开 WAV、`Load + Seek` 合并及 `Snapshot::track_epoch`。
 struct AsyncFakeBackend {
     loaded_starts: Arc<Mutex<Vec<(PathBuf, Duration, bool)>>>,
     position_ms: AtomicU64,
@@ -701,7 +701,7 @@ fn async_loader_coalesces_load_and_seek_and_bumps_snapshot_epoch() {
     let snap = handle.snapshot();
     assert_eq!(snap.track_epoch(), 0);
 
-    // 模拟启动续播：紧连着发送 Load(autoplay=false) + Seek(1500ms)。
+    // 模拟启动续播，紧连着发送 Load(autoplay=false) + Seek(1500ms)。
     handle.send(PlayerCommand::Load {
         path: wav.clone(),
         autoplay: false,

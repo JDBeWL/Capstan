@@ -9,12 +9,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use capstan_net_guard::{GuardOptions, PublicOnlyResolver, check_url};
+use capstan_net_guard::{DeadlineReader, GuardOptions, PublicOnlyResolver, check_url};
 
 const USER_AGENT: &str = "Capstan/0.7.0 (anonymous lyrics client)";
 pub(crate) const SEARCH_CAP: usize = 512 * 1024;
 pub(crate) const LYRICS_CAP: usize = 2 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// 单次响应体读取的总时长上限。`RequestControl` 没有给出截止时间时用它兜底，
+/// 防止服务端慢速滴流长期占住调用线程与 provider 信号量。
+const READ_TIMEOUT: Duration = Duration::from_secs(25);
 
 #[derive(Clone, Debug)]
 pub struct RequestControl {
@@ -176,7 +179,7 @@ impl Semaphore {
 
     fn acquire(&self, control: &RequestControl) -> Result<SemaphorePermit<'_>, LyricsError> {
         loop {
-            // 取消检查与等待都不能在持锁时做：持着 `permits` 互斥锁
+            // 取消检查与等待都不能在持锁时做。持着 `permits` 互斥锁
             // `thread::sleep(20ms)` 时，归还许可的线程也会被同一把锁堵住。
             control.check()?;
             let mut permits = self
@@ -187,7 +190,7 @@ impl Semaphore {
                 *permits -= 1;
                 return Ok(SemaphorePermit { semaphore: self });
             }
-            // 与归还方共用同一把锁等待，醒来后**重新检查**许可数：只等通知而不复核，
+            // 与归还方共用同一把锁等待，醒来后**重新检查**许可数。只等通知而不复核，
             // 并发归还时通知会丢，调用方得白等满一个 20ms 周期。
             let (guard, _timeout) = self
                 .available
@@ -241,7 +244,8 @@ pub struct Limits {
 /// Blocking HTTP client with retry, throttling, timeout and bounded-response policy.
 #[derive(Clone, Debug)]
 pub struct HttpClient {
-    pub client: Client,
+    /// crate 内部共享的底层客户端。对外不暴露，避免调用方绕过 HTTPS、SSRF 预检与限流。
+    pub(crate) client: Client,
     pub limits: Arc<Limits>,
     pub endpoints: Endpoints,
     allow_http: bool,
@@ -272,7 +276,7 @@ impl HttpClient {
                 let downgrade = attempt.previous().last().is_some_and(|previous| {
                     previous.scheme() == "https" && attempt.url().scheme() != "https"
                 });
-                // 重定向目标同样不能是内网/回环：歌词 API 被劫持时不能把请求引到本地服务。
+                // 重定向目标同样不能是内网、回环。歌词 API 被劫持时不能把请求引到本地服务。
                 let private = check_url(attempt.url().as_str(), GuardOptions::default()).is_err();
                 if downgrade || private || attempt.previous().len() >= 10 {
                     attempt.stop()
@@ -362,7 +366,7 @@ impl HttpClient {
         let _global = self.limits.global.acquire(control)?;
         for attempt in 0..2 {
             control.check()?;
-            // 只在读时间戳时持锁，等待放到锁外：`control.wait` 会分段睡眠，
+            // 只在读时间戳时持锁，等待放到锁外，`control.wait` 会分段睡眠，
             // 持着 `last_finish` 睡会把并发起来的同源请求一起堵住。
             let wait = {
                 let last_finish = limits.last_finish.lock().map_err(|_| {
@@ -391,7 +395,7 @@ impl HttpClient {
                         "provider endpoint must use HTTPS".into(),
                     ));
                 }
-                // 重定向策略管不到首跳：直接指向内网的端点必须在这里拒绝。
+                // 重定向策略管不到首跳。直接指向内网的端点必须在这里拒绝。
                 if !self.allow_http
                     && check_url(request.url().as_str(), GuardOptions::default()).is_err()
                 {
@@ -452,7 +456,7 @@ impl HttpClient {
 }
 
 fn read_capped(
-    mut response: Response,
+    response: Response,
     cap: usize,
     control: &RequestControl,
 ) -> Result<Vec<u8>, LyricsError> {
@@ -463,6 +467,12 @@ fn read_capped(
     {
         return Err(LyricsError::ResponseTooLarge);
     }
+    // `reqwest` 的 `.timeout()` 不覆盖响应体读取。服务端每十几秒吐 1 字节就能长期
+    // 锁死调用线程与 provider 信号量。这里再套一层总截止时间，滴流到点即失败。
+    let deadline = control
+        .deadline
+        .unwrap_or_else(|| Instant::now() + READ_TIMEOUT);
+    let mut reader = DeadlineReader::new(response, deadline);
     let mut bytes = Vec::with_capacity(cap.min(8192));
     let mut sink = CappedSink {
         bytes: &mut bytes,
@@ -471,10 +481,10 @@ fn read_capped(
         cancelled: false,
         control,
     };
-    if let Err(_error) = response.copy_to(&mut sink) {
+    if let Err(error) = io::copy(&mut reader, &mut sink) {
         return Err(if sink.exceeded {
             LyricsError::ResponseTooLarge
-        } else if sink.cancelled {
+        } else if sink.cancelled || error.kind() == io::ErrorKind::TimedOut {
             LyricsError::Timeout
         } else {
             LyricsError::Offline

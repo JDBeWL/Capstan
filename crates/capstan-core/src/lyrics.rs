@@ -94,7 +94,7 @@ struct Draft {
 /// 嗅探格式。认内容而不是只认扩展名，有人把 ASS 存成 `.lrc`。
 pub fn parse_document(text: &str) -> Lyrics {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    // 不能直接 `get(..4096)`：中文或 emoji 落在字节 4096 中间时 `get` 返回 `None`，
+    // 不能直接 `get(..4096)`，中文或 emoji 落在字节 4096 中间时 `get` 返回 `None`，
     // 回退成对整个文件做小写克隆会让大文件瞬间分配两份。
     let mut end = 4096.min(text.len());
     while end > 0 && !text.is_char_boundary(end) {
@@ -729,11 +729,27 @@ pub fn load_for_audio_with_path(audio: &Path) -> Option<LoadedSidecar> {
 /// 侧文件没有强制编码，中文发行里 GBK 与 GB18030 仍常见。UTF-8 解码失败时
 /// 整体回退到 GB18030，不逐行试；逐行会让一首曲目里混进两种编码。
 fn decode_text(bytes: &[u8]) -> String {
+    // Windows 记事本导出的 `.lrc` / `.ass` 常带 UTF-16 BOM。必须在 UTF-8 判断之前
+    // UTF-16LE 的 ASCII 字符带 0x00 字节，但整段仍能通过 `from_utf8` 校验，
+    // 结果是每个字符之间夹一个 NUL，解析出来全是乱码。
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, u16::from_le_bytes);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, u16::from_be_bytes);
+    }
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.to_owned();
     }
     let (text, _, _) = encoding_rs::GB18030.decode(bytes);
     text.into_owned()
+}
+
+/// 按 UTF-16 解码。末尾落单的奇数字节直接丢弃，损坏文件不该拖累其余内容。
+fn decode_utf16(bytes: &[u8], from_bytes: fn([u8; 2]) -> u16) -> String {
+    let (pairs, _remainder) = bytes.as_chunks::<2>();
+    let units: Vec<u16> = pairs.iter().map(|pair| from_bytes(*pair)).collect();
+    String::from_utf16_lossy(&units)
 }
 
 #[cfg(test)]

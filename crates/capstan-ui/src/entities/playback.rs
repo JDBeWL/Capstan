@@ -65,7 +65,7 @@ fn handoff_track<'a>(
     // 没有在播的曲目就没有展示曲目，退场曲不能顶上来。
     let current = current?;
     match previous {
-        // 混音前半段且确实记着退场曲：标题仍属它。
+        // 混音前半段且确实记着退场曲时，标题仍属它。
         Some(prev) if mixing && progress < MIX_TITLE_HANDOFF => Some(prev),
         _ => Some(current),
     }
@@ -96,7 +96,7 @@ pub struct PlaybackEntity {
     previous_track: Option<Track>,
     /// 换曲代次。UI 的切歌过渡拿它当动画键，连点快切时新键直接顶掉上一段。
     track_seq: u64,
-    /// 后台异步解析代次。每次点击/切曲都推进，慢返回的旧请求不得写回播放状态。
+    /// 后台异步解析代次。每次点击或切曲都推进，慢返回的旧请求不得写回播放状态。
     load_epoch: u64,
     /// 已经下发给音频线程的独占开关。
     exclusive_wanted: bool,
@@ -108,6 +108,11 @@ pub struct PlaybackEntity {
     buffering: bool,
     /// 远程流缓冲进度（`None` 表示不定，如直播或建连中）。
     buffered_ratio: Option<f32>,
+    /// 切歌后屏蔽 Snapshot 里旧曲残留的缓冲态，直到新曲事件（Loaded/TrackStarted/Error 或新代次 Buffering）到达。
+    /// 缓冲状态的唯一写者是音频线程，UI 只做本地屏蔽，避免进度条闪出上一首的旧缓冲比例。
+    suppress_snapshot_buffering: bool,
+    /// 发起装载时音频线程的曲目代次；不晚于它的 Buffering 事件属于旧曲，必须丢弃。
+    buffering_epoch_floor: u64,
 
     /// 事件任务。持有它任务才不会被提前中断。
     _events: Task<()>,
@@ -117,9 +122,21 @@ pub struct PlaybackEntity {
     progress_live: bool,
     /// 插件宿主，用于在恢复队列时继续复核 HLS 分片与续签地址。
     plugin_host: Option<Arc<PluginHostManager>>,
-    /// 启动恢复的插件曲目尚未向音频线程装载流地址：停在暂停态展示元信息与上次进度，
+    /// 启动恢复的插件曲目尚未向音频线程装载流地址，停在暂停态展示元信息与上次进度，
     /// 等用户点击播放时再向插件解析最新流地址并跳转到此位置。
     deferred_plugin_seek: Option<Duration>,
+    /// 正在后台解析直链的插件曲目。同一曲目重复点击复用在途请求，
+    /// 解析期间拖动进度条只更新这里的 `target`，完成时以最新目标起播。
+    pending_plugin_resolve: Option<PendingPluginResolve>,
+}
+
+/// 一次在途的插件直链解析。`ticket` 与 [`PlaybackEntity::load_epoch`] 对齐，
+/// 任何一次显式装载推进代次后旧记录即视为过期。
+struct PendingPluginResolve {
+    ticket: u64,
+    plugin_id: String,
+    item_id: String,
+    target: Duration,
 }
 
 impl EventEmitter<PlaybackEvent> for PlaybackEntity {}
@@ -154,7 +171,7 @@ impl PlaybackEntity {
             .map_or_else(|| Arc::new(Snapshot::default()), AudioHandle::snapshot);
         let volume = snapshot.volume();
 
-        // 事件通道是异步的：空闲时 `recv().await` 不占任何定时器，事件到达才唤醒界面。
+        // 事件通道是异步的，空闲时 `recv().await` 不占任何定时器，事件到达才唤醒界面。
         let events_task = cx.spawn(async move |this, cx| {
             while let Some(first) = rx.recv().await {
                 let mut batch = vec![first];
@@ -167,7 +184,7 @@ impl PlaybackEntity {
                         for event in batch {
                             this.apply(event, &mut emitted);
                         }
-                        // 状态可能在事件里发生变化：播放开始/结束时启停进度任务。
+                        // 状态可能在事件里发生变化，播放开始或结束时启停进度任务。
                         this.sync_progress_task(cx);
                         cx.notify();
                         for event in emitted {
@@ -202,11 +219,14 @@ impl PlaybackEntity {
             output_detail: String::new(),
             buffering: false,
             buffered_ratio: None,
+            suppress_snapshot_buffering: false,
+            buffering_epoch_floor: 0,
             _events: events_task,
             progress: None,
             progress_live: false,
             plugin_host,
             deferred_plugin_seek: None,
+            pending_plugin_resolve: None,
         }
     }
 
@@ -323,12 +343,18 @@ impl PlaybackEntity {
     }
 
     pub fn is_buffering(&self) -> bool {
-        self.buffering || self.snapshot.is_buffering()
+        self.buffering || (!self.suppress_snapshot_buffering && self.snapshot.is_buffering())
     }
 
     pub fn buffered_ratio(&self) -> Option<f32> {
-        self.buffered_ratio
-            .or_else(|| self.snapshot.buffered_ratio())
+        if self.buffered_ratio.is_some() {
+            return self.buffered_ratio;
+        }
+        if self.suppress_snapshot_buffering {
+            None
+        } else {
+            self.snapshot.buffered_ratio()
+        }
     }
 
     pub fn is_live(&self) -> bool {
@@ -399,7 +425,7 @@ impl PlaybackEntity {
         self.load_with_command(track, command, autoplay, cx);
     }
 
-    /// 装载带显式媒体输入的曲目（插件流媒体：附带自定义 HTTP 头、403 续签回调、格式提示或自定义字节流）。
+    /// 装载带显式媒体输入的曲目（插件流媒体，附带自定义 HTTP 头、403 续签回调、格式提示或自定义字节流）。
     pub fn load_with_input(
         &mut self,
         track: Track,
@@ -448,14 +474,15 @@ impl PlaybackEntity {
     ) {
         self.error = None;
         self.deferred_plugin_seek = None;
+        self.pending_plugin_resolve = None;
         let prev_buffering = self.buffering;
         let prev_ratio = self.buffered_ratio;
         self.buffering = command_needs_buffering(&command, &track);
         self.buffered_ratio = None;
-        if !self.buffering {
-            // 切到本地曲或已命中磁盘缓存的远程曲时立即清掉上一首残留的缓冲态，避免 1 帧闪字。
-            self.snapshot.set_buffering(false, None);
-        }
+        // 缓冲态只由音频线程写 Snapshot；这里记录基线并屏蔽旧曲残留比例，
+        // 避免从缓冲中的远程曲切到未缓存曲时闪出上一首的 95%。
+        self.suppress_snapshot_buffering = true;
+        self.buffering_epoch_floor = self.snapshot.track_epoch();
         self.state = if autoplay {
             PlaybackState::Playing
         } else {
@@ -469,7 +496,7 @@ impl PlaybackEntity {
         } else {
             position
         };
-        // 切到新曲时乐观同步快照位置：普通换曲清零，延迟续播保留目标进度避免闪回 0:00。
+        // 切到新曲时乐观同步快照位置，普通换曲清零，延迟续播保留目标进度避免闪回 0:00。
         self.snapshot.set_position(start_pos);
 
         self.send(command);
@@ -493,12 +520,13 @@ impl PlaybackEntity {
     pub fn restore(&mut self, track: Track, position: Duration, cx: &mut Context<Self>) {
         self.error = None;
         self.deferred_plugin_seek = None;
+        self.pending_plugin_resolve = None;
         let command = load_command_for(&track, false, self.plugin_host.as_ref());
         self.buffering = command_needs_buffering(&command, &track);
         self.buffered_ratio = None;
-        if !self.buffering {
-            self.snapshot.set_buffering(false, None);
-        }
+        // 同 `load_with_command_at`，不写 Snapshot，只屏蔽旧曲残留的缓冲回退。
+        self.suppress_snapshot_buffering = true;
+        self.buffering_epoch_floor = self.snapshot.track_epoch();
         self.state = PlaybackState::Paused;
         self.duration = track.duration.unwrap_or(Duration::ZERO);
         let live = track.is_live();
@@ -516,7 +544,7 @@ impl PlaybackEntity {
         cx.notify();
     }
 
-    /// 插件曲目启动续播专用：静默恢复曲目元数据与上次进度、停在暂停态，不立即请求音频流，
+    /// 插件曲目启动续播专用，静默恢复曲目元数据与上次进度、停在暂停态，不立即请求音频流，
     /// 等用户真正点击播放时再向插件解析最新直链并跳到此处记录的进度。
     pub fn restore_deferred_plugin(
         &mut self,
@@ -557,6 +585,90 @@ impl PlaybackEntity {
         Some((track, seek))
     }
 
+    /// 开始一次插件曲目直链解析，返回 `(票据, 起播进度)`。
+    /// 同一曲目已有在途请求时返回 `None`。连点播放只需复用在途任务，不再重复发起解析。
+    /// 延迟续播态下同时点亮缓冲态，让解析期间停在暂停的界面有明确反馈。
+    pub fn begin_plugin_resolve(
+        &mut self,
+        plugin_id: &str,
+        item_id: &str,
+        start_position: Duration,
+        cx: &mut Context<Self>,
+    ) -> Option<(u64, Duration)> {
+        if let Some(pending) = self
+            .pending_plugin_resolve
+            .as_ref()
+            .filter(|pending| pending.ticket == self.load_epoch)
+            && pending.plugin_id == plugin_id
+            && pending.item_id == item_id
+        {
+            return None;
+        }
+        if self.deferred_plugin_seek.is_some() {
+            let was_buffering = self.buffering;
+            self.buffering = true;
+            self.buffered_ratio = None;
+            // 解析期间没有新的装载，旧曲残留的缓冲事件与比例必须屏蔽。
+            self.suppress_snapshot_buffering = true;
+            self.buffering_epoch_floor = self.snapshot.track_epoch();
+            if !was_buffering {
+                cx.emit(PlaybackEvent::BufferingChanged);
+            }
+        }
+        let target = clamp_position(start_position, self.duration);
+        let ticket = self.begin_async_load();
+        self.pending_plugin_resolve = Some(PendingPluginResolve {
+            ticket,
+            plugin_id: plugin_id.to_owned(),
+            item_id: item_id.to_owned(),
+            target,
+        });
+        cx.notify();
+        Some((ticket, target))
+    }
+
+    /// 解析完成时取本次票据的最新目标进度；期间拖动进度条会覆盖闭包捕获的旧值。
+    #[must_use]
+    pub fn resolved_plugin_target(&self, ticket: u64) -> Option<Duration> {
+        self.pending_plugin_resolve
+            .as_ref()
+            .filter(|pending| pending.ticket == ticket)
+            .map(|pending| pending.target)
+    }
+
+    /// 放弃在途解析（例如用户改去拉取合集），清掉缓冲态，避免界面一直停在缓冲。
+    pub fn abort_plugin_resolve(&mut self, cx: &mut Context<Self>) {
+        if self.pending_plugin_resolve.take().is_none() {
+            return;
+        }
+        if self.buffering || self.buffered_ratio.is_some() {
+            self.buffering = false;
+            self.buffered_ratio = None;
+            self.suppress_snapshot_buffering = false;
+            cx.emit(PlaybackEvent::BufferingChanged);
+        }
+        cx.notify();
+    }
+
+    /// 解析失败时，清掉在途标记并熄灭缓冲态，保留待跳进度以便用户再次点击重试。
+    pub fn fail_plugin_resolve(&mut self, ticket: u64, cx: &mut Context<Self>) {
+        if self
+            .pending_plugin_resolve
+            .as_ref()
+            .is_none_or(|pending| pending.ticket != ticket)
+        {
+            return;
+        }
+        self.pending_plugin_resolve = None;
+        if self.buffering || self.buffered_ratio.is_some() {
+            self.buffering = false;
+            self.buffered_ratio = None;
+            self.suppress_snapshot_buffering = false;
+            cx.emit(PlaybackEvent::BufferingChanged);
+        }
+        cx.notify();
+    }
+
     pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
         self.send(PlayerCommand::TogglePlay);
         // 不做乐观更新，播放与暂停以音频线程回来的 State 事件为准。
@@ -573,13 +685,23 @@ impl PlaybackEntity {
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         self.deferred_plugin_seek = None;
+        self.pending_plugin_resolve = None;
+        // 音频线程会在 Stop 处理中清空 Snapshot 的缓冲态；这里同步清零本地显示值。
+        let had_buffering = self.buffering || self.buffered_ratio.is_some();
+        self.buffering = false;
+        self.buffered_ratio = None;
+        self.suppress_snapshot_buffering = false;
         self.send(PlayerCommand::Stop);
+        if had_buffering {
+            cx.emit(PlaybackEvent::BufferingChanged);
+        }
         cx.notify();
     }
 
     /// 回到当前曲目的开头并继续播。
     pub fn restart(&mut self) {
         self.deferred_plugin_seek = None;
+        self.pending_plugin_resolve = None;
         self.send(PlayerCommand::Seek(Duration::ZERO));
         self.send(PlayerCommand::Play);
     }
@@ -591,12 +713,24 @@ impl PlaybackEntity {
             return;
         }
         if self.deferred_plugin_seek.is_some() {
-            let target = if self.duration > Duration::ZERO {
-                position.min(self.duration)
-            } else {
-                position
-            };
+            let target = clamp_position(position, self.duration);
             self.deferred_plugin_seek = Some(target);
+            // 解析在途时同步更新目标进度，完成回调据此起播，避免被闭包里的旧值覆盖。
+            let ticket = self.load_epoch;
+            if let Some(pending) = self
+                .pending_plugin_resolve
+                .as_mut()
+                .filter(|pending| pending.ticket == ticket)
+                && self
+                    .current
+                    .as_ref()
+                    .and_then(Track::plugin_origin)
+                    .is_some_and(|(plugin_id, item_id)| {
+                        pending.plugin_id == plugin_id && pending.item_id == item_id
+                    })
+            {
+                pending.target = target;
+            }
             self.snapshot.set_position(target);
             cx.emit(PlaybackEvent::Sought);
             cx.notify();
@@ -627,8 +761,15 @@ impl PlaybackEntity {
     ) {
         self.error = None;
         self.deferred_plugin_seek = None;
+        self.pending_plugin_resolve = None;
         self.state = PlaybackState::Playing;
         self.duration = from.duration.unwrap_or(Duration::ZERO);
+        // 试听链路同样是本地解码，旧曲残留的缓冲态不应延续到这次过渡。
+        let had_buffering = self.buffering || self.buffered_ratio.is_some();
+        self.buffering = false;
+        self.buffered_ratio = None;
+        self.suppress_snapshot_buffering = true;
+        self.buffering_epoch_floor = self.snapshot.track_epoch();
         self.send(PlayerCommand::PreviewMix {
             from: from.path.clone(),
             from_start,
@@ -639,6 +780,9 @@ impl PlaybackEntity {
         self.load_epoch = self.load_epoch.wrapping_add(1);
         self.track_seq = self.track_seq.wrapping_add(1);
         cx.emit(PlaybackEvent::TrackChanged);
+        if had_buffering {
+            cx.emit(PlaybackEvent::BufferingChanged);
+        }
         cx.notify();
     }
 
@@ -646,6 +790,7 @@ impl PlaybackEntity {
     /// `TrackChanged` 让续播、最近播放与界面高亮复用既有路径。
     pub fn adopt(&mut self, track: Track, duration: Duration, cx: &mut Context<Self>) {
         self.deferred_plugin_seek = None;
+        self.pending_plugin_resolve = None;
         if duration > Duration::ZERO {
             self.duration = duration;
         }
@@ -710,6 +855,8 @@ impl PlaybackEntity {
                 if duration > Duration::ZERO {
                     self.duration = duration;
                 }
+                // 新曲已装载，Snapshot 已被音频线程重置，可以恢复快照回退。
+                self.suppress_snapshot_buffering = false;
                 if self.buffering || self.buffered_ratio.is_some() {
                     self.buffering = false;
                     self.buffered_ratio = None;
@@ -736,6 +883,14 @@ impl PlaybackEntity {
             } => {
                 if duration > Duration::ZERO {
                     self.duration = duration;
+                }
+                // 无缝或混音换段后旧曲的缓冲态必须清零；新段若仍在下载，紧随其后的
+                // Buffering 事件会带上新的曲目代次再把它点亮。
+                self.suppress_snapshot_buffering = false;
+                if self.buffering || self.buffered_ratio.is_some() {
+                    self.buffering = false;
+                    self.buffered_ratio = None;
+                    emitted.push(PlaybackEvent::BufferingChanged);
                 }
                 emitted.push(PlaybackEvent::TrackStarted {
                     path,
@@ -771,7 +926,17 @@ impl PlaybackEntity {
                 }
             }
 
-            PlayerEvent::Buffering { active, ratio } => {
+            PlayerEvent::Buffering {
+                active,
+                ratio,
+                epoch,
+            } => {
+                // 切歌后旧曲的 Buffering 可能晚于新曲 Load 到达；代次不超过基线的一律丢弃，
+                // 否则会把新曲的缓冲态改回旧曲的值。
+                if self.suppress_snapshot_buffering && epoch <= self.buffering_epoch_floor {
+                    return;
+                }
+                self.suppress_snapshot_buffering = false;
                 if self.buffering != active || self.buffered_ratio != ratio {
                     self.buffering = active;
                     self.buffered_ratio = ratio;
@@ -784,6 +949,7 @@ impl PlaybackEntity {
                 // 否则提示条的 6 秒计时会不断重新开始。
                 let repeated = self.error.as_deref() == Some(message.as_str());
                 self.error = Some(message.clone());
+                self.suppress_snapshot_buffering = false;
                 self.buffering = false;
                 self.buffered_ratio = None;
                 self.state = PlaybackState::Idle;
@@ -808,6 +974,15 @@ impl PlaybackEntity {
     /// 把音频线程连同未消费的命令一起截断。句柄离开作用域后不再接受新命令。
     pub fn shutdown(&mut self) {
         self.handle = None;
+    }
+}
+
+/// 进度目标统一按已有时长收敛；时长未知时原样保留。
+fn clamp_position(position: Duration, duration: Duration) -> Duration {
+    if duration > Duration::ZERO {
+        position.min(duration)
+    } else {
+        position
     }
 }
 
@@ -846,8 +1021,8 @@ fn media_input_for(track: &Track, plugin_host: Option<&Arc<PluginHostManager>>) 
             if let (Some(host), Some((plugin_id, _))) = (plugin_host, track.plugin_origin()) {
                 let host = Arc::clone(host);
                 let plugin_id = plugin_id.to_owned();
-                // 与首次播放路径保持一致：插件拿到 network.private 时，媒体抓取
-                // 不能再用公网-only 解析器，否则局域网串流在重建/续播时会被拦下。
+                // 与首次播放路径保持一致，插件拿到 network.private 时，媒体抓取
+                // 不能再用公网-only 解析器，否则局域网串流在重建或续播时会被拦下。
                 let allows_private = host.plugin_allows_private_network(&plugin_id);
                 input = input.with_url_guard(
                     UrlGuard::new(move |target: &str| {
@@ -886,11 +1061,14 @@ impl PlaybackEntity {
             output_detail: String::new(),
             buffering: false,
             buffered_ratio: None,
+            suppress_snapshot_buffering: false,
+            buffering_epoch_floor: 0,
             _events: Task::ready(()),
             progress: None,
             progress_live: false,
             plugin_host: None,
             deferred_plugin_seek: None,
+            pending_plugin_resolve: None,
         }
     }
 }
@@ -923,7 +1101,7 @@ mod tests {
         }
     }
 
-    /// 混音前半段标题仍属前曲：耳朵里九成还是它，界面不能先跑。
+    /// 混音前半段标题仍属前曲，耳朵里九成还是它，界面不能先跑。
     #[test]
     fn 混音过半前展示退场曲() {
         let current = track("b.flac");
@@ -994,6 +1172,42 @@ mod tests {
     }
 
     #[test]
+    fn stale_async_ticket_is_discarded_after_a_new_load() {
+        let mut playback = super::PlaybackEntity::for_test();
+        let ticket = playback.begin_async_load();
+        assert!(playback.is_current_async_load(ticket));
+
+        let newer = playback.begin_async_load();
+        assert!(
+            !playback.is_current_async_load(ticket),
+            "新装载推进代次后，旧解析票据必须失效"
+        );
+        assert!(playback.is_current_async_load(newer));
+    }
+
+    /// 解析期间拖动进度条只更新在途目标；完成时按最新目标起播，过期票据拿不到目标。
+    #[test]
+    fn in_flight_resolve_returns_the_latest_target_and_rejects_stale_tickets() {
+        let mut playback = super::PlaybackEntity::for_test();
+        let ticket = playback.begin_async_load();
+        playback.pending_plugin_resolve = Some(super::PendingPluginResolve {
+            ticket,
+            plugin_id: "community.netease".to_owned(),
+            item_id: "song:1".to_owned(),
+            target: Duration::from_secs(30),
+        });
+        assert_eq!(
+            playback.resolved_plugin_target(ticket),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            playback.resolved_plugin_target(ticket.wrapping_add(1)),
+            None,
+            "过期票据不得改写正在播放的曲目"
+        );
+    }
+
+    #[test]
     fn buffering_event_updates_playback_state() {
         let mut playback = super::PlaybackEntity::for_test();
         let mut emitted = Vec::new();
@@ -1001,6 +1215,7 @@ mod tests {
             super::PlayerEvent::Buffering {
                 active: true,
                 ratio: Some(0.5),
+                epoch: 0,
             },
             &mut emitted,
         );
@@ -1013,11 +1228,53 @@ mod tests {
             super::PlayerEvent::Buffering {
                 active: false,
                 ratio: None,
+                epoch: 0,
             },
             &mut emitted,
         );
         assert!(!playback.is_buffering());
         assert_eq!(playback.buffered_ratio(), None);
+        assert_eq!(emitted, vec![super::PlaybackEvent::BufferingChanged]);
+    }
+
+    #[test]
+    fn stale_buffering_event_after_track_change_is_dropped() {
+        let mut playback = super::PlaybackEntity::for_test();
+        // 切歌瞬间，旧曲仍在缓冲 95%，UI 已记录代次基线并屏蔽快照回退。
+        playback.buffering = true;
+        playback.buffered_ratio = Some(0.95);
+        playback.suppress_snapshot_buffering = true;
+        playback.buffering_epoch_floor = 3;
+        let mut emitted = Vec::new();
+
+        playback.apply(
+            super::PlayerEvent::Buffering {
+                active: false,
+                ratio: None,
+                epoch: 3,
+            },
+            &mut emitted,
+        );
+        assert!(playback.is_buffering(), "旧曲迟到事件不得清掉新曲缓冲态");
+        assert_eq!(
+            playback.buffered_ratio(),
+            Some(0.95),
+            "旧曲迟到事件不得改写缓冲比例"
+        );
+        assert!(emitted.is_empty());
+
+        // 新曲代次的事件正常生效，并解除快照屏蔽。
+        playback.apply(
+            super::PlayerEvent::Buffering {
+                active: true,
+                ratio: None,
+                epoch: 4,
+            },
+            &mut emitted,
+        );
+        assert!(playback.is_buffering());
+        assert_eq!(playback.buffered_ratio(), None);
+        assert!(!playback.suppress_snapshot_buffering);
         assert_eq!(emitted, vec![super::PlaybackEvent::BufferingChanged]);
     }
 }

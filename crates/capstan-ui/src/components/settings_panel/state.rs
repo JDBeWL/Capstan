@@ -33,7 +33,7 @@ pub struct SettingsPanel {
     pub(super) plugins: plugins::PluginsState,
     /// 拖放主题包或插件包到设置页时的悬停高亮态。
     pub(super) drop_active: bool,
-    /// 根视图推入的只读快照：输出格式、窗口宽度与曲库统计。
+    /// 根视图推入的只读快照，包含输出格式、窗口宽度与曲库统计。
     pub(super) snapshot: SettingsSnapshot,
     /// 正在把旧缓存搬到新位置；期间禁用迁移与清理按钮，避免并发操作。
     pub(super) cache_moving: bool,
@@ -100,7 +100,7 @@ impl SettingsPanel {
         }
     }
 
-    /// 后台安装主题包。输入可以是仓库链接/直链，也可以是本地目录或包文件路径。
+    /// 后台安装主题包。输入可以是仓库链接或直链，也可以是本地目录或包文件路径。
     pub(super) fn install_theme(&mut self, cx: &mut Context<Self>) {
         if self.installing_theme {
             return;
@@ -120,7 +120,7 @@ impl SettingsPanel {
         self.start_theme_install(input, remote, cx);
     }
 
-    /// 调起系统文件/目录选择器导入本地主题包。
+    /// 调起系统文件或目录选择器导入本地主题包。
     pub(super) fn pick_local_theme(&mut self, cx: &mut Context<Self>) {
         if self.installing_theme {
             return;
@@ -305,6 +305,10 @@ impl SettingsPanel {
         self.snapshot = snapshot;
         if leaving_settings {
             self.stop_plugin_account_poll();
+            // 离开设置页可能仍保留单插件页目标，若不释放草稿与二维码显存，
+            // 再次返回时会因目标相同且草稿未脏而直接早退，展示旧二维码且不重启轮询。
+            self.take_plugin_draft_checked(cx);
+            self.plugins.draft_dirty = false;
         } else if leaving_plugin_detail {
             self.stop_plugin_account_poll();
             self.take_plugin_draft_checked(cx);
@@ -420,7 +424,7 @@ impl SettingsPanel {
             cx.notify();
             return;
         };
-        // 先判断“就是当前目录”：`starts_with` 对相等路径也为真，顺序反了会误报子目录。
+        // 先判断是否就是当前目录，`starts_with` 对相等路径也为真，顺序反了会误报子目录。
         // Windows 下大小写不敏感，统一归一化后再比较。
         let from_cmp = comparable_path(&from);
         let to_cmp = comparable_path(&to);

@@ -17,6 +17,9 @@ use crate::persist;
 pub const DB_FILE: &str = "capstan.db";
 /// 尚未发布，当前结构即首版。以后真正发版时再从这里开始递增。
 const SCHEMA_VERSION: i64 = 2;
+/// 等锁上限。必须小于 [`crate::persist`] 的刷盘超时，否则退出前一次等锁就会
+/// 耗尽刷盘预算，让明明能落盘的写入被放弃。
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS tracks (
@@ -134,13 +137,13 @@ impl Store {
             })?;
         }
         let conn = Connection::open(path)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         // WAL 让后台写与只读连接并行；NORMAL 在掉电时最多丢最后一个事务，
         // 对「重新导入即可恢复」的曲库缓存足够，比 FULL 少一次 fsync。
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         let found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        // 高版本库可能含当前代码不认识的约束/列，继续写会把新结构降级覆盖。
+        // 高版本库可能含当前代码不认识的约束或列，继续写会把新结构降级覆盖。
         if found > SCHEMA_VERSION {
             return Err(StoreError::SchemaVersion {
                 found,
@@ -160,11 +163,11 @@ impl Store {
         Ok(Self { conn })
     }
 
-    /// 只读查询连接。用读写句柄打开后再设 `query_only`：WAL 库的读者需要能创建/映射
+    /// 只读查询连接。用读写句柄打开后再设 `query_only`。WAL 库的读者需要能创建、映射
     /// `-shm`，严格只读句柄在最后一个写连接退出后可能读不到任何东西。
     pub fn open_read(path: &Path) -> Result<Self, StoreError> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "query_only", true)?;
         Ok(Self { conn })
     }
@@ -302,6 +305,12 @@ impl Store {
         let bytes = write_analysis(&tx, id, analysis)?;
         tx.commit()?;
         Ok(bytes)
+    }
+
+    /// 启动维护时删掉没有对应曲目的封面索引与分析行。曲库为空时只清理无主的
+    /// `analysis_detail`，避免把整张表当成孤儿误删。
+    pub fn prune_orphans(&self) -> Result<usize, StoreError> {
+        prune_orphan_rows(&self.conn)
     }
 
     pub(crate) fn connection(&self) -> &Connection {
@@ -524,6 +533,7 @@ fn track_columns(track: &Track) -> TrackColumns {
 }
 
 /// 旧的单表分析缓存拆成 summary + detail。只在测试库上跑一次，之后删除旧表。
+/// 整段包在事务里，中途失败时旧表与半截写入一起回滚，下次启动还能重来。
 fn migrate_legacy_analysis(conn: &Connection) -> Result<(), StoreError> {
     let exists: i64 = conn.query_row(
         "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'analysis'",
@@ -533,24 +543,37 @@ fn migrate_legacy_analysis(conn: &Connection) -> Result<(), StoreError> {
     if exists == 0 {
         return Ok(());
     }
-    let mut rows: Vec<(i64, String)> = Vec::new();
-    {
-        let mut stmt = conn.prepare("SELECT track_id, payload FROM analysis")?;
-        let iter = stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for row in iter {
-            rows.push(row?);
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let result = (|| -> Result<(), StoreError> {
+        let mut rows: Vec<(i64, String)> = Vec::new();
+        {
+            let mut stmt = conn.prepare("SELECT track_id, payload FROM analysis")?;
+            let iter = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in iter {
+                rows.push(row?);
+            }
+        }
+        for (raw_id, payload) in rows {
+            let Ok(analysis) = serde_json::from_str::<TrackAnalysis>(&payload) else {
+                continue;
+            };
+            write_analysis(conn, id_from_sql(raw_id), &analysis)?;
+        }
+        conn.execute("DROP TABLE analysis", [])?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
         }
     }
-    for (raw_id, payload) in rows {
-        let Ok(analysis) = serde_json::from_str::<TrackAnalysis>(&payload) else {
-            continue;
-        };
-        write_analysis(conn, id_from_sql(raw_id), &analysis)?;
-    }
-    conn.execute("DROP TABLE analysis", [])?;
-    Ok(())
 }
 
 /// 只写入变化、新增的曲目行与删除行。调用方已开启事务。

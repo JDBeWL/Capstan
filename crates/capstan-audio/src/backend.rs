@@ -1,9 +1,11 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::{AudioError, Result};
 use crate::mix::{MixPlan, NextTrack};
 use crate::pipeline::{PreparedNext, PreparedTrack};
+use crate::progressive::{ProgressiveAbort, ProgressiveDownload};
 
 /// 后端在运行中异步产生、需要音频线程改写播放状态的信号。
 #[derive(Debug)]
@@ -17,6 +19,10 @@ pub enum BackendNotice {
         path: PathBuf,
         duration: Duration,
         start: Duration,
+        /// 预载阶段建立的渐进下载；接管后继续上报缓冲进度并在切歌与停止时取消。
+        download: Option<Arc<ProgressiveDownload>>,
+        /// 预载阶段的读端中止句柄；接管后用于唤醒阻塞读，避免换曲时卡住推送线程。
+        reader_abort: Option<ProgressiveAbort>,
     },
 }
 
@@ -50,7 +56,12 @@ pub trait AudioBackend: 'static {
     /// 安装已由后台加载器预备好的下一段。默认退回 [`Self::set_next`]。
     fn set_next_prepared(&mut self, after: &Path, prepared: Option<PreparedNext>) -> Result<()> {
         let next = prepared.as_ref().map(|p| &p.next);
-        self.set_next(after, next)
+        let result = self.set_next(after, next);
+        // 默认实现用不到异步预载的解码器，同时取消其后台下载，避免废弃曲目继续下载。
+        if let Some(prepared) = prepared {
+            prepared.cancel_handles();
+        }
+        result
     }
 
     /// 试听一段过渡。从 `from` 的 `from_start` 起播，立即挂载 `to` 与 `plan`。

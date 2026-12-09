@@ -94,7 +94,7 @@ interface types {
   }
 }
 
-/// 媒体源：目录、搜索、详情与播放地址解析。
+/// 媒体源接口，提供目录、搜索、详情与播放地址解析。
 interface media-source {
   use types.{media-item, page, quality-preference, stream-spec, plugin-error};
 
@@ -106,7 +106,7 @@ interface media-source {
   get-album: func(album-id: string) -> result<option<media-item>, plugin-error>;
   get-artist: func(artist-id: string) -> result<option<media-item>, plugin-error>;
   resolve-stream: func(item-id: string, quality: quality-preference) -> result<stream-spec, plugin-error>;
-  /// 配合 `stream-spec.custom-byte-stream` 使用：按句柄分块拉取/寻址/关闭字节流。
+  /// 配合 `stream-spec.custom-byte-stream` 使用时，按句柄分块拉取、寻址与关闭字节流。
   read-stream: func(handle: u64, max-bytes: u32) -> result<list<u8>, plugin-error>;
   seek-stream: func(handle: u64, offset: u64) -> result<u64, plugin-error>;
   close-stream: func(handle: u64) -> result<_, plugin-error>;
@@ -312,7 +312,7 @@ interface host-secrets {
   delete: func(key: string) -> result<_, string>;
 }
 
-/// 宿主设置只读视图：让插件直接读取用户在设置页修改的声明式设置项（不含 secret 凭据）。
+/// 宿主设置只读视图，让插件直接读取用户在设置页修改的声明式设置项（不含 secret 凭据）。
 interface host-settings {
   get: func(key: string) -> option<string>;
   list-keys: func() -> list<string>;
@@ -323,7 +323,7 @@ interface host-log {
   log: func(level: string, message: string);
 }
 
-/// 完整插件契约：导出全部能力，兼容现有插件（如内置参考插件）。
+/// 完整插件契约，导出全部能力，兼容现有插件（如内置参考插件）。
 world plugin {
   import host-http;
   import host-settings;

@@ -9,7 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use capstan_plugin_api::Permission;
 use capstan_plugin_host::{
-    HostRequest, HttpProxy, PermissionGate, PluginConfig, PluginStorage, SecretVault,
+    HostRequest, HttpProxy, MAX_SECRET_VALUE_BYTES, PermissionGate, PluginConfig, PluginStorage,
+    SecretChangeHook, SecretVault,
 };
 
 use crate::bindings::capstan::plugin::host_http::{Host as HttpHost, Response};
@@ -21,7 +22,7 @@ use crate::bindings::capstan::plugin::types::Host as TypesHost;
 
 /// 单插件日志文件软上限（2 MiB），超限时截断重开避免刷爆磁盘。
 const MAX_PLUGIN_LOG_BYTES: u64 = 2 * 1024 * 1024;
-/// 插件存储配额：单值上限、键数量上限与总占用上限，防止插件写满磁盘。
+/// 插件存储配额由单值上限、键数量上限与总占用上限组成，防止插件写满磁盘。
 const MAX_STORAGE_VALUE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STORAGE_KEYS: usize = 512;
 const MAX_STORAGE_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
@@ -30,9 +31,9 @@ const MAX_LOG_LINE_BYTES: usize = 8 * 1024;
 /// 日志层级名（`[level] `）的预算，其余字节全部留给消息体。
 const MAX_LOG_LEVEL_BYTES: usize = 64;
 const MAX_LOG_TOTAL_BYTES: usize = 512 * 1024;
-/// 凭据键与值的上限，防止插件把密钥库当成大对象存储。
+/// 凭据键的上限，防止插件把密钥库当成大对象存储。单条凭据值上限由
+/// [`capstan_plugin_host::MAX_SECRET_VALUE_BYTES`] 统一约束。
 const MAX_SECRET_KEY_BYTES: usize = 128;
-const MAX_SECRET_VALUE_BYTES: usize = 64 * 1024;
 
 /// 一次插件实例的宿主数据。`Store<HostState>` 持有它，插件无法绕过权限门控直接拿资源。
 pub struct HostState {
@@ -42,10 +43,12 @@ pub struct HostState {
     config: PluginConfig,
     storage: PluginStorage,
     secrets: Arc<dyn SecretVault>,
+    /// 凭据写入与删除成功后的回调，宿主用它推进流缓存代次。
+    secret_change_hook: Option<SecretChangeHook>,
     log_path: Option<PathBuf>,
     logs: Vec<String>,
     logs_bytes: usize,
-    /// 线性内存/表增长上限，由 `Store::limiter` 读取，防止插件把宿主打到 OOM。
+    /// 线性内存与表增长上限，由 `Store::limiter` 读取，防止插件把宿主打到 OOM。
     pub(crate) limits: wasmtime::StoreLimits,
 }
 
@@ -67,6 +70,7 @@ impl HostState {
             config,
             storage,
             secrets,
+            secret_change_hook: None,
             log_path,
             logs: Vec::new(),
             logs_bytes: 0,
@@ -77,6 +81,14 @@ impl HostState {
     #[must_use]
     pub fn logs(&self) -> &[String] {
         &self.logs
+    }
+
+    /// 注入凭据变更回调。插件扫码登录等场景会在 `ui_render`/`ui_action` 中写入凭据，
+    /// 宿主据此推进流缓存代次，避免继续复用登录前的试听或低音质缓存。
+    #[must_use]
+    pub fn with_secret_change_hook(mut self, hook: SecretChangeHook) -> Self {
+        self.secret_change_hook = Some(hook);
+        self
     }
 
     #[must_use]
@@ -161,32 +173,16 @@ impl StorageHost for HostState {
         if value.len() > MAX_STORAGE_VALUE_BYTES {
             return Err(format!("单个存储值超过 {MAX_STORAGE_VALUE_BYTES} 字节上限"));
         }
-        let existing = self.storage.size(&key).map_err(|error| error.to_string())?;
-        if !self
-            .storage
-            .exists(&key)
-            .map_err(|error| error.to_string())?
-            && self
-                .storage
-                .list()
-                .map_err(|error| error.to_string())?
-                .len()
-                >= MAX_STORAGE_KEYS
-        {
-            return Err(format!("存储键数量超过 {MAX_STORAGE_KEYS} 上限"));
-        }
-        let used = self
-            .storage
-            .used_bytes()
-            .map_err(|error| error.to_string())?
-            .saturating_sub(existing);
-        if used.saturating_add(value.len() as u64) > MAX_STORAGE_TOTAL_BYTES {
-            return Err(format!(
-                "插件存储总占用超过 {MAX_STORAGE_TOTAL_BYTES} 字节上限"
-            ));
-        }
+        // 配额检查与写入必须在同一把存储锁内完成；控制面与 `#stream` 实例
+        // 并发写同一插件目录时，分开检查会一起越过键数与总字节上限。
         self.storage
-            .write(&key, &value)
+            .write_checked(
+                &key,
+                &value,
+                MAX_STORAGE_VALUE_BYTES,
+                MAX_STORAGE_KEYS,
+                MAX_STORAGE_TOTAL_BYTES,
+            )
             .map_err(|error| error.to_string())
     }
 
@@ -235,11 +231,29 @@ impl SecretsHost for HostState {
             .root()
             .parent()
             .map(std::path::Path::to_path_buf);
+        let mut newly_recorded = false;
         if let Some(data_dir) = &data_dir {
+            // 已有索引项在更新失败时不能删，否则会把仍然存在的旧凭据变成孤儿。
+            newly_recorded = !capstan_plugin_host::recorded_secret_keys(data_dir)
+                .iter()
+                .any(|recorded| recorded == &key);
             capstan_plugin_host::record_secret_key(data_dir, &key)
                 .map_err(|error| format!("记录凭据键 {key} 失败：{error}"))?;
         }
-        self.secrets.set(&key, &value)?;
+        if let Err(error) = self.secrets.set(&key, &value) {
+            // 系统凭据写入失败（例如 Windows 单条长度限制）时必须回滚索引，
+            // 否则这个键会永久占掉 `MAX_SECRET_KEYS` 配额却没有任何对应凭据。
+            if newly_recorded
+                && let Some(data_dir) = &data_dir
+                && let Err(rollback) = capstan_plugin_host::remove_secret_key(data_dir, &key)
+            {
+                log::warn!("回滚凭据索引 {key} 失败：{rollback}");
+            }
+            return Err(error);
+        }
+        if let Some(hook) = &self.secret_change_hook {
+            hook(&self.plugin_id);
+        }
         Ok(())
     }
 
@@ -248,6 +262,9 @@ impl SecretsHost for HostState {
             .require(Permission::Secrets)
             .map_err(|error| error.to_string())?;
         self.secrets.delete(&key)?;
+        if let Some(hook) = &self.secret_change_hook {
+            hook(&self.plugin_id);
+        }
         // 系统凭据删除成功后再同步移除索引；否则残留索引会占用单插件键数上限。
         if let Some(data_dir) = self
             .storage
@@ -264,7 +281,7 @@ impl SecretsHost for HostState {
 
 impl LogHost for HostState {
     fn log(&mut self, level: String, message: String) {
-        // 前缀也占单行上限：先把消息截到「上限减前缀」，否则截到 8192 再拼前缀必然超限，
+        // 前缀也占单行上限，先把消息截到「上限减前缀」，否则截到 8192 再拼前缀必然超限，
         // 整条日志会被下面的长度检查静默丢掉。层级名本身的长度也先压住。
         let level = escape_log(&level, MAX_LOG_LEVEL_BYTES);
         let prefix = format!("[{level}] ");
@@ -308,4 +325,92 @@ fn escape_log(text: &str, budget: usize) -> String {
         escaped.push_str(piece);
     }
     escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use capstan_plugin_api::{PermissionSet, PermissionSpec};
+    use capstan_plugin_host::HttpLimits;
+
+    use super::*;
+
+    struct FailingVault;
+
+    impl SecretVault for FailingVault {
+        fn get(&self, _key: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+
+        fn set(&self, _key: &str, _value: &str) -> Result<(), String> {
+            Err("系统凭据库写入失败".to_owned())
+        }
+
+        fn delete(&self, _key: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn host_state(root: &Path, vault: Arc<dyn SecretVault>) -> HostState {
+        let spec = PermissionSpec {
+            secrets: true,
+            ..PermissionSpec::default()
+        };
+        let gate = PermissionGate::new(
+            "com.example.secret",
+            PermissionSet::from_spec(&spec).expect("权限"),
+        );
+        HostState::new(
+            "com.example.secret",
+            gate.clone(),
+            HttpProxy::new(gate, HttpLimits::default()).expect("HTTP 代理"),
+            PluginConfig::new(),
+            PluginStorage::open(root.join("plugins-data/com.example.secret/storage"))
+                .expect("存储"),
+            vault,
+            None,
+        )
+    }
+
+    #[test]
+    fn rolls_back_secret_index_when_system_vault_write_fails() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let mut state = host_state(temp.path(), Arc::new(FailingVault));
+
+        let error = SecretsHost::set(&mut state, "token".to_owned(), "value".to_owned())
+            .expect_err("模拟的系统凭据写入失败必须向上返回");
+        assert!(error.contains("系统凭据库写入失败"), "{error}");
+
+        let plugin_data = temp.path().join("plugins-data").join("com.example.secret");
+        assert!(
+            capstan_plugin_host::recorded_secret_keys(&plugin_data).is_empty(),
+            "写入失败后必须回滚索引，不能永久占用凭据键配额"
+        );
+    }
+
+    #[test]
+    fn rejects_secret_values_above_the_windows_blob_safe_limit() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let mut state = host_state(
+            temp.path(),
+            Arc::new(capstan_plugin_host::MemoryVault::default()),
+        );
+        let plugin_data = temp.path().join("plugins-data").join("com.example.secret");
+
+        let over = "x".repeat(MAX_SECRET_VALUE_BYTES + 1);
+        assert!(
+            SecretsHost::set(&mut state, "token".to_owned(), over).is_err(),
+            "超过 Windows 凭据 blob 安全上限的值必须拒绝"
+        );
+        assert!(capstan_plugin_host::recorded_secret_keys(&plugin_data).is_empty());
+
+        let exact = "x".repeat(MAX_SECRET_VALUE_BYTES);
+        SecretsHost::set(&mut state, "token".to_owned(), exact).expect("上限内的值应可写入");
+        assert_eq!(
+            capstan_plugin_host::recorded_secret_keys(&plugin_data),
+            vec!["token".to_owned()]
+        );
+    }
 }

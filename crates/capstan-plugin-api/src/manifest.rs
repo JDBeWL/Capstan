@@ -169,7 +169,7 @@ pub struct SettingSchema {
 }
 
 impl SettingSchema {
-    /// 校验单条设置项：键名、默认值类型、选项与数值范围。
+    /// 校验单条设置项的键名、默认值类型、选项与数值范围。
     fn validate(&self) -> Result<(), PluginError> {
         if !is_setting_key(&self.key) {
             return Err(PluginError::Manifest(format!(
@@ -216,13 +216,19 @@ impl SettingSchema {
                         )));
                     }
                 }
-                if let Some(SettingValue::Text(default)) = &self.default
-                    && !seen.contains(default.as_str())
-                {
-                    return Err(PluginError::Manifest(format!(
-                        "设置项 {} 的默认值 {default:?} 不在选项内",
-                        self.key
-                    )));
+                if let Some(default) = &self.default {
+                    let SettingValue::Text(default) = default else {
+                        return Err(PluginError::Manifest(format!(
+                            "设置项 {} 是下拉框，默认值必须是字符串",
+                            self.key
+                        )));
+                    };
+                    if !seen.contains(default.as_str()) {
+                        return Err(PluginError::Manifest(format!(
+                            "设置项 {} 的默认值 {default:?} 不在选项内",
+                            self.key
+                        )));
+                    }
                 }
             }
             SettingKind::Text { max_len, .. } => {
@@ -256,7 +262,12 @@ impl SettingSchema {
                 }
             }
             SettingKind::Number { min, max, step, .. } => {
-                if !min.is_finite() || !max.is_finite() || min > max || *step <= 0.0 {
+                if !min.is_finite()
+                    || !max.is_finite()
+                    || !step.is_finite()
+                    || min > max
+                    || *step <= 0.0
+                {
                     return Err(PluginError::Manifest(format!(
                         "设置项 {} 的数值范围或步长不合法",
                         self.key
@@ -269,9 +280,11 @@ impl SettingSchema {
                             self.key
                         )));
                     };
-                    if *value < *min || *value > *max {
+                    // `NaN` 与任何数比较都为 false，只用 `<`/`>` 会被它绕过；
+                    // 必须先拒绝非有限值，避免 NaN/Inf 进入配置并污染播放参数。
+                    if !value.is_finite() || *value < *min || *value > *max {
                         return Err(PluginError::Manifest(format!(
-                            "设置项 {} 的默认值越界",
+                            "设置项 {} 的默认值越界或不是有限数",
                             self.key
                         )));
                     }
@@ -710,5 +723,39 @@ default = true
                 .validate("0.2.0", "0.9.0")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn rejects_non_text_select_defaults_and_non_finite_numbers() {
+        let select_bad = SAMPLE.replace("default = \"auto\"", "default = true");
+        let error = PluginManifest::parse(&select_bad)
+            .expect("语法应合法")
+            .validate("0.1.0", "0.9.0")
+            .expect_err("下拉框默认值不是字符串时必须拒绝");
+        assert!(error.to_string().contains("必须是字符串"), "{error}");
+
+        for invalid in ["nan", "inf", "-inf"] {
+            let source = format!(
+                r#"
+schema_version = 1
+id = "com.example.number"
+name = "Number"
+version = "1.0.0"
+
+[[settings]]
+key = "volume"
+label = "音量"
+type = "number"
+min = 0.0
+max = 100.0
+default = {invalid}
+"#
+            );
+            let error = PluginManifest::parse(&source)
+                .expect("语法应合法")
+                .validate("0.1.0", "0.9.0")
+                .expect_err("NaN/Inf 默认值必须拒绝");
+            assert!(error.to_string().contains("有限数"), "{invalid}: {error}");
+        }
     }
 }

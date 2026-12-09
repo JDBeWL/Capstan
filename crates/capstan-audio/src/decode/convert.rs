@@ -86,7 +86,7 @@ impl<S: PcmStream> PcmStream for ChannelConvertSource<S> {
 
     fn read_interleaved(&mut self, out: &mut [f32]) -> usize {
         // 声道数一致且无残余单帧缓冲时直接透传，走零拷贝块读取。
-        // 缓冲区小于一整帧时退回逐样本路径：这里返回 0 会被上层理解成流已耗尽，
+        // 缓冲区小于一整帧时退回逐样本路径，这里返回 0 会被上层理解成流已耗尽，
         // 而实际只是调用方给的块不够一个声道帧。
         if self.source_channels == self.target_channels
             && self.out_pos >= self.out.len()

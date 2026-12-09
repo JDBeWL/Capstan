@@ -23,7 +23,7 @@ struct Stored {
     paths: Option<Vec<PathBuf>>,
 }
 
-/// 持久化的插件播放队列：保存去除了时效短链的曲目展示快照、播放顺序与当前光标。
+/// 持久化的插件播放队列，保存去除了时效短链的曲目展示快照、播放顺序与当前光标。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredPluginQueue {
     pub tracks: Vec<Track>,

@@ -128,7 +128,7 @@ impl HomeView {
             .map(|signal| cx.subscribe(&signal, |_, _, _, cx| cx.notify()));
         let observe_shell = cx.observe(&shell, |_, _, cx| cx.notify());
         // 不整体 observe 播放实体，每 100ms 的进度通知会带着首页整页重绘。
-        // 只订阅曲目与播放状态，漫游卡片的封面/歌名才能实时跟上。
+        // 只订阅曲目与播放状态，漫游卡片的封面与歌名才能实时跟上。
         let on_playback = cx.subscribe(&playback, |this, _, event: &PlaybackEvent, cx| {
             if !matches!(
                 event,

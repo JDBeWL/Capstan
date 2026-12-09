@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-analysis"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "audioadapter-buffers",
  "capstan-audio",
@@ -872,13 +872,14 @@ dependencies = [
  "capstan-plugin-wasm",
  "capstan-ui",
  "log",
+ "tempfile",
  "toml 1.1.8+spec-1.1.0",
  "winresource",
 ]
 
 [[package]]
 name = "capstan-audio"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "ape-decoder",
  "async-channel",
@@ -905,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-audio-exclusive"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "capstan-audio",
  "capstan-audio-simd",
@@ -924,7 +925,7 @@ version = "0.2.1"
 
 [[package]]
 name = "capstan-core"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "criterion",
  "encoding_rs",
@@ -937,7 +938,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-lyrics"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "base64 0.22.1",
  "capstan-core",
@@ -958,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-net-guard"
-version = "0.1.2"
+version = "0.1.1"
 dependencies = [
  "reqwest",
  "tokio",
@@ -967,12 +968,13 @@ dependencies = [
 
 [[package]]
 name = "capstan-pkg"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "capstan-net-guard",
  "capstan-plugin-api",
  "capstan-theme",
  "reqwest",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -987,7 +989,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-plugin-api"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "semver",
  "serde",
@@ -998,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-plugin-host"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "capstan-net-guard",
  "capstan-pkg",
@@ -1018,10 +1020,11 @@ dependencies = [
 
 [[package]]
 name = "capstan-plugin-wasm"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "capstan-plugin-api",
  "capstan-plugin-host",
+ "log",
  "tempfile",
  "thiserror 2.0.21",
  "toml 1.1.8+spec-1.1.0",
@@ -1032,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-store"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "capstan-analysis",
  "capstan-core",
@@ -1045,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-taskbar"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "async-channel",
  "image",
@@ -1055,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-theme"
-version = "0.2.6"
+version = "0.3.0"
 dependencies = [
  "semver",
  "serde",
@@ -1066,7 +1069,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-ui"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "async-channel",
  "capstan-analysis",
@@ -1963,6 +1966,15 @@ dependencies = [
  "const-oid",
  "crypto-common 0.2.2",
  "ctutils",
+]
+
+[[package]]
+name = "directories"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16f5094c54661b38d03bd7e50df373292118db60b585c08a411c6d840017fe7d"
+dependencies = [
+ "dirs-sys 0.5.0",
 ]
 
 [[package]]
@@ -8852,6 +8864,7 @@ dependencies = [
  "target-lexicon",
  "wasmparser 0.263.0",
  "wasmtime-environ",
+ "wasmtime-internal-cache",
  "wasmtime-internal-component-macro",
  "wasmtime-internal-component-util",
  "wasmtime-internal-core",
@@ -8893,6 +8906,26 @@ dependencies = [
  "wasmprinter",
  "wasmtime-internal-component-util",
  "wasmtime-internal-core",
+]
+
+[[package]]
+name = "wasmtime-internal-cache"
+version = "51.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9054eda7bf9f4db325851eacc2bf2b73afd14e5cb0fdf95910492ea0df384996"
+dependencies = [
+ "base64 0.22.1",
+ "directories",
+ "log",
+ "postcard",
+ "rustix",
+ "serde",
+ "serde_derive",
+ "sha2 0.10.9",
+ "toml 1.1.8+spec-1.1.0",
+ "wasmtime-environ",
+ "windows-sys 0.61.2",
+ "zstd",
 ]
 
 [[package]]
@@ -10389,6 +10422,34 @@ dependencies = [
  "crc32fast",
  "log",
  "simd-adler32",
+]
+
+[[package]]
+name = "zstd"
+version = "0.14.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db3ae9bf90af6e40197bef767eeefc46ad6397420fe873830bd85e5fbbfb3c70"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "8.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ded520f16b29e1a9b771c722221b2b0a0398c2316d9bb3c42b458a5414d7434b"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.1.2+zstd.1.5.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "481ada9c543b2323cbb7bbdbb5249177fbf0188ed959ed2c15e4b22421c84ed3"
+dependencies = [
+ "cc",
+ "pkg-config",
 ]
 
 [[package]]

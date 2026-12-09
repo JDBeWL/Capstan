@@ -19,7 +19,7 @@ use crate::progressive::{ProgressiveAbort, ProgressiveDownload};
 use crate::snapshot::Snapshot;
 
 /// 轮询间隔，播放中与挂起收尾期间每 50ms 刷新一次进度快照（20fps）。
-/// 完全空闲（暂停/停止且无挂起任务）时控制线程进入纯事件阻塞等待，零空转。
+/// 完全空闲（暂停与停止且无挂起任务）时控制线程进入纯事件阻塞等待，零空转。
 const TICK: Duration = Duration::from_millis(50);
 /// 设备拓扑变化后的切换重试次数与退避。拔插瞬间设备可能尚未就绪。
 const SWITCH_RETRY_MAX: u32 = 5;
@@ -160,7 +160,7 @@ struct AudioThread {
     last_target: Option<String>,
     /// 上一次看到的系统默认设备，用来判断「跟随默认」时是否需要重建输出流。
     default_id: Option<String>,
-    /// 上一次枚举到的全部输出设备，用于在未自动切流时识别独立设备的插入/拔出并通知用户。
+    /// 上一次枚举到的全部输出设备，用于在未自动切流时识别独立设备的插入与拔出并通知用户。
     known_devices: Vec<AudioDeviceInfo>,
     has_device_baseline: bool,
     /// 还没打开过时是 `None`。
@@ -180,7 +180,7 @@ struct AudioThread {
     detached: Option<String>,
     /// 拓扑变化后失败的切换。拔插瞬间设备可能还没就绪，稍后重试，不立即弹错。
     pending_switch: Option<PendingSwitch>,
-    /// 后台异步文件打开与预填工作线程，避免慢盘/大文件 I/O 阻塞控制线程。
+    /// 后台异步文件打开与预填工作线程，避免慢盘与大文件 I/O 阻塞控制线程。
     loader: AudioLoader,
     /// 当前在途的异步装载请求；若在返回前收到 Seek/Play/Pause/SetNext 会在此合并。
     pending_load: Option<PendingLoad>,
@@ -189,7 +189,7 @@ struct AudioThread {
     /// 预载下一首的完整媒体入口。换段时按 `display_path` 匹配接管，
     /// 避免只凭路径重建而丢失请求头、格式提示、续签器与 `UrlGuard`。
     next_input: Option<MediaInput>,
-    /// 当前曲目的在途渐进下载，用于每拍推送进度条已缓冲比例并在停播/换曲时取消。
+    /// 当前曲目的在途渐进下载，用于每拍推送进度条已缓冲比例并在停播与换曲时取消。
     active_download: Option<Arc<ProgressiveDownload>>,
     /// 当前播放推送线程持有的渐进流读端中止句柄；同曲 Seek 或停流前先唤醒旧读端，避免 `PushThread::join` 卡住。
     current_reader_abort: Option<ProgressiveAbort>,
@@ -212,7 +212,7 @@ struct PendingSwitch {
 }
 
 impl AudioThread {
-    /// 是否需要 50ms 定时节拍。完全静止且无挂起交接/重试时返回 `false`，进入零唤醒事件阻塞。
+    /// 是否需要 50ms 定时节拍。完全静止且无挂起交接与重试时返回 `false`，进入零唤醒事件阻塞。
     fn needs_tick(&self) -> bool {
         self.snapshot.state() == PlaybackState::Playing
             || self.pending_switch.is_some()
@@ -276,6 +276,10 @@ impl AudioThread {
             if !snap.cancelled && self.pending_load.is_none() {
                 self.set_buffering(false, None);
                 let _ = self.events.send(PlayerEvent::Error(err));
+                // 下载中途失败不能随后被环排空误判成自然播完，否则会自动跳下一首。
+                self.ended_reported = true;
+                self.snapshot.set_state(PlaybackState::Paused);
+                self.emit_state();
             }
             return;
         }
@@ -322,7 +326,12 @@ impl AudioThread {
             return;
         }
         self.snapshot.set_buffering(active, ratio);
-        let _ = self.events.send(PlayerEvent::Buffering { active, ratio });
+        let epoch = self.snapshot.track_epoch();
+        let _ = self.events.send(PlayerEvent::Buffering {
+            active,
+            ratio,
+            epoch,
+        });
     }
 
     fn load_media_input(&mut self, input: MediaInput, autoplay: bool) {
@@ -600,6 +609,10 @@ impl AudioThread {
                 result,
             } => {
                 if self.loader.current_preload_gen() != generation {
+                    // 预载过期时，释放解码器并取消其后台下载与读端阻塞。
+                    if let Ok(prepared) = result {
+                        prepared.cancel_handles();
+                    }
                     return;
                 }
                 match result {
@@ -783,6 +796,9 @@ impl AudioThread {
             return;
         }
 
+        // 先唤醒可能阻塞在网络读上的推送线程，`stop()`/drop 才不会卡在 join。
+        self.abort_current_reader();
+        self.cancel_previous_downloads(None);
         if let Some(backend) = self.backend.as_deref_mut() {
             backend.stop();
         }
@@ -820,7 +836,7 @@ impl AudioThread {
         let duration = self.snapshot.duration();
         let playing = state.is_playing();
 
-        // 远程流重开要下载、解析容器，同步做会占着控制线程，暂停/音量/退出全部被卡住。
+        // 远程流重开要下载、解析容器，同步做会占着控制线程，暂停、音量与退出全部被卡住。
         // 交给后台 loader，控制线程只负责发请求与更新状态，结果走既有的代次校验回写。
         // 独占后端同样支持 `load_prepared`，因此 `prefers_async_prepare` 为真时不走下面的同步路径。
         if !matches!(input, MediaInput::Local(_)) && self.use_async_loader() {
@@ -845,7 +861,7 @@ impl AudioThread {
             }) {
                 return true;
             }
-            // 后台线程已退出：退回下面的同步路径，否则曲目会静默消失。
+            // 后台线程已退出，退回下面的同步路径，否则曲目会静默消失。
             self.pending_load = None;
             self.set_buffering(false, None);
         }
@@ -890,7 +906,7 @@ impl AudioThread {
                 self.snapshot.set_duration(duration);
 
                 if playing && let Some(backend) = self.backend.as_deref_mut() {
-                    // 起播失败不能顺手报 Playing：界面会显示在播，设备却一声不响。
+                    // 起播失败不得报 Playing，否则界面显示在播，设备却没有声音。
                     if let Err(err) = backend.play() {
                         self.snapshot.set_state(PlaybackState::Paused);
                         let _ = self.events.send(PlayerEvent::Error(err.to_string()));
@@ -992,10 +1008,13 @@ impl AudioThread {
     /// 里 `Play` 那样清掉两个结束判定标记，否则 `tick` 会误报 Ended，界面立即跳到下一曲。
     /// 失败只返回原因，由调用方决定如何提示与是否重试。
     fn switch_output(&mut self, id: Option<&str>) -> std::result::Result<(), String> {
-        // 远程流没有本地路径供后端直接 TrackDecoder::open：停旧流后通过 restore_after_switch
+        // 远程流没有本地路径供后端直接 TrackDecoder::open，停旧流后通过 restore_after_switch
         // 按最新目标设备重建输出流并恢复到原位置，避免「打开输出设备失败 / 找不到文件」。
         if self.current.as_ref().is_some_and(MediaInput::is_remote) && self.backend.is_some() {
             let prev_target = self.last_target.clone();
+            // 远程流的推送线程可能阻塞在网络读上，先中止读端再停流。
+            self.abort_current_reader();
+            self.cancel_previous_downloads(None);
             if let Some(backend) = self.backend.as_deref_mut() {
                 backend.stop();
             }
@@ -1246,6 +1265,9 @@ impl AudioThread {
                 self.open_failed = false;
                 self.pending_seek = None;
                 self.loader.cancel_preload();
+                // 试听会重建推送链路；先唤醒旧远程流的阻塞读并取消其下载，避免 join 卡住。
+                self.abort_current_reader();
+                self.cancel_previous_downloads(None);
                 if self.use_async_loader() {
                     let generation = self.loader.next_load_gen();
                     self.pending_load = Some(PendingLoad {
@@ -1382,7 +1404,7 @@ impl AudioThread {
                         self.emit_state();
                     }
                     Some(Err(err)) => {
-                        // 远程流可能因缓存被清理/后端换代而无法就地重开，退回异步装载。
+                        // 远程流可能因缓存被清理或后端换代而无法就地重开，退回异步装载。
                         if let Some(input) = self.current.clone().filter(MediaInput::is_remote) {
                             self.load_media_input(input, true);
                             return;
@@ -1522,7 +1544,7 @@ impl AudioThread {
     fn tick(&mut self) {
         // 拓扑变化后的切换失败先退避重试；成功再补发那次被推迟的提示。
         self.poll_pending_switch();
-        // 渐进下载在播放、暂停或在途异步跳转期间都需要持续推送已缓冲比例并检测完成/异常。
+        // 渐进下载在播放、暂停或在途异步跳转期间都需要持续推送已缓冲比例并检测完成与异常。
         self.poll_active_download();
         let Some(backend) = self.backend.as_deref_mut() else {
             return;
@@ -1588,12 +1610,17 @@ impl AudioThread {
                     path,
                     duration,
                     start,
+                    download,
+                    reader_abort,
                 } => {
-                    self.active_download = None;
-                    self.current_reader_abort = None;
+                    // 接管预载阶段的渐进下载与读端句柄，换段后仍能上报缓冲比例，
+                    // 切歌与停止时也能唤醒阻塞在网络上的推送线程。旧段可能仍处在混音
+                    // 叠加期，不能在这里取消它的下载或中止读端，否则会切断尾奏。
+                    self.active_download = download;
+                    self.current_reader_abort = reader_abort;
                     // 音频已经连续过渡，此处只更换元信息。播放或暂停状态保持不变，
                     // 因为用户恰在边界按下暂停时，下一段并未真正开始出声。
-                    // 远程流的 path 就是其 display_path，保留原 `MediaInput` 以免丢掉续签/请求头。
+                    // 远程流的 path 就是其 display_path，保留原 `MediaInput` 以免丢掉续签与请求头。
                     if self
                         .current
                         .as_ref()
@@ -1624,6 +1651,12 @@ impl AudioThread {
                         duration,
                         start,
                     });
+                    // 新段若仍在后台下载，立即推送已缓冲比例供进度条渲染底轨。
+                    if self.active_download.is_some() {
+                        self.poll_active_download();
+                    } else {
+                        self.set_buffering(false, None);
+                    }
                 }
             }
         }
@@ -1669,7 +1702,7 @@ impl AudioThread {
     }
 }
 
-/// 重试退避：300ms、600ms、1.2s、2.4s。拔插瞬间设备重新枚举通常一秒内完成。
+/// 重试退避分别为 300ms、600ms、1.2s、2.4s。拔插瞬间设备重新枚举通常一秒内完成。
 fn switch_retry_delay(attempts: u32) -> Duration {
     SWITCH_RETRY_BASE * (1 << attempts.min(3))
 }

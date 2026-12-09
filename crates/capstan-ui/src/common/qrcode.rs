@@ -645,7 +645,7 @@ fn penalty_score(size: usize, modules: &[bool]) -> u32 {
     ];
     let mut penalty = 0u32;
 
-    // 规则 1：同行/同列连续 5 个及以上同色模块
+    // 规则 1 针对同行或同列连续 5 个及以上同色模块
     for y in 0..size {
         let mut run_color = modules[y * size];
         let mut run_len = 1u32;
@@ -683,7 +683,7 @@ fn penalty_score(size: usize, modules: &[bool]) -> u32 {
         }
     }
 
-    // 规则 2：2x2 同色块
+    // 第二条规则检查 2x2 同色块。
     for y in 0..size - 1 {
         for x in 0..size - 1 {
             let c = modules[y * size + x];
@@ -696,7 +696,7 @@ fn penalty_score(size: usize, modules: &[bool]) -> u32 {
         }
     }
 
-    // 规则 3：类定位符 1:1:3:1:1 模式
+    // 第三条规则检查类定位符 1:1:3:1:1 模式。
     for y in 0..size {
         for x in 0..=size.saturating_sub(11) {
             let slice = &modules[y * size + x..y * size + x + 11];
@@ -724,7 +724,7 @@ fn penalty_score(size: usize, modules: &[bool]) -> u32 {
         }
     }
 
-    // 规则 4：深色比例偏离 50%
+    // 第四条规则检查深色比例是否偏离 50%。
     let dark = modules.iter().filter(|&&m| m).count();
     let total = modules.len();
     let k = ((dark * 20).abs_diff(total * 10)) / total;

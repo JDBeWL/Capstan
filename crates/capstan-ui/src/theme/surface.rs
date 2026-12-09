@@ -187,7 +187,7 @@ impl SurfaceRenderer {
         stack.into_any_element()
     }
 
-    /// 分区标题斜纹。颜色由调用方给出，角度/线宽/间距来自槽位。
+    /// 分区标题斜纹。颜色由调用方给出，角度、线宽、间距来自槽位。
     pub fn hatch(color: Rgba) -> AnyElement {
         match Self::slot("section.eyebrow") {
             Some(Slot::StripePattern {
@@ -245,7 +245,7 @@ impl SurfaceRenderer {
         }
     }
 
-    /// 3-slice 槽位，但强制以明暗自适应表面模式烘焙，保证其上的常规深/浅字色与强调徽章对比清晰。
+    /// 3-slice 槽位，但强制以明暗自适应表面模式烘焙，保证其上的常规深色、浅色字色与强调徽章对比清晰。
     pub fn slice3_adaptive(name: &str, dark: bool) -> Option<AnyElement> {
         match Self::slot(name)? {
             Slot::Slice3 { asset, borders, .. } => Some(shittim_assets::slice3_asset(

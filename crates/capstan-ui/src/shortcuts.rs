@@ -27,8 +27,15 @@ pub mod keys {
     pub const SEEK_FORWARD_LONG: &str = "shift-right";
     pub const SEEK_BACKWARD_LONG: &str = "shift-left";
 
+    // macOS 上主修饰键是 Command，Ctrl+K 与 Ctrl+, 会和系统及终端习惯冲突。
+    #[cfg(target_os = "macos")]
+    pub const FOCUS_SEARCH: &str = "cmd-k";
+    #[cfg(not(target_os = "macos"))]
     pub const FOCUS_SEARCH: &str = "ctrl-k";
     pub const FOCUS_SEARCH_SLASH: &str = "/";
+    #[cfg(target_os = "macos")]
+    pub const TOGGLE_SETTINGS: &str = "cmd-,";
+    #[cfg(not(target_os = "macos"))]
     pub const TOGGLE_SETTINGS: &str = "ctrl-,";
     pub const ESCAPE: &str = "escape";
 

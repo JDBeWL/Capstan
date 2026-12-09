@@ -35,7 +35,7 @@ pub enum IdError {
 pub struct PluginId(String);
 
 impl PluginId {
-    /// 解析并校验。规则刻意收紧：小写 ASCII、点分命名空间、每段首尾为字母或数字。
+    /// 解析并校验。规则刻意收紧，要求小写 ASCII、点分命名空间、每段首尾为字母或数字。
     pub fn parse(raw: impl Into<String>) -> Result<Self, IdError> {
         let raw = raw.into();
         validate(&raw)?;

@@ -59,7 +59,7 @@ pub fn cut_tl(size: f32, backdrop: Rgba) -> AnyElement {
 /// 按主题声明的角与基准尺寸绘制切角。未启用或该角不在清单里时返回空元素。
 pub fn cut_corner(corner: capstan_theme::Corner, size: f32, backdrop: Rgba) -> AnyElement {
     if !theme::corner_cut_enabled() || !theme::cuts_corner(corner) {
-        // 不画的时候也必须离流：这个空 div 会作为 flex 子项参与排布，父级设了 `gap` 的话
+        // 不画的时候也必须离流，这个空 div 会作为 flex 子项参与排布，父级设了 `gap` 的话
         // 就会在末尾多出一格，把前面的内容整体推偏（按钮里正好是 4px）。
         return div().absolute().into_any_element();
     }
@@ -114,7 +114,7 @@ pub fn cut_corner_raw(corner: capstan_theme::Corner, size: f32, backdrop: Rgba) 
 }
 
 /// 贴在容器底边的一条 1px 分隔线。绝对定位，不占布局。
-/// 用 `border_b_1` 的话：定高容器会被吃掉 1px 内容区，只有部分风格画线时
+/// 用 `border_b_1` 的话，定高容器会被吃掉 1px 内容区，只有部分风格画线时
 /// 那一套风格的内容也会整体矮 1px。容器需要 `relative`。
 pub fn rule_b(color: Rgba) -> AnyElement {
     div()

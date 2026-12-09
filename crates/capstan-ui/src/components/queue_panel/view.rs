@@ -2,6 +2,12 @@
 
 use super::*;
 
+/// 远程插件队列只承载插件曲目，禁止本地曲目拖入混排，BPM 与过渡信息也不适用。
+/// 抽成纯函数，便于不启动窗口直接断言。
+pub(super) fn queue_accepts_local_drop(remote_queue: bool) -> bool {
+    !remote_queue
+}
+
 impl Render for QueuePanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_rows(cx);
@@ -101,6 +107,8 @@ impl Render for QueuePanel {
 
         let row_count = self.rows.entries().len();
         let rows = Rc::clone(&self.rows.entries);
+        let accepts_drop = queue_accepts_local_drop(remote_queue);
+        let drop_library = self.library.clone();
         let library_entity = self.library.clone();
         let shell_entity = self.shell.clone();
         let covers_entity = self.covers.clone();
@@ -130,9 +138,18 @@ impl Render for QueuePanel {
                             let lib = library_entity.read(cx);
                             let analysis = analysis_entity.read(cx);
                             let track = lib.playlist().by_id(*id).cloned();
-                            let bpm = track.as_ref().and_then(|t| lib.effective_bpm(t));
-                            let camelot = analysis.camelot(*id);
-                            // 流媒体/插件曲目不支持本地过渡编排，两端均为本地曲才提供过渡编辑与契合度指示。
+                            // 远程插件队列不展示 BPM 与调性，也不提供本地过渡编排。
+                            let bpm = if remote_queue {
+                                None
+                            } else {
+                                track.as_ref().and_then(|t| lib.effective_bpm(t))
+                            };
+                            let camelot = if remote_queue {
+                                None
+                            } else {
+                                analysis.camelot(*id)
+                            };
+                            // 流媒体或插件曲目不支持本地过渡编排，两端均为本地曲才提供过渡编辑与契合度指示。
                             let editable_next =
                                 track.as_ref().zip(next_id).and_then(|(cur, next)| {
                                     if next == *id || cur.is_remote() {
@@ -171,6 +188,7 @@ impl Render for QueuePanel {
                                 camelot,
                                 compat,
                                 editable_next,
+                                accepts_drop,
                                 &panel_entity,
                                 &library_entity,
                                 &shell_entity,
@@ -212,15 +230,15 @@ impl Render for QueuePanel {
                     .min_w_0()
                     .relative()
                     // 拖到空白处 = 接在当前曲的下一行。行内落点会先处理拖拽，所以这里只在
-                    // 没压在任何一行上时才生效。
-                    .on_drop::<DragTrack>({
-                        let library = self.library.clone();
-                        move |drag, _window, cx| {
+                    // 没压在任何一行上时才生效。远程插件队列禁止混入本地曲目，不接拖放。
+                    .when(accepts_drop, |panel_body| {
+                        let library = drop_library.clone();
+                        panel_body.on_drop::<DragTrack>(move |drag, _window, cx| {
                             library.update(cx, |library, cx| {
                                 let at = library.playlist().cursor() + 1;
                                 library.insert_in_queue(&[drag.id], at, cx);
                             });
-                        }
+                        })
                     })
                     .child(body)
                     .child(crate::common::scroll::scrollbar(
@@ -400,6 +418,7 @@ fn queue_row(
     camelot: Option<String>,
     compat: Option<f32>,
     next_id: Option<TrackId>,
+    accepts_drop: bool,
     panel: &WeakEntity<QueuePanel>,
     library: &Entity<LibraryEntity>,
     shell: &Entity<ShellEntity>,
@@ -487,9 +506,12 @@ fn queue_row(
 
     // 上下两半各是一个落点。上半插到这一行之前，下半插到之后。
     // 插入位置在落的那一刻按曲目在 `order` 里的下标算，不能用行号，分段标签也占行号。
-    row = row
-        .child(queue_drop_zone(number, false, track_id, library))
-        .child(queue_drop_zone(number, true, track_id, library));
+    // 远程插件队列禁止拖入本地曲目，连落点都不铺。
+    if accepts_drop {
+        row = row
+            .child(queue_drop_zone(number, false, track_id, library))
+            .child(queue_drop_zone(number, true, track_id, library));
+    }
 
     row = row
         .child(index_cell(
@@ -517,13 +539,16 @@ fn queue_row(
         .child(title_cell(number, track, title_color, meta_color));
 
     // 队列行本身也可拖拽，拖到别的行上就是重排（`queue_insert` 对已在队列里的曲目是挪位）。
-    row = row.on_drag(
-        DragTrack {
-            id: track_id,
-            title: SharedString::from(track.title.clone()),
-        },
-        |drag: &DragTrack, _, _, cx| cx.new(|_| DragGhost::new(drag.title.clone())),
-    );
+    // 远程插件队列不允许拖出混入本地队列，因此不挂拖拽源。
+    if accepts_drop {
+        row = row.on_drag(
+            DragTrack {
+                id: track_id,
+                title: SharedString::from(track.title.clone()),
+            },
+            |drag: &DragTrack, _, _, cx| cx.new(|_| DragGhost::new(drag.title.clone())),
+        );
+    }
 
     let tag_text = match (bpm, camelot) {
         (Some(v), Some(code)) => Some(format!("{v:.0} · {code}")),

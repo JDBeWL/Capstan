@@ -57,7 +57,7 @@ impl PluginRegistry {
             match LoadedPlugin::load(&entry.path(), &host_api, &host_capstan) {
                 Ok(plugin) => {
                     let id = plugin.id().clone();
-                    // 目录名必须与清单 ID 一致：reload / uninstall / set_enabled 都按
+                    // 目录名必须与清单 ID 一致，reload、uninstall、set_enabled 都按
                     // `root/<id>` 定位目录，改名后的目录会变成加载得到却管不了的幽灵插件。
                     if name != id.as_str() {
                         load_errors.insert(
@@ -167,7 +167,7 @@ impl PluginRegistry {
         }
     }
 
-    /// 卸载：只允许删除注册表根目录内的子目录。
+    /// 卸载时只允许删除注册表根目录内的子目录。
     pub fn uninstall(&mut self, id: &PluginId) -> Result<PathBuf, HostError> {
         self.uninstall_with_cleanup(id, None, false)
     }
@@ -239,7 +239,7 @@ impl PluginRegistry {
     }
 }
 
-/// 加载失败条目使用的索引键：清单能解析时优先用插件 ID，否则退回目录名。
+/// 加载失败条目使用的索引键。清单能解析时优先用插件 ID，否则退回目录名。
 fn error_key(dir: &Path, dir_name: &str) -> String {
     let manifest_path = dir.join("manifest.toml");
     match fs::metadata(&manifest_path) {

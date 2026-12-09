@@ -339,7 +339,7 @@ impl HomeView {
         center_width: f32,
         cx: &mut App,
     ) -> AnyElement {
-        // 宽窗口并排、窄窗口上下叠。叠放时子项不能再带 `flex_1`：列方向下
+        // 宽窗口并排、窄窗口上下叠。叠放时子项不能再带 `flex_1`，列方向下
         // `flex-basis: 0` 会把整张卡压成 0 高，只剩绝对定位内容的每日推荐会直接消失。
         let wide = center_width >= 760.0;
         let daily_track = daily.first().and_then(|id| {

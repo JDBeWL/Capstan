@@ -7,7 +7,7 @@ use capstan_theme::{
 
 use super::Appearance;
 
-/// 内置浅色/深色的完整令牌。与主题包共用 `TokenOverrides::resolve()`，不再单独维护
+/// 内置浅色与深色的完整令牌。与主题包共用 `TokenOverrides::resolve()`，不再单独维护
 /// 一套写死的派生值；主题包只覆写 `signal` 时，内置主题与包内默认表现一致。
 pub(crate) fn tokens(mode: Appearance) -> ThemeTokens {
     capstan_theme::default_tokens(theme_appearance(mode))

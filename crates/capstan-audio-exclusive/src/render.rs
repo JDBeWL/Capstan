@@ -294,7 +294,7 @@ impl Renderer {
                         let device_endpoint = stream.device_endpoint().to_owned();
                         self.format = Some(format);
                         self.stream = Some(stream);
-                        // 新设备上从静音起播：起播时 `start()` 会从当前增益淡入到 1.0，
+                        // 新设备上从静音起播，起播时 `start()` 会从当前增益淡入到 1.0，
                         // 这里若留在 1.0 就成了 `1.0 -> 1.0`，完全没有淡入，容易爆音。
                         self.fade = Fade::silent();
                         self.playing = false;
@@ -330,7 +330,7 @@ impl Renderer {
             RenderCommand::Flush { epoch } => {
                 self.epoch = epoch;
                 self.shared.written.store(0, Ordering::SeqCst);
-                // 跳转/切歌后从静音起，随后的 `Start` 才会真正淡入，而不是停在 1.0。
+                // 跳转与切歌后从静音起，随后的 `Start` 才会真正淡入，而不是停在 1.0。
                 self.fade = Fade::silent();
                 // 暂停态不 pump，上一世代的残留会一直占着水位，让新推送线程误判环已满。
                 // 在 Flush 时直接丢弃旧世代样本，新世代样本不受影响。
@@ -346,8 +346,8 @@ impl Renderer {
         // 新曲目到来，宽限作废，该曲接在仍开着的那条流上，此时上一首刚放完而流尚未释放。
         self.release_deadline = None;
         if self.playing {
-            // 30ms 淡出窗口内的 pause→play：取消 FadeThen::Pause/Stop 并淡回 1.0。
-            // Seek/同采样率切歌会先 `Flush`（增益清零但 `playing` 仍为真）再 `Start`，
+            // 30ms 淡出窗口内出现 pause→play 时，取消 FadeThen::Pause/Stop 并淡回 1.0。
+            // Seek 与同采样率切歌会先 `Flush`（增益清零但 `playing` 仍为真）再 `Start`，
             // 此处必须同样在增益未到 1.0 时重新淡入，否则 `pump` 会一直乘 0.0 永久静音。
             if matches!(self.fade.then, FadeThen::Pause | FadeThen::Stop) || self.fade.target < 1.0
             {
@@ -483,7 +483,7 @@ impl Renderer {
             }
         }
 
-        // 淡入淡出逐帧插值，而不是整块乘同一个增益：固定增益会让 30ms 包络变成
+        // 淡入淡出逐帧插值，而不是整块乘同一个增益，固定增益会让 30ms 包络变成
         // 每缓冲一跳的台阶，听感上是拉链噪声。
         let block = if format.sample_rate > 0 {
             Duration::from_secs_f32(frames as f32 / format.sample_rate as f32)
@@ -523,13 +523,9 @@ impl Renderer {
             }
             None => return,
         }
-        // 仅将有效音频计入播放位置。结束后写入的是维持设备的静音，
-        // 随其计算会使无法取得时长的曲目，如 Matroska 等容器，播放完毕后进度条继续增长。
-        let progress = if self.shared.producer_done() {
-            filled as u64
-        } else {
-            needed as u64
-        };
+        // 仅将真实读到的样本计入播放位置。结束后与欠载时写入的静音都不能推进进度，
+        // 否则网络卡顿会让进度条与无缝边界提前，且无时长曲目播完后仍继续增长。
+        let progress = filled as u64;
         self.shared.written.fetch_add(progress, Ordering::SeqCst);
 
         self.check_drained();

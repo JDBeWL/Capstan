@@ -375,7 +375,7 @@ impl LyricsService {
         })
     }
 
-    /// 拉取动态候选歌词：内置源走原路径，外部源分派至注册的 [`ExternalLyricProvider`]。
+    /// 拉取动态候选歌词，内置源走原路径，外部源分派至注册的 [`ExternalLyricProvider`]。
     pub fn fetch_dynamic(
         &self,
         candidate: &DynamicLyricCandidate,

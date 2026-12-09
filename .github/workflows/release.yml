@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --package capstan-app
+
+      # release profile 保留 `debug = "line-tables-only"`，崩溃日志的行号与堆栈在
+      # `capstan.pdb` 里。只分发 exe 会让用户报上来的崩溃只剩函数名，因此一并打包。
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/capstan.exe dist/
+          if (-not (Test-Path target/release/capstan.pdb)) {
+            throw "缺少 capstan.pdb：崩溃日志将无法定位行号"
+          }
+          Copy-Item target/release/capstan.pdb dist/
+          Compress-Archive -Path dist/* -DestinationPath "capstan-${{ github.ref_name }}-windows-x64.zip"
+
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          files: capstan-${{ github.ref_name }}-windows-x64.zip

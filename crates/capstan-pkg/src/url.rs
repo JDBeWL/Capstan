@@ -153,7 +153,7 @@ impl RepoRef {
         format!("https://{}/{}", self.host, self.repo)
     }
 
-    /// 分支/Tag 的源码归档 ZIP。GitHub 的 `archive/<ref>.zip` 同时接受分支与 Tag。
+    /// 分支与 Tag 的源码归档 ZIP。GitHub 的 `archive/<ref>.zip` 同时接受分支与 Tag。
     #[must_use]
     pub fn archive_url(&self, git_ref: &str) -> String {
         match self.provider {
@@ -289,7 +289,7 @@ fn parse_shortcut(provider: Provider, rest: &str) -> Result<ParsedSource, PkgErr
 }
 
 fn parse_http(raw: &str) -> Result<ParsedSource, PkgError> {
-    // 用标准 URL 解析而不是手切字符串：手切会把 `https://gitea.evil.com@attacker.com`
+    // 用标准 URL 解析而不是手切字符串。手切会把 `https://gitea.evil.com@attacker.com`
     // 里的 userinfo 当成主机，既误判平台，又让后续拼出的地址实际指向 attacker.com。
     let url =
         ::url::Url::parse(raw).map_err(|error| PkgError::InvalidUrl(format!("{raw}: {error}")))?;
@@ -314,10 +314,15 @@ fn parse_http(raw: &str) -> Result<ParsedSource, PkgError> {
     {
         return Err(PkgError::InvalidUrl(format!("{raw} 含路径穿越分段")));
     }
-    let host = url
+    let hostname = url
         .host_str()
         .ok_or_else(|| PkgError::InvalidUrl(raw.to_owned()))?
         .to_ascii_lowercase();
+    // Gitea 等自建实例常监听非默认端口，拼 API 与归档地址时必须保留，否则会退回 443。
+    let host = match url.port() {
+        Some(port) => format!("{hostname}:{port}"),
+        None => hostname.clone(),
+    };
     let path = url.path();
 
     if let Some(kind) = PackageKind::from_path(path) {
@@ -327,8 +332,8 @@ fn parse_http(raw: &str) -> Result<ParsedSource, PkgError> {
         });
     }
 
-    let provider = provider_for_host(&host)
-        .ok_or_else(|| PkgError::UnsupportedUrl(format!("{host} 不是受支持的仓库平台")))?;
+    let provider = provider_for_host(&hostname)
+        .ok_or_else(|| PkgError::UnsupportedUrl(format!("{hostname} 不是受支持的仓库平台")))?;
     let segments: Vec<&str> = path
         .trim_matches('/')
         .split('/')
@@ -419,7 +424,7 @@ fn parse_gitlab(host: &str, segments: &[&str]) -> Result<ParsedSource, PkgError>
             "GitLab 链接缺少 group/repo".to_owned(),
         ));
     }
-    // 统一走 normalize_repo：逐段校验并剥离仓库名末尾的 `.git`（clone 链接常见）。
+    // 统一走 normalize_repo，逐段校验并剥离仓库名末尾的 `.git`，这在 clone 链接中很常见。
     let repo = normalize_repo(&repo_segments)?;
 
     let rest_segments: Vec<&str> = rest
@@ -549,9 +554,10 @@ fn normalize_ref(raw: &str) -> Result<String, PkgError> {
     if raw.is_empty() || raw.len() > 200 {
         return Err(PkgError::InvalidUrl(format!("版本引用 {raw:?} 不合法")));
     }
+    // `%` 会与百分号编码混用，可能绕过后续的路径分段校验，与 `?`/`#` 一并拒绝。
     if raw
         .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\'))
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\' | '%'))
     {
         return Err(PkgError::InvalidUrl(format!("版本引用 {raw:?} 含非法字符")));
     }
@@ -674,6 +680,29 @@ mod tests {
             }
             ParsedSource::Repo(_) => panic!("不应解析成仓库"),
         }
+    }
+
+    #[test]
+    fn rejects_percent_encoded_refs_and_keeps_gitea_port() {
+        for input in [
+            "github:owner/repo@feat%2Fescape",
+            "https://github.com/owner/repo/tree/feat%2Fescape",
+            "https://codeberg.org/owner/repo/src/branch/feat%2Fescape",
+        ] {
+            assert!(parse_source(input).is_err(), "应拒绝含 % 的引用 {input:?}");
+        }
+
+        let gitea = repo("https://gitea.example.com:3000/owner/repo");
+        assert_eq!(gitea.provider, Provider::Gitea);
+        assert_eq!(gitea.host, "gitea.example.com:3000");
+        assert_eq!(
+            gitea.release_api_url().as_deref(),
+            Some("https://gitea.example.com:3000/api/v1/repos/owner/repo/releases?limit=1")
+        );
+        assert_eq!(
+            gitea.archive_url("main"),
+            "https://gitea.example.com:3000/owner/repo/archive/main.zip"
+        );
     }
 
     #[test]

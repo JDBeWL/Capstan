@@ -74,7 +74,7 @@ pub enum LibraryEvent {
     SmartMixRequested,
     /// 需要由上层结合离线分析结果对指定自建歌单执行一次性智能重排。
     SmartReorderCollection(CollectionId),
-    /// 这些曲目的离线分析结果作废了：文件内容被换过，或者这几行已经被剔出曲库。
+    /// 这些曲目的离线分析结果作废了，文件内容被换过，或者这几行已经被剔出曲库。
     /// 分析结果按 id 缓存，上层不丢掉它们，同一首歌的旧 BPM 与调性会一直跟着新文件走。
     AnalysisDropped(Vec<TrackId>),
     /// 远端插件曲目的红心状态切换请求，交由根视图在后台调用插件 `sync_like` 同步。
@@ -86,7 +86,7 @@ pub enum LibraryEvent {
     },
 }
 
-/// 收藏、关注、自建歌单、最近播放/搜索与每日推荐缓存。写入频繁但与其他状态解耦。
+/// 收藏、关注、自建歌单、最近播放、搜索与每日推荐缓存。写入频繁但与其他状态解耦。
 struct UserDataState {
     liked_fingerprint: u64,
     collections: Collections,
@@ -98,13 +98,13 @@ struct UserDataState {
 pub struct LibraryEntity {
     /// 持久化句柄。启动、增量写库与收藏落盘都走它，测试可指向临时目录。
     persistence: crate::persist::PersistenceHandle,
-    /// 收藏/关注的状态与通知所有者。
+    /// 收藏与关注的状态与通知所有者。
     user_data: Option<Entity<UserDataEntity>>,
     /// 队列偏好、种子与切歌方向的状态所有者。
     queue: Option<Entity<QueueEntity>>,
     /// 供同步读写的共享队列状态。
     queue_state: Rc<QueueState>,
-    /// 搜索/作用域/焦点变化的状态所有者。
+    /// 搜索、作用域、焦点变化的状态所有者。
     browse: Option<Entity<BrowseEntity>>,
     /// 供同步读写的共享浏览状态。
     browse_state: Rc<BrowseState>,
@@ -122,7 +122,7 @@ impl EventEmitter<LibraryEvent> for LibraryEntity {}
 /// 作用域、搜索词、可见投影或键盘焦点变化。
 #[cfg(test)]
 impl LibraryEntity {
-    /// 测试用构造：不读盘、不起后台任务，曲目直接装进队列。字段与 `new` 保持同步。
+    /// 测试用构造不读盘、不起后台任务，曲目直接装进队列。字段与 `new` 保持同步。
     pub(crate) fn for_test(tracks: Vec<capstan_core::Track>) -> Self {
         let mut playlist = Playlist::new();
         playlist.push(tracks);
@@ -210,7 +210,7 @@ impl LibraryEntity {
         self.catalog_state.loading.get()
     }
 
-    /// 收藏/关注组件订阅这个实体，而不是观察整个曲库。
+    /// 收藏与关注组件订阅这个实体，而不是观察整个曲库。
     pub fn user_data(&self) -> Option<Entity<UserDataEntity>> {
         self.user_data.clone()
     }
@@ -251,7 +251,7 @@ impl LibraryEntity {
         }
     }
 
-    /// 订阅目录/队列/浏览三个变化信号。喜欢/关注不在这里，避免用户数据变更唤醒列表与扫描。
+    /// 订阅目录、队列、浏览三个变化信号。喜欢与关注不在这里，避免用户数据变更唤醒列表与扫描。
     pub fn change_subscriptions<T: 'static>(
         library: &Entity<Self>,
         cx: &mut Context<T>,
@@ -289,7 +289,7 @@ impl LibraryEntity {
             recents,
             collections,
         } = boot;
-        // 加载期间用户可能已经点过收藏/关注，用合并而不是覆盖。
+        // 加载期间用户可能已经点过收藏或关注，用合并而不是覆盖。
         if let Some(user) = self.user_data.clone() {
             user.update(cx, |user, cx| {
                 user.merge(
@@ -413,7 +413,7 @@ impl LibraryEntity {
     }
 
     /// 把这几首从曲库里剔掉，连带作废它们的分析结果，返回真正删掉的 id。
-    /// 不落盘也不重算投影：调用方通常在一次更大的事务里，自己知道该在什么时候收尾。
+    /// 不落盘也不重算投影，调用方通常在一次更大的事务里，自己知道该在什么时候收尾。
     pub(super) fn forget_tracks(
         &mut self,
         ids: &[TrackId],
@@ -539,7 +539,7 @@ impl LibraryEntity {
         if self.catalog_state.loading.get() {
             return;
         }
-        // 同 `persist_queue`：远程队列不应写进本地顺序文件。
+        // 同 `persist_queue`，远程队列不应写进本地顺序文件。
         if self
             .playlist
             .order()
@@ -656,7 +656,7 @@ impl LibraryEntity {
         self.catalog_state.data_revision.get()
     }
 
-    /// 内容变化：曲目集合、歌单、收藏、关注。同时推进总代次。
+    /// 内容变化包括曲目集合、歌单、收藏、关注。同时推进总代次。
     pub(super) fn touch_data(&mut self) {
         self.catalog_state
             .content_revision

@@ -66,7 +66,7 @@ pub fn row_progress(id: impl Into<ElementId>, window: &mut Window, cx: &mut App)
     )
 }
 
-/// 按主题的悬停档位生成填充层：`wipe_horizontal` 从左向右擦入，其余做淡入。
+/// 按主题的悬停档位生成填充层，`wipe_horizontal` 从左向右擦入，其余做淡入。
 /// `radius` 为 0 时保持直角，供方形行使用。
 pub fn fill(progress: f32, color: Rgba, radius: f32) -> AnyElement {
     let radius = if radius.is_finite() {

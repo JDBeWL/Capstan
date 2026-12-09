@@ -238,6 +238,126 @@ fn clear_cover_index_removes_only_cover_index_rows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 刷盘超时必须比一次等锁更长，否则退出时明明还能落盘却先放弃。
+#[test]
+fn flush_timeout_outlasts_a_single_lock_wait() {
+    assert!(
+        super::FLUSH_TIMEOUT > crate::store::BUSY_TIMEOUT,
+        "FLUSH_TIMEOUT 必须大于 BUSY_TIMEOUT"
+    );
+}
+
+/// 写线程没起来时的同步回退也必须整批成事务，中途失败不能留下清空后的半截数据。
+#[test]
+fn sync_fallback_rolls_back_a_partial_write() {
+    use super::{DbKey, Stats, Writer};
+    use crate::store::StoreError;
+    use std::sync::{Arc, Mutex};
+
+    let dir = temp_dir("sync-rollback");
+    let handle = super::PersistenceHandle::open(dir.clone()).expect("建库");
+    handle.init();
+    handle.save_likes(vec![capstan_core::TrackId(1), capstan_core::TrackId(2)]);
+    handle.flush();
+
+    let writer = Writer {
+        tx: None,
+        root: Some(dir.clone()),
+        stats: Arc::new(Stats::default()),
+        library_cache: Arc::new(Mutex::new(None)),
+        worker: None,
+    };
+    writer.enqueue_db(
+        DbKey::Likes,
+        Box::new(|conn| {
+            conn.execute("DELETE FROM likes", [])
+                .map_err(StoreError::from)?;
+            Err(StoreError::from(rusqlite::Error::QueryReturnedNoRows))
+        }),
+    );
+
+    assert_eq!(
+        handle.load_bootstrap().likes,
+        vec![capstan_core::TrackId(1), capstan_core::TrackId(2)],
+        "同步回退路径失败时必须整批回滚"
+    );
+    drop(writer);
+    drop(handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 句柄释放时后台线程要把队列排空，不能把最后一批写入随通道一起丢掉。
+#[test]
+fn dropping_the_writer_flushes_pending_writes() {
+    use super::{Writer, render_compact};
+
+    let dir = temp_dir("drop-flush");
+    let writer = Writer::start(Some(dir.clone()));
+    writer.enqueue_save("state.json", vec![7u32], render_compact);
+    drop(writer);
+
+    assert_eq!(
+        std::fs::read_to_string(dir.join("state.json")).unwrap(),
+        "[7]",
+        "Writer 退出前必须排空队列"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 启动维护要清掉没有曲目认领的封面索引与分析行。
+#[test]
+fn init_prunes_orphaned_cache_rows() {
+    let dir = temp_dir("prune-orphans");
+    let handle = super::PersistenceHandle::open(dir.clone()).unwrap();
+    handle.init();
+    {
+        let conn = rusqlite::Connection::open(handle.db_path()).unwrap();
+        conn.execute(
+            "INSERT INTO tracks (id, path, import_seq, payload) VALUES (1, '/m/kept.flac', 0, '{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cover_index (track_id, modified, size, hash) VALUES (1, NULL, NULL, 7)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cover_index (track_id, modified, size, hash) VALUES (999, NULL, NULL, 8)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO analysis_summary (track_id, version, bpm) VALUES (999, 1, 120.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO analysis_detail (track_id, payload) VALUES (999, '{}')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let relaunched = super::PersistenceHandle::open(dir.clone()).unwrap();
+    relaunched.init();
+
+    let conn = rusqlite::Connection::open(relaunched.db_path()).unwrap();
+    let count = |table: &str| -> i64 {
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(count("cover_index"), 1, "仍有曲目的封面索引要保留");
+    assert_eq!(count("analysis_summary"), 0);
+    assert_eq!(count("analysis_detail"), 0);
+    drop(conn);
+    drop(relaunched);
+    drop(handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn temp_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("mp-next-persist-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

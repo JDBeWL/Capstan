@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::{Advance, TrackCatalog};
 use crate::track::{Track, TrackId};
 
-/// 播放顺序轴：只决定「按什么顺序走」，与循环方式正交。
+/// 播放顺序轴只决定「按什么顺序走」，与循环方式正交。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OrderMode {
     #[default]
@@ -39,7 +39,7 @@ impl OrderMode {
     }
 }
 
-/// 循环轴：只决定「走到头怎么办」，不改变顺序。
+/// 循环轴只决定「走到头怎么办」，不改变顺序。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RepeatMode {
     #[default]
@@ -60,7 +60,7 @@ impl RepeatMode {
     }
 }
 
-/// 播放队列：显式队列、播放顺序、游标与两条正交模式轴。
+/// 播放队列由显式队列、播放顺序、游标与两条正交模式轴组成。
 /// 它只存 `TrackId`，曲目内容与可播放性通过 [`TrackCatalog`] 查询。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PlaybackQueue {
@@ -122,7 +122,7 @@ impl PlaybackQueue {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    /// 清空曲目但保留用户选择的顺序/循环模式。
+    /// 清空曲目但保留用户选择的顺序与循环模式。
     pub(crate) fn clear_tracks(&mut self) {
         self.order.clear();
         self.queue = None;
@@ -252,31 +252,47 @@ impl PlaybackQueue {
     }
 
     /// 把一批曲目插到播放顺序的第 `at` 位（`order` 空间）。
+    /// 曲库外的 id 丢弃；已在本批出现过的 id 以最后一次为准（等价于「先移出原位置再插回」）。
     pub fn queue_insert(&mut self, ids: &[TrackId], at: usize, catalog: &TrackCatalog) -> usize {
         let current = self.current_id();
-        let mut at = at.min(self.order.len());
-        let mut added = 0;
-        let mut changed = false;
-        for id in ids {
-            if !catalog.contains(*id) {
-                continue;
+        // 倒序扫描只保留每个 id 的最后一次出现，再翻回正序即得批次的最终排列。
+        // 一遍过滤 + 一次重建，把逐条 `contains`/`position` 的 O(N × M) 压到 O(N + M)。
+        let mut batch_set: HashSet<TrackId> = HashSet::with_capacity(ids.len());
+        let mut batch_rev: Vec<TrackId> = Vec::with_capacity(ids.len());
+        for id in ids.iter().rev() {
+            if catalog.contains(*id) && batch_set.insert(*id) {
+                batch_rev.push(*id);
             }
-            changed = true;
-            if let Some(existing) = self.order.iter().position(|x| x == id) {
-                self.order.remove(existing);
-                if existing < at {
-                    at -= 1;
-                }
-            } else {
-                added += 1;
-            }
-            at = at.min(self.order.len());
-            self.order.insert(at, *id);
-            at += 1;
         }
-        if !changed {
+        if batch_rev.is_empty() {
             return 0;
         }
+        batch_rev.reverse();
+
+        // 原顺序里已存在的批次成员是挪位，其余才是新增。
+        let existing: HashSet<TrackId> = self.order.iter().copied().collect();
+        let added = batch_rev
+            .iter()
+            .filter(|id| !existing.contains(*id))
+            .count();
+
+        // 插入点前被移走的批次成员会让位指针左移；其余成员保持相对顺序。
+        let pivot = at.min(self.order.len());
+        let removed_before = self.order[..pivot]
+            .iter()
+            .filter(|id| batch_set.contains(*id))
+            .count();
+        let insert_at = pivot - removed_before;
+
+        let mut next: Vec<TrackId> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|id| !batch_set.contains(id))
+            .collect();
+        next.splice(insert_at..insert_at, batch_rev);
+
+        self.order = next;
         self.freeze_to_order();
         self.reseat(current);
         self.touch();
@@ -344,7 +360,7 @@ impl PlaybackQueue {
         self.touch();
     }
 
-    /// 曲库排序后重建播放顺序；随机/智能混排保留现存 id 的相对序。
+    /// 曲库排序后重建播放顺序；随机与智能混排保留现存 id 的相对序。
     pub(crate) fn rebuild_after_sort(&mut self, catalog: &TrackCatalog) {
         let current = self.current_id();
         let wanted = self.wanted_ids(catalog);

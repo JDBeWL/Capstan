@@ -205,10 +205,15 @@ fn a_fresh_stream_resumes_after_a_device_failure() {
     assert!(renderer.playing);
 
     renderer.pump();
-    assert!(
-        renderer.shared.written.load(Ordering::SeqCst) > 0,
-        "新流应当重新写设备"
-    );
+    // 空环补的是静音，不再推进 `written`（避免卡顿让进度漂移）；这里改为确认新流确实重新写设备。
+    let new_stream_writes = controls
+        .lock()
+        .expect("controls lock")
+        .last()
+        .expect("新流应当重新打开")
+        .write_calls
+        .load(Ordering::Relaxed);
+    assert!(new_stream_writes > 0, "新流应当重新写设备");
 }
 
 /// 设备已经死掉时，渲染循环必须停在下一次 `wait_event` 上，而不是空转刷 CPU。
@@ -346,7 +351,7 @@ fn completion_belongs_to_a_generation_not_to_a_boolean() {
     assert!(shared.producer_done());
 }
 
-/// Configure 回执必须带回请求号：超时后迟到的旧回执不能被下一次协商误收。
+/// Configure 回执必须带回请求号，超时后迟到的旧回执不能被下一次协商误收。
 #[test]
 fn configure_echoes_its_request_id() {
     let controls = Arc::new(Mutex::new(Vec::new()));
@@ -365,7 +370,7 @@ fn configure_echoes_its_request_id() {
     }
 }
 
-/// 切歌/Seek 推进代次后、`Flush` 尚未被渲染线程处理前，旧代次排空不得把新代次误标为已播完。
+/// 切歌与 Seek 推进代次后、`Flush` 尚未被渲染线程处理前，旧代次排空不得把新代次误标为已播完。
 #[test]
 fn stale_drain_before_flush_does_not_mark_new_epoch_finished() {
     let (mut renderer, _responses, _controls) = configured();

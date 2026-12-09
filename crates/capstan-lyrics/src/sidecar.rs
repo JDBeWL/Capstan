@@ -11,7 +11,7 @@ pub enum ReplaceMode {
     #[default]
     Backup,
     /// 直接删掉旧文件再写入。用户在确认框里明确选过才走这条路，
-    /// 因为它不可回退：旧内容就此消失。
+    /// 因为它不可回退，旧内容就此消失。
     Overwrite,
 }
 
@@ -112,7 +112,7 @@ fn replace_sidecars_with_rename(
     Ok(())
 }
 
-/// 不留备份的替换：旧侧文件先改名到临时备份，新文件就位成功后再删备份；
+/// 不留备份的替换，旧侧文件先改名到临时备份，新文件就位成功后再删备份；
 /// 任何一步失败都能把旧文件恢复回来，不会出现「旧的删了、新的没装上」的双丢。
 fn overwrite_sidecars(
     temporary: &Path,
@@ -203,7 +203,9 @@ fn validate_body(body: &str) -> Result<(), LyricsError> {
     }) && parsed
         .lines
         .windows(2)
-        .all(|pair| pair[0].start < pair[1].start);
+        // 允许同一时刻起两行，对唱轨、双语行和 10ms 精度截断都会产生相等的时间戳，
+        // 严格要求递增会把整首歌判成坏时间轴而拒绝落盘。
+        .all(|pair| pair[0].start <= pair[1].start);
     valid
         .then_some(())
         .ok_or_else(|| invalid_document("generated lyrics timeline is invalid"))
@@ -534,7 +536,7 @@ mod tests {
             "test",
             &DocumentMetadata::default(),
         );
-        // 数据本身有问题与磁盘写不进去要分开报：前者查权限没用。
+        // 数据本身有问题与磁盘写不进去要分开报，前者查权限没用。
         assert!(matches!(
             super::write_sidecar(&audio, &empty),
             Err(crate::LyricsError::InvalidDocument(_))
@@ -547,7 +549,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// 「直接替换」不留下备份：旧侧文件（哪怕是别的写法）删干净，目录里只剩新的那一个。
+    /// 「直接替换」不留下备份，旧侧文件（哪怕是别的写法）删干净，目录里只剩新的那一个。
     #[test]
     fn overwrite_leaves_no_backup() {
         let dir = temp_dir("overwrite");
@@ -574,7 +576,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// 真实载荷（QQ 音乐《散り散り》）：空格与 `・` 的逐字标签是 0 时长。
+    /// 真实载荷取自 QQ 音乐《散り散り》，空格与 `・` 的逐字标签是 0 时长。
     /// 它们导出成 `{\kf0}`，回读后起点等于终点。要求严格正时长会把整首歌判成坏时间轴，
     /// 用户看到的是「歌词保存失败，请检查权限」，而文件根本没问题。
     #[test]

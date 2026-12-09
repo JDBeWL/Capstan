@@ -31,7 +31,7 @@ impl Render for LyricPicker {
             .child(provider.label());
             sources = sources.child(source);
         }
-        // 来源与预览页签共用一行：两者都是 `button_shell`，高度天然一致，
+        // 来源与预览页签共用一行，两者都是 `button_shell`，高度天然一致，
         // 右侧歌词列表也能和左侧候选列表从同一高度起排。
         let sources_row = div()
             .w_full()

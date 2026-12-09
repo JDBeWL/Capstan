@@ -1,9 +1,14 @@
 //! 设置页里的统一插件列表、安装弹窗与权限确认卡。
 //! 所有插件按单一平铺列表展示，不按音源或扩展类型分组，也不混入内置「本地音乐」。
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
 use capstan_pkg::PendingPluginInstall;
 use capstan_plugin_api::Permission;
-use capstan_plugin_host::PluginRuntimeState;
+use capstan_plugin_host::{PluginHostManager, PluginRuntimeState};
 
 use super::{PluginRow, inspect_dir_for, runtime_state_badge, status_pill};
 use crate::common::button::{ButtonKind, TAB_STOP, button_shell};
@@ -16,7 +21,60 @@ use crate::icon::{Glyph, icon, icon_inherit};
 use crate::platform::*;
 use crate::theme;
 
-/// 设置总览里的「插件」区块：标题栏、安全模式提示、待确认安装卡与统一平铺列表。
+/// 「打开目录」目标的重校验间隔。插件数据目录在会话内很少出现，
+/// 首次算过之后 render 每帧只读内存，隔一段时间再补一次存在性检查。
+const DIR_TARGET_RECHECK: Duration = Duration::from_secs(30);
+
+struct CachedDirTarget {
+    path: Option<PathBuf>,
+    checked: Instant,
+}
+
+#[derive(Default)]
+struct DirTargetCache {
+    /// 宿主指针。宿主更换（测试或重装）时整张表作废。
+    host: Option<usize>,
+    targets: HashMap<String, CachedDirTarget>,
+}
+
+static DIR_TARGET_CACHE: OnceLock<Mutex<DirTargetCache>> = OnceLock::new();
+
+fn dir_target_fresh(checked: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(checked) < DIR_TARGET_RECHECK
+}
+
+/// 取插件「打开目录」的目标。命中缓存时是纯内存读取，只有首次或过期才查一次磁盘。
+fn dir_target_for(host: Option<&PluginHostManager>, id: &str) -> Option<PathBuf> {
+    let host_key = host.map(|host| std::ptr::from_ref(host) as usize);
+    let cache = DIR_TARGET_CACHE.get_or_init(|| Mutex::new(DirTargetCache::default()));
+    let now = Instant::now();
+    {
+        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.host == host_key
+            && let Some(entry) = guard.targets.get(id)
+            && dir_target_fresh(entry.checked, now)
+        {
+            return entry.path.clone();
+        }
+    }
+    // 首次见到这一行或缓存过期时补算一次，写回缓存后 render 只读内存。
+    let path = inspect_dir_for(host, id);
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.host != host_key {
+        guard.targets.clear();
+        guard.host = host_key;
+    }
+    guard.targets.insert(
+        id.to_owned(),
+        CachedDirTarget {
+            path: path.clone(),
+            checked: Instant::now(),
+        },
+    );
+    path
+}
+
+/// 设置总览里的「插件」区块包含标题栏、安全模式提示、待确认安装卡与统一平铺列表。
 pub(in crate::components::settings_panel) fn plugins_section(
     panel: &SettingsPanel,
     entity: &Entity<SettingsPanel>,
@@ -199,7 +257,7 @@ fn render_plugin_row(
     let menu_open_panel = entity.clone();
     let menu_open_id = row.id.clone();
     let can_check_update = row.can_check_update;
-    let dir_target = inspect_dir_for(panel.plugin_host.as_deref(), &row.id);
+    let dir_target = dir_target_for(panel.plugin_host.as_deref(), &row.id);
 
     let mut actions = div()
         .flex_none()
@@ -657,4 +715,26 @@ pub(super) fn pending_confirm_card(
                     .child("取消"),
             ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{DIR_TARGET_RECHECK, dir_target_fresh};
+
+    #[test]
+    fn dir_target_cache_expires_after_recheck_window() {
+        let now = Instant::now();
+        assert!(dir_target_fresh(now, now));
+        let just_inside = now
+            .checked_add(DIR_TARGET_RECHECK)
+            .and_then(|time| time.checked_sub(Duration::from_secs(1)));
+        if let Some(inside) = just_inside {
+            assert!(dir_target_fresh(now, inside));
+        }
+        if let Some(at_limit) = now.checked_add(DIR_TARGET_RECHECK) {
+            assert!(!dir_target_fresh(now, at_limit));
+        }
+    }
 }

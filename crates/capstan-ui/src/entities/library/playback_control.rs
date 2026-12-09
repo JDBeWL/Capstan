@@ -1,4 +1,4 @@
-//! 随机/混排与循环是两条独立模式轴，分别写入 [`OrderMode`] 与 [`RepeatMode`]。
+//! 随机与混排共用一条模式轴，循环是另一条，分别写入 [`OrderMode`] 与 [`RepeatMode`]。
 
 use std::collections::HashSet;
 
@@ -227,7 +227,7 @@ impl LibraryEntity {
 
     /// 用插件来源的曲目列表整体替换当前播放队列，并将播放光标定位到 `active_id`。
     /// 临时插件曲目不混入本地曲库统计，队列快照单独落盘在 `plugin-queue.json`，
-    /// 让队列面板、上一首/下一首、播完自动连播与重启恢复原生生效。
+    /// 让队列面板、上一首、下一首、播完自动连播与重启恢复原生生效。
     pub fn replace_with_plugin_queue(
         &mut self,
         tracks: Vec<Track>,
@@ -302,7 +302,7 @@ impl LibraryEntity {
         self.queue_state.fm_active.get()
     }
 
-    /// 启动私人漫游：队列换成整库、打开智能混排，并以 `seed_hint`（或其后的随机好歌）起手。
+    /// 启动私人漫游，队列换成整库、打开智能混排，并以 `seed_hint`（或其后的随机好歌）起手。
     /// 曲目播完由列表循环兜住，不会停在队尾。
     pub fn start_personal_fm(
         &mut self,
@@ -339,7 +339,7 @@ impl LibraryEntity {
             pool[index]
         };
 
-        // 整库队列：彻底解除单张专辑或歌单的锁定。
+        // 整库队列会彻底解除单张专辑或歌单的锁定。
         self.playlist.set_queue(None, self.queue_state.seed.get());
         self.persist_queue();
         self.queue_state.fm_active.set(true);
@@ -362,7 +362,7 @@ impl LibraryEntity {
         played
     }
 
-    /// 漫游下一首：已在漫游里就顺队列推进，还没开始就用新种子起一轮。
+    /// 漫游下一首时，已在漫游里就顺队列推进，还没开始就用新种子起一轮。
     pub fn next_personal_fm(&mut self, cx: &mut Context<Self>) -> Option<Track> {
         if !self.queue_state.fm_active.get() {
             return self.start_personal_fm(None, cx);
@@ -376,7 +376,7 @@ impl LibraryEntity {
         }
     }
 
-    /// 换一首随机起手：丢弃当前种子，从全库重新抽一首未听过的歌。
+    /// 换一首随机起手，丢弃当前种子，从全库重新抽一首未听过的歌。
     pub fn reroll_personal_fm(&mut self, cx: &mut Context<Self>) -> Option<Track> {
         self.start_personal_fm(None, cx)
     }
@@ -493,7 +493,7 @@ impl LibraryEntity {
         self.queue_state.shuffle.get()
     }
 
-    /// 最近一次换曲的方向：`+1` 下一曲或点播，`-1` 上一曲。
+    /// 最近一次换曲的方向，`+1` 表示下一曲或点播，`-1` 表示上一曲。
     pub fn switch_dir(&self) -> i8 {
         self.queue_state.switch_dir.get()
     }
@@ -520,7 +520,7 @@ impl LibraryEntity {
         self.queue_state.repeat.get()
     }
 
-    /// 当前随机/混排轴。随机与智能混排互斥，优先按状态位判定；插件远程队列不启用智能混排。
+    /// 当前随机或混排轴。随机与智能混排互斥，优先按状态位判定；插件远程队列不启用智能混排。
     fn queue_order_mode(&self) -> OrderMode {
         if self.queue_state.smart_mix.get() && !self.is_remote_queue_active() {
             OrderMode::SmartMix
@@ -655,8 +655,8 @@ impl LibraryEntity {
         cx.emit(LibraryEvent::PrefsChanged);
     }
 
-    /// `S` 键的五态整体循环：顺序 → 随机 → 智能混排 → 列表循环 → 单曲循环。
-    /// 插件临时远程队列不参与智能混排，跳过该档：顺序 → 随机 → 列表循环 → 单曲循环。
+    /// `S` 键的五态整体循环，依次是顺序 → 随机 → 智能混排 → 列表循环 → 单曲循环。
+    /// 插件临时远程队列不参与智能混排，跳过该档，顺序 → 随机 → 列表循环 → 单曲循环。
     pub fn cycle_mode(&mut self, cx: &mut Context<Self>) {
         let remote_queue = self.is_remote_queue_active();
         let mut shuffle = self.queue_state.shuffle.get();

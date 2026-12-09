@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::{
-    Lyrics, load_for_audio, load_for_audio_with_path, parse, parse_ass, parse_document,
-    sidecar_candidates, sidecar_path,
+    Lyrics, decode_text, load_for_audio, load_for_audio_with_path, parse, parse_ass,
+    parse_document, sidecar_candidates, sidecar_path,
 };
 
 fn ms(value: u64) -> Duration {
@@ -430,6 +430,29 @@ fn sidecar_lookup_prefers_lrc_over_ass() {
     assert_eq!(load_for_audio(&audio).unwrap().lines.len(), 1);
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Windows 记事本导出的 UTF-16LE/BE 侧文件带 BOM。ASCII 时间标签里的 0x00 会让
+/// `from_utf8` 误判成功，必须在 UTF-8 之前按 BOM 解码。
+#[test]
+fn utf16_sidecar_text_decodes_from_bom() {
+    let text = "[00:01.00]城市漫游\n";
+    for (bom, encode) in [
+        ([0xFF, 0xFE], u16::to_le_bytes as fn(u16) -> [u8; 2]),
+        ([0xFE, 0xFF], u16::to_be_bytes as fn(u16) -> [u8; 2]),
+    ] {
+        let mut bytes = bom.to_vec();
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&encode(unit));
+        }
+        assert_eq!(decode_text(&bytes), text);
+    }
+
+    // 末尾落单字节属于损坏文件，丢弃即可，不影响前面的内容。
+    let mut odd = vec![0xFF, 0xFE];
+    odd.extend_from_slice(&u16::to_le_bytes(u16::from(b'[')));
+    odd.push(0x00);
+    assert_eq!(decode_text(&odd), "[");
 }
 
 #[test]

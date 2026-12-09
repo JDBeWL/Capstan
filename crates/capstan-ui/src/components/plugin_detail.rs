@@ -1,7 +1,7 @@
 //! 流媒体来源的原生歌单、专辑与艺术家详情页。
 //! 复用本地详情页的头图框架、内联返回钮、列头与虚拟化行样式，保持全站一致的视觉语言。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,6 +39,62 @@ struct CachedDetail {
     items: Rc<Vec<MediaItem>>,
 }
 
+/// 详情缓存的上限。每个条目都含整份曲目快照，长期浏览大量节点时必须有界。
+const DETAIL_CACHE_LIMIT: usize = 128;
+
+/// 详情缓存 + LRU 顺序。`get` 会刷新顺序，超过上限从最久未用的开始淘汰。
+#[derive(Default)]
+struct DetailCache {
+    entries: HashMap<(String, String), CachedDetail>,
+    order: VecDeque<(String, String)>,
+}
+
+impl DetailCache {
+    /// 取一条缓存并刷新它的最近使用顺序。
+    fn get(&mut self, key: &(String, String)) -> Option<CachedDetail> {
+        let detail = self.entries.get(key)?.clone();
+        self.touch(key);
+        Some(detail)
+    }
+
+    /// 写入一条缓存；超过上限时淘汰最久未用的条目。
+    fn insert(&mut self, key: &(String, String), detail: CachedDetail) {
+        let key = key.to_owned();
+        self.touch(&key);
+        self.entries.insert(key, detail);
+        while self.entries.len() > DETAIL_CACHE_LIMIT {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn touch(&mut self, key: &(String, String)) {
+        if let Some(position) = self.order.iter().position(|existing| existing == key) {
+            self.order.remove(position);
+        }
+        self.order.push_back(key.clone());
+    }
+
+    fn remove(&mut self, key: &(String, String)) {
+        self.entries.remove(key);
+        if let Some(position) = self.order.iter().position(|existing| existing == key) {
+            self.order.remove(position);
+        }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&(String, String)) -> bool) {
+        self.entries.retain(|key, _| keep(key));
+        self.order.retain(keep);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
 pub struct PluginDetailView {
     host: Option<Arc<PluginHostManager>>,
     playback: Entity<PlaybackEntity>,
@@ -47,7 +103,7 @@ pub struct PluginDetailView {
     covers: Entity<CoverCache>,
     toast: Entity<ToastEntity>,
     loaded_key: Option<(String, String)>,
-    detail_cache: HashMap<(String, String), CachedDetail>,
+    detail_cache: DetailCache,
     last_catalog_revision: u64,
     resolved_title: Option<String>,
     resolved_subtitle: Option<String>,
@@ -82,7 +138,7 @@ impl PluginDetailView {
         let shell_sub = cx.observe(&shell, |_, _, cx| cx.notify());
         let cover_sub = cx.subscribe(&covers, |_, _, _: &CoverCacheEvent, cx| cx.notify());
         let change_subs = LibraryEntity::change_subscriptions(&library, cx);
-        // 曲库自身不再 `notify`；红心/关注状态由 `UserDataEntity` 独立通知。
+        // 曲库自身不再 `notify`；红心、关注状态由 `UserDataEntity` 独立通知。
         let user_sub = library
             .read(cx)
             .user_data()
@@ -98,7 +154,7 @@ impl PluginDetailView {
             covers,
             toast,
             loaded_key: None,
-            detail_cache: HashMap::new(),
+            detail_cache: DetailCache::default(),
             last_catalog_revision: catalog_revision,
             resolved_title: None,
             resolved_subtitle: None,
@@ -145,8 +201,7 @@ impl PluginDetailView {
         let rev = self.shell.read(cx).plugin_catalog_revision();
         if rev != self.last_catalog_revision {
             self.last_catalog_revision = rev;
-            self.detail_cache
-                .retain(|(_, node_id), _| !is_mutable_node(node_id));
+            self.detail_cache.retain(|key| !is_mutable_node(&key.1));
             if let Some(detail) = self.current(cx) {
                 let key = (detail.plugin_id.clone(), detail.node_id.clone());
                 if self.loaded_key.as_ref() == Some(&key) && is_mutable_node(&detail.node_id) {
@@ -164,7 +219,7 @@ impl PluginDetailView {
             return;
         }
         self.loaded_key = Some(key.clone());
-        if let Some(cached) = self.detail_cache.get(&key).cloned() {
+        if let Some(cached) = self.detail_cache.get(&key) {
             self.resolved_title = cached.title.or_else(|| Some(detail.title.clone()));
             self.resolved_subtitle = cached.subtitle.or_else(|| detail.subtitle.clone());
             self.resolved_cover = cached.cover.or_else(|| detail.cover_url.clone());
@@ -258,7 +313,7 @@ impl PluginDetailView {
                         }
                         let items = Rc::new(items);
                         this.detail_cache.insert(
-                            expected.clone(),
+                            &expected,
                             CachedDetail {
                                 title: this.resolved_title.clone(),
                                 subtitle: this.resolved_subtitle.clone(),
@@ -963,4 +1018,65 @@ fn render_track_row(
         },
         cx,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use super::{CachedDetail, DETAIL_CACHE_LIMIT, DetailCache};
+
+    fn detail(tag: &str) -> CachedDetail {
+        CachedDetail {
+            title: Some(tag.to_owned()),
+            subtitle: None,
+            cover: None,
+            artist_links: Vec::new(),
+            items: Rc::new(Vec::new()),
+        }
+    }
+
+    fn key(index: usize) -> (String, String) {
+        (format!("plugin-{index}"), format!("node-{index}"))
+    }
+
+    #[test]
+    fn detail_cache_is_bounded_and_evicts_least_recently_used() {
+        let mut cache = DetailCache::default();
+        for index in 0..DETAIL_CACHE_LIMIT {
+            cache.insert(&key(index), detail("old"));
+        }
+        assert_eq!(cache.entries.len(), DETAIL_CACHE_LIMIT);
+
+        // 访问 0 号，使它成为最近使用；随后插入新条目应当淘汰 1 号。
+        assert!(cache.get(&key(0)).is_some());
+        cache.insert(
+            &(String::from("plugin-new"), String::from("node-new")),
+            detail("new"),
+        );
+
+        assert_eq!(
+            cache.entries.len(),
+            DETAIL_CACHE_LIMIT,
+            "缓存不得超过硬上限"
+        );
+        assert!(cache.get(&key(0)).is_some(), "刚访问过的条目不得淘汰");
+        assert!(cache.get(&key(1)).is_none(), "最久未用的条目应被淘汰");
+        assert!(
+            cache
+                .get(&(String::from("plugin-new"), String::from("node-new")))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn removing_and_clearing_keeps_the_lru_order_in_sync() {
+        let mut cache = DetailCache::default();
+        cache.insert(&key(0), detail("a"));
+        cache.insert(&key(1), detail("b"));
+        cache.remove(&key(0));
+        assert!(cache.get(&key(0)).is_none());
+        cache.clear();
+        assert!(cache.entries.is_empty() && cache.order.is_empty());
+    }
 }

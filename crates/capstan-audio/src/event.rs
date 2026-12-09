@@ -88,9 +88,11 @@ pub enum PlayerEvent {
         detail: String,
     },
     /// 网络流或慢速媒体正在缓冲。`ratio` 为 `None` 表示进度不定（如直播流或正在建立连接）。
+    /// `epoch` 是音频线程发送时的曲目代次，用于让界面丢弃切歌后迟到的旧曲事件。
     Buffering {
         active: bool,
         ratio: Option<f32>,
+        epoch: u64,
     },
     Error(String),
     /// 出声未中断、但已偏离用户所选设备的降级（设备被拔掉、独占退回共享）。
@@ -158,7 +160,7 @@ impl EventReceiver {
     }
 }
 
-/// [`EventReceiver::recv_timeout`] 的超时/断开原因。
+/// [`EventReceiver::recv_timeout`] 的超时与断开原因。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecvTimeoutError {
     Timeout,

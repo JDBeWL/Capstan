@@ -304,7 +304,7 @@ impl LibraryEntity {
         let quiet = request.quiet;
         let refresh = request.force;
         // 用户点的补扫（不是开机的静默补扫，也不是单首导入）走完了目录的全貌，
-        // 收尾时顺手核对一遍幽灵行：改名之后旧路径不会自己从库里消失。
+        // 收尾时顺手核对一遍幽灵行，改名之后旧路径不会自己从库里消失。
         let task = cx.spawn(async move |this, cx| {
             // 三个计数各有用处。`scanned` 是扫到的文件数（含已在库的），`added` 是新入库的，
             // `refreshed` 是重读过标签的。只报 `added` 的话，空文件夹和「全都已在库」都是 0。
@@ -404,7 +404,7 @@ impl LibraryEntity {
                     break;
                 }
             }
-            // 兜底：最后一批被 `try_recv` 取空时 `done` 还是 false，随后生产者 drop `tx`，
+            // 兜底时，若最后一批被 `try_recv` 取空而 `done` 还是 false，随后生产者 drop `tx`，
             // 下一轮 `recv().await` 直接返回 `Err` 提前 break，会把上面的收尾整个跳过。
             // 这里统一补一次，确保 `scanning` 置空、落盘与通知一定发生。
             if !finished {
@@ -437,7 +437,7 @@ impl LibraryEntity {
         refresh: bool,
     ) {
         let mut dropped = 0usize;
-        // 与 `expected` 对账：请它读却一首都没读回来的，就是已经改名或删掉的文件。
+        // 与 `expected` 对账，请它读却一首都没读回来的，就是已经改名或删掉的文件。
         // 留着它们，重新扫到的新条目会和这些幽灵并排显示成同一首歌的两份。
         let missing = vanished_tracks(expected, seen);
         if !missing.is_empty() {
@@ -454,7 +454,7 @@ impl LibraryEntity {
                 self.playlist.apply_current_sort();
             }
         }
-        // 集合或元数据有变就得重算投影，否则筛选/作用域视图的可见行仍指向旧下标，
+        // 集合或元数据有变就得重算投影，否则筛选、作用域视图的可见行仍指向旧下标，
         // 排序非 `ImportOrder` 时会显示错位曲目，`ImportOrder` 下新增项也不会出现。
         if (added > 0 || refreshed > 0 || dropped > 0) && self.is_filtering() {
             self.recompute_visible(cx);
@@ -572,7 +572,7 @@ fn fresh_paths(files: Vec<PathBuf>, known: &HashSet<TrackId>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// 这一批里换了文件的曲目：同一个 id，指纹却对不上，说明磁盘上那份音频已经被替换。
+/// 这一批里换了文件的曲目，同一个 id，指纹却对不上，说明磁盘上那份音频已经被替换。
 /// 它们原有的分析结果属于上一份文件，必须一并作废。
 fn replaced_tracks(playlist: &Playlist, batch: &[Track]) -> Vec<TrackId> {
     batch
@@ -588,7 +588,7 @@ fn replaced_tracks(playlist: &Playlist, batch: &[Track]) -> Vec<TrackId> {
 
 /// 「请它读了却没读回来」的 id，就是这一轮发现已经不在磁盘上的曲目。
 /// 一首都没读回来是盘没挂载或整个目录不可访问，这时一条都不报，
-/// 与首屏核对 [`crate::library_store::gone`] 的判据一致：宁可留几行幽灵，也不能清空曲库。
+/// 与首屏核对 [`crate::library_store::gone`] 的判据一致，宁可留几行幽灵，也不能清空曲库。
 fn vanished_tracks(expected: &HashSet<TrackId>, seen: &HashSet<TrackId>) -> Vec<TrackId> {
     if expected.is_empty() {
         return Vec::new();

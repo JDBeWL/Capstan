@@ -304,7 +304,7 @@ impl LyricsView {
             ));
         }
 
-        // 胶囊的固定落点：右半格的底边再收 6px。全是整数，整段过渡都不变。
+        // 胶囊的固定落点，右半格的底边再收 6px。全是整数，整段过渡都不变。
         let pair_side = ((cover_px - PAIR_GAP) / 2.0).floor();
         let pair_y = ((cover_px - pair_side) / 2.0).floor();
         let pair_bottom = (cover_px - pair_y - pair_side).max(0.0) + 6.0;
@@ -495,7 +495,7 @@ impl LyricsView {
         wheel: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
         let anchor = self.active.unwrap_or(0);
-        // 当前句附近这一段的必须画：当前句由兄弟视图叠在上面，静态列要给它留出等高占位。
+        // 当前句附近这一段必须画，因为当前句由兄弟视图叠在上面，静态列要给它留出等高占位。
         let (active_first, active_last) = visible_window(self.active, lyrics.lines.len());
         // 手动浏览时视口可能已经离开当前句很远，把偏移对应的那一段也算进来。
         let (view_first, view_last) = self.rows_in_view();

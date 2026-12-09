@@ -16,6 +16,7 @@ use crate::decode::{
 };
 use crate::error::Result;
 use crate::mix::{CompiledMix, MixKind, MixPlan, NextTrack};
+use crate::progressive::{ProgressiveAbort, ProgressiveDownload};
 use crate::push::{self, PushThread};
 use crate::ring::{RingReader, SampleRing};
 use crate::stream::{PcmStream, channel_count, sample_rate};
@@ -74,7 +75,7 @@ impl ProducerSync {
         Arc::clone(&self.done_epoch)
     }
 
-    /// 当前这一代推送线程是否已把整首（含已无缝/混音衔接的后续段）写完。
+    /// 当前这一代推送线程是否已把整首（含已无缝与混音衔接的后续段）写完。
     pub fn is_producer_done(&self) -> bool {
         self.done_epoch.load(Ordering::Acquire) == self.epoch.load(Ordering::Acquire)
     }
@@ -96,10 +97,88 @@ pub struct PreparedTrack {
 
 /// 已由异步加载器准备好的下一首预载载荷。
 pub struct PreparedNext {
-    pub next: NextTrack,
-    pub decoder: TrackDecoder,
-    pub duration: Duration,
-    pub in_start: Duration,
+    pub(crate) next: NextTrack,
+    pub(crate) decoder: TrackDecoder,
+    pub(crate) in_start: Duration,
+    /// 预载远程流时由加载线程建立的渐进下载；无缝接管后继续上报缓冲进度并在切歌时取消。
+    pub(crate) download: Option<Arc<ProgressiveDownload>>,
+    /// 预载远程流的读端中止句柄；无缝接管后用于唤醒阻塞读，避免切歌时卡住推送线程。
+    pub(crate) reader_abort: Option<ProgressiveAbort>,
+}
+
+impl PreparedNext {
+    /// 拆出下一首元信息与可复用的预载段，供后端交给 [`MixPipeline::set_next`]。
+    pub fn split(self) -> (NextTrack, PreparedSegment) {
+        let PreparedNext {
+            next,
+            decoder,
+            in_start,
+            download,
+            reader_abort,
+            ..
+        } = self;
+        (
+            next,
+            PreparedSegment {
+                decoder,
+                start: in_start,
+                handles: PreparedHandles {
+                    download,
+                    reader_abort,
+                },
+            },
+        )
+    }
+
+    /// 丢弃这份预载，中止读端并取消后台渐进下载，避免废弃曲目继续下载。
+    pub(crate) fn cancel_handles(&self) {
+        cancel_progressive(self.download.as_ref(), self.reader_abort.as_ref());
+    }
+}
+
+/// 交给 [`MixPipeline::set_next`] 的异步预载段。未被接管时析构会自动取消下载，
+/// 覆盖过期请求、入点不匹配、预载被覆盖或停止等所有放弃路径。
+pub struct PreparedSegment {
+    decoder: TrackDecoder,
+    start: Duration,
+    handles: PreparedHandles,
+}
+
+impl PreparedSegment {
+    fn matches(&self, start: Duration) -> bool {
+        self.start == start
+    }
+}
+
+/// 预载段的渐进下载与读端句柄。析构（未被接管）时自动取消下载并唤醒读端。
+struct PreparedHandles {
+    download: Option<Arc<ProgressiveDownload>>,
+    reader_abort: Option<ProgressiveAbort>,
+}
+
+impl PreparedHandles {
+    /// 取出生命周期句柄；取出后析构不再取消下载。
+    fn take(&mut self) -> (Option<Arc<ProgressiveDownload>>, Option<ProgressiveAbort>) {
+        (self.download.take(), self.reader_abort.take())
+    }
+}
+
+impl Drop for PreparedHandles {
+    fn drop(&mut self) {
+        cancel_progressive(self.download.as_ref(), self.reader_abort.as_ref());
+    }
+}
+
+fn cancel_progressive(
+    download: Option<&Arc<ProgressiveDownload>>,
+    abort: Option<&ProgressiveAbort>,
+) {
+    if let Some(download) = download {
+        download.cancel();
+    }
+    if let Some(abort) = abort {
+        abort.abort();
+    }
 }
 
 /// 当前或排队中的曲目元信息。
@@ -110,6 +189,16 @@ pub struct LoadedTrack {
     /// 当前段的起始媒体位置（加载为 0，seek 或入点混音为目标秒数）。
     pub base: Duration,
     pub playing: bool,
+    /// 无缝接管后仍需上报进度与可取消的渐进下载。
+    pub(crate) download: Option<Arc<ProgressiveDownload>>,
+    /// 无缝接管后用于唤醒阻塞读的读端中止句柄。
+    pub(crate) reader_abort: Option<ProgressiveAbort>,
+}
+
+impl LoadedTrack {
+    fn cancel_handles(&self) {
+        cancel_progressive(self.download.as_ref(), self.reader_abort.as_ref());
+    }
 }
 
 #[derive(Clone)]
@@ -294,7 +383,7 @@ impl MixPipeline {
         }
     }
 
-    /// 准备并切换到一条新链路。先在旧推送继续运行时建完解码/重采样/混音链，
+    /// 准备并切换到一条新链路。先在旧推送继续运行时建完解码、重采样与混音链，
     /// 全部就绪后一次性停止旧推送、作废环、调用 `before_push` 通知输出端归零并启动新推送。
     pub fn rebuild_with_next<F>(
         &mut self,
@@ -362,8 +451,12 @@ impl MixPipeline {
         )?);
 
         self.chain = chain;
+        // 旧链路上的预载段与在途段不会再被消费，取消它们的后台下载。
+        if let Some(old) = self.queued_next.take() {
+            old.loaded.cancel_handles();
+        }
+        self.cancel_in_flight();
         self.queued_next = queued_next;
-        self.in_flight.clear();
         self.consumed_seq = 0;
         self.segment_start_written = 0;
         self.active_mix_window = None;
@@ -372,6 +465,8 @@ impl MixPipeline {
             duration,
             base: start,
             playing: autoplay,
+            download: None,
+            reader_abort: None,
         });
         self.stopped = false;
         Ok(duration)
@@ -398,17 +493,19 @@ impl MixPipeline {
             duration: to_duration,
             base: plan.in_start,
             playing: true,
+            download: None,
+            reader_abort: None,
         };
         Ok((segment, next_loaded))
     }
 
-    /// 预载下一段。允许传入已由异步加载器打开的 `prepared_decoder`，缺省则就地打开。
+    /// 预载下一段。允许传入已由异步加载器打开的预载段，缺省则就地打开。
     pub fn set_next(
         &mut self,
         format: OutputFormat,
         after: &Path,
         next: Option<&NextTrack>,
-        prepared: Option<(TrackDecoder, Duration)>,
+        prepared: Option<PreparedSegment>,
         written: u64,
         finished: bool,
         notices: &mut VecDeque<BackendNotice>,
@@ -450,35 +547,51 @@ impl MixPipeline {
         let slot = Arc::clone(&chain.next);
 
         // 先清旧槽位再构建下一段，防止推送线程在构建期间消费过期曲目。
-        // 锁内必须先看旧槽位是否仍为 Some：若推送线程已取走 B，B 的元数据已由
+        // 锁内必须先看旧槽位是否仍为 Some。若推送线程已取走 B，B 的元数据已由
         // 上面的 capture 转入 `in_flight`，不能再抹掉，否则 C 的元数据会错配到 B 的边界。
         match slot.lock() {
             Ok(mut guard) => {
                 if guard.is_some() {
                     *guard = None;
-                    self.queued_next = None;
+                    if let Some(old) = self.queued_next.take() {
+                        old.loaded.cancel_handles();
+                    }
                 }
             }
-            Err(_) => self.queued_next = None,
+            Err(_) => {
+                if let Some(old) = self.queued_next.take() {
+                    old.loaded.cancel_handles();
+                }
+            }
         }
 
         let effective =
             resolve_effective_plan(next_track.mix.as_ref(), current_pos, Some(self.min_lead));
         let in_start = effective.map_or(Duration::ZERO, |plan| plan.in_start);
 
-        let (decoder, prefilled) = match prepared {
+        let (decoder, prefilled, download, reader_abort) = match prepared {
             // 仅当异步预备的入点与当前有效入点一致时复用，避免混音降级为无缝后入点错位。
-            Some((decoder, prepared_start)) if prepared_start == in_start => (decoder, true),
-            // 有完整媒体入口时按入口打开，远程流不会因为只有 display_path 而被当成本地文件。
-            _ => (
-                match &next_track.input {
+            Some(segment) if segment.matches(in_start) => {
+                let (decoder, mut handles) = (segment.decoder, segment.handles);
+                let (download, reader_abort) = handles.take();
+                (decoder, true, download, reader_abort)
+            }
+            // 入点不匹配时放弃复用；其句柄析构会取消后台下载并唤醒读端。
+            _ => {
+                let decoder = match &next_track.input {
                     Some(input) => TrackDecoder::open_input(input)?,
                     None => TrackDecoder::open(&next_track.path)?,
-                },
-                false,
-            ),
+                };
+                (decoder, false, None, None)
+            }
         };
-        let (source, duration) = Self::build_segment(format, decoder, in_start, prefilled)?;
+        let (source, duration) = match Self::build_segment(format, decoder, in_start, prefilled) {
+            Ok(value) => value,
+            Err(err) => {
+                cancel_progressive(download.as_ref(), reader_abort.as_ref());
+                return Err(err);
+            }
+        };
         let compiled =
             effective.and_then(|plan| CompiledMix::compile(plan, current_base, format.sample_rate));
         let segment = match compiled {
@@ -486,19 +599,22 @@ impl MixPipeline {
             None => Segment::new(source),
         };
 
-        self.queued_next = Some(QueuedNext {
+        let queued = QueuedNext {
             loaded: LoadedTrack {
                 path: next_track.path.clone(),
                 duration,
                 base: in_start,
                 playing: true,
+                download,
+                reader_abort,
             },
             key,
-        });
+        };
         if let Ok(mut guard) = slot.lock() {
             *guard = Some(segment);
+            self.queued_next = Some(queued);
         } else {
-            self.queued_next = None;
+            queued.loaded.cancel_handles();
         }
         Ok(())
     }
@@ -508,18 +624,22 @@ impl MixPipeline {
         // 直接清 `queued_next`，边界到来时会找不到对应曲目，`Advanced` 永久丢失。
         self.capture_consumed_next();
         let Some(chain) = self.chain.as_ref() else {
-            self.queued_next = None;
+            if let Some(old) = self.queued_next.take() {
+                old.loaded.cancel_handles();
+            }
             return;
         };
         if let Ok(mut guard) = chain.next.lock() {
             if guard.is_some() {
-                // 仍未被消费：取消这次预载。
+                // 仍未被消费，取消这次预载。
                 *guard = None;
-                self.queued_next = None;
+                if let Some(old) = self.queued_next.take() {
+                    old.loaded.cancel_handles();
+                }
             }
             // `None` 表示推送线程已取走，元数据已由上面的 capture 接管，不能再抹掉。
-        } else {
-            self.queued_next = None;
+        } else if let Some(old) = self.queued_next.take() {
+            old.loaded.cancel_handles();
         }
     }
 
@@ -533,7 +653,7 @@ impl MixPipeline {
     pub fn reset_after_stop(&mut self) {
         self.clear_next();
         self.stop_push();
-        self.in_flight.clear();
+        self.cancel_in_flight();
         self.active_mix_window = None;
         if let Some(current) = self.current.as_mut() {
             current.base = Duration::ZERO;
@@ -542,7 +662,14 @@ impl MixPipeline {
         self.stopped = true;
     }
 
-    /// 扣除环缓冲延迟：只有输出端实际消费到边界样本落点，才推进 `current` 并上报 `Advanced`。
+    /// 丢弃尚未推进到边界的段，并取消它们仍在后台运行的渐进下载。
+    fn cancel_in_flight(&mut self) {
+        for loaded in self.in_flight.drain(..) {
+            loaded.cancel_handles();
+        }
+    }
+
+    /// 扣除环缓冲延迟，只有输出端实际消费到边界样本落点，才推进 `current` 并上报 `Advanced`。
     pub fn advance_if_needed(&mut self, written: u64, notices: &mut VecDeque<BackendNotice>) {
         self.capture_consumed_next();
         let Some(chain) = self.chain.as_ref() else {
@@ -552,19 +679,31 @@ impl MixPipeline {
             let Some(next) = self.in_flight.pop_front() else {
                 continue;
             };
+            let LoadedTrack {
+                path,
+                duration,
+                base,
+                download,
+                reader_abort,
+                ..
+            } = next;
             self.segment_start_written = boundary.start_sample;
             self.active_mix_window = (boundary.mix_end_sample > boundary.start_sample)
                 .then_some((boundary.start_sample, boundary.mix_end_sample));
             self.current = Some(LoadedTrack {
-                path: next.path.clone(),
-                duration: next.duration,
-                base: next.base,
+                path: path.clone(),
+                duration,
+                base,
                 playing: true,
+                download: download.clone(),
+                reader_abort: reader_abort.clone(),
             });
             notices.push_back(BackendNotice::Advanced {
-                path: next.path,
-                duration: next.duration,
-                start: next.base,
+                path,
+                duration,
+                start: base,
+                download,
+                reader_abort,
             });
         }
     }

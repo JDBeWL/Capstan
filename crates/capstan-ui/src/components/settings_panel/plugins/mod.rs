@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use capstan_pkg::PendingPluginInstall;
 use capstan_plugin_api::ui::Block;
-use capstan_plugin_api::{SettingSchema, SourceStatus};
+use capstan_plugin_api::{Permission, SettingSchema, SourceStatus};
 use capstan_plugin_host::{PluginConfig, PluginHostManager, PluginRuntimeState, PluginSummary};
 
 use crate::platform::*;
@@ -242,8 +242,15 @@ pub(super) fn runtime_state_badge(
 }
 
 pub(super) fn row_from_summary(summary: PluginSummary) -> PluginRow {
-    let has_nav_pages = summary.permissions.contains("ui.nav");
-    let has_secrets = summary.permissions.contains("secrets");
+    // 用结构化权限集判断，避免展示字符串的子串匹配被相似权限名误伤。
+    let has_nav_pages = summary
+        .permission_set
+        .as_ref()
+        .is_some_and(|set| set.contains(Permission::UiNav));
+    let has_secrets = summary
+        .permission_set
+        .as_ref()
+        .is_some_and(|set| set.contains(Permission::Secrets));
     PluginRow {
         id: summary.id,
         name: summary.name,
@@ -293,7 +300,8 @@ pub(super) fn log_path_for(host: Option<&PluginHostManager>, id: &str) -> Option
     if let Some(host) = host {
         return Some(host.log_path_for(id));
     }
-    capstan_store::persist::data_dir().map(|dir| dir.join("logs").join(format!("{id}.log")))
+    capstan_store::persist::data_dir()
+        .map(|dir| dir.join("logs").join("plugins").join(format!("{id}.log")))
 }
 
 /// 定位用于「打开目录」的目标目录，优先打开已存在的数据目录，否则退回插件安装目录。

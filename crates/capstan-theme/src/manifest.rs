@@ -375,7 +375,7 @@ impl ColorRef {
         tokens.get(self.canonical_name())
     }
 
-    /// 颜色引用是否合法：`#RRGGBB`，或已知令牌名/别名。
+    /// 颜色引用是否合法，即 `#RRGGBB` 或已知令牌名与别名。
     #[must_use]
     pub fn is_valid(&self) -> bool {
         if self.0.starts_with('#') {
@@ -814,8 +814,10 @@ impl ThemeManifest {
     }
 
     /// 关键前景与背景组合的最低对比度，避免主题作者把正文或按钮文字写成同色系，
-    /// 直到运行期才发现读不清。基础色板与每个变体的明暗配色都要体检；带透明度的
-    /// 令牌先压到纸色上再算，否则半透明遮罩会被当成纯色误判。
+    /// 直到运行期才发现读不清。基础色板与每个变体的明暗配色都要校验；带透明度的
+    /// 令牌先压到纸色上再算，否则半透明遮罩会被当成纯色误判。主题未声明的明暗侧
+    /// 不参与校验，避免用内置色板强行校验主题不支持的模式。纸色必须完全不透明，
+    /// 否则压平后的对比度没有意义。
     fn validate_contrast(&self) -> Result<(), ThemeError> {
         let mut combinations = Vec::with_capacity(2 * (self.variants.len() + 1));
         for appearance in [Appearance::Light, Appearance::Dark] {
@@ -826,9 +828,21 @@ impl ThemeManifest {
         }
 
         for (appearance, variant) in combinations {
+            if !self.supports_appearance(appearance) {
+                continue;
+            }
             let theme = self.resolve(appearance, variant)?;
             let tokens = &theme.tokens;
             let paper = tokens.paper;
+            if paper.a != 255 {
+                let variant = variant
+                    .map(|variant| format!(" 变体 {variant}"))
+                    .unwrap_or_default();
+                return Err(ThemeError::Manifest(format!(
+                    "{appearance:?}{variant} 的 paper 必须完全不透明（alpha=255），当前为 {}",
+                    paper.a
+                )));
+            }
             for (label, foreground, background, minimum) in [
                 ("正文/纸色", tokens.ink, tokens.paper, 4.5),
                 ("正文/板色", tokens.ink, tokens.panel, 4.5),
@@ -1016,7 +1030,7 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// 设置页展示名：`阿罗娜 · 浅` 优先用主题包给的标签。
+    /// 设置页展示名取主题包给的标签，如 `阿罗娜 · 浅`。
     #[must_use]
     pub fn display_name(&self, labels: &AppearanceLabels) -> String {
         match labels.for_mode(self.appearance) {
@@ -1155,6 +1169,16 @@ fn expected_slot_kinds(name: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+/// 斜纹参数，角度与宽高必须是有限数，宽度为正、间隙非负。顶层槽位与堆叠层共用。
+fn validate_stripe(slot: &str, angle: f32, width: f32, gap: f32) -> Result<(), ThemeError> {
+    if !angle.is_finite() || !width.is_finite() || !gap.is_finite() || width <= 0.0 || gap < 0.0 {
+        return Err(ThemeError::Manifest(format!(
+            "槽位 {slot} 的斜纹参数不合法"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_slot_geometry(slot: &str, spec: &Slot) -> Result<(), ThemeError> {
     match spec {
         Slot::Slice3 {
@@ -1221,16 +1245,7 @@ fn validate_slot_geometry(slot: &str, spec: &Slot) -> Result<(), ThemeError> {
         Slot::StripePattern {
             angle, width, gap, ..
         } => {
-            if !angle.is_finite()
-                || !width.is_finite()
-                || !gap.is_finite()
-                || *width <= 0.0
-                || *gap < 0.0
-            {
-                return Err(ThemeError::Manifest(format!(
-                    "槽位 {slot} 的斜纹参数不合法"
-                )));
-            }
+            validate_stripe(slot, *angle, *width, *gap)?;
         }
         Slot::CutPlate { cut, inset, .. } => {
             if !cut.is_finite() || *cut < 0.0 {
@@ -1312,7 +1327,10 @@ fn validate_slot_geometry(slot: &str, spec: &Slot) -> Result<(), ThemeError> {
                             )));
                         }
                     }
-                    SlotLayer::Solid { .. } | SlotLayer::StripePattern { .. } => {}
+                    SlotLayer::StripePattern {
+                        angle, width, gap, ..
+                    } => validate_stripe(slot, *angle, *width, *gap)?,
+                    SlotLayer::Solid { .. } => {}
                 }
             }
         }
@@ -1597,5 +1615,116 @@ paper = "#ffffff"
         let bad_alpha = SAMPLE.replace("size = 176.0", "size = 176.0, alpha_light = 1.5");
         let invalid = ThemeManifest::parse(&bad_alpha).expect("语法合法");
         assert!(invalid.validate().is_err(), "超范围不透明度必须被拒绝");
+    }
+
+    #[test]
+    fn rejects_invalid_stripe_pattern_parameters() {
+        let zero_width = ThemeManifest::parse(
+            r##"
+schema_version = 1
+id = "test.stripe-zero"
+name = "Stripe Zero"
+version = "1.0.0"
+
+[slots."section.eyebrow"]
+kind = "stripe_pattern"
+color = "#ffffff"
+angle = 45.0
+width = 0.0
+gap = 2.0
+"##,
+        )
+        .expect("语法合法");
+        assert!(zero_width.validate().is_err(), "宽度为 0 的斜纹必须被拒绝");
+
+        let not_finite = ThemeManifest::parse(
+            r##"
+schema_version = 1
+id = "test.stripe-nan"
+name = "Stripe NaN"
+version = "1.0.0"
+
+[slots."section.eyebrow"]
+kind = "stripe_pattern"
+color = "#ffffff"
+angle = nan
+width = 1.0
+gap = 2.0
+"##,
+        )
+        .expect("语法合法");
+        assert!(not_finite.validate().is_err(), "非有限角度的斜纹必须被拒绝");
+    }
+
+    #[test]
+    fn rejects_invalid_stripe_pattern_inside_stack_layers() {
+        let manifest = ThemeManifest::parse(
+            r##"
+schema_version = 1
+id = "test.stack-stripe"
+name = "Stack Stripe"
+version = "1.0.0"
+
+[slots."page.backdrop"]
+kind = "stack"
+layers = [
+  { kind = "stripe_pattern", color = "#ffffff", angle = 45.0, width = 0.0, gap = 2.0 },
+]
+"##,
+        )
+        .expect("语法合法");
+        assert!(
+            manifest.validate().is_err(),
+            "堆叠层里宽度为 0 的斜纹同样必须被拒绝"
+        );
+    }
+
+    #[test]
+    fn rejects_translucent_paper() {
+        let manifest = ThemeManifest::parse(
+            r##"
+schema_version = 1
+id = "test.translucent-paper"
+name = "Translucent Paper"
+version = "1.0.0"
+
+[palettes.light]
+signal = "#335eea"
+paper = "#ffffff80"
+"##,
+        )
+        .expect("语法合法");
+        let error = manifest.validate().expect_err("半透明纸色必须被拒绝");
+        assert!(error.to_string().contains("paper"), "{error}");
+    }
+
+    #[test]
+    fn contrast_skips_unsupported_appearance() {
+        let manifest = ThemeManifest::parse(
+            r##"
+schema_version = 1
+id = "test.light-only"
+name = "Light Only"
+version = "1.0.0"
+
+[palettes.light]
+signal = "#335eea"
+
+[[variants]]
+id = "ink"
+label = "Ink"
+ink = "#333333"
+"##,
+        )
+        .expect("语法合法");
+        assert!(
+            !manifest.supports_appearance(super::Appearance::Dark),
+            "只声明浅色板时深色应视为不支持"
+        );
+        // 变体令牌同时作用于两侧；深色纸色是内置的 #222，与 #333 正文对比不足，
+        // 但深色侧并未声明，体检应跳过而不是报错。
+        manifest
+            .validate()
+            .expect("未声明的深色侧不应参与对比度体检");
     }
 }

@@ -131,7 +131,7 @@ pub fn extract_zip(
             path: target.clone(),
             source,
         })?;
-        // 头部声明可能撒谎：按「剩余总配额」与「单文件上限」的较小值再兜底，
+        // 头部声明可能撒谎，按「剩余总配额」与「单文件上限」的较小值再兜底，
         // 避免每文件都按 max_file_bytes 放开导致总解压量超限。
         let written =
             io::copy(&mut (&mut entry).take(file_cap + 1), &mut output).map_err(|source| {
@@ -457,7 +457,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("临时目录");
         let zip_path = temp.path().join("quota.zip");
         write_zip(&zip_path, &[("a.bin", &[0u8; 60]), ("b.bin", &[0u8; 60])]);
-        // 单文件上限 100，但总配额只有 100：第二个文件只能用剩余的 40 字节。
+        // 单文件上限 100，但总配额只有 100，第二个文件只能用剩余的 40 字节。
         let limits = ExtractLimits::new(10, 100, 100, 8);
         let error = extract_zip(&zip_path, &temp.path().join("out"), &limits)
             .expect_err("累计体积必须受限");
