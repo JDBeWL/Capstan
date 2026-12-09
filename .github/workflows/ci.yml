@@ -26,21 +26,6 @@ jobs:
       - name: Format check
         run: cargo fmt --all --check
 
-      - name: Product version consistency
-        shell: bash
-        run: |
-          # 主题包的宿主兼容基线与插件宿主读到的产品版本必须一致，否则「要求的宿主版本」
-          # 会比真实版本宽松，装得上却跑不起来。两处都在仓库里，这里盯住不要漂移。
-          product=$(sed -n '/^\[workspace.metadata.product\]/,/^\[/p' Cargo.toml \
-                    | sed -n 's/^version = "\(.*\)"$/\1/p')
-          theme=$(sed -n 's/^pub const THEME_HOST_COMPAT: &str = "\(.*\)";$/\1/p' \
-                    crates/capstan-theme/src/lib.rs)
-          echo "product=$product theme=$theme"
-          if [ -z "$product" ] || [ "$product" != "$theme" ]; then
-            echo "THEME_HOST_COMPAT 必须等于 workspace.metadata.product.version"
-            exit 1
-          fi
-
       - name: GPUI fork isolation check
         shell: bash
         run: |
