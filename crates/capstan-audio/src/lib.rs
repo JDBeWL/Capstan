@@ -13,6 +13,7 @@ mod loader;
 pub mod mix;
 mod net;
 pub mod pipeline;
+mod progressive;
 pub mod push;
 pub mod ring;
 pub mod shared_backend;

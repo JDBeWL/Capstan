@@ -376,6 +376,21 @@ struct ManagerState {
     pages: Vec<PluginPageEntry>,
     sources: Vec<PluginSourceEntry>,
     statuses: BTreeMap<PluginId, SourceStatus>,
+    /// 插件配置/登录态/启停变更代次：每当音质、账号或生命周期变化时推进，让会话内流缓存自动失效。
+    stream_cache_epochs: BTreeMap<PluginId, u64>,
+    global_stream_epoch: u64,
+}
+
+impl ManagerState {
+    fn bump_stream_epoch(&mut self, id: &PluginId) {
+        let entry = self.stream_cache_epochs.entry(id.clone()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
+    fn stream_epoch(&self, id: &PluginId) -> u64 {
+        self.global_stream_epoch
+            .wrapping_add(self.stream_cache_epochs.get(id).copied().unwrap_or(0))
+    }
 }
 
 /// 跨 UI 与后台任务共享的插件宿主管理器。
@@ -421,6 +436,8 @@ impl PluginHostManager {
                 pages: Vec::new(),
                 sources: Vec::new(),
                 statuses: BTreeMap::new(),
+                stream_cache_epochs: BTreeMap::new(),
+                global_stream_epoch: 0,
             })),
         })
     }
@@ -428,6 +445,15 @@ impl PluginHostManager {
     #[must_use]
     pub fn plugins_dir(&self) -> &Path {
         &self.plugins_dir
+    }
+
+    /// 返回指定插件当前的流缓存代次。每当插件配置、登录态、启停或目录刷新发生变化时递增，
+    /// 供 UI 层安全复用会话内已落盘的音频流缓存而不会串用旧音质或旧试听片段。
+    #[must_use]
+    pub fn stream_cache_epoch(&self, plugin_id: &str) -> u64 {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        PluginId::parse(plugin_id)
+            .map_or(guard.global_stream_epoch, |id| guard.stream_epoch(&id))
     }
 
     #[must_use]
@@ -472,6 +498,7 @@ impl PluginHostManager {
         let registry = PluginRegistry::load(&self.plugins_dir, &self.host_api, &self.host_capstan)?;
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.registry = registry;
+        guard.global_stream_epoch = guard.global_stream_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -493,6 +520,71 @@ impl PluginHostManager {
             .unwrap_or_else(PoisonError::into_inner)
             .sources
             .clone()
+    }
+
+    /// 磁盘注册表中是否存在该插件（含清单加载失败的目录，便于区分「已卸载」与「临时停用」）。
+    #[must_use]
+    pub fn has_plugin(&self, plugin_id: &str) -> bool {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.registry.load_errors().contains_key(plugin_id) {
+            return true;
+        }
+        PluginId::parse(plugin_id).is_ok_and(|id| guard.registry.get(&id).is_some())
+    }
+
+    /// 插件当前是否处于可运行状态（未进安全模式、WASM 后端已注入、注册表启用且未熔断）。
+    #[must_use]
+    pub fn is_plugin_enabled(&self, plugin_id: &str) -> bool {
+        if self.safe_mode.enabled || self.backend.is_none() {
+            return false;
+        }
+        let Ok(id) = PluginId::parse(plugin_id) else {
+            return false;
+        };
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        guard.registry.is_enabled(&id)
+            && guard
+                .watchdogs
+                .get(&id)
+                .is_none_or(|slot| slot.watchdog.allows(now))
+    }
+
+    /// 不触碰 WASM 运行时，直接从内存注册表构造已启用音乐来源的基础元数据，
+    /// 供 UI 启动首帧零闪烁播种侧栏与上次页面；真实页面列表与账号状态仍由后台 [`Self::refresh_ui_pages`] 补齐。
+    #[must_use]
+    pub fn seed_music_sources(&self) -> Vec<PluginSourceEntry> {
+        if self.safe_mode.enabled || self.backend.is_none() {
+            return Vec::new();
+        }
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        guard
+            .registry
+            .list()
+            .into_iter()
+            .filter(|plugin| {
+                plugin.is_music_source()
+                    && guard.registry.is_enabled(plugin.id())
+                    && guard
+                        .watchdogs
+                        .get(plugin.id())
+                        .is_none_or(|slot| slot.watchdog.allows(now))
+            })
+            .map(|plugin| PluginSourceEntry {
+                plugin_id: plugin.id().to_string(),
+                name: plugin.manifest.name.clone(),
+                description: plugin.manifest.description.clone(),
+                icon_path: plugin.icon_path.clone(),
+                accent_color: plugin.manifest.accent_color.clone(),
+                status: guard
+                    .statuses
+                    .get(plugin.id())
+                    .cloned()
+                    .unwrap_or_else(|| default_source_status(plugin)),
+                pages: Vec::new(),
+            })
+            .collect()
     }
 
     /// 重新查询所有已启用插件的导航页、音乐来源列表与实时账号状态。
@@ -583,6 +675,24 @@ impl PluginHostManager {
             }
         }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut changed_auth_plugins = Vec::new();
+        for (id, next_status) in &statuses {
+            let changed = guard.statuses.get(id).is_some_and(|prev| {
+                prev.connected != next_status.connected
+                    || prev.account_name != next_status.account_name
+            });
+            if changed {
+                changed_auth_plugins.push(id.clone());
+            }
+        }
+        for id in guard.statuses.keys() {
+            if !statuses.contains_key(id) {
+                changed_auth_plugins.push(id.clone());
+            }
+        }
+        for id in changed_auth_plugins {
+            guard.bump_stream_epoch(&id);
+        }
         guard.pages = pages;
         guard.sources = sources;
         guard.statuses = statuses;
@@ -615,6 +725,12 @@ impl PluginHostManager {
         )?;
         if let Ok(id) = PluginId::parse(plugin_id) {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let auth_changed = guard.statuses.get(&id).is_none_or(|prev| {
+                prev.connected != status.connected || prev.account_name != status.account_name
+            });
+            if auth_changed {
+                guard.bump_stream_epoch(&id);
+            }
             guard.statuses.insert(id, status.clone());
             if let Some(entry) = guard
                 .sources
@@ -747,7 +863,7 @@ impl PluginHostManager {
         action_id: &str,
         payload: &str,
     ) -> Result<(), HostError> {
-        self.with_plugin_call(
+        let result = self.with_plugin_call(
             plugin_id,
             "ui_action",
             Permission::UiNav,
@@ -761,7 +877,15 @@ impl PluginHostManager {
                     .ok_or_else(|| CallError::unsupported("WASM 运行时未启用"))?
                     .ui_action(call, action_id, payload)
             },
-        )
+        );
+        if result.is_ok()
+            && !matches!(action_id, "refresh_node" | "refresh_cache")
+            && let Ok(id) = PluginId::parse(plugin_id)
+        {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.bump_stream_epoch(&id);
+        }
+        result
     }
 
     /// 浏览指定插件的合集/歌单/每日推荐节点，并过滤越权封面 URL。
@@ -1244,7 +1368,10 @@ impl PluginHostManager {
 
     pub fn save_config(&self, id: &PluginId, config: &PluginConfig) -> Result<(), HostError> {
         let path = self.config_path_for(id.as_str());
-        config.save(&path)
+        config.save(&path)?;
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.bump_stream_epoch(id);
+        Ok(())
     }
 
     /// 启用或停用插件。启用时先检查安全模式与看门狗，再调用 WASM 后端做真实校验与实例化探测。
@@ -1302,7 +1429,11 @@ impl PluginHostManager {
 
         let result = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.registry.set_enabled(id, enabled)
+            let outcome = guard.registry.set_enabled(id, enabled);
+            if outcome.is_ok() {
+                guard.bump_stream_epoch(id);
+            }
+            outcome
         };
         if result.is_ok() {
             // 停用后立即释放驻留实例与编译产物，别让 256 MiB 的 WASM 内存长期占着。
@@ -1319,7 +1450,11 @@ impl PluginHostManager {
         let result = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let _ = guard.registry.reload(id);
-            guard.registry.set_enabled(id, false)
+            let outcome = guard.registry.set_enabled(id, false);
+            if outcome.is_ok() {
+                guard.bump_stream_epoch(id);
+            }
+            outcome
         };
         if result.is_ok()
             && let Some(backend) = &self.backend
@@ -1334,9 +1469,13 @@ impl PluginHostManager {
         let result = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.watchdogs.remove(id);
-            guard
+            let outcome = guard
                 .registry
-                .uninstall_with_cleanup(id, Some(&self.data_dir), clear_secrets)
+                .uninstall_with_cleanup(id, Some(&self.data_dir), clear_secrets);
+            if outcome.is_ok() {
+                guard.bump_stream_epoch(id);
+            }
+            outcome
         };
         if result.is_ok()
             && let Some(backend) = &self.backend
@@ -1858,6 +1997,29 @@ entrypoint = "plugin.wasm"
             manager.list_summaries()[0].runtime_state,
             PluginRuntimeState::SafeModeDisabled
         );
+        assert!(manager.has_plugin("com.example.demo"));
+        assert!(!manager.is_plugin_enabled("com.example.demo"));
+        assert!(manager.seed_music_sources().is_empty());
+    }
+
+    #[test]
+    fn seed_music_sources_returns_enabled_sources_without_invoking_wasm() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        seed_plugin(temp.path());
+        let manager = PluginHostManager::open(
+            temp.path(),
+            "0.1.0",
+            "0.9.0",
+            SafeMode::default(),
+            Some(Arc::new(FailingBackend)),
+        )
+        .expect("管理器");
+        assert!(manager.has_plugin("com.example.demo"));
+        assert!(manager.is_plugin_enabled("com.example.demo"));
+        let seeded = manager.seed_music_sources();
+        assert_eq!(seeded.len(), 1);
+        assert_eq!(seeded[0].plugin_id, "com.example.demo");
+        assert_eq!(seeded[0].name, "Demo");
     }
 
     #[test]
@@ -2032,5 +2194,34 @@ entrypoint = "plugin.wasm"
             "未实现 ui_status 不应触发熔断：{:?}",
             rows[0].runtime_state
         );
+    }
+
+    #[test]
+    fn stream_cache_epoch_advances_on_config_and_lifecycle_changes() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        seed_plugin(temp.path());
+        let manager = PluginHostManager::open(
+            temp.path(),
+            "0.1.0",
+            "0.9.0",
+            SafeMode::default(),
+            None,
+        )
+        .expect("管理器");
+        let id = PluginId::parse("com.example.demo").expect("插件 ID");
+
+        let e0 = manager.stream_cache_epoch(id.as_str());
+        let (_, config) = manager.load_config(&id).expect("读配置");
+        manager.save_config(&id, &config).expect("存配置");
+        let e1 = manager.stream_cache_epoch(id.as_str());
+        assert!(e1 > e0, "修改插件配置应推进流缓存代次");
+
+        manager.set_enabled(&id, false).expect("停用插件");
+        let e2 = manager.stream_cache_epoch(id.as_str());
+        assert!(e2 > e1, "停用插件应推进流缓存代次");
+
+        manager.refresh().expect("刷新注册表");
+        let e3 = manager.stream_cache_epoch(id.as_str());
+        assert!(e3 > e2, "刷新注册表应推进流缓存代次");
     }
 }

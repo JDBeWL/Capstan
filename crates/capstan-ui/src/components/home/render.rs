@@ -811,7 +811,11 @@ impl HomeView {
             .flex()
             .flex_col()
             .gap(px(theme::GAP_MD))
-            .pt(px(theme::GAP_XL))
+            .pt(px(if theme::is_plain() {
+                theme::GAP_LG
+            } else {
+                theme::GAP_XL
+            }))
             .pb(px(theme::GAP_XL))
             .child(
                 div()

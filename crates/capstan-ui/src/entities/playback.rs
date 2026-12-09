@@ -117,6 +117,9 @@ pub struct PlaybackEntity {
     progress_live: bool,
     /// 插件宿主，用于在恢复队列时继续复核 HLS 分片与续签地址。
     plugin_host: Option<Arc<PluginHostManager>>,
+    /// 启动恢复的插件曲目尚未向音频线程装载流地址：停在暂停态展示元信息与上次进度，
+    /// 等用户点击播放时再向插件解析最新流地址并跳转到此位置。
+    deferred_plugin_seek: Option<Duration>,
 }
 
 impl EventEmitter<PlaybackEvent> for PlaybackEntity {}
@@ -203,6 +206,7 @@ impl PlaybackEntity {
             progress: None,
             progress_live: false,
             plugin_host,
+            deferred_plugin_seek: None,
         }
     }
 
@@ -403,9 +407,22 @@ impl PlaybackEntity {
         autoplay: bool,
         cx: &mut Context<Self>,
     ) {
-        self.load_with_command(
+        self.load_with_input_at(track, input, Duration::ZERO, autoplay, cx);
+    }
+
+    /// 装载带显式媒体输入的曲目并从指定进度起播（用于延迟续播恢复后的首次点击播放）。
+    pub fn load_with_input_at(
+        &mut self,
+        track: Track,
+        input: MediaInput,
+        position: Duration,
+        autoplay: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_with_command_at(
             track,
             PlayerCommand::LoadInput { input, autoplay },
+            position,
             autoplay,
             cx,
         );
@@ -418,25 +435,55 @@ impl PlaybackEntity {
         autoplay: bool,
         cx: &mut Context<Self>,
     ) {
+        self.load_with_command_at(track, command, Duration::ZERO, autoplay, cx);
+    }
+
+    fn load_with_command_at(
+        &mut self,
+        track: Track,
+        command: PlayerCommand,
+        position: Duration,
+        autoplay: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.error = None;
-        self.buffering = track.is_remote();
+        self.deferred_plugin_seek = None;
+        let prev_buffering = self.buffering;
+        let prev_ratio = self.buffered_ratio;
+        self.buffering = command_needs_buffering(&command, &track);
         self.buffered_ratio = None;
+        if !self.buffering {
+            // 切到本地曲或已命中磁盘缓存的远程曲时立即清掉上一首残留的缓冲态，避免 1 帧闪字。
+            self.snapshot.set_buffering(false, None);
+        }
         self.state = if autoplay {
             PlaybackState::Playing
         } else {
             PlaybackState::Paused
         };
         self.duration = track.duration.unwrap_or(Duration::ZERO);
-        // 切到新曲时乐观清零快照位置，防止远程流缓冲期间进度条残留上一首的位置。
-        self.snapshot.set_position(Duration::ZERO);
+        let start_pos = if track.is_live() {
+            Duration::ZERO
+        } else if self.duration > Duration::ZERO {
+            position.min(self.duration)
+        } else {
+            position
+        };
+        // 切到新曲时乐观同步快照位置：普通换曲清零，延迟续播保留目标进度避免闪回 0:00。
+        self.snapshot.set_position(start_pos);
 
         self.send(command);
+        if start_pos > Duration::ZERO {
+            self.send(PlayerCommand::Seek(start_pos));
+        }
         self.current = Some(track);
 
         self.load_epoch = self.load_epoch.wrapping_add(1);
         self.track_seq = self.track_seq.wrapping_add(1);
         cx.emit(PlaybackEvent::TrackChanged);
-        cx.emit(PlaybackEvent::BufferingChanged);
+        if prev_buffering != self.buffering || prev_ratio.is_some() {
+            cx.emit(PlaybackEvent::BufferingChanged);
+        }
         cx.notify();
     }
 
@@ -445,15 +492,20 @@ impl PlaybackEntity {
     /// 0 秒写回 `resume.json`。
     pub fn restore(&mut self, track: Track, position: Duration, cx: &mut Context<Self>) {
         self.error = None;
-        self.buffering = track.is_remote();
+        self.deferred_plugin_seek = None;
+        let command = load_command_for(&track, false, self.plugin_host.as_ref());
+        self.buffering = command_needs_buffering(&command, &track);
         self.buffered_ratio = None;
+        if !self.buffering {
+            self.snapshot.set_buffering(false, None);
+        }
         self.state = PlaybackState::Paused;
         self.duration = track.duration.unwrap_or(Duration::ZERO);
         let live = track.is_live();
         // 乐观写入恢复进度，确保紧随其后的首曲混音规划按真实续播位置计算提前量。
         self.snapshot
             .set_position(if live { Duration::ZERO } else { position });
-        self.send(load_command_for(&track, false, self.plugin_host.as_ref()));
+        self.send(command);
         if !live {
             self.send(PlayerCommand::Seek(position));
         }
@@ -462,6 +514,46 @@ impl PlaybackEntity {
         self.track_seq = self.track_seq.wrapping_add(1);
         cx.emit(PlaybackEvent::Restored);
         cx.notify();
+    }
+
+    /// 插件曲目启动续播专用：静默恢复曲目元数据与上次进度、停在暂停态，不立即请求音频流，
+    /// 等用户真正点击播放时再向插件解析最新直链并跳到此处记录的进度。
+    pub fn restore_deferred_plugin(
+        &mut self,
+        track: Track,
+        position: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        self.error = None;
+        self.buffering = false;
+        self.buffered_ratio = None;
+        self.state = PlaybackState::Paused;
+        let duration = track.duration.unwrap_or(Duration::ZERO);
+        self.duration = duration;
+        let pos = if track.is_live() {
+            Duration::ZERO
+        } else if duration > Duration::ZERO {
+            position.min(duration)
+        } else {
+            position
+        };
+        // 同步写入位置与时长，进度条的百分比与时间标签在首帧即精确对齐。
+        self.snapshot.begin_track(pos, duration, PlaybackState::Paused);
+        self.deferred_plugin_seek = Some(pos);
+        self.current = Some(track);
+        self.load_epoch = self.load_epoch.wrapping_add(1);
+        self.track_seq = self.track_seq.wrapping_add(1);
+        cx.emit(PlaybackEvent::Restored);
+        cx.notify();
+    }
+
+    /// 若当前曲目处于启动延迟恢复态，返回曲目快照与待跳转进度，供首次播放时解析流地址。
+    #[must_use]
+    pub fn deferred_plugin_resume(&self) -> Option<(Track, Duration)> {
+        let seek = self.deferred_plugin_seek?;
+        let track = self.current.clone()?;
+        track.plugin_origin()?;
+        Some((track, seek))
     }
 
     pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
@@ -479,12 +571,14 @@ impl PlaybackEntity {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
+        self.deferred_plugin_seek = None;
         self.send(PlayerCommand::Stop);
         cx.notify();
     }
 
     /// 回到当前曲目的开头并继续播。
     pub fn restart(&mut self) {
+        self.deferred_plugin_seek = None;
         self.send(PlayerCommand::Seek(Duration::ZERO));
         self.send(PlayerCommand::Play);
     }
@@ -493,6 +587,18 @@ impl PlaybackEntity {
     /// 重建式跳转在拖动中连续调用会频繁重建解码链并引入多余延迟。
     pub fn seek(&mut self, position: Duration, cx: &mut Context<Self>) {
         if self.is_live() {
+            return;
+        }
+        if self.deferred_plugin_seek.is_some() {
+            let target = if self.duration > Duration::ZERO {
+                position.min(self.duration)
+            } else {
+                position
+            };
+            self.deferred_plugin_seek = Some(target);
+            self.snapshot.set_position(target);
+            cx.emit(PlaybackEvent::Sought);
+            cx.notify();
             return;
         }
         self.send(PlayerCommand::Seek(position));
@@ -519,6 +625,7 @@ impl PlaybackEntity {
         cx: &mut Context<Self>,
     ) {
         self.error = None;
+        self.deferred_plugin_seek = None;
         self.state = PlaybackState::Playing;
         self.duration = from.duration.unwrap_or(Duration::ZERO);
         self.send(PlayerCommand::PreviewMix {
@@ -537,6 +644,7 @@ impl PlaybackEntity {
     /// 无缝或混音换段后接管新曲目。音频已在播放，不再下发 `Load`。
     /// `TrackChanged` 让续播、最近播放与界面高亮复用既有路径。
     pub fn adopt(&mut self, track: Track, duration: Duration, cx: &mut Context<Self>) {
+        self.deferred_plugin_seek = None;
         if duration > Duration::ZERO {
             self.duration = duration;
         }
@@ -702,6 +810,14 @@ impl PlaybackEntity {
     }
 }
 
+fn command_needs_buffering(command: &PlayerCommand, track: &Track) -> bool {
+    match command {
+        PlayerCommand::LoadInput { input, .. } => input.needs_buffering(),
+        PlayerCommand::Load { .. } => false,
+        _ => track.is_remote(),
+    }
+}
+
 fn load_command_for(
     track: &Track,
     autoplay: bool,
@@ -773,6 +889,7 @@ impl PlaybackEntity {
             progress: None,
             progress_live: false,
             plugin_host: None,
+            deferred_plugin_seek: None,
         }
     }
 }

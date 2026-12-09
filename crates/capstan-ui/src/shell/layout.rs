@@ -289,11 +289,13 @@ impl ShellEntity {
         if (width - self.width).abs() < f32::EPSILON {
             return false;
         }
+        let previous_width = self.width;
         let previous_breakpoint = self.breakpoint;
         self.width = width;
         self.breakpoint = Breakpoint::for_width(width);
 
-        let crossed = self.breakpoint != previous_breakpoint;
+        let crossed = self.breakpoint != previous_breakpoint
+            || (previous_width < COMPACT_BOTTOM_MIN) != (width < COMPACT_BOTTOM_MIN);
         if crossed
             // 窄档有浮层可用，不再需要为了腾宽度收起面板；中档仍按列占宽。
             && self.breakpoint == Breakpoint::Medium
@@ -338,6 +340,8 @@ mod tests {
             lyrics: false,
             active_source: MusicSource::Local,
             pending_source: None,
+            last_plugin_pages: std::collections::BTreeMap::new(),
+            pending_source_persist: None,
             source_switcher_open: false,
             nav: NavSection::default(),
             plugin_page: None,

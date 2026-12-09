@@ -164,8 +164,8 @@ impl Render for RootView {
                 this.remove_focused(cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                // 侧栏处于图标态时输入框挂在搜索页内，先切到搜索页再聚焦输入框。
-                if !this.shell.read(cx).sidebar().shows_labels()
+                // 极窄窗口下顶栏隐藏居中搜索胶囊，先切到搜索页再聚焦内联输入框。
+                if !crate::components::top_bar::top_bar_shows_search(this.shell.read(cx).width())
                     && this.shell.read(cx).nav_section() != NavSection::Search
                 {
                     this.library.update(cx, LibraryEntity::clear_query);
@@ -215,7 +215,7 @@ impl Render for RootView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme::window_base())
+            .bg(theme::sidebar_bg())
             .font(theme::ui_font())
             .text_color(theme::text())
             // 顶栏不能按视图缓存。gpui 复用上一帧子树时会拷回 hitbox 与 dispatch 子树，
@@ -247,9 +247,11 @@ fn cached_fill<T: Render>(view: Entity<T>) -> AnyElement {
 }
 
 impl RootView {
-    /// 顶栏之下、底栏之上的主区，侧栏 + 中间白板 +（可选）右面板。
-    /// 三块之间只用 1px 细线分区，没有缝、没有圆角卡片。
+    /// 顶栏之下、底栏之上的主区，侧栏 + 主画布 +（可选）右面板。
+    /// 默认主题采用一体化外壳 + 内嵌圆角画布；工业与贴图主题保持通铺与 1px 细线分区。
     fn main_content(&self, frame: &Frame, cx: &mut Context<Self>) -> impl IntoElement {
+        let plain = theme::is_plain();
+        let has_docked_panel = frame.right_panel.is_some() && !frame.panel_overlay;
         div()
             .flex()
             .flex_1()
@@ -263,21 +265,43 @@ impl RootView {
                     ),
                 )
             })
-            .child(self.center_card(frame, cx))
-            .when_some(
-                frame.right_panel.filter(|_| !frame.panel_overlay),
-                |main, tab| main.child(self.right_panel(tab)),
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .when(plain, |area| {
+                        area.pr(px(theme::GUTTER))
+                            .pb(px(theme::GUTTER))
+                            .when(frame.sidebar == SidebarState::Hidden, |a| {
+                                a.pl(px(theme::GUTTER))
+                            })
+                            .when(has_docked_panel, |a| a.gap(px(theme::GUTTER)))
+                    })
+                    .child(self.center_card(frame, cx))
+                    .when_some(
+                        frame.right_panel.filter(|_| !frame.panel_overlay),
+                        |main, tab| main.child(self.right_panel(tab)),
+                    ),
             )
     }
 
-    /// 中间那张白板，页面背景 + 三色条 + 当前区段内容。
+    /// 中间主画布，页面背景 + 三色条 + 当前区段内容；默认主题以圆角卡片内嵌在统一外壳内。
     fn center_card(&self, frame: &Frame, cx: &mut Context<Self>) -> impl IntoElement {
+        let plain = theme::is_plain();
         div()
             .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
             .bg(theme::bg())
+            .when(plain, |card| {
+                card.rounded(px(theme::radius_md()))
+                    .border_1()
+                    .border_color(theme::sidebar_edge())
+                    .overflow_hidden()
+            })
             .relative()
             // 排在最前面所以画在最底层，内容叠上去。
             .child(crate::common::ornament::page_backdrop())
@@ -446,6 +470,7 @@ impl RootView {
 
     /// 右侧面板那张卡片，按列停靠时用。
     fn right_panel(&self, tab: PanelTab) -> AnyElement {
+        let plain = theme::is_plain();
         let panel = match tab {
             PanelTab::NowPlaying => cached_fill(self.now_playing.clone()),
             PanelTab::Queue => cached_fill(self.queue_panel.clone()),
@@ -461,8 +486,15 @@ impl RootView {
                 .flex_none()
                 .h_full()
                 .w(px(theme::RIGHT_PANEL_W))
-                .border_l_1()
-                .border_color(theme::border())
+                .when(plain, |card| {
+                    card.rounded(px(theme::radius_md()))
+                        .border_1()
+                        .border_color(theme::sidebar_edge())
+                        .overflow_hidden()
+                })
+                .when(!plain, |card| {
+                    card.border_l_1().border_color(theme::border())
+                })
                 .bg(theme::bg())
                 .child(panel),
         )
@@ -472,18 +504,27 @@ impl RootView {
     /// 停靠面板收起时浮在右侧播放退出动画后退出。曲目区域已按「面板已移除」重排，
     /// 不能再让旧面板占着 flex 列，否则网格列数会先变宽、内容被挤一下。
     fn closing_docked_panel(&self, tab: PanelTab, frame: &Frame) -> AnyElement {
+        let plain = theme::is_plain();
         let panel = match tab {
             PanelTab::NowPlaying => cached_fill(self.now_playing.clone()),
             PanelTab::Queue => cached_fill(self.queue_panel.clone()),
         };
+        let inset = if plain { theme::GUTTER } else { 0.0 };
         div()
             .absolute()
             .top(px(theme::TOP_BAR_H))
-            .bottom(px(frame.bottom_bar_h))
-            .right_0()
+            .bottom(px(frame.bottom_bar_h + inset))
+            .right(px(inset))
             .w(px(theme::RIGHT_PANEL_W))
-            .border_l_1()
-            .border_color(theme::border())
+            .when(plain, |card| {
+                card.rounded(px(theme::radius_md()))
+                    .border_1()
+                    .border_color(theme::sidebar_edge())
+                    .overflow_hidden()
+            })
+            .when(!plain, |card| {
+                card.border_l_1().border_color(theme::border())
+            })
             .bg(theme::bg())
             // 退出动画期间不得再让点击穿透到已展开的内容上。
             .occlude()
@@ -492,7 +533,7 @@ impl RootView {
                 SharedString::from(format!("panel-dock-out-{}", panel_id(tab))),
                 Animation::new(Duration::from_millis(theme::motion_panel_out_ms()))
                     .with_easing(theme::ease_mech()),
-                |el, delta| el.opacity(1.0 - delta).right(px(-24.0 * delta)),
+                move |el, delta| el.opacity(1.0 - delta).right(px(inset - 24.0 * delta)),
             )
             .into_any_element()
     }
@@ -546,7 +587,7 @@ impl RootView {
             .right_0()
             .w(px(theme::RIGHT_PANEL_W))
             .border_l_1()
-            .border_color(theme::border())
+            .border_color(theme::sidebar_edge())
             .bg(theme::bg())
             .child(panel);
 

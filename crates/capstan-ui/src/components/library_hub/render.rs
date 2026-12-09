@@ -81,7 +81,11 @@ impl Render for LibraryHub {
             .flex_col()
             .gap(px(theme::GAP_XL))
             .px(px(h_pad))
-            .pt(px(theme::GAP_XL))
+            .pt(px(if theme::is_plain() {
+                theme::GAP_LG
+            } else {
+                theme::GAP_XL
+            }))
             .pb(px(theme::GAP_XL * 1.5))
             .child(self.header_row())
             .child(top_hero)

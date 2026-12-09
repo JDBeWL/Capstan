@@ -33,7 +33,7 @@ const REMOTE_FETCH_DEADLINE: Duration = Duration::from_secs(60);
 /// 正常直播/点播的包间隔，又能在半开连接上及时返回错误。
 const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(25);
 /// 单次下载/拼接的整体截止时间，防止慢速滴流绕过单请求超时。
-const STREAM_DOWNLOAD_DEADLINE: Duration = Duration::from_secs(600);
+pub(crate) const STREAM_DOWNLOAD_DEADLINE: Duration = Duration::from_secs(600);
 /// m3u8 文本上限；正常播放列表远小于此值。
 const MAX_HLS_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
 /// 单个 HLS 播放列表允许的分片数。
@@ -85,10 +85,28 @@ impl Eq for UrlRefresher {}
 type UrlCheck = dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync;
 
 /// 下载取消检查。返回 `true` 表示这次下载已过期（切歌、新一次加载或退出），应尽快中断。
-type CancelCheck<'a> = Option<&'a dyn Fn() -> bool>;
+pub(crate) type CancelCheck<'a> = Option<&'a dyn Fn() -> bool>;
+
+/// 下载进度回调，参数为 `0.0..=1.0` 的已缓冲比例。
+pub(crate) type ProgressCallback<'a> = Option<&'a dyn Fn(f32)>;
 
 fn is_cancelled(cancel: CancelCheck<'_>) -> bool {
     cancel.is_some_and(|check| check())
+}
+
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn download_ratio(done: u64, total: u64) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    ((done as f64) / (total as f64)).clamp(0.0, 1.0) as f32
+}
+
+/// 打开媒体源后的结果，携带可选的在途渐进下载与读端中止句柄。
+pub(crate) struct OpenedMedia {
+    pub(crate) source: Box<dyn MediaSource>,
+    pub(crate) download: Option<Arc<crate::progressive::ProgressiveDownload>>,
+    pub(crate) reader_abort: Option<crate::progressive::ProgressiveAbort>,
 }
 
 /// 媒体 URL 门控回调。宿主在播放线程上用它复核 HLS 变体/分片与 403 续签地址，
@@ -236,6 +254,7 @@ pub enum MediaInput {
     Http {
         url: String,
         cache_dir: PathBuf,
+        cache_key: Option<String>,
         headers: Vec<(String, String)>,
         format_hint: Option<String>,
         live: bool,
@@ -245,6 +264,7 @@ pub enum MediaInput {
     Hls {
         url: String,
         cache_dir: PathBuf,
+        cache_key: Option<String>,
         headers: Vec<(String, String)>,
         format_hint: Option<String>,
         live: bool,
@@ -269,6 +289,7 @@ impl MediaInput {
         Self::Http {
             url: url.into(),
             cache_dir: cache_dir.into(),
+            cache_key: None,
             headers: Vec::new(),
             format_hint: None,
             live: false,
@@ -282,6 +303,7 @@ impl MediaInput {
         Self::Hls {
             url: url.into(),
             cache_dir: cache_dir.into(),
+            cache_key: None,
             headers: Vec::new(),
             format_hint: None,
             live: false,
@@ -302,6 +324,19 @@ impl MediaInput {
             live,
             factory,
         }
+    }
+
+    /// 指定稳定的磁盘缓存键（仅 HTTP/HLS 生效），避免每次请求返回的临时签名 URL 导致缓存失效。
+    #[must_use]
+    pub fn with_cache_key(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        let trimmed = key.trim();
+        let value = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        match &mut self {
+            Self::Http { cache_key, .. } | Self::Hls { cache_key, .. } => *cache_key = value,
+            Self::Local(_) | Self::Custom { .. } => {}
+        }
+        self
     }
 
     /// 附加自定义 HTTP 请求头（仅远程输入生效）。
@@ -372,6 +407,46 @@ impl MediaInput {
         }
     }
 
+    /// 返回该点播远程入口对应的磁盘缓存文件路径；本地文件、直播流与自定义流无落盘文件。
+    #[must_use]
+    pub fn cached_file_path(&self) -> Option<PathBuf> {
+        match self {
+            Self::Http {
+                url,
+                cache_dir,
+                cache_key,
+                live: false,
+                ..
+            } => Some(cache_file(cache_dir, cache_key.as_deref().unwrap_or(url))),
+            Self::Hls {
+                url,
+                cache_dir,
+                cache_key,
+                live: false,
+                ..
+            } => {
+                let raw = cache_key.as_deref().unwrap_or(url);
+                Some(cache_file(cache_dir, &format!("hls:{raw}")))
+            }
+            Self::Local(_)
+            | Self::Custom { .. }
+            | Self::Http { live: true, .. }
+            | Self::Hls { live: true, .. } => None,
+        }
+    }
+
+    /// 磁盘上是否已有完整落盘的流媒体缓存文件。
+    #[must_use]
+    pub fn is_cached(&self) -> bool {
+        self.cached_file_path().is_some_and(|path| path.is_file())
+    }
+
+    /// 本次打开是否需要走网络缓冲（本地文件与已命中磁盘缓存的远程点播均无需显示「缓冲中」）。
+    #[must_use]
+    pub fn needs_buffering(&self) -> bool {
+        self.is_remote() && !self.is_cached()
+    }
+
     /// 供音频事件与日志使用的路径/定位标识。
     #[must_use]
     pub fn display_path(&self) -> PathBuf {
@@ -410,9 +485,16 @@ impl MediaInput {
         (!ext.is_empty()).then_some(ext)
     }
 
+    /// 若本入口存在仍在途的渐进下载任务，将其立即中止并唤醒等待中的读端。
+    pub(crate) fn cancel_progressive_download(&self) {
+        if let Some(path) = self.cached_file_path() {
+            crate::progressive::cancel_for_path(&path);
+        }
+    }
+
     /// 打开一个媒体源。点播远程输入落盘缓存并支持 seek；直播流直接边下边播。
     pub fn open(&self) -> Result<Box<dyn MediaSource>> {
-        self.open_with_cancel(None)
+        self.open_with_hooks(None, None)
     }
 
     /// 打开媒体源，并在远程下载过程中周期性检查 `cancel`。
@@ -421,13 +503,38 @@ impl MediaInput {
         &self,
         cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<Box<dyn MediaSource>> {
+        self.open_with_hooks(cancel, None)
+    }
+
+    /// 打开媒体源，同时支持下载取消检查与缓冲进度上报（`0.0..=1.0`）。
+    pub fn open_with_hooks(
+        &self,
+        cancel: Option<&dyn Fn() -> bool>,
+        on_progress: Option<&dyn Fn(f32)>,
+    ) -> Result<Box<dyn MediaSource>> {
+        self.open_progressive_hooks(cancel, on_progress, None)
+            .map(|opened| opened.source)
+    }
+
+    /// 内部打开入口：点播 HTTP 支持边缓冲边播放，返回媒体源以及可选的在途下载控制句柄。
+    pub(crate) fn open_progressive_hooks(
+        &self,
+        cancel: Option<&dyn Fn() -> bool>,
+        on_progress: Option<&dyn Fn(f32)>,
+        prepare_token: Option<crate::progressive::PrepareToken>,
+    ) -> Result<OpenedMedia> {
         match self {
             Self::Local(path) => File::open(path)
-                .map(|file| Box::new(file) as Box<dyn MediaSource>)
+                .map(|file| OpenedMedia {
+                    source: Box::new(file) as Box<dyn MediaSource>,
+                    download: None,
+                    reader_abort: None,
+                })
                 .map_err(AudioError::FileOpen),
             Self::Http {
                 url,
                 cache_dir,
+                cache_key,
                 headers,
                 live,
                 refresh,
@@ -435,36 +542,53 @@ impl MediaInput {
                 ..
             } => {
                 if *live {
-                    LiveHttpMediaSource::open(url, headers, refresh.as_ref(), guard.as_ref())
-                        .map(|source| Box::new(source) as Box<dyn MediaSource>)
+                    LiveHttpMediaSource::open(url, headers, refresh.as_ref(), guard.as_ref()).map(
+                        |source| OpenedMedia {
+                            source: Box::new(source) as Box<dyn MediaSource>,
+                            download: None,
+                            reader_abort: None,
+                        },
+                    )
                 } else {
                     BufferedHttpMediaSource::open_maybe_live(
                         url,
                         cache_dir,
+                        cache_key.as_deref(),
                         headers,
                         refresh.as_ref(),
                         guard.as_ref(),
                         cancel,
+                        on_progress,
+                        prepare_token,
                     )
                 }
             }
             Self::Hls {
                 url,
                 cache_dir,
+                cache_key,
                 headers,
                 guard,
                 ..
-            } => HlsMediaSource::with_headers_and_guard(
+            } => HlsMediaSource::with_headers_and_guard_inner(
                 url,
                 cache_dir,
+                cache_key.as_deref(),
                 headers,
                 guard.as_ref(),
                 cancel,
+                on_progress,
             )
-            .map(|source| Box::new(source) as Box<dyn MediaSource>),
-            Self::Custom { factory, .. } => factory
-                .open()
-                .map(|source| Box::new(ByteStreamAdapter::new(source)) as Box<dyn MediaSource>),
+            .map(|source| OpenedMedia {
+                source: Box::new(source) as Box<dyn MediaSource>,
+                download: None,
+                reader_abort: None,
+            }),
+            Self::Custom { factory, .. } => factory.open().map(|source| OpenedMedia {
+                source: Box::new(ByteStreamAdapter::new(source)) as Box<dyn MediaSource>,
+                download: None,
+                reader_abort: None,
+            }),
         }
     }
 }
@@ -557,58 +681,138 @@ impl BufferedHttpMediaSource {
         guard: Option<&UrlGuard>,
         cancel: CancelCheck<'_>,
     ) -> Result<Self> {
-        guard_url(guard, url)?;
-        fs::create_dir_all(cache_dir).map_err(AudioError::FileOpen)?;
-        let cache = cache_file(cache_dir, url);
-        if !cache.is_file() {
-            let allow_private = guard_allows_private(guard) || cfg!(test);
-            let client = media_client(true, allow_private)?;
-            // 点播首请求不发 `Range: bytes=0-`：部分 CDN/对象存储对开放式 Range 只回
-            // 首个分片（`206` + 部分 `Content-Range`），后续 `stream_to_cache` 会把这一小段
-            // 当成完整文件落盘，造成静默截断。普通 GET 拿到的 `Content-Length` 就足以判断长度。
-            let mut response = send_with_refresh(client, url, headers, false, refresh, guard)?;
-            stream_to_cache(&mut response, &cache, MAX_STREAM_DOWNLOAD_BYTES, cancel)?;
-            prune_stream_cache(cache_dir, stream_cache_budget());
-        }
-        Self::from_cache(&cache)
+        Self::with_options_and_guard_inner(url, cache_dir, None, headers, refresh, guard, cancel, None)
     }
 
-    /// 若服务端未给出 `Content-Length` 且不支持 Range（典型网络电台/直播流），自动切到 `LiveHttpMediaSource`。
-    fn open_maybe_live(
+    #[allow(clippy::too_many_arguments)]
+    fn with_options_and_guard_inner(
         url: &str,
         cache_dir: &Path,
+        cache_key: Option<&str>,
         headers: &[(String, String)],
         refresh: Option<&UrlRefresher>,
         guard: Option<&UrlGuard>,
         cancel: CancelCheck<'_>,
-    ) -> Result<Box<dyn MediaSource>> {
+        on_progress: ProgressCallback<'_>,
+    ) -> Result<Self> {
+        let cache = cache_file(cache_dir, cache_key.unwrap_or(url));
+        if cache.is_file() {
+            return Self::from_cache(&cache);
+        }
         guard_url(guard, url)?;
         fs::create_dir_all(cache_dir).map_err(AudioError::FileOpen)?;
-        let cache = cache_file(cache_dir, url);
+        let allow_private = guard_allows_private(guard) || cfg!(test);
+        let client = media_client(true, allow_private)?;
+        // 点播首请求不发 `Range: bytes=0-`：部分 CDN/对象存储对开放式 Range 只回
+        // 首个分片（`206` + 部分 `Content-Range`），后续 `stream_to_cache` 会把这一小段
+        // 当成完整文件落盘，造成静默截断。普通 GET 拿到的 `Content-Length` 就足以判断长度。
+        let mut response = send_with_refresh(client, url, headers, false, refresh, guard)?;
+        stream_to_cache(
+            &mut response,
+            &cache,
+            MAX_STREAM_DOWNLOAD_BYTES,
+            cancel,
+            on_progress,
+        )?;
+        prune_stream_cache(cache_dir, stream_cache_budget());
+        Self::from_cache(&cache)
+    }
+
+    /// 若服务端未给出 `Content-Length` 且不支持 Range（典型网络电台/直播流），自动切到 `LiveHttpMediaSource`；
+    /// 已知长度的点播流启动渐进式后台下载（首包预热后立即开播，后台继续下满转正为磁盘缓存）。
+    #[allow(clippy::too_many_arguments)]
+    fn open_maybe_live(
+        url: &str,
+        cache_dir: &Path,
+        cache_key: Option<&str>,
+        headers: &[(String, String)],
+        refresh: Option<&UrlRefresher>,
+        guard: Option<&UrlGuard>,
+        cancel: CancelCheck<'_>,
+        on_progress: ProgressCallback<'_>,
+        prepare_token: Option<crate::progressive::PrepareToken>,
+    ) -> Result<OpenedMedia> {
+        let cache = cache_file(cache_dir, cache_key.unwrap_or(url));
         if cache.is_file() {
-            return Self::from_cache(&cache).map(|source| Box::new(source) as Box<dyn MediaSource>);
+            // 磁盘上已有完整落盘文件时直接本地打开，不做任何网络请求或 DNS 校验，断网也能秒播。
+            return Self::from_cache(&cache).map(|source| OpenedMedia {
+                source: Box::new(source) as Box<dyn MediaSource>,
+                download: None,
+                reader_abort: None,
+            });
         }
+        if let Some((source, download, reader_abort)) =
+            crate::progressive::attach_in_flight(&cache, prepare_token.clone())
+        {
+            return Ok(OpenedMedia {
+                source,
+                download: Some(download),
+                reader_abort: Some(reader_abort),
+            });
+        }
+        guard_url(guard, url)?;
+        fs::create_dir_all(cache_dir).map_err(AudioError::FileOpen)?;
         let allow_private = guard_allows_private(guard) || cfg!(test);
         // 探测阶段用无总超时的流客户端：下面可能直接把这次响应当成直播源复用，
         // 若用带 300s 总超时的下载客户端，长时间播放会被从中切断。
         let client = media_client(false, allow_private)?;
         let mut response = send_with_refresh(client, url, headers, false, refresh, guard)?;
-        let has_known_length = response.content_length().is_some()
-            || response
-                .headers()
-                .contains_key(reqwest::header::CONTENT_RANGE);
+        if let Some(total_len) = response.content_length().filter(|&len| len > 0) {
+            return match crate::progressive::start_progressive(
+                response,
+                cache_dir,
+                &cache,
+                total_len,
+                cancel,
+                on_progress,
+                prepare_token,
+            )? {
+                crate::progressive::ProgressiveStart::Cached(source) => Ok(OpenedMedia {
+                    source,
+                    download: None,
+                    reader_abort: None,
+                }),
+                crate::progressive::ProgressiveStart::Streaming {
+                    source,
+                    download,
+                    reader_abort,
+                } => Ok(OpenedMedia {
+                    source,
+                    download: Some(download),
+                    reader_abort: Some(reader_abort),
+                }),
+            };
+        }
+        let has_known_length = response
+            .headers()
+            .contains_key(reqwest::header::CONTENT_RANGE);
         if !has_known_length && response.status() == StatusCode::OK {
             // 分块传输的有限点播与无限直播都无法从头判定。直接复用这次响应，
             // 不再丢弃后重发：第二次请求会让一次性签名链接作废，也丢失可跳转性。
-            return Ok(Box::new(LiveHttpMediaSource { response }) as Box<dyn MediaSource>);
+            return Ok(OpenedMedia {
+                source: Box::new(LiveHttpMediaSource { response }) as Box<dyn MediaSource>,
+                download: None,
+                reader_abort: None,
+            });
         }
-        stream_to_cache(&mut response, &cache, MAX_STREAM_DOWNLOAD_BYTES, cancel)?;
+        stream_to_cache(
+            &mut response,
+            &cache,
+            MAX_STREAM_DOWNLOAD_BYTES,
+            cancel,
+            on_progress,
+        )?;
         // 缓存预算由设置面板驱动，不能写死默认值，否则设置项对点播路径无效。
         prune_stream_cache(cache_dir, stream_cache_budget());
-        Self::from_cache(&cache).map(|source| Box::new(source) as Box<dyn MediaSource>)
+        Self::from_cache(&cache).map(|source| OpenedMedia {
+            source: Box::new(source) as Box<dyn MediaSource>,
+            download: None,
+            reader_abort: None,
+        })
     }
 
-    fn from_cache(path: &Path) -> Result<Self> {
+    pub(crate) fn from_cache(path: &Path) -> Result<Self> {
+        touch_cache_file(path);
         let file = File::open(path).map_err(AudioError::FileOpen)?;
         let len = file.metadata().map_err(AudioError::FileOpen)?.len();
         Ok(Self { file, len, pos: 0 })
@@ -664,11 +868,25 @@ impl HlsMediaSource {
         guard: Option<&UrlGuard>,
         cancel: CancelCheck<'_>,
     ) -> Result<Self> {
-        guard_url(guard, url)?;
-        fs::create_dir_all(cache_dir).map_err(AudioError::FileOpen)?;
-        let cache = cache_file(cache_dir, &format!("hls:{url}"));
+        Self::with_headers_and_guard_inner(url, cache_dir, None, headers, guard, cancel, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_headers_and_guard_inner(
+        url: &str,
+        cache_dir: &Path,
+        cache_key: Option<&str>,
+        headers: &[(String, String)],
+        guard: Option<&UrlGuard>,
+        cancel: CancelCheck<'_>,
+        on_progress: ProgressCallback<'_>,
+    ) -> Result<Self> {
+        let key = format!("hls:{}", cache_key.unwrap_or(url));
+        let cache = cache_file(cache_dir, &key);
         if !cache.is_file() {
-            materialize_hls(url, &cache, headers, guard, cancel)?;
+            guard_url(guard, url)?;
+            fs::create_dir_all(cache_dir).map_err(AudioError::FileOpen)?;
+            materialize_hls(url, &cache, headers, guard, cancel, on_progress)?;
             prune_stream_cache(cache_dir, stream_cache_budget());
         }
         let source = BufferedHttpMediaSource::from_cache(&cache)?;
@@ -898,6 +1116,7 @@ fn materialize_hls(
     headers: &[(String, String)],
     guard: Option<&UrlGuard>,
     cancel: CancelCheck<'_>,
+    on_progress: ProgressCallback<'_>,
 ) -> Result<()> {
     let allow_private = guard_allows_private(guard) || cfg!(test);
     let client = media_client(true, allow_private)?;
@@ -960,10 +1179,11 @@ fn materialize_hls(
                     )));
                 }
                 let tmp = temp_cache_path(cache);
+                let total_segments = segments.len() as u64;
                 let write_result = (|| -> Result<()> {
                     let mut out = File::create(&tmp).map_err(AudioError::FileOpen)?;
                     let mut written = 0u64;
-                    for segment in segments {
+                    for (index, segment) in segments.into_iter().enumerate() {
                         if Instant::now() >= deadline {
                             return Err(AudioError::Network("HLS 下载超时".to_owned()));
                         }
@@ -1009,6 +1229,9 @@ fn materialize_hls(
                             return Err(AudioError::Network(format!(
                                 "HLS 分片总量超过 {MAX_STREAM_DOWNLOAD_BYTES} 字节上限"
                             )));
+                        }
+                        if let Some(report) = on_progress {
+                            report(download_ratio((index as u64) + 1, total_segments));
                         }
                     }
                     out.flush().map_err(AudioError::FileOpen)?;
@@ -1145,7 +1368,7 @@ fn guard_allows_private(guard: Option<&UrlGuard>) -> bool {
     guard.is_some_and(UrlGuard::allows_private_network)
 }
 
-fn map_stream_error(error: std::io::Error) -> AudioError {
+pub(crate) fn map_stream_error(error: std::io::Error) -> AudioError {
     match error.kind() {
         std::io::ErrorKind::TimedOut => AudioError::Network("远程媒体下载超时".to_owned()),
         // 取消检查在每次 read 前触发，用专门的错误类型与真正的 I/O 失败区分开。
@@ -1155,9 +1378,9 @@ fn map_stream_error(error: std::io::Error) -> AudioError {
 }
 
 /// 包装读取器，在每次读之前检查下载是否已过期。切歌/退出时能把长下载尽快打断。
-struct CancelReader<'a, R> {
-    inner: R,
-    cancel: CancelCheck<'a>,
+pub(crate) struct CancelReader<'a, R> {
+    pub(crate) inner: R,
+    pub(crate) cancel: CancelCheck<'a>,
 }
 
 impl<R: Read> Read for CancelReader<'_, R> {
@@ -1177,6 +1400,7 @@ fn stream_to_cache(
     cache: &Path,
     limit: u64,
     cancel: CancelCheck<'_>,
+    on_progress: ProgressCallback<'_>,
 ) -> Result<()> {
     let tmp = temp_cache_path(cache);
     let deadline = Instant::now() + STREAM_DOWNLOAD_DEADLINE;
@@ -1192,13 +1416,38 @@ fn stream_to_cache(
             inner: DeadlineReader::new(response.take(limit.saturating_add(1)), deadline),
             cancel,
         };
-        let copied = std::io::copy(&mut reader, &mut out).map_err(map_stream_error)?;
-        out.flush().map_err(AudioError::FileOpen)?;
-        if copied > limit {
-            return Err(AudioError::Network(format!(
-                "远程媒体超过 {limit} 字节上限"
-            )));
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut copied = 0u64;
+        let mut last_ratio = -1.0f32;
+        let mut last_emit = Instant::now();
+        loop {
+            let read = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(map_stream_error(err)),
+            };
+            out.write_all(&buf[..read]).map_err(AudioError::FileOpen)?;
+            copied = copied.saturating_add(read as u64);
+            if copied > limit {
+                return Err(AudioError::Network(format!(
+                    "远程媒体超过 {limit} 字节上限"
+                )));
+            }
+            if let (Some(report), Some(expected)) = (on_progress, declared.filter(|&len| len > 0)) {
+                let ratio = download_ratio(copied, expected);
+                let now = Instant::now();
+                if last_ratio < 0.0
+                    || (ratio - last_ratio) >= 0.02
+                    || now.duration_since(last_emit) >= Duration::from_millis(120)
+                {
+                    last_ratio = ratio;
+                    last_emit = now;
+                    report(ratio);
+                }
+            }
         }
+        out.flush().map_err(AudioError::FileOpen)?;
         // 服务端声明了长度就必须收满，否则说明连接提前中断或被分片响应截断。
         // 不校验会把残缺文件原子重命名成 `.media`，之后一直当作完整缓存复用。
         if let Some(expected) = declared
@@ -1207,6 +1456,11 @@ fn stream_to_cache(
             return Err(AudioError::Network(format!(
                 "远程媒体传输不完整：期望 {expected} 字节，实际 {copied} 字节"
             )));
+        }
+        if let (Some(report), Some(_)) = (on_progress, declared.filter(|&len| len > 0))
+            && last_ratio < 1.0
+        {
+            report(1.0);
         }
         Ok(())
     })();
@@ -1219,6 +1473,13 @@ fn stream_to_cache(
         return Err(AudioError::FileOpen(err));
     }
     Ok(())
+}
+
+/// 命中流媒体磁盘缓存时刷新修改时间，使 `prune_stream_cache` 按真实 LRU 而非写入顺序淘汰。
+fn touch_cache_file(path: &Path) {
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
 }
 
 /// 只有同源（scheme + host + 有效端口）才附带调用方提供的认证头。HLS 分片、
@@ -1393,7 +1654,7 @@ fn build_media_client(
     builder.build()
 }
 
-fn temp_cache_path(cache: &Path) -> PathBuf {
+pub(crate) fn temp_cache_path(cache: &Path) -> PathBuf {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let name = cache
         .file_name()
@@ -1853,8 +2114,8 @@ mod tests {
         let client = super::media_client(true, true).unwrap();
         let mut response = client.get(format!("{}/big", server.uri())).send().unwrap();
         let cache = temp.path().join("x.media");
-        let error =
-            super::stream_to_cache(&mut response, &cache, 16, None).expect_err("超过上限必须中止");
+        let error = super::stream_to_cache(&mut response, &cache, 16, None, None)
+            .expect_err("超过上限必须中止");
         assert!(error.to_string().contains("上限"), "{error}");
         assert!(!cache.exists(), "超限不应留下缓存文件");
         assert!(
@@ -1885,5 +2146,97 @@ mod tests {
             panic!("超过分片数上限必须失败");
         };
         assert!(error.to_string().contains("分片数"), "{error}");
+    }
+
+    #[test]
+    fn stable_cache_key_hits_disk_across_changing_signed_urls_and_reports_progress() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let server = runtime.block_on(wiremock::MockServer::start());
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_clone = std::sync::Arc::clone(&hits);
+        let payload = vec![0x5Au8; 128 * 1024];
+        let payload_resp = payload.clone();
+        runtime.block_on(async {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .respond_with(move |_req: &wiremock::Request| {
+                    hits_clone.fetch_add(1, Ordering::SeqCst);
+                    wiremock::ResponseTemplate::new(200).set_body_bytes(payload_resp.clone())
+                })
+                .mount(&server)
+                .await;
+        });
+
+        let first = MediaInput::http(format!("{}/cdn1/song?sig=aaa", server.uri()), temp.path())
+            .with_cache_key("plugin-http:v1:community.netease:song:42:flac:999:240000");
+        assert!(!first.is_cached());
+        assert!(first.needs_buffering());
+
+        let ratios = std::cell::RefCell::new(Vec::new());
+        let mut source = first
+            .open_with_hooks(None, Some(&|ratio| ratios.borrow_mut().push(ratio)))
+            .unwrap();
+        let mut body = Vec::new();
+        source.read_to_end(&mut body).unwrap();
+        assert_eq!(body, payload);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let recorded = ratios.into_inner();
+        assert!(!recorded.is_empty(), "首次网络下载应上报缓冲进度");
+        assert!((recorded.last().copied().unwrap_or(0.0) - 1.0).abs() < f32::EPSILON);
+
+        // 换一条带不同签名的新短链，使用同一稳定 cache_key：应直接命中磁盘且不再请求网络或显示缓冲中。
+        let second = MediaInput::http(format!("{}/cdn2/song?sig=bbb", server.uri()), temp.path())
+            .with_cache_key("plugin-http:v1:community.netease:song:42:flac:999:240000");
+        assert!(second.is_cached());
+        assert!(!second.needs_buffering());
+
+        let second_ratios = std::cell::RefCell::new(Vec::new());
+        let mut second_source = second
+            .open_with_hooks(None, Some(&|ratio| second_ratios.borrow_mut().push(ratio)))
+            .unwrap();
+        let mut second_body = Vec::new();
+        second_source.read_to_end(&mut second_body).unwrap();
+        assert_eq!(second_body, payload);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "命中稳定缓存键时不得再次请求网络"
+        );
+        assert!(
+            second_ratios.into_inner().is_empty(),
+            "命中磁盘缓存时不应上报下载进度"
+        );
+    }
+
+    #[test]
+    fn stream_cache_hit_refreshes_mtime_for_lru() {
+        let temp = tempfile::tempdir().unwrap();
+        let older = super::cache_file(temp.path(), "song-a");
+        let newer = super::cache_file(temp.path(), "song-b");
+        std::fs::write(&older, vec![1u8; 80]).unwrap();
+        std::fs::write(&newer, vec![2u8; 80]).unwrap();
+
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let mid = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&newer)
+            .unwrap()
+            .set_modified(mid)
+            .unwrap();
+
+        // 重新打开 song-a 应刷新其修改时间，随后淘汰预算应先清掉未被重播的 song-b。
+        let _source = BufferedHttpMediaSource::from_cache(&older).unwrap();
+        prune_stream_cache(temp.path(), 120);
+        assert!(older.is_file(), "刚刚重播命中的缓存应被保留");
+        assert!(!newer.is_file(), "更久未访问的缓存应先被淘汰");
     }
 }

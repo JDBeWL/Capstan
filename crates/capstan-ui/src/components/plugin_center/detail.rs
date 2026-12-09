@@ -434,9 +434,77 @@ fn info_row(label: &str, value: &str) -> Div {
         )
 }
 
+fn is_header_account_action(action_id: &str, label: &str, primary: bool) -> bool {
+    if primary {
+        return false;
+    }
+    let id = action_id.trim().to_ascii_lowercase();
+    matches!(
+        id.as_str(),
+        "logout" | "signout" | "sign_out" | "sign-out" | "disconnect" | "unbind"
+    ) || label.contains("退出登录")
+        || label.contains("登出")
+        || label.contains("断开连接")
+}
+
 fn render_account_card(draft: &PluginDraft, entity: &Entity<PluginCenterView>) -> Div {
     let refresh_view = entity.clone();
     let refresh_id = draft.id.clone();
+
+    let header_buttons: Vec<(usize, String, String)> = draft
+        .account_blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, block)| match block {
+            Block::Button {
+                label,
+                action_id,
+                primary,
+            } if is_header_account_action(action_id, label, *primary) => {
+                Some((idx, label.clone(), action_id.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut header_actions = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(theme::GAP_SM));
+    for (btn_idx, label, action_id) in &header_buttons {
+        let action_view = entity.clone();
+        let action_plugin = draft.id.clone();
+        let action_id = action_id.clone();
+        let action_label = label.clone();
+        header_actions = header_actions.child(
+            button_shell(
+                format!("pc-account-header-btn-{}-{btn_idx}", draft.id),
+                ButtonKind::Secondary,
+            )
+            .on_click(move |_, _, cx| {
+                action_view.update(cx, |this, cx| {
+                    this.run_account_action(
+                        action_plugin.clone(),
+                        action_id.clone(),
+                        action_label.clone(),
+                        cx,
+                    );
+                });
+            })
+            .child(label.clone()),
+        );
+    }
+    header_actions = header_actions.child(
+        button_shell("pc-account-refresh", ButtonKind::Ghost)
+            .on_click(move |_, _, cx| {
+                refresh_view.update(cx, |this, cx| {
+                    this.fetch_account(refresh_id.clone(), true, cx);
+                });
+            })
+            .child(icon_inherit(Glyph::Refresh, 14.))
+            .child("刷新状态"),
+    );
 
     let mut card = div()
         .w_full()
@@ -476,16 +544,7 @@ fn render_account_card(draft: &PluginDraft, entity: &Entity<PluginCenterView>) -
                                 ),
                         ),
                 )
-                .child(
-                    button_shell("pc-account-refresh", ButtonKind::Ghost)
-                        .on_click(move |_, _, cx| {
-                            refresh_view.update(cx, |this, cx| {
-                                this.fetch_account(refresh_id.clone(), true, cx);
-                            });
-                        })
-                        .child(icon_inherit(Glyph::Refresh, 14.))
-                        .child("刷新状态"),
-                ),
+                .child(header_actions),
         );
 
     if draft.account_loading && draft.account_blocks.is_empty() {
@@ -519,12 +578,18 @@ fn render_account_card(draft: &PluginDraft, entity: &Entity<PluginCenterView>) -
                 .flex_wrap()
                 .items_center()
                 .gap(px(theme::GAP_SM));
+            let mut row_has_buttons = false;
             while let Some(Block::Button {
                 label,
                 action_id,
                 primary,
             }) = blocks.get(idx)
             {
+                if is_header_account_action(action_id, label, *primary) {
+                    idx += 1;
+                    continue;
+                }
+                row_has_buttons = true;
                 let action_view = entity.clone();
                 let action_plugin = draft.id.clone();
                 let action_id = action_id.clone();
@@ -550,7 +615,9 @@ fn render_account_card(draft: &PluginDraft, entity: &Entity<PluginCenterView>) -
                 );
                 idx += 1;
             }
-            card = card.child(row);
+            if row_has_buttons {
+                card = card.child(row);
+            }
             continue;
         }
 

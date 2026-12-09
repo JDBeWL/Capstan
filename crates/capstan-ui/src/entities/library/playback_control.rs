@@ -226,7 +226,8 @@ impl LibraryEntity {
     }
 
     /// 用插件来源的曲目列表整体替换当前播放队列，并将播放光标定位到 `active_id`。
-    /// 临时插件曲目不落盘、不污染本地曲库统计，同时让队列面板、上一首/下一首与播完自动连播原生生效。
+    /// 临时插件曲目不混入本地曲库统计，队列快照单独落盘在 `plugin-queue.json`，
+    /// 让队列面板、上一首/下一首、播完自动连播与重启恢复原生生效。
     pub fn replace_with_plugin_queue(
         &mut self,
         tracks: Vec<Track>,
@@ -240,6 +241,31 @@ impl LibraryEntity {
         self.playlist
             .set_ephemeral_queue(tracks, active_id, self.queue_state.seed.get());
         self.queue_state.now_playing.set(Some(active_id));
+        self.persist_queue();
+        self.emit_queue(cx);
+    }
+
+    /// 启动时从 `plugin-queue.json` 恢复插件播放队列（不触发写盘，不混入本地曲库）。
+    pub fn restore_plugin_queue(
+        &mut self,
+        tracks: Vec<Track>,
+        order: Vec<TrackId>,
+        current_id: Option<TrackId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(first_id) = tracks.first().map(|t| t.id) else {
+            return;
+        };
+        let start_id = current_id
+            .filter(|id| tracks.iter().any(|track| track.id == *id))
+            .unwrap_or(first_id);
+        self.queue_state.fm_active.set(false);
+        self.playlist
+            .set_ephemeral_queue(tracks, start_id, self.queue_state.seed.get());
+        if !order.is_empty() {
+            self.playlist.apply_arranged_order(order);
+            self.playlist.jump_to(start_id);
+        }
         self.emit_queue(cx);
     }
 
@@ -393,6 +419,9 @@ impl LibraryEntity {
         self.browse_state.cursor_visible.set(false);
         let track = self.playlist.current()?.clone();
         self.queue_state.now_playing.set(Some(id));
+        if track.is_remote() {
+            self.persist_plugin_queue();
+        }
         cx.emit(LibraryEvent::Play(track.clone()));
         self.emit_queue(cx);
         Some(track)
@@ -453,6 +482,9 @@ impl LibraryEntity {
         self.queue_state.switch_dir.set(1);
         self.follow_playback(id, cx);
         self.queue_state.now_playing.set(Some(id));
+        if track.is_remote() {
+            self.persist_plugin_queue();
+        }
         self.emit_queue(cx);
         Some(track)
     }
@@ -488,9 +520,9 @@ impl LibraryEntity {
         self.queue_state.repeat.get()
     }
 
-    /// 当前随机/混排轴。随机与智能混排互斥，优先按状态位判定。
+    /// 当前随机/混排轴。随机与智能混排互斥，优先按状态位判定；插件远程队列不启用智能混排。
     fn queue_order_mode(&self) -> OrderMode {
-        if self.queue_state.smart_mix.get() {
+        if self.queue_state.smart_mix.get() && !self.is_remote_queue_active() {
             OrderMode::SmartMix
         } else if self.queue_state.shuffle.get() {
             OrderMode::Shuffle
@@ -524,6 +556,9 @@ impl LibraryEntity {
         self.playlist.set_repeat_mode(self.queue_repeat_mode());
         self.playlist
             .set_wrap_at_end(matches!(self.queue_state.repeat.get(), RepeatState::All));
+        if self.is_remote_queue_active() {
+            self.persist_plugin_queue();
+        }
         self.emit_queue(cx);
     }
 
@@ -547,6 +582,9 @@ impl LibraryEntity {
 
     /// 开关独立的「智能混排」模式，与随机模式互斥；开启时请求上层结合分析结果编排队列。
     pub fn set_smart_mix(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on && self.is_remote_queue_active() {
+            return;
+        }
         if self.queue_state.smart_mix.get() == on && (!on || !self.queue_state.shuffle.get()) {
             return;
         }
@@ -579,6 +617,9 @@ impl LibraryEntity {
 
     /// 在智能混排模式下推进种子并重新编排待播队列。
     pub fn reroll_smart_mix(&mut self, cx: &mut Context<Self>) {
+        if self.is_remote_queue_active() {
+            return;
+        }
         if !self.queue_state.smart_mix.get() {
             self.set_smart_mix(true, cx);
             return;

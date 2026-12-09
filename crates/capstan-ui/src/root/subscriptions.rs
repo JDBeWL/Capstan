@@ -153,7 +153,10 @@ impl RootView {
                     this.sync_preload(cx);
                 }
                 // 跳转或换设备会重建链路并清除预载，即使下一首未变也必须重新下发。
-                PlaybackEvent::Sought => this.refresh_preload(cx),
+                PlaybackEvent::Sought => {
+                    this.controller.save_resume(cx);
+                    this.refresh_preload(cx);
+                }
                 PlaybackEvent::DevicesChanged | PlaybackEvent::OutputModeChanged => {
                     this.refresh_preload(cx);
                     this.refresh_settings_snapshot(cx);
@@ -319,7 +322,7 @@ impl RootView {
                 LibraryEvent::SmartReorderCollection(id) => {
                     this.smart_reorder_collection(*id, cx);
                 }
-                // 曲库是后台读完的，先零解码恢复已有分析缓存，再装回上次播放位置。
+                // 曲库是后台读完的，先零解码恢复已有分析缓存，再恢复插件队列与上次播放位置。
                 // 排至本次通知之后，使曲库自身的后续通知先行落地。
                 LibraryEvent::Loaded => {
                     let tracks: Vec<_> = this
@@ -331,15 +334,20 @@ impl RootView {
                         .collect();
                     this.analysis
                         .update(cx, |analysis, cx| analysis.hydrate_cached(tracks, cx));
-                    let stored = this.settings.read(cx).settings();
-                    if stored.resume_position {
-                        let root = cx.entity().downgrade();
-                        cx.defer(move |cx| {
-                            let _ = root.update(cx, |this, cx| {
-                                this.controller.restore_resume(cx);
-                            });
+                    let root = cx.entity().downgrade();
+                    cx.defer(move |cx| {
+                        let _ = root.update(cx, |this, cx| {
+                            resume::restore_plugin_queue(
+                                &this.library,
+                                this.plugin_host.as_deref(),
+                                cx,
+                            );
+                            if this.settings.read(cx).settings().resume_position {
+                                this.controller
+                                    .restore_resume(this.plugin_host.as_deref(), cx);
+                            }
                         });
-                    }
+                    });
                 }
             }
         });
@@ -481,15 +489,26 @@ impl RootView {
         };
 
         let on_shell = cx.observe(&shell, |this, shell, cx| {
-            let (panel, panel_overlay, lyrics, nav) = {
+            let (panel, panel_overlay, lyrics, nav, active_plugin_page) = {
                 let shell = shell.read(cx);
                 (
                     shell.right_panel(),
                     shell.right_panel_overlays(),
                     shell.shows_lyrics(),
                     shell.nav_section(),
+                    shell.active_plugin_page_key(),
                 )
             };
+            let persist_source = shell.update(cx, |shell, _| shell.take_source_persist_request());
+            if let Some(source) = persist_source {
+                this.settings
+                    .update(cx, |settings, cx| settings.set_active_source(source, cx));
+            }
+            if let Some((plugin_id, page_id)) = active_plugin_page {
+                this.settings.update(cx, |settings, cx| {
+                    settings.set_plugin_last_page(&plugin_id, &page_id, cx);
+                });
+            }
             this.sync_overlay_closing(panel, panel_overlay, lyrics, cx);
             if nav != this.last_nav {
                 this.last_nav = nav;
@@ -673,6 +692,7 @@ impl RootView {
     fn shutdown_and_flush(&mut self, cx: &mut Context<Self>) {
         log::info!("退出中，正在刷写持久化队列");
         resume::save_resume(&self.playback, &self.settings, cx);
+        self.library.read(cx).flush_plugin_queue_snapshot();
         // 窗口一直没被拖动过就不会有防抖写入，退出前补记一次。
         if let Some(rect) = self.window_rect {
             let settings = self.settings.clone();

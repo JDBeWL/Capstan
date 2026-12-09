@@ -7,7 +7,12 @@ impl Render for QueuePanel {
         self.sync_rows(cx);
         let library = self.library.read(cx);
         let playing = library.now_playing();
-        let order = library.order_mode();
+        let remote_queue = library.is_remote_queue_active();
+        let order = if remote_queue && library.order_mode() == OrderMode::SmartMix {
+            OrderMode::Sequential
+        } else {
+            library.order_mode()
+        };
         let repeat = library.repeat_mode();
         let overlay = self.shell.read(cx).right_panel_overlays();
         // 待播段不截断。整条队列都要能滚到，列表本身是虚拟化的，多几行不增加渲染成本。
@@ -121,16 +126,21 @@ impl Render for QueuePanel {
                             })
                         });
                         // 先拷出曲目、BPM、调性与过渡契合度再放开借用，行回调还要可变借用 `cx`。
-                        let (track, bpm, camelot, compat) = {
+                        let (track, bpm, camelot, compat, editable_next) = {
                             let lib = library_entity.read(cx);
                             let analysis = analysis_entity.read(cx);
                             let track = lib.playlist().by_id(*id).cloned();
                             let bpm = track.as_ref().and_then(|t| lib.effective_bpm(t));
                             let camelot = analysis.camelot(*id);
-                            let compat = track.as_ref().zip(next_id).and_then(|(cur, next)| {
-                                if next == *id {
+                            // 流媒体/插件曲目不支持本地过渡编排，两端均为本地曲才提供过渡编辑与契合度指示。
+                            let editable_next = track.as_ref().zip(next_id).and_then(|(cur, next)| {
+                                if next == *id || cur.is_remote() {
                                     return None;
                                 }
+                                let next_track = lib.playlist().by_id(next)?;
+                                (!next_track.is_remote()).then_some(next)
+                            });
+                            let compat = track.as_ref().zip(editable_next).and_then(|(cur, next)| {
                                 let an_a = analysis.get(*id)?;
                                 let an_b = analysis.get(next)?;
                                 let next_track = lib.playlist().by_id(next)?;
@@ -148,7 +158,7 @@ impl Render for QueuePanel {
                                 );
                                 Some(capstan_analysis::pair_score(&item_a, &item_b))
                             });
-                            (track, bpm, camelot, compat)
+                            (track, bpm, camelot, compat, editable_next)
                         };
                         match track {
                             Some(track) => queue_row(
@@ -158,7 +168,7 @@ impl Render for QueuePanel {
                                 bpm,
                                 camelot,
                                 compat,
-                                next_id,
+                                editable_next,
                                 &panel_entity,
                                 &library_entity,
                                 &shell_entity,

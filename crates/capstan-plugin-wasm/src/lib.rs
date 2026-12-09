@@ -440,6 +440,9 @@ pub struct WasmRuntimeBackend {
     cache: Mutex<HashMap<PathBuf, CachedComponent>>,
     /// 与 [`PluginCustomStream`] 共享：流式调用 trap/超时后能从解码线程直接驱逐损坏实例。
     instances: Arc<Mutex<HashMap<String, CachedInstance>>>,
+    /// 串行化缓存未命中时的组件编译与实例化，防止启动首帧 `refresh_ui_pages` 与
+    /// `render_page` 并发冷编译同一份 `plugin.wasm` 并重复分配 Store。
+    build_lock: Mutex<()>,
     /// LRU 时钟，每次命中或插入都推进。
     clock: AtomicU64,
 }
@@ -458,6 +461,7 @@ impl WasmRuntimeBackend {
             runtime: PluginRuntime::new(config)?,
             cache: Mutex::new(HashMap::new()),
             instances: Arc::new(Mutex::new(HashMap::new())),
+            build_lock: Mutex::new(()),
             clock: AtomicU64::new(0),
         })
     }
@@ -553,6 +557,26 @@ impl WasmRuntimeBackend {
         let config = format!("{:?}", call.config);
         let permissions = format!("{:?}", call.plugin.permissions);
         let tick = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        {
+            let mut cache = self
+                .instances
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = cache.get_mut(&cache_key)
+                && entry.len == len
+                && entry.modified == modified
+                && entry.config == config
+                && entry.permissions == permissions
+            {
+                entry.last_used = tick;
+                return Ok(Arc::clone(&entry.instance));
+            }
+        }
+
+        let _build = self
+            .build_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         {
             let mut cache = self
                 .instances

@@ -212,7 +212,19 @@ impl RootView {
             .set_background_enabled(stored.auto_mix.background_analyze);
         let overrides = cx.new(|_| MixOverridesEntity::new(MixOverrides::load()));
         // 偏好要在启动时显式应用进 shell / library，只存着不会生效。
-        shell.update(cx, |shell, cx| shell.apply_settings(&stored, cx));
+        // 音源插件结合注册表与轻量缓存直接播种，首帧即可落到上次插件来源与子页，避免先闪本地页再动画切换。
+        let (seeded_pages, seeded_sources, seeded_avatars) =
+            seed_plugin_catalog(plugin_host.as_deref(), &stored.plugin_source_cache);
+        shell.update(cx, |shell, cx| {
+            shell.apply_settings_with_seed(&stored, seeded_pages, seeded_sources, cx);
+        });
+        if !seeded_avatars.is_empty() {
+            covers.update(cx, |covers, cx| {
+                for (plugin_id, url) in seeded_avatars {
+                    covers.request_remote(Some(plugin_id.as_str()), url, 36.0, cx);
+                }
+            });
+        }
         library.update(cx, |library, cx| library.apply_settings(&stored, cx));
         // 静音退出时以 0 起播，但存档里留的是静音前的值（见 `VolumeControl::persist`）
         playback.update(cx, |playback, cx| {
@@ -395,8 +407,10 @@ impl RootView {
         let Some(host) = self.plugin_host.clone() else {
             return;
         };
+        let host_for_cache = Arc::clone(&host);
         let shell = self.shell.clone();
         let covers = self.covers.clone();
+        let settings = self.settings.clone();
         let plugin_center = self.plugin_center.clone();
         let executor = cx.background_executor().clone();
         self.plugin_pages_task = Some(cx.spawn(async move |_, cx| {
@@ -445,6 +459,8 @@ impl RootView {
                     }
                 })
                 .collect();
+            let source_cache = (!host_for_cache.safe_mode().enabled)
+                .then(|| build_plugin_source_cache(&sources));
             let avatar_urls: Vec<(String, String)> = sources
                 .iter()
                 .filter(|source| source.connected)
@@ -458,6 +474,15 @@ impl RootView {
             shell.update(cx, |shell, cx| {
                 shell.set_plugin_catalog(pages, sources, cx);
             });
+            if let Some(cache) = source_cache {
+                settings.update(cx, |settings, cx| {
+                    settings.sync_plugin_source_cache(
+                        cache,
+                        |plugin_id| host_for_cache.has_plugin(plugin_id),
+                        cx,
+                    );
+                });
+            }
             if !avatar_urls.is_empty() {
                 covers.update(cx, |covers, cx| {
                     for (plugin_id, url) in avatar_urls {
@@ -861,5 +886,108 @@ fn windowed_rect(window: &Window) -> Option<crate::settings::WindowRect> {
     (rect.width >= crate::settings::MIN_WINDOW_W && rect.height >= crate::settings::MIN_WINDOW_H)
         .then_some(rect)
 }
+
+type SeededPluginCatalog = (
+    Vec<crate::shell::PluginPageRef>,
+    Vec<crate::shell::MusicSourceInfo>,
+    Vec<(String, String)>,
+);
+
+/// 结合插件宿主内存注册表与上次落盘的轻量音源缓存，生成首帧可直接渲染的页面与音乐来源快照。
+fn seed_plugin_catalog(
+    host: Option<&capstan_plugin_host::PluginHostManager>,
+    cache: &std::collections::BTreeMap<String, crate::settings::CachedPluginSource>,
+) -> SeededPluginCatalog {
+    let Some(host) = host else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let mut pages = Vec::new();
+    let mut sources = Vec::new();
+    let mut avatars = Vec::new();
+    for entry in host.seed_music_sources() {
+        let cached = cache.get(&entry.plugin_id);
+        let source_pages: Vec<crate::shell::PluginPageRef> = cached
+            .map(|item| {
+                item.pages
+                    .iter()
+                    .map(|page| crate::shell::PluginPageRef {
+                        plugin_id: entry.plugin_id.clone(),
+                        plugin_name: entry.name.clone(),
+                        page_id: page.id.clone(),
+                        title: page.title.clone(),
+                        icon: page.icon.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        pages.extend(source_pages.clone());
+        let (connected, supports_auth, status_summary, account_name, avatar_url) = match cached {
+            Some(item) => (
+                item.connected,
+                item.supports_auth || entry.status.supports_auth,
+                if item.status_summary.trim().is_empty() {
+                    entry.status.summary
+                } else {
+                    item.status_summary.clone()
+                },
+                item.account_name.clone(),
+                item.avatar_url.clone(),
+            ),
+            None => (
+                entry.status.connected,
+                entry.status.supports_auth,
+                entry.status.summary,
+                entry.status.account_name,
+                entry.status.avatar_url,
+            ),
+        };
+        if connected && let Some(url) = &avatar_url {
+            avatars.push((entry.plugin_id.clone(), url.clone()));
+        }
+        sources.push(crate::shell::MusicSourceInfo {
+            plugin_id: entry.plugin_id,
+            name: entry.name,
+            description: entry.description,
+            icon_path: entry.icon_path,
+            accent_color: entry.accent_color,
+            connected,
+            supports_auth,
+            status_summary,
+            account_name,
+            avatar_url,
+            pages: source_pages,
+        });
+    }
+    (pages, sources, avatars)
+}
+
+/// 从实时探测到的音源列表提取轻量缓存快照写入 `settings.json`，不含任何敏感凭据。
+fn build_plugin_source_cache(
+    sources: &[crate::shell::MusicSourceInfo],
+) -> std::collections::BTreeMap<String, crate::settings::CachedPluginSource> {
+    sources
+        .iter()
+        .map(|source| {
+            let cached = crate::settings::CachedPluginSource {
+                pages: source
+                    .pages
+                    .iter()
+                    .map(|page| crate::settings::CachedPluginPage {
+                        id: page.page_id.clone(),
+                        title: page.title.clone(),
+                        icon: page.icon.clone(),
+                    })
+                    .collect(),
+                connected: source.connected,
+                supports_auth: source.supports_auth,
+                status_summary: source.status_summary.clone(),
+                account_name: source.account_name.clone(),
+                avatar_url: source.avatar_url.clone(),
+            };
+            (source.plugin_id.clone(), cached)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests;

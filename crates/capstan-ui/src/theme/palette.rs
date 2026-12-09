@@ -168,6 +168,40 @@ pub fn chrome() -> Rgba {
     window_base()
 }
 
+/// 外壳表面色（顶栏、侧栏、底栏与画布外槽）。默认主题中 `paper == panel` 时向深/浅偏移一档，
+/// 让内嵌圆角主画布自然浮出；自定义主题若已自行区分 `paper` 与 `panel` 则直接尊重主题色板。
+pub fn sidebar_bg() -> Rgba {
+    if is_plain() && tokens().paper == tokens().panel {
+        if mode().is_dark() {
+            c(0x18_18_1A)
+        } else {
+            c(0xF3_F4_F6)
+        }
+    } else {
+        window_base()
+    }
+}
+
+/// 侧栏与外壳交互项（导航行、工具项、账号切换、顶栏按钮）的悬停柔底。
+/// 默认主题使用透明中性叠色，在深浅色阶外壳上都能保持清晰对比。
+pub fn sidebar_hover() -> Rgba {
+    if is_plain() {
+        text().opacity(if mode().is_dark() { 0.08 } else { 0.06 })
+    } else {
+        elevated()
+    }
+}
+
+/// 内嵌圆角画布与停靠面板的边界线。默认主题弱化为极淡的发丝描边，仅辅助色阶分层；
+/// 工业与贴图主题仍保留常规分隔线。
+pub fn sidebar_edge() -> Rgba {
+    if is_plain() {
+        text().opacity(if mode().is_dark() { 0.07 } else { 0.08 })
+    } else {
+        border()
+    }
+}
+
 /// 面板底色，与 [`bg`] 同为板色。
 pub fn panel() -> Rgba {
     bg()

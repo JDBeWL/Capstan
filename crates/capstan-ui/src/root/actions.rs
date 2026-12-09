@@ -18,7 +18,16 @@ pub(super) fn control_has_focus(window: &Window, cx: &App) -> bool {
 impl RootView {
     /// 什么都没装载时音频线程会忽略 `PlayerCommand::TogglePlay`，所以这里先送一首进播放器。
     /// 队列走到头后也要补回 `now_playing`，否则列表一行都不亮。
+    /// 启动延迟恢复的插件曲目在首次点击播放时才按需解析最新流地址并跳转到保存的进度。
     pub(super) fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        if let Some((track, seek_pos)) = self.playback.read(cx).deferred_plugin_resume() {
+            let id = track.id;
+            self.library
+                .update(cx, |library, cx| library.set_now_playing(Some(id), cx));
+            self.play_plugin_track_at(track, seek_pos, cx);
+            return;
+        }
+
         let (current, stopped) = {
             let playback = self.playback.read(cx);
             (
@@ -50,7 +59,14 @@ impl RootView {
                     .update(cx, |library, cx| library.set_now_playing(Some(id), cx));
                 self.play_track_or_plugin(track, cx);
             }
-            Step::Restart | Step::Stop => {
+            Step::Restart => {
+                if let Some((track, _)) = self.playback.read(cx).deferred_plugin_resume() {
+                    self.play_plugin_track_at(track, Duration::ZERO, cx);
+                } else {
+                    self.controller.apply_step(step, cx);
+                }
+            }
+            Step::Stop => {
                 self.controller.apply_step(step, cx);
             }
         }
@@ -58,21 +74,41 @@ impl RootView {
 
     /// 统一播放入口：本地曲目直交播放实体，插件队列曲目在后台解析最新流地址后交由原生音频引擎。
     pub(super) fn play_track_or_plugin(&mut self, track: Track, cx: &mut Context<Self>) {
+        if track.plugin_origin().is_some() {
+            self.play_plugin_track_at(track, Duration::ZERO, cx);
+            return;
+        }
+        self.playback
+            .update(cx, |playback, cx| playback.load(track, true, cx));
+    }
+
+    /// 解析插件曲目的最新播放地址并从 `start_position` 起播。
+    pub(super) fn play_plugin_track_at(
+        &mut self,
+        track: Track,
+        start_position: Duration,
+        cx: &mut Context<Self>,
+    ) {
         if let Some((plugin_id, item_id)) = track.plugin_origin() {
             let plugin_id = plugin_id.to_owned();
             let item_id = item_id.to_owned();
             if let Some(host) = self.plugin_host.clone() {
-                crate::components::plugin_page::resolve_and_play_plugin_track(
+                crate::components::plugin_page::resolve_and_play_plugin_track_at(
                     host,
                     plugin_id,
                     item_id,
                     &track,
+                    start_position,
                     self.playback.clone(),
                     self.toast.clone(),
                     cx,
                 );
                 return;
             }
+            self.toast.update(cx, |toast, cx| {
+                toast.show_plain("插件运行时未启用，无法播放该来源曲目".to_owned(), cx);
+            });
+            return;
         }
         self.playback
             .update(cx, |playback, cx| playback.load(track, true, cx));
@@ -227,6 +263,9 @@ impl RootView {
         let Some((track_a, track_b)) = pair else {
             return;
         };
+        if track_a.is_remote() || track_b.is_remote() {
+            return;
+        }
         self.mix_editor
             .update(cx, |editor, cx| editor.open(track_a, track_b, cx));
         cx.notify();

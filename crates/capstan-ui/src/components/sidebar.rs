@@ -17,8 +17,8 @@ mod entries;
 mod menu;
 mod nav;
 
-/// 音乐来源切换浮层的左下角锚点坐标，由 `source_switcher` 消费。
-pub(crate) use card::source_popover_origin;
+/// 侧栏品牌字标、折叠态品牌 C 标与音乐来源切换浮层锚点，分别由 `top_bar` 与 `source_switcher` 消费。
+pub(crate) use card::{brand_badge, brand_row, source_popover_origin};
 /// 保留旧配置反序列化兼容的类型，随 `Settings` 一并公开。
 pub use entries::Listing;
 /// 自建歌单右键菜单，供音乐库聚合页与搜索页复用。
@@ -82,6 +82,7 @@ impl Sidebar {
 /// 一帧渲染从外壳与曲库采集的只读快照。
 pub(super) struct SidebarFrame {
     pub(super) state: SidebarState,
+    pub(super) window_width: f32,
     pub(super) nav: NavSection,
     pub(super) scope: Scope,
     pub(super) track_count: usize,
@@ -96,6 +97,7 @@ impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (
             state,
+            window_width,
             nav,
             active_source,
             source_info,
@@ -126,6 +128,7 @@ impl Render for Sidebar {
             }
             (
                 shell.sidebar(),
+                shell.width(),
                 shell.nav_section(),
                 shell.active_source().clone(),
                 source_info,
@@ -172,6 +175,7 @@ impl Render for Sidebar {
 
         let frame = SidebarFrame {
             state,
+            window_width,
             nav,
             scope,
             track_count,

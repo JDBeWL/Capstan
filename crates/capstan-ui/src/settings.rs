@@ -1,6 +1,8 @@
 //! 可持久化的界面偏好，落盘在用户数据目录的 `settings.json`。
 //! 读不到退回默认值，写不进只记日志。不弹窗、不阻塞启动。
 
+use std::collections::BTreeMap;
+
 use capstan_analysis::AutoMixPrefs;
 use capstan_core::SortKey;
 use capstan_lyrics::LyricProvider;
@@ -225,6 +227,30 @@ impl TrackColumns {
     }
 }
 
+/// 插件导航页的轻量化启动缓存条目，仅用于首帧直落上次插件页，不含任何凭据。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedPluginPage {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+}
+
+/// 音源插件的轻量化启动缓存（页面列表与上次状态摘要），启动首帧据此播种侧栏与主区，
+/// 消除「先画本地页、再动画跳回插件页」的闪切，后台探测完成后以实时结果静默替换。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CachedPluginSource {
+    pub pages: Vec<CachedPluginPage>,
+    pub connected: bool,
+    pub supports_auth: bool,
+    pub status_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+}
+
 /// 可持久化的界面偏好。进度、光标、滚动位置这类一过性状态不在这里。
 /// 音量、播放模式与窗口几何是例外。它们描述「用户上次期望的状态」，而不是「这一次的位置」。
 // `#[serde(default)]`。缺字段用默认值补齐，否则新增设置项会让老配置文件整体失效。
@@ -249,6 +275,12 @@ pub struct Settings {
     pub default_view: NavSection,
     /// 上次使用的音乐来源，启动加载音源插件后若仍可用则自动恢复。
     pub active_source: MusicSource,
+    /// 每个插件来源上次停留的子页 ID（例如 `"community.netease" -> "library"`）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_last_pages: BTreeMap<String, String>,
+    /// 插件音源的轻量化启动缓存，供首帧直接渲染插件来源与上次子页。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_source_cache: BTreeMap<String, CachedPluginSource>,
     pub recursive_import: bool,
     /// 启动时右面板停在哪一页，`None` 表示收起。窄一档一律收起，断点优先于偏好。
     pub default_panel: Option<PanelTab>,
@@ -317,6 +349,8 @@ impl Default for Settings {
             density: Density::Comfortable,
             default_view: NavSection::Home,
             active_source: MusicSource::Local,
+            plugin_last_pages: BTreeMap::new(),
+            plugin_source_cache: BTreeMap::new(),
             recursive_import: true,
             default_panel: None,
             default_sidebar: None,
@@ -461,6 +495,8 @@ mod tests {
         let old = r#"{"volume":0.37,"lyric_size":"Large"}"#;
         let settings: Settings = serde_json::from_str(old).unwrap();
         assert_eq!(settings.volume, 0.37);
+        assert!(settings.plugin_last_pages.is_empty());
+        assert!(settings.plugin_source_cache.is_empty());
         assert!(!settings.lyrics_auto_fetch);
         assert!(settings.lyrics_save_to_disk);
         assert!(!settings.lyrics_show_romaji);
@@ -653,6 +689,11 @@ mod tests {
             active_source: crate::shell::MusicSource::Plugin {
                 plugin_id: "community.netease".to_owned(),
             },
+            plugin_last_pages: std::collections::BTreeMap::from([(
+                "community.netease".to_owned(),
+                "library".to_owned(),
+            )]),
+            plugin_source_cache: std::collections::BTreeMap::new(),
             recursive_import: false,
             default_panel: Some(PanelTab::Queue),
             default_sidebar: Some(SidebarState::Icons),
@@ -794,5 +835,46 @@ mod tests {
         assert_eq!(numeric.cache_budget, CacheBudget::from_gb(10));
         let clamped_high: Settings = serde_json::from_str(r#"{"cache_budget":99}"#).unwrap();
         assert_eq!(clamped_high.cache_budget, CacheBudget::from_gb(16));
+    }
+
+    #[test]
+    fn plugin_last_pages_and_source_cache_round_trip() {
+        use super::{CachedPluginPage, CachedPluginSource};
+
+        let mut settings = Settings::default();
+        settings
+            .plugin_last_pages
+            .insert("community.netease".to_owned(), "library".to_owned());
+        settings.plugin_source_cache.insert(
+            "community.netease".to_owned(),
+            CachedPluginSource {
+                pages: vec![
+                    CachedPluginPage {
+                        id: "home".to_owned(),
+                        title: "首页".to_owned(),
+                        icon: Some("home".to_owned()),
+                    },
+                    CachedPluginPage {
+                        id: "library".to_owned(),
+                        title: "我的歌单".to_owned(),
+                        icon: None,
+                    },
+                ],
+                connected: true,
+                supports_auth: true,
+                status_summary: "已登录".to_owned(),
+                account_name: Some("测试账号".to_owned()),
+                avatar_url: Some("https://example.com/avatar.jpg".to_owned()),
+            },
+        );
+
+        let Ok(json) = serde_json::to_string(&settings) else {
+            panic!("序列化 Settings 失败");
+        };
+        let Ok(decoded) = serde_json::from_str::<Settings>(&json) else {
+            panic!("反序列化 Settings 失败");
+        };
+        assert_eq!(decoded.plugin_last_pages, settings.plugin_last_pages);
+        assert_eq!(decoded.plugin_source_cache, settings.plugin_source_cache);
     }
 }

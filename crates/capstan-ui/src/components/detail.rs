@@ -591,8 +591,9 @@ fn more_button(
             .item(
                 PopupMenuItem::new("智能混排播放").on_click(move |_, _, cx| {
                     smart_mix_lib.update(cx, |library, cx| {
-                        library.set_smart_mix(true, cx);
-                        library.play_first_playable(cx);
+                        if library.play_first_playable(cx).is_some() {
+                            library.set_smart_mix(true, cx);
+                        }
                     });
                 }),
             )

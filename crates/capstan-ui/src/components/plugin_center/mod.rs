@@ -316,7 +316,11 @@ impl PluginCenterView {
             .mx_auto()
             .flex()
             .flex_col()
-            .pt(px(theme::GAP_XL))
+            .pt(px(if theme::is_plain() {
+                theme::GAP_LG
+            } else {
+                theme::GAP_XL
+            }))
             .pb(px(theme::GAP_LG))
             .px(px(theme::PAGE_PAD))
             .child(

@@ -112,7 +112,7 @@ impl ShellEntity {
         if nav == NavSection::PluginPage && self.plugin_page.is_none() {
             if let Some(first) = self
                 .active_source_info()
-                .and_then(|source| source.pages.first().cloned())
+                .and_then(|source| self.preferred_page_for(source))
                 .or_else(|| self.plugin_pages.first().cloned())
             {
                 self.plugin_page = Some(first);
@@ -163,6 +163,7 @@ impl ShellEntity {
     pub fn restore_spot(&mut self, spot: NavSpot) {
         self.source_switcher_open = false;
         self.lyrics = false;
+        let prev_source = self.active_source.clone();
         self.active_source = match spot.source {
             MusicSource::Plugin { plugin_id }
                 if self
@@ -174,6 +175,13 @@ impl ShellEntity {
             }
             MusicSource::Local | MusicSource::Plugin { .. } => MusicSource::Local,
         };
+        if self.active_source != prev_source {
+            self.pending_source_persist = Some(self.active_source.clone());
+        }
+        if let Some(page) = &spot.plugin_page {
+            self.last_plugin_pages
+                .insert(page.plugin_id.clone(), page.page_id.clone());
+        }
         self.plugin_page = spot.plugin_page;
         self.plugin_detail = spot.plugin_detail;
         self.plugin_center_target = spot.plugin_center_target;
@@ -256,7 +264,10 @@ pub fn enter_scope(
         }
     });
     shell.update(cx, |shell, cx| {
-        shell.active_source = MusicSource::Local;
+        if !shell.active_source.is_local() {
+            shell.active_source = MusicSource::Local;
+            shell.pending_source_persist = Some(MusicSource::Local);
+        }
         shell.set_nav(NavSection::Tracks, cx);
     });
 }
@@ -313,7 +324,7 @@ pub fn enter_scope_from_here(
 mod tests {
     use super::{NavSection, ShellEntity, drops_query_on};
     use crate::entities::Scope;
-    use crate::shell::{Breakpoint, Density};
+    use crate::shell::{Breakpoint, Density, MusicSource, MusicSourceInfo, PluginPageRef};
 
     /// 搜索词只属于搜索页。带着它跳去别的页，落点会被上一次搜索过滤，看起来像被弹回搜索页。
     #[test]
@@ -390,6 +401,8 @@ mod tests {
             lyrics: false,
             active_source: crate::shell::MusicSource::Local,
             pending_source: None,
+            last_plugin_pages: std::collections::BTreeMap::new(),
+            pending_source_persist: None,
             source_switcher_open: false,
             nav: NavSection::default(),
             plugin_page: None,
@@ -650,6 +663,125 @@ mod tests {
         assert_eq!(
             shell.pop_forward(here(NavSection::Albums, Scope::All)),
             None
+        );
+    }
+
+    fn netease_pages() -> Vec<PluginPageRef> {
+        vec![
+            PluginPageRef {
+                plugin_id: "community.netease".to_owned(),
+                plugin_name: "网易云音乐".to_owned(),
+                page_id: "home".to_owned(),
+                title: "首页".to_owned(),
+                icon: Some("home".to_owned()),
+            },
+            PluginPageRef {
+                plugin_id: "community.netease".to_owned(),
+                plugin_name: "网易云音乐".to_owned(),
+                page_id: "library".to_owned(),
+                title: "我的歌单".to_owned(),
+                icon: Some("library".to_owned()),
+            },
+        ]
+    }
+
+    fn netease_source(pages: Vec<PluginPageRef>) -> MusicSourceInfo {
+        MusicSourceInfo {
+            plugin_id: "community.netease".to_owned(),
+            name: "网易云音乐".to_owned(),
+            description: Some("网易云音源".to_owned()),
+            icon_path: None,
+            accent_color: None,
+            connected: true,
+            supports_auth: true,
+            status_summary: "已登录".to_owned(),
+            account_name: Some("测试账号".to_owned()),
+            avatar_url: None,
+            pages,
+        }
+    }
+
+    #[test]
+    fn seeded_startup_lands_directly_on_remembered_plugin_subpage_without_local_flash() {
+        let mut shell = shell_for_history();
+        let settings = crate::settings::Settings {
+            active_source: MusicSource::Plugin {
+                plugin_id: "community.netease".to_owned(),
+            },
+            plugin_last_pages: std::collections::BTreeMap::from([(
+                "community.netease".to_owned(),
+                "library".to_owned(),
+            )]),
+            ..Default::default()
+        };
+
+        let pages = netease_pages();
+        let sources = vec![netease_source(pages.clone())];
+
+        shell.apply_settings_state(&settings, pages.clone(), sources.clone());
+        assert_eq!(
+            shell.active_source(),
+            &MusicSource::Plugin {
+                plugin_id: "community.netease".to_owned(),
+            }
+        );
+        assert_eq!(shell.nav_section(), NavSection::PluginPage);
+        assert_eq!(
+            shell.active_plugin_page_key(),
+            Some(("community.netease".to_owned(), "library".to_owned()))
+        );
+        assert_eq!(shell.take_source_persist_request(), None);
+
+        // 后台刷新带回与播种一致的目录时，不产生冗余变更通知，也不切回第一页。
+        let changed = shell.apply_plugin_catalog(pages, sources);
+        assert!(!changed);
+        assert_eq!(shell.nav_section(), NavSection::PluginPage);
+        assert_eq!(
+            shell.active_plugin_page_key(),
+            Some(("community.netease".to_owned(), "library".to_owned()))
+        );
+
+        // 若随后处于安全模式或插件暂时停用，平滑回退到本地首页，但不把本地写回设置覆盖上次音源偏好。
+        let fallback_changed = shell.apply_plugin_catalog(Vec::new(), Vec::new());
+        assert!(fallback_changed);
+        assert_eq!(shell.active_source(), &MusicSource::Local);
+        assert_eq!(shell.nav_section(), NavSection::Home);
+        assert_eq!(shell.take_source_persist_request(), None);
+    }
+
+    #[test]
+    fn unseeded_startup_restores_remembered_subpage_when_catalog_arrives() {
+        let mut shell = shell_for_history();
+        let settings = crate::settings::Settings {
+            active_source: MusicSource::Plugin {
+                plugin_id: "community.netease".to_owned(),
+            },
+            plugin_last_pages: std::collections::BTreeMap::from([(
+                "community.netease".to_owned(),
+                "library".to_owned(),
+            )]),
+            ..Default::default()
+        };
+
+        // 首次升级尚无页面缓存：先按 pending_source 暂留默认页，待真实目录到达后直落记住的子页。
+        shell.apply_settings_state(&settings, Vec::new(), Vec::new());
+        assert_eq!(shell.active_source(), &MusicSource::Local);
+        assert_eq!(shell.nav_section(), settings.default_view);
+
+        let pages = netease_pages();
+        let sources = vec![netease_source(pages.clone())];
+        let changed = shell.apply_plugin_catalog(pages, sources);
+        assert!(changed);
+        assert_eq!(
+            shell.active_source(),
+            &MusicSource::Plugin {
+                plugin_id: "community.netease".to_owned(),
+            }
+        );
+        assert_eq!(shell.nav_section(), NavSection::PluginPage);
+        assert_eq!(
+            shell.active_plugin_page_key(),
+            Some(("community.netease".to_owned(), "library".to_owned()))
         );
     }
 }

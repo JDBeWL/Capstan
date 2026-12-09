@@ -20,12 +20,9 @@ use super::nav::{
 use super::{Sidebar, SidebarFrame};
 
 const SIDEBAR_PAD: f32 = theme::GAP_MD;
-const SIDEBAR_TOP_PAD: f32 = theme::GAP_SM;
-const BRAND_H: f32 = 36.0;
-const TOP_GAP: f32 = theme::GAP_SM;
-const SOURCE_CARD_H: f32 = 46.0;
-const SOURCE_FOOTER_PAD_Y: f32 = 10.0;
-const ICONS_TOP_PAD: f32 = 10.0;
+const SOURCE_CARD_H: f32 = 40.0;
+const SOURCE_FOOTER_PAD_Y: f32 = 8.0;
+const ICONS_TOP_PAD: f32 = theme::GUTTER;
 const SOURCE_POPOVER_GAP: f32 = 6.0;
 
 /// 音源切换浮层的左下角锚点（`left`, `bottom`），展开态紧贴底部来源卡片上方、图标态贴靠图标条右侧底部。
@@ -45,31 +42,14 @@ pub(crate) fn source_popover_origin(state: SidebarState) -> (f32, f32) {
 }
 
 impl Sidebar {
-    /// 展开态（232px）完整导航侧栏。
+    /// 展开态（232px）导航侧栏；品牌字标与搜索框已移至顶栏，侧栏直接展示主导航与底部工具区。
     pub(super) fn render_expanded(
         &self,
         frame: &SidebarFrame,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let search_w = (frame.state.width() - 2.0 * SIDEBAR_PAD).max(120.0);
-
-        let top = div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap(px(TOP_GAP))
-            .px(px(SIDEBAR_PAD))
-            .pt(px(SIDEBAR_TOP_PAD))
-            .pb(px(10.))
-            .child(brand_row())
-            .child(
-                self.search.clone().cached(
-                    StyleRefinement::default()
-                        .w(px(search_w))
-                        .h(px(theme::SEARCH_H)),
-                ),
-            );
+        let plain = theme::is_plain();
 
         let middle = match frame.active_source.plugin_id() {
             Some(plugin_id) => self.remote_nav_section(
@@ -87,7 +67,8 @@ impl Sidebar {
         let source_footer = div()
             .flex_none()
             .px(px(SIDEBAR_PAD))
-            .py(px(SOURCE_FOOTER_PAD_Y))
+            .pt(px(if plain { 2.0 } else { SOURCE_FOOTER_PAD_Y }))
+            .pb(px(SOURCE_FOOTER_PAD_Y))
             .child(source_switcher_card(
                 &frame.active_source,
                 frame.source_info.as_ref(),
@@ -103,15 +84,15 @@ impl Sidebar {
             .h_full()
             .flex()
             .flex_col()
-            .bg(theme::window_base())
-            .border_r_1()
-            .border_color(theme::border())
-            .child(top)
-            .child(sidebar_divider())
+            .bg(theme::sidebar_bg())
+            // 默认主题下右侧内嵌圆角画布自带表面层级，侧栏不再叠加硬边线。
+            .when(!plain, |col| {
+                col.border_r_1().border_color(theme::border())
+            })
             .child(middle)
-            .child(sidebar_divider())
+            .when(!plain, |col| col.child(sidebar_divider()))
             .child(bottom)
-            .child(sidebar_divider())
+            .when(!plain, |col| col.child(sidebar_divider()))
             .child(source_footer)
             .into_any_element()
     }
@@ -199,17 +180,17 @@ impl Sidebar {
                 },
             ));
 
+        let top_pad = if theme::is_plain() { 2.0 } else { 10.0 };
         div()
             .id("side-nav-scroll")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .px(px(SIDEBAR_PAD))
-            .pt(px(10.))
+            .pt(px(top_pad))
             .pb(px(8.))
             .flex()
             .flex_col()
-            .child(section_caption("Navigate", "浏览"))
             .child(rail)
             .into_any_element()
     }
@@ -224,7 +205,6 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let source_name = source_info.map_or(plugin_id, |info| info.name.as_str());
         let pages: Vec<PluginPageRef> = source_info
             .map(|info| info.pages.clone())
             .unwrap_or_default();
@@ -233,16 +213,16 @@ impl Sidebar {
             let needs_auth = source_info.is_some_and(|info| info.supports_auth && !info.connected);
             let target_id = plugin_id.to_owned();
             let shell = self.shell.clone();
+            let top_pad = if theme::is_plain() { 2.0 } else { 10.0 };
             return div()
                 .flex_1()
                 .min_h_0()
                 .px(px(SIDEBAR_PAD))
-                .pt(px(10.))
+                .pt(px(top_pad))
                 .pb(px(8.))
                 .flex()
                 .flex_col()
                 .gap(px(theme::GAP_SM))
-                .child(section_caption("Source", source_name))
                 .child(
                     div()
                         .px(px(10.))
@@ -338,17 +318,17 @@ impl Sidebar {
             ));
         }
 
+        let top_pad = if theme::is_plain() { 2.0 } else { 10.0 };
         div()
             .id("side-nav-scroll")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .px(px(SIDEBAR_PAD))
-            .pt(px(10.))
+            .pt(px(top_pad))
             .pb(px(8.))
             .flex()
             .flex_col()
-            .child(section_caption("Source", source_name))
             .child(rail)
             .into_any_element()
     }
@@ -359,11 +339,13 @@ impl Sidebar {
         let plugins_shell = self.shell.clone();
         let settings_shell = self.shell.clone();
         let settings_library = self.library.clone();
+        let plain = theme::is_plain();
 
         div()
             .flex_none()
             .px(px(SIDEBAR_PAD))
-            .py(px(8.))
+            .pt(px(8.))
+            .pb(px(if plain { 4.0 } else { 8.0 }))
             .flex()
             .flex_col()
             .gap(px(NAV_GAP))
@@ -412,21 +394,25 @@ impl Sidebar {
             frame.switcher_open,
             self.shell.clone(),
         );
-        let search_shell = self.shell.clone();
-        let search_library = self.library.clone();
-        let search_box = self.search.clone();
-        let search_btn = icon_tile(
-            "side-icon-search",
-            Glyph::Search,
-            "搜索".to_owned(),
-            frame.nav == NavSection::Search,
-            true,
-            false,
-            move |_, window, cx| {
-                crate::shell::go_to(NavSection::Search, &search_shell, &search_library, cx);
-                search_box.update(cx, |search, cx| search.focus(window, cx));
-            },
-        );
+        let show_icon_search =
+            !crate::components::top_bar::top_bar_shows_search(frame.window_width);
+        let search_btn = show_icon_search.then(|| {
+            let search_shell = self.shell.clone();
+            let search_library = self.library.clone();
+            let search_box = self.search.clone();
+            icon_tile(
+                "side-icon-search",
+                Glyph::Search,
+                "搜索".to_owned(),
+                frame.nav == NavSection::Search,
+                true,
+                false,
+                move |_, window, cx| {
+                    crate::shell::go_to(NavSection::Search, &search_shell, &search_library, cx);
+                    search_box.update(cx, |search, cx| search.focus(window, cx));
+                },
+            )
+        });
 
         let middle = match frame.active_source.plugin_id() {
             Some(plugin_id) => self.remote_icon_rail(
@@ -449,6 +435,8 @@ impl Sidebar {
         let settings_shell = self.shell.clone();
         let settings_library = self.library.clone();
 
+        let plain = theme::is_plain();
+
         div()
             .flex_none()
             .w(px(frame.state.width()))
@@ -456,21 +444,29 @@ impl Sidebar {
             .flex()
             .flex_col()
             .items_center()
-            .py(px(ICONS_TOP_PAD))
-            .bg(theme::window_base())
-            .border_r_1()
-            .border_color(theme::border())
-            .child(search_btn)
-            .child(icon_divider())
+            // 顶部微留 4px 与右侧卡片上缘保持呼吸感，底部与卡片下槽（8px）齐平。
+            .pt(px(if plain { 4.0 } else { ICONS_TOP_PAD }))
+            .pb(px(ICONS_TOP_PAD))
+            .bg(theme::sidebar_bg())
+            .when(!plain, |col| {
+                col.border_r_1().border_color(theme::border())
+            })
+            .when_some(search_btn, |col, btn| {
+                col.child(btn).child(if plain {
+                    div().flex_none().h(px(theme::GAP_SM)).into_any_element()
+                } else {
+                    icon_divider()
+                })
+            })
             .child(middle)
-            .child(icon_divider())
+            .when(!plain, |col| col.child(icon_divider()))
             .child(
                 div()
                     .flex_none()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(px(NAV_GAP))
                     .child(icon_tile(
                         "side-icon-plugins",
                         Glyph::Plugins,
@@ -502,7 +498,11 @@ impl Sidebar {
                         },
                     )),
             )
-            .child(icon_divider())
+            .child(if plain {
+                div().flex_none().h(px(NAV_GAP)).into_any_element()
+            } else {
+                icon_divider()
+            })
             .child(source_trigger)
             .into_any_element()
     }
@@ -690,7 +690,8 @@ impl Sidebar {
     }
 }
 
-/// 展开态底部的「音乐来源」切换胶囊，已登录时展示用户头像与来源角标，其余回退品牌图标。
+/// 展开态底部的「音乐来源」切换入口：已登录时单行展示头像（带来源角标）与账号名，
+/// 未登录或本地曲库时回退来源名称与状态摘要；默认主题采用无边框轻交互行。
 fn source_switcher_card(
     active: &MusicSource,
     info: Option<&MusicSourceInfo>,
@@ -699,43 +700,106 @@ fn source_switcher_card(
     open: bool,
     shell: Entity<ShellEntity>,
 ) -> AnyElement {
-    let bg = if open {
+    let plain = theme::is_plain();
+    let bg = if plain {
+        if open {
+            theme::sidebar_hover()
+        } else {
+            theme::transparent()
+        }
+    } else if open {
         theme::elevated()
-    } else if theme::is_plain() {
-        theme::sunken()
     } else {
         theme::panel()
+    };
+    // 头像角标外环需要不透明底色遮住头像边缘；默认主题与侧栏同色，工业与贴图沿用卡片底色。
+    let ring_bg = if plain {
+        theme::sidebar_bg()
+    } else {
+        bg
     };
 
     let (leading, name, subtitle, tip) =
         if let (MusicSource::Plugin { .. }, Some(source)) = (active, info) {
-            (
-                plugin_source_visual(source, avatar, 28.0, 7.0, bg),
-                source.name.clone(),
-                source.status_summary.clone(),
-                format!("当前来源：{} · 点击切换音乐来源", source.name),
-            )
-        } else {
-            let sub = if track_count > 0 {
-                format!("{} 首曲目", thousands(track_count))
+            let account = source
+                .connected
+                .then(|| source.account_name.as_deref().map(str::trim))
+                .flatten()
+                .filter(|account| !account.is_empty());
+            let (title, sub, tip) = if let Some(account) = account {
+                (
+                    account.to_owned(),
+                    None,
+                    format!("{account}（{}）· 点击切换音乐来源", source.name),
+                )
             } else {
-                "本地曲库".to_owned()
+                let status = source.status_summary.trim();
+                (
+                    source.name.clone(),
+                    (!status.is_empty()).then(|| status.to_owned()),
+                    format!("当前来源：{} · 点击切换音乐来源", source.name),
+                )
             };
             (
-                local_source_icon(28.0, 7.0),
+                plugin_source_visual(source, avatar, 26.0, 7.0, ring_bg),
+                title,
+                sub,
+                tip,
+            )
+        } else {
+            let sub = (track_count > 0).then(|| format!("{} 首曲目", thousands(track_count)));
+            (
+                local_source_icon(26.0, 7.0),
                 "本地音乐".to_owned(),
                 sub,
                 "当前来源：本地音乐 · 点击切换音乐来源".to_owned(),
             )
         };
 
-    div()
+    let label_block = if let Some(subtitle) = subtitle {
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(theme::FONT_BODY))
+                    .font_weight(theme::WEIGHT_BUTTON)
+                    .text_color(theme::text())
+                    .child(name),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(theme::FONT_MICRO + 1.0))
+                    .text_color(theme::text_muted())
+                    .child(subtitle),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_size(px(theme::FONT_BODY))
+            .font_weight(theme::WEIGHT_BUTTON)
+            .text_color(theme::text())
+            .child(name)
+            .into_any_element()
+    };
+
+    let mut card = div()
         .id("side-source-switcher")
         .relative()
         .flex_none()
         .w_full()
         .h(px(SOURCE_CARD_H))
-        .px(px(10.))
+        .px(px(theme::GAP_MD))
         .rounded(px(theme::radius_sm()))
         .flex()
         .items_center()
@@ -743,59 +807,42 @@ fn source_switcher_card(
         .cursor_pointer()
         .role(Role::Button)
         .aria_label("切换音乐来源")
-        .bg(bg)
-        .border_1()
-        .border_color(if open {
-            theme::border_strong()
-        } else {
-            theme::border()
-        })
-        .hover(|style| {
-            style
-                .bg(theme::elevated())
-                .border_color(theme::border_strong())
-        })
-        .on_click(move |_, _, cx| {
-            shell.update(cx, ShellEntity::toggle_source_switcher);
-        })
-        .tooltip(tooltip::builder(tip))
-        .child(leading)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(1.))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(theme::FONT_BODY))
-                        .font_weight(theme::WEIGHT_BUTTON)
-                        .text_color(theme::text())
-                        .child(name),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(theme::FONT_MICRO + 1.0))
-                        .text_color(theme::text_muted())
-                        .child(subtitle),
-                ),
-        )
-        .child(
-            div()
-                .flex_none()
-                .text_color(theme::text_muted())
-                .child(icon_inherit(Glyph::ChevronsUpDown, 14.)),
-        )
-        .child(crate::common::ornament::cut_br(
-            theme::CUT_SM,
-            theme::window_base(),
-        ))
-        .into_any_element()
+        .bg(bg);
+
+    if plain {
+        card = card.hover(|style| style.bg(theme::sidebar_hover()));
+    } else {
+        card = card
+            .border_1()
+            .border_color(if open {
+                theme::border_strong()
+            } else {
+                theme::border()
+            })
+            .hover(|style| {
+                style
+                    .bg(theme::elevated())
+                    .border_color(theme::border_strong())
+            });
+    }
+
+    card.on_click(move |_, _, cx| {
+        shell.update(cx, ShellEntity::toggle_source_switcher);
+    })
+    .tooltip(tooltip::builder(tip))
+    .child(leading)
+    .child(label_block)
+    .child(
+        div()
+            .flex_none()
+            .text_color(theme::text_faint())
+            .child(icon_inherit(Glyph::ChevronsUpDown, 14.)),
+    )
+    .child(crate::common::ornament::cut_br(
+        theme::CUT_SM,
+        theme::window_base(),
+    ))
+    .into_any_element()
 }
 
 /// 图标态底部的「音乐来源」切换图标按钮。
@@ -806,18 +853,30 @@ fn icon_source_button(
     open: bool,
     shell: Entity<ShellEntity>,
 ) -> AnyElement {
-    let ring_bg = if open {
+    let plain = theme::is_plain();
+    let ring_bg = if plain {
+        theme::sidebar_bg()
+    } else if open {
         theme::elevated()
     } else {
         theme::window_base()
     };
     let (leading, tip) = if let (MusicSource::Plugin { .. }, Some(source)) = (active, info) {
-        (
-            plugin_source_visual(source, avatar, 28.0, 7.0, ring_bg),
-            format!(
+        let account = source
+            .connected
+            .then(|| source.account_name.as_deref().map(str::trim))
+            .flatten()
+            .filter(|account| !account.is_empty());
+        let tip = match account {
+            Some(account) => format!("{account}（{}）· 点击切换", source.name),
+            None => format!(
                 "当前来源：{}（{}）· 点击切换",
                 source.name, source.status_summary
             ),
+        };
+        (
+            plugin_source_visual(source, avatar, 26.0, 7.0, ring_bg),
+            tip,
         )
     } else {
         (
@@ -826,7 +885,7 @@ fn icon_source_button(
         )
     };
 
-    div()
+    let mut btn = div()
         .id("side-icon-source")
         .flex_none()
         .size(px(ICON_TILE))
@@ -838,46 +897,30 @@ fn icon_source_button(
         .role(Role::Button)
         .aria_label("切换音乐来源")
         .bg(if open {
-            theme::elevated()
+            theme::sidebar_hover()
         } else {
             theme::transparent()
-        })
-        .border_1()
-        .border_color(if open {
-            theme::border_strong()
-        } else {
-            theme::transparent()
-        })
-        .hover(|style| style.bg(theme::elevated()).border_color(theme::border()))
-        .on_click(move |_, _, cx| {
-            shell.update(cx, ShellEntity::toggle_source_switcher);
-        })
-        .tooltip(tooltip::builder(tip))
-        .child(leading)
-        .into_any_element()
-}
+        });
 
-/// 导航分区轻标题；默认主题使用安静小字，工业与贴图主题沿用眉标样式。
-fn section_caption(english: &str, label: &str) -> AnyElement {
-    let inner = if theme::is_plain() {
-        div()
-            .min_w_0()
-            .truncate()
-            .text_size(px(theme::FONT_CAPTION - 1.0))
-            .font_weight(theme::WEIGHT_BUTTON)
-            .text_color(theme::text_faint())
-            .child(label.to_owned())
-            .into_any_element()
+    if plain {
+        btn = btn.hover(|style| style.bg(theme::sidebar_hover()));
     } else {
-        crate::common::section::eyebrow(english).into_any_element()
-    };
+        btn = btn
+            .border_1()
+            .border_color(if open {
+                theme::border_strong()
+            } else {
+                theme::transparent()
+            })
+            .hover(|style| style.bg(theme::elevated()).border_color(theme::border()));
+    }
 
-    div()
-        .flex_none()
-        .px(px(theme::GAP_MD))
-        .pb(px(6.))
-        .child(inner)
-        .into_any_element()
+    btn.on_click(move |_, _, cx| {
+        shell.update(cx, ShellEntity::toggle_source_switcher);
+    })
+    .tooltip(tooltip::builder(tip))
+    .child(leading)
+    .into_any_element()
 }
 
 fn sidebar_divider() -> AnyElement {
@@ -916,12 +959,12 @@ fn icon_divider() -> AnyElement {
 /// 品牌 C。GPUI 只取 SVG 的 alpha 蒙版，填色由 `text_color` 决定；
 /// 内径收到 46，让 14px 下的环宽对齐 19px 字标。
 const BRAND_C_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 -1 178 178"><path d="M162.628 134.633A88 88 0 1 1 162.628 41.367L127.010 63.624A46 46 0 1 0 127.010 112.376Z"/></svg>"#;
-const BRAND_C_SIZE: f32 = 14.0;
-const BRAND_DOT: f32 = 3.8;
+const BRAND_C_SIZE: f32 = 13.5;
+const BRAND_DOT: f32 = 3.6;
 
-fn brand_mark() -> impl IntoElement {
-    let dot_center = BRAND_C_SIZE * 169.0 / 178.0;
-    let dot_offset = dot_center - BRAND_DOT / 2.0 - BRAND_C_SIZE;
+fn brand_mark_sized(c_size: f32, dot: f32) -> impl IntoElement {
+    let dot_center = c_size * 169.0 / 178.0;
+    let dot_offset = dot_center - dot / 2.0 - c_size;
 
     div()
         .flex_none()
@@ -930,14 +973,14 @@ fn brand_mark() -> impl IntoElement {
         .child(
             Icon::default()
                 .data(BRAND_C_SVG.as_bytes())
-                .with_size(px(BRAND_C_SIZE))
+                .with_size(px(c_size))
                 .text_color(theme::text()),
         )
         .child(
             div()
                 .flex_none()
                 .ml(px(dot_offset))
-                .size(px(BRAND_DOT))
+                .size(px(dot))
                 .rounded(px(theme::radius_pill()))
                 .bg(if theme::is_textured() {
                     theme::cyan()
@@ -947,24 +990,40 @@ fn brand_mark() -> impl IntoElement {
         )
 }
 
-/// 侧栏顶部字标。贴图主题仅在右侧展示当前变体名牌，不在字标左侧绘制徽章图标。
-fn brand_row() -> AnyElement {
+fn brand_mark() -> impl IntoElement {
+    brand_mark_sized(BRAND_C_SIZE, BRAND_DOT)
+}
+
+/// 折叠态左上角的品牌 C 标（带强调色圆点），作为图标栏顶部的视觉锚点。
+pub(crate) fn brand_badge() -> AnyElement {
+    div()
+        .flex_none()
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(brand_mark_sized(17.0, 4.4))
+        .into_any_element()
+}
+
+/// 侧栏顶部字标，现随侧栏通高排布于顶栏左段；贴图主题在右侧展示当前变体名牌。
+pub(crate) fn brand_row() -> AnyElement {
     let shittim = crate::common::shittim_assets::available(
         crate::common::shittim_assets::AssetId::NavigatorBg,
     );
 
     div()
         .flex_none()
-        .h(px(BRAND_H))
+        .h_full()
         .flex()
         .items_center()
         .gap(px(0.))
-        .px(px(4.))
+        .pl(px(4.))
         .child(brand_mark())
         .child(
             div()
                 .font(theme::label_font())
-                .text_size(px(19.))
+                .text_size(px(18.))
                 .font_weight(FontWeight::EXTRA_BOLD)
                 .text_color(theme::text())
                 .child("APSTAN"),
@@ -973,9 +1032,9 @@ fn brand_row() -> AnyElement {
             row.child(
                 div()
                     .relative()
-                    .ml_auto()
-                    .h(px(22.))
-                    .px(px(10.))
+                    .ml(px(8.))
+                    .h(px(20.))
+                    .px(px(8.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -986,7 +1045,7 @@ fn brand_row() -> AnyElement {
                     .child(
                         div()
                             .relative()
-                            .text_size(px(theme::FONT_CAPTION))
+                            .text_size(px(theme::FONT_CAPTION - 1.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text_on_accent())
                             .child(theme::variant_label().unwrap_or_else(|| "RECENT".to_owned())),

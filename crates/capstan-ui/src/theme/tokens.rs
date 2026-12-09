@@ -361,8 +361,8 @@ pub const GAP_XL: f32 = 24.0;
 /// 引擎播不了的曲目在列表里压暗到此值。
 pub const UNPLAYABLE_OPACITY: f32 = 0.5;
 
-/// 顶部栏高度。
-pub const TOP_BAR_H: f32 = 48.0;
+/// 顶部栏高度。容纳居中的搜索胶囊与窗口控件。
+pub const TOP_BAR_H: f32 = 46.0;
 /// 底栏高度。窄窗口只换排布，不再加高。
 pub const BOTTOM_BAR_H: f32 = 64.0;
 /// 主内容区最大阅读宽度，兼顾 1080p 满铺与 2K/4K 宽屏的居中比例。
@@ -371,9 +371,9 @@ pub const CONTENT_MAX_W: f32 = 1760.0;
 /// 页面内容的左右边距。页头、区块与卡片共用这一条竖线。
 pub const PAGE_PAD: f32 = GAP_XL;
 
-/// 侧边导航展开宽度。
+/// 侧边导航展开与图标态宽度。图标态 52px = 左 8px + 36px 图标格 + 右 8px，与内嵌卡片 8px 外槽同模数。
 pub const SIDEBAR_W: f32 = 232.0;
-pub const SIDEBAR_ICON_W: f32 = 64.0;
+pub const SIDEBAR_ICON_W: f32 = 52.0;
 /// 导航项高度，容得下英文眉标 + 中文两行。
 pub const SIDEBAR_ITEM_H: f32 = 48.0;
 pub const SIDEBAR_INDICATOR_W: f32 = 4.0;

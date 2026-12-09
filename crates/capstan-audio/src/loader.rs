@@ -15,6 +15,13 @@ use crate::error::{AudioError, Result};
 use crate::mix::{MixPlan, NextTrack};
 use crate::net::MediaInput;
 use crate::pipeline::{PreparedNext, PreparedTrack};
+use crate::progressive::{PrepareToken, ProgressiveAbort, ProgressiveDownload};
+
+pub(crate) struct PreparedLoad {
+    pub(crate) track: PreparedTrack,
+    pub(crate) download: Option<Arc<ProgressiveDownload>>,
+    pub(crate) reader_abort: Option<ProgressiveAbort>,
+}
 
 pub(crate) enum LoadRequest {
     Load {
@@ -44,15 +51,19 @@ pub(crate) enum LoadRequest {
 }
 
 pub(crate) enum LoadResponse {
+    Buffering {
+        generation: u64,
+        ratio: f32,
+    },
     Loaded {
         generation: u64,
         input: MediaInput,
         autoplay: bool,
-        result: Result<Box<PreparedTrack>>,
+        result: Result<Box<PreparedLoad>>,
     },
     Sought {
         generation: u64,
-        result: Result<Box<PreparedTrack>>,
+        result: Result<Box<PreparedLoad>>,
     },
     Preloaded {
         generation: u64,
@@ -153,8 +164,20 @@ pub(crate) fn prepare_input(
     input: &MediaInput,
     start: Duration,
     cancel: Option<&dyn Fn() -> bool>,
-) -> Result<PreparedTrack> {
-    let mut decoder = TrackDecoder::open_input_cancel(input, cancel)?;
+    on_progress: Option<&dyn Fn(f32)>,
+) -> Result<PreparedLoad> {
+    prepare_input_with_token(input, start, cancel, on_progress, None)
+}
+
+fn prepare_input_with_token(
+    input: &MediaInput,
+    start: Duration,
+    cancel: Option<&dyn Fn() -> bool>,
+    on_progress: Option<&dyn Fn(f32)>,
+    prepare_token: Option<PrepareToken>,
+) -> Result<PreparedLoad> {
+    let (mut decoder, download, reader_abort) =
+        TrackDecoder::open_input_progressive(input, cancel, on_progress, prepare_token)?;
     let duration = decoder.total_duration().unwrap_or(Duration::ZERO);
     let target = if input.is_live() {
         Duration::ZERO
@@ -163,27 +186,44 @@ pub(crate) fn prepare_input(
     } else {
         start
     };
-    if !target.is_zero() {
-        decoder.seek(target)?;
+    if !target.is_zero()
+        && let Err(err) = decoder.seek(target)
+    {
+        if let Some(abort) = &reader_abort {
+            abort.abort();
+        }
+        return Err(err);
     }
-    decoder.prefill()?;
-    Ok(PreparedTrack {
-        path: input.display_path(),
-        decoder,
-        duration,
-        start: target,
+    if let Err(err) = decoder.prefill() {
+        if let Some(abort) = &reader_abort {
+            abort.abort();
+        }
+        return Err(err);
+    }
+    if let Some(abort) = &reader_abort {
+        abort.finish_prepare();
+    }
+    Ok(PreparedLoad {
+        track: PreparedTrack {
+            path: input.display_path(),
+            decoder,
+            duration,
+            start: target,
+        },
+        download,
+        reader_abort,
     })
 }
 
 fn prepare_track(path: &Path, start: Duration) -> Result<PreparedTrack> {
-    prepare_input(&MediaInput::local(path), start, None)
+    prepare_input(&MediaInput::local(path), start, None, None).map(|loaded| loaded.track)
 }
 
 fn run_loader(
     rx: &Receiver<LoadRequest>,
     tx: &Sender<LoadResponse>,
-    latest_load: &AtomicU64,
-    latest_preload: &AtomicU64,
+    latest_load: &Arc<AtomicU64>,
+    latest_preload: &Arc<AtomicU64>,
 ) {
     while let Ok(request) = rx.recv() {
         match request {
@@ -199,8 +239,26 @@ fn run_loader(
                 // 把世代检查传给下载层：切歌或退出时正在进行的远程缓存下载能立刻中断，
                 // 不必等 300s/600s 超时。
                 let cancel = || latest_load.load(Ordering::Acquire) != generation;
-                let result = prepare_input(&input, start, Some(&cancel)).map(Box::new);
+                let progress = |ratio: f32| {
+                    if latest_load.load(Ordering::Acquire) == generation {
+                        let _ = tx.send(LoadResponse::Buffering { generation, ratio });
+                    }
+                };
+                let token = PrepareToken::new(Arc::clone(latest_load), generation);
+                let result = prepare_input_with_token(
+                    &input,
+                    start,
+                    Some(&cancel),
+                    Some(&progress),
+                    Some(token),
+                )
+                .map(Box::new);
                 if latest_load.load(Ordering::Acquire) != generation {
+                    if let Ok(loaded) = result
+                        && let Some(abort) = &loaded.reader_abort
+                    {
+                        abort.abort();
+                    }
                     continue;
                 }
                 let _ = tx.send(LoadResponse::Loaded {
@@ -219,8 +277,16 @@ fn run_loader(
                     continue;
                 }
                 let cancel = || latest_load.load(Ordering::Acquire) != generation;
-                let result = prepare_input(&input, position, Some(&cancel)).map(Box::new);
+                let token = PrepareToken::new(Arc::clone(latest_load), generation);
+                let result =
+                    prepare_input_with_token(&input, position, Some(&cancel), None, Some(token))
+                        .map(Box::new);
                 if latest_load.load(Ordering::Acquire) != generation {
+                    if let Ok(loaded) = result
+                        && let Some(abort) = &loaded.reader_abort
+                    {
+                        abort.abort();
+                    }
                     continue;
                 }
                 let _ = tx.send(LoadResponse::Sought { generation, result });
@@ -236,13 +302,27 @@ fn run_loader(
                 }
                 // 预载同样要能随切歌/退出中断：远程流的下载会阻塞在解码器里。
                 let cancel = || latest_preload.load(Ordering::Acquire) != generation;
+                let token = PrepareToken::new(Arc::clone(latest_preload), generation);
                 // 有完整媒体入口时按入口打开，保留请求头、格式提示与续签回调；
                 // 只有旧调用方未提供入口时才退回本地路径。
                 let result = match next.input.as_ref() {
-                    Some(input) => prepare_input(input, in_start, Some(&cancel)),
-                    None => prepare_input(&MediaInput::local(&next.path), in_start, Some(&cancel)),
+                    Some(input) => prepare_input_with_token(
+                        input,
+                        in_start,
+                        Some(&cancel),
+                        None,
+                        Some(token),
+                    ),
+                    None => prepare_input_with_token(
+                        &MediaInput::local(&next.path),
+                        in_start,
+                        Some(&cancel),
+                        None,
+                        Some(token),
+                    ),
                 }
-                .map(|prepared| {
+                .map(|loaded| {
+                    let prepared = loaded.track;
                     Box::new(PreparedNext {
                         next,
                         decoder: prepared.decoder,

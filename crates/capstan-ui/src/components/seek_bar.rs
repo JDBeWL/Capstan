@@ -67,7 +67,7 @@ impl SeekBar {
 
 impl Render for SeekBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (playing_ratio, position, duration, mixing, live, buffering) = {
+        let (playing_ratio, position, duration, mixing, live, buffering, buffered_ratio) = {
             let playback = self.playback.read(cx);
             (
                 playback.progress(),
@@ -76,6 +76,7 @@ impl Render for SeekBar {
                 playback.is_mixing() && playback.is_playing(),
                 playback.is_live(),
                 playback.is_buffering(),
+                playback.buffered_ratio(),
             )
         };
         let reduce = cx.reduce_motion();
@@ -156,6 +157,21 @@ impl Render for SeekBar {
                     .w_full()
                     .h(px(track_height))
                     .bg(theme::border_soft())
+                    // 边缓冲边播放期间，在已播进度条下方铺一层淡色已缓冲进度，下满转正后自然隐去。
+                    .when_some(
+                        buffered_ratio.filter(|&buffered| !live && buffered > 0.0 && buffered < 1.0),
+                        |track, buffered| {
+                            track.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .h_full()
+                                    .w(relative(buffered.clamp(0.0, 1.0)))
+                                    .bg(theme::text_muted().opacity(0.42)),
+                            )
+                        },
+                    )
                     // 混音期换成前曲强调色到后曲薄荷青的双色轨，结束后淡回单色。
                     .child(
                         div()

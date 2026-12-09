@@ -471,24 +471,66 @@ impl LibraryEntity {
 
     /// 把当前显式队列写盘。`queue()` 为 `None`（跟着曲库走）时写 `null`。
     /// 队列变化的每个出口都要调一次，重启后接回这条队列。
+    /// 插件临时队列单独落盘在 `plugin-queue.json`，不覆写本地 `queue.json`；
+    /// 切回本地队列时同步清除 `plugin-queue.json`。
     fn persist_queue(&self) {
         if self.catalog_state.loading.get() {
             return;
         }
-        // 插件临时队列里的远程曲目没有本地路径；写盘会用空路径覆盖原本的本地队列。
+        // 插件临时队列里的远程曲目没有本地路径；单独落盘以保护原本的本地队列，同时支持重启恢复。
         if self
             .playlist
             .queue()
             .is_some_and(|ids| ids.iter().any(|id| self.track_is_remote(*id)))
         {
+            self.persist_plugin_queue();
             return;
         }
+        crate::queue_store::save_plugin_queue(None);
         let paths = self.playlist.queue().map(|ids| {
             ids.iter()
                 .filter_map(|id| self.playlist.by_id(*id).map(|track| track.path.clone()))
                 .collect::<Vec<_>>()
         });
         crate::queue_store::save(paths);
+    }
+
+    /// 把当前插件队列的展示快照、顺序与光标写入 `plugin-queue.json`。
+    pub(super) fn persist_plugin_queue(&self) {
+        if self.catalog_state.loading.get() {
+            return;
+        }
+        let Some(ids) = self.playlist.queue() else {
+            return;
+        };
+        let tracks: Vec<Track> = ids
+            .iter()
+            .filter_map(|id| self.playlist.by_id(*id))
+            .filter(|track| track.plugin_origin().is_some())
+            .cloned()
+            .collect();
+        if tracks.is_empty() {
+            crate::queue_store::save_plugin_queue(None);
+            return;
+        }
+        let order: Vec<TrackId> = self.playlist.order().to_vec();
+        let current_id = self
+            .queue_state
+            .now_playing
+            .get()
+            .or_else(|| self.playlist.current_id());
+        crate::queue_store::save_plugin_queue(Some(crate::queue_store::StoredPluginQueue {
+            tracks,
+            order,
+            current_id,
+        }));
+    }
+
+    /// 退出前同步一次插件队列最新光标与顺序（仅当当前激活队列为插件队列时写入）。
+    pub fn flush_plugin_queue_snapshot(&self) {
+        if self.is_remote_queue_active() {
+            self.persist_plugin_queue();
+        }
     }
 
     /// 把智能混排产出的**播放顺序**写盘。`order` 是混排后实际走的那一份，`queue` 只是它的来源。

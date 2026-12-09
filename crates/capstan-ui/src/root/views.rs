@@ -205,7 +205,15 @@ pub(super) fn build_views(
             cx,
         )
     });
-    let top_bar = cx.new(|cx| TopBar::new(shell.clone(), library.clone(), settings.clone(), cx));
+    let top_bar = cx.new(|cx| {
+        TopBar::new(
+            shell.clone(),
+            library.clone(),
+            settings.clone(),
+            search.clone(),
+            cx,
+        )
+    });
     let plugin_center = cx.new(|cx| {
         PluginCenterView::new(
             plugin_host.cloned(),

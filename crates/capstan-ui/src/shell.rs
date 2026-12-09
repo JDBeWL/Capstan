@@ -4,6 +4,7 @@
 mod layout;
 mod nav;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::entities::Scope;
@@ -112,6 +113,10 @@ pub struct ShellEntity {
     active_source: MusicSource,
     /// 启动时从 `settings.json` 读入的待恢复音源插件 ID；首次后台刷新音源列表后生效并清空。
     pending_source: Option<String>,
+    /// 每个插件来源上次停留的子页 ID（例如 `"community.netease" -> "library"`）。
+    last_plugin_pages: BTreeMap<String, String>,
+    /// 由用户显式导航触发的来源落盘请求；安全模式或加载失败回退不设置，避免覆盖用户偏好。
+    pending_source_persist: Option<MusicSource>,
     /// 侧栏「音乐来源」切换浮层是否展开。
     source_switcher_open: bool,
     /// 主区导航区段。
@@ -175,6 +180,8 @@ impl ShellEntity {
             lyrics: false,
             active_source: MusicSource::Local,
             pending_source: None,
+            last_plugin_pages: BTreeMap::new(),
+            pending_source_persist: None,
             source_switcher_open: false,
             nav: NavSection::default(),
             plugin_page: None,
@@ -243,6 +250,28 @@ impl ShellEntity {
             .flatten()
     }
 
+    /// 若当前停留在插件子页，返回 `(plugin_id, page_id)` 供设置层记住上次子页。
+    #[must_use]
+    pub fn active_plugin_page_key(&self) -> Option<(String, String)> {
+        self.plugin_page()
+            .map(|page| (page.plugin_id.clone(), page.page_id.clone()))
+    }
+
+    /// 取出由用户显式导航动作触发的来源持久化请求。
+    pub fn take_source_persist_request(&mut self) -> Option<MusicSource> {
+        self.pending_source_persist.take()
+    }
+
+    /// 为指定插件来源挑选落点子页：优先上次停留的子页 ID，找不到再退回首页（第一页）。
+    pub(crate) fn preferred_page_for(&self, source: &MusicSourceInfo) -> Option<PluginPageRef> {
+        if let Some(wanted) = self.last_plugin_pages.get(&source.plugin_id)
+            && let Some(found) = source.pages.iter().find(|page| page.page_id == *wanted)
+        {
+            return Some(found.clone());
+        }
+        source.pages.first().cloned()
+    }
+
     /// 当前打开的流媒体合集详情；不在详情页时为 `None`。
     #[must_use]
     pub fn plugin_detail(&self) -> Option<&PluginDetailRef> {
@@ -284,6 +313,17 @@ impl ShellEntity {
         sources: Vec<MusicSourceInfo>,
         cx: &mut Context<Self>,
     ) {
+        if self.apply_plugin_catalog(pages, sources) {
+            cx.notify();
+        }
+    }
+
+    /// `set_plugin_catalog` 的纯状态变更本体，便于不依赖窗口测试启动直落与降级回退。
+    pub(crate) fn apply_plugin_catalog(
+        &mut self,
+        pages: Vec<PluginPageRef>,
+        sources: Vec<MusicSourceInfo>,
+    ) -> bool {
         let mut changed = self.plugin_pages != pages || self.music_sources != sources;
         self.plugin_pages = pages;
         self.music_sources = sources;
@@ -299,10 +339,10 @@ impl ShellEntity {
             self.active_source = MusicSource::Plugin {
                 plugin_id: source.plugin_id.clone(),
             };
-            if let Some(first_page) = source.pages.first().cloned()
+            if let Some(target_page) = self.preferred_page_for(&source)
                 && !matches!(self.nav, NavSection::Settings | NavSection::Plugins)
             {
-                self.plugin_page = Some(first_page);
+                self.plugin_page = Some(target_page);
                 self.nav = NavSection::PluginPage;
             }
             changed = true;
@@ -327,12 +367,25 @@ impl ShellEntity {
         if let Some(current) = &self.plugin_page
             && !self.plugin_pages.contains(current)
         {
-            let replacement = self.active_source.plugin_id().and_then(|id| {
-                self.plugin_pages
-                    .iter()
-                    .find(|page| page.plugin_id == id)
-                    .cloned()
-            });
+            let replacement = self
+                .plugin_pages
+                .iter()
+                .find(|page| {
+                    page.plugin_id == current.plugin_id && page.page_id == current.page_id
+                })
+                .cloned()
+                .or_else(|| {
+                    self.active_source_info()
+                        .and_then(|source| self.preferred_page_for(source))
+                })
+                .or_else(|| {
+                    self.active_source.plugin_id().and_then(|id| {
+                        self.plugin_pages
+                            .iter()
+                            .find(|page| page.plugin_id == id)
+                            .cloned()
+                    })
+                });
             self.plugin_page = replacement;
             if self.plugin_page.is_none() && self.nav == NavSection::PluginPage {
                 self.nav = NavSection::Home;
@@ -341,12 +394,10 @@ impl ShellEntity {
             changed = true;
         }
 
-        if changed {
-            cx.notify();
-        }
+        changed
     }
 
-    /// 切换全局音乐来源并落到对应首页；不打断当前音频播放。
+    /// 切换全局音乐来源并落到对应首页或上次停留的子页；不打断当前音频播放。
     pub fn select_source(&mut self, source: MusicSource, cx: &mut Context<Self>) {
         self.pending_source = None;
         self.source_switcher_open = false;
@@ -363,6 +414,7 @@ impl ShellEntity {
                             | NavSection::PluginDetail
                     );
                 self.active_source = MusicSource::Local;
+                self.pending_source_persist = Some(MusicSource::Local);
                 self.plugin_detail = None;
                 if !already_local_main {
                     self.push_spot(spot);
@@ -380,12 +432,14 @@ impl ShellEntity {
                     return;
                 };
                 self.push_spot(spot);
-                self.active_source = MusicSource::Plugin {
+                let next = MusicSource::Plugin {
                     plugin_id: info.plugin_id.clone(),
                 };
+                self.active_source = next.clone();
+                self.pending_source_persist = Some(next);
                 self.plugin_detail = None;
-                if let Some(first_page) = info.pages.first().cloned() {
-                    self.plugin_page = Some(first_page);
+                if let Some(target_page) = self.preferred_page_for(&info) {
+                    self.plugin_page = Some(target_page);
                     self.nav = NavSection::PluginPage;
                 } else {
                     self.plugin_center_target = Some(info.plugin_id);
@@ -396,9 +450,11 @@ impl ShellEntity {
         cx.notify();
     }
 
-    /// 打开插件页；若该插件是已启用的音乐来源，同步更新当前激活音源。
+    /// 打开插件页；若该插件是已启用的音乐来源，同步更新当前激活音源并记住上次停留的子页。
     pub fn open_plugin_page(&mut self, page: PluginPageRef, cx: &mut Context<Self>) {
         self.source_switcher_open = false;
+        self.last_plugin_pages
+            .insert(page.plugin_id.clone(), page.page_id.clone());
         let is_music_source = self
             .music_sources
             .iter()
@@ -411,9 +467,13 @@ impl ShellEntity {
         let spot = self.capture_spot(Scope::All);
         self.push_spot(spot);
         if is_music_source {
-            self.active_source = MusicSource::Plugin {
+            let next = MusicSource::Plugin {
                 plugin_id: page.plugin_id.clone(),
             };
+            if self.active_source != next {
+                self.active_source = next.clone();
+                self.pending_source_persist = Some(next);
+            }
         }
         self.plugin_page = Some(page);
         self.plugin_detail = None;
@@ -437,9 +497,13 @@ impl ShellEntity {
             .iter()
             .any(|entry| entry.plugin_id == detail.plugin_id)
         {
-            self.active_source = MusicSource::Plugin {
+            let next = MusicSource::Plugin {
                 plugin_id: detail.plugin_id.clone(),
             };
+            if self.active_source != next {
+                self.active_source = next.clone();
+                self.pending_source_persist = Some(next);
+            }
         }
         self.plugin_detail = Some(detail);
         self.nav = NavSection::PluginDetail;
@@ -518,9 +582,57 @@ impl ShellEntity {
 
     /// 启动时应用落盘偏好，只在这一次生效。断点仍压过偏好，窄窗口不得强制展开。
     pub fn apply_settings(&mut self, settings: &crate::settings::Settings, cx: &mut Context<Self>) {
-        self.set_density(settings.density, cx);
-        self.set_nav(settings.default_view, cx);
-        self.pending_source = settings.active_source.plugin_id().map(str::to_owned);
+        self.apply_settings_with_seed(settings, Vec::new(), Vec::new(), cx);
+    }
+
+    /// 启动时应用落盘偏好并结合注册表/缓存播种音源与上次插件子页：
+    /// 若上次音源仍在启用且已有页面缓存，首帧直接落到目标插件子页，不先渲染本地首页也不触发二次切页动画。
+    pub fn apply_settings_with_seed(
+        &mut self,
+        settings: &crate::settings::Settings,
+        seeded_pages: Vec<PluginPageRef>,
+        seeded_sources: Vec<MusicSourceInfo>,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_settings_state(settings, seeded_pages, seeded_sources);
+        cx.notify();
+    }
+
+    /// `apply_settings_with_seed` 的纯状态变更本体，供单测直接验证启动直落逻辑。
+    pub(crate) fn apply_settings_state(
+        &mut self,
+        settings: &crate::settings::Settings,
+        seeded_pages: Vec<PluginPageRef>,
+        seeded_sources: Vec<MusicSourceInfo>,
+    ) {
+        self.density = settings.density;
+        self.last_plugin_pages = settings.plugin_last_pages.clone();
+        self.plugin_pages = seeded_pages;
+        self.music_sources = seeded_sources;
+        self.pending_source_persist = None;
+
+        if let Some(plugin_id) = settings.active_source.plugin_id() {
+            if let Some(source) = self
+                .music_sources
+                .iter()
+                .find(|entry| entry.plugin_id == plugin_id)
+                .cloned()
+                && let Some(target_page) = self.preferred_page_for(&source)
+            {
+                self.active_source = MusicSource::Plugin {
+                    plugin_id: source.plugin_id,
+                };
+                self.plugin_page = Some(target_page);
+                self.nav = NavSection::PluginPage;
+                self.pending_source = None;
+            } else {
+                self.nav = settings.default_view;
+                self.pending_source = Some(plugin_id.to_owned());
+            }
+        } else {
+            self.nav = settings.default_view;
+            self.pending_source = None;
+        }
 
         // 侧栏承担主导航与来源切换，忽略旧配置里可能残留的 Hidden 值。
         if matches!(
@@ -535,7 +647,6 @@ impl ShellEntity {
         }
 
         self.recompute_grid_columns();
-        cx.notify();
     }
 
     pub fn toggle_density(&mut self, cx: &mut Context<Self>) {

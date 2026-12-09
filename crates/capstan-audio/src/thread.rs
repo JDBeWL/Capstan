@@ -15,6 +15,7 @@ use crate::loader::{self, AudioLoader, LoadRequest, LoadResponse};
 use crate::mix::NextTrack;
 use crate::net::MediaInput;
 use crate::pipeline::resolve_effective_plan;
+use crate::progressive::{ProgressiveAbort, ProgressiveDownload};
 use crate::snapshot::Snapshot;
 
 /// 轮询间隔，播放中与挂起收尾期间每 50ms 刷新一次进度快照（20fps）。
@@ -85,6 +86,8 @@ pub(crate) fn run(
         pending_load: None,
         pending_seek: None,
         next_input: None,
+        active_download: None,
+        current_reader_abort: None,
     };
 
     loop {
@@ -186,6 +189,17 @@ struct AudioThread {
     /// 预载下一首的完整媒体入口。换段时按 `display_path` 匹配接管，
     /// 避免只凭路径重建而丢失请求头、格式提示、续签器与 `UrlGuard`。
     next_input: Option<MediaInput>,
+    /// 当前曲目的在途渐进下载，用于每拍推送进度条已缓冲比例并在停播/换曲时取消。
+    active_download: Option<Arc<ProgressiveDownload>>,
+    /// 当前播放推送线程持有的渐进流读端中止句柄；同曲 Seek 或停流前先唤醒旧读端，避免 `PushThread::join` 卡住。
+    current_reader_abort: Option<ProgressiveAbort>,
+}
+
+impl Drop for AudioThread {
+    fn drop(&mut self) {
+        self.abort_current_reader();
+        self.cancel_previous_downloads(None);
+    }
 }
 
 /// 一次等待重试的设备切换。`notice` 是成功后要告诉用户的文案。
@@ -203,10 +217,71 @@ impl AudioThread {
         self.snapshot.state() == PlaybackState::Playing
             || self.pending_switch.is_some()
             || self.pending_load.is_some()
+            || self.active_download.is_some()
             || self
                 .backend
                 .as_deref()
                 .is_some_and(AudioBackend::has_pending_work)
+    }
+
+    fn abort_current_reader(&mut self) {
+        if let Some(abort) = self.current_reader_abort.take() {
+            abort.abort();
+        }
+    }
+
+    fn cancel_previous_downloads(&mut self, next_input: Option<&MediaInput>) {
+        let next_cache = next_input.and_then(MediaInput::cached_file_path);
+        if let Some(pending) = &self.pending_load
+            && pending.input.cached_file_path() != next_cache
+        {
+            pending.input.cancel_progressive_download();
+        }
+        if let Some(current) = &self.current
+            && current.cached_file_path() != next_cache
+        {
+            current.cancel_progressive_download();
+        }
+        if let Some(dl) = self.active_download.take() {
+            let same_track = next_input
+                .and_then(MediaInput::cached_file_path)
+                .is_some_and(|next_path| {
+                    self.current
+                        .as_ref()
+                        .and_then(MediaInput::cached_file_path)
+                        .is_some_and(|cur_path| cur_path == next_path)
+                });
+            if same_track {
+                self.active_download = Some(dl);
+            } else {
+                dl.cancel();
+            }
+        }
+    }
+
+    fn poll_active_download(&mut self) {
+        let Some(dl) = self.active_download.clone() else {
+            return;
+        };
+        let snap = dl.snapshot();
+        if snap.completed {
+            self.active_download = None;
+            if self.pending_load.is_none() {
+                self.set_buffering(false, None);
+            }
+            return;
+        }
+        if let Some(err) = snap.error {
+            self.active_download = None;
+            if !snap.cancelled && self.pending_load.is_none() {
+                self.set_buffering(false, None);
+                let _ = self.events.send(PlayerEvent::Error(err));
+            }
+            return;
+        }
+        let rounded = (snap.ratio.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        let active = snap.stalled || self.pending_load.is_some();
+        self.set_buffering(active, Some(rounded));
     }
 
     /// 排空同批命令，合并连续的音量调节。返回 `true` 表示收到退出命令。
@@ -257,9 +332,12 @@ impl AudioThread {
         self.open_failed = false;
         self.pending_seek = None;
         self.loader.cancel_preload();
+        self.abort_current_reader();
+        self.cancel_previous_downloads(Some(&input));
         if self.use_async_loader() {
             let generation = self.loader.next_load_gen();
             let remote = input.is_remote();
+            let needs_buffering = input.needs_buffering();
             self.pending_load = Some(PendingLoad {
                 input: input.clone(),
                 autoplay,
@@ -271,10 +349,8 @@ impl AudioThread {
                     backend.stop();
                 }
                 self.snapshot.set_position(Duration::ZERO);
-                self.set_buffering(true, None);
-            } else {
-                self.set_buffering(false, None);
             }
+            self.set_buffering(needs_buffering, None);
             if self.loader.send(LoadRequest::Load {
                 generation,
                 input,
@@ -295,21 +371,34 @@ impl AudioThread {
         }
 
         let path = input.display_path();
+        let mut next_download = None;
+        let mut next_abort = None;
         let outcome = if let MediaInput::Local(local) = &input {
             self.backend().map(|backend| backend.load(local, autoplay))
         } else {
-            self.set_buffering(true, None);
-            let prepared = loader::prepare_input(&input, Duration::ZERO, None);
-            self.set_buffering(false, None);
+            let needs_buffering = input.needs_buffering();
+            if needs_buffering {
+                self.set_buffering(true, None);
+            }
+            let prepared = loader::prepare_input(&input, Duration::ZERO, None, None);
+            if needs_buffering {
+                self.set_buffering(false, None);
+            }
             match prepared {
-                Ok(track) => self
-                    .backend()
-                    .map(|backend| backend.load_prepared(track, autoplay)),
+                Ok(loaded) => {
+                    next_download = loaded.download;
+                    next_abort = loaded.reader_abort;
+                    self.backend()
+                        .map(|backend| backend.load_prepared(loaded.track, autoplay))
+                }
                 Err(err) => Some(Err(err)),
             }
         };
 
         let Some(outcome) = outcome else {
+            if let Some(abort) = next_abort {
+                abort.abort();
+            }
             self.emit_state();
             return;
         };
@@ -317,6 +406,8 @@ impl AudioThread {
         match outcome {
             Ok(duration) => {
                 self.current = Some(input);
+                self.active_download = next_download;
+                self.current_reader_abort = next_abort;
                 self.seen_content = false;
                 self.ended_reported = false;
                 self.snapshot.begin_track(
@@ -329,10 +420,17 @@ impl AudioThread {
                     },
                 );
                 let _ = self.events.send(PlayerEvent::Loaded { path, duration });
+                self.poll_active_download();
                 self.emit_state();
                 self.announce_output();
             }
             Err(err) => {
+                if let Some(abort) = next_abort {
+                    abort.abort();
+                }
+                if let Some(dl) = next_download {
+                    dl.cancel();
+                }
                 self.snapshot.set_state(PlaybackState::Idle);
                 let _ = self.events.send(PlayerEvent::Error(err.to_string()));
                 self.emit_state();
@@ -342,6 +440,12 @@ impl AudioThread {
 
     fn handle_loader_response(&mut self, resp: LoadResponse) {
         match resp {
+            LoadResponse::Buffering { generation, ratio } => {
+                if self.loader.current_load_gen() != generation || self.pending_load.is_none() {
+                    return;
+                }
+                self.set_buffering(true, Some(ratio));
+            }
             LoadResponse::Loaded {
                 generation,
                 input,
@@ -349,6 +453,11 @@ impl AudioThread {
                 result,
             } => {
                 if self.loader.current_load_gen() != generation {
+                    if let Ok(loaded) = result
+                        && let Some(abort) = loaded.reader_abort
+                    {
+                        abort.abort();
+                    }
                     return;
                 }
                 self.pending_seek = None;
@@ -357,8 +466,8 @@ impl AudioThread {
                 let effective_autoplay = pending.as_ref().map_or(autoplay, |p| p.autoplay);
                 let deferred_next = pending.map_or(DeferredNext::Unset, |p| p.deferred_next);
 
-                let prepared = match result {
-                    Ok(prepared) => *prepared,
+                let loaded = match result {
+                    Ok(loaded) => *loaded,
                     Err(err) => {
                         self.snapshot.set_state(PlaybackState::Idle);
                         let _ = self.events.send(PlayerEvent::Error(err.to_string()));
@@ -367,17 +476,25 @@ impl AudioThread {
                     }
                 };
                 let path = input.display_path();
-                let start = prepared.start;
+                let start = loaded.track.start;
+                let next_download = loaded.download;
+                let next_abort = loaded.reader_abort;
+                self.abort_current_reader();
                 let outcome = self
                     .backend()
-                    .map(|backend| backend.load_prepared(prepared, effective_autoplay));
+                    .map(|backend| backend.load_prepared(loaded.track, effective_autoplay));
                 let Some(outcome) = outcome else {
+                    if let Some(abort) = next_abort {
+                        abort.abort();
+                    }
                     self.emit_state();
                     return;
                 };
                 match outcome {
                     Ok(duration) => {
                         self.current = Some(input);
+                        self.active_download = next_download;
+                        self.current_reader_abort = next_abort;
                         self.seen_content = false;
                         self.ended_reported = false;
                         self.snapshot.begin_track(
@@ -393,6 +510,8 @@ impl AudioThread {
                             path: path.clone(),
                             duration,
                         });
+                        // 若后台仍在渐进下载，立即推送当前已缓冲比例供进度条渲染底轨。
+                        self.poll_active_download();
                         self.emit_state();
                         self.announce_output();
                         match deferred_next {
@@ -412,6 +531,12 @@ impl AudioThread {
                         }
                     }
                     Err(err) => {
+                        if let Some(abort) = next_abort {
+                            abort.abort();
+                        }
+                        if let Some(dl) = next_download {
+                            dl.cancel();
+                        }
                         self.snapshot.set_state(PlaybackState::Idle);
                         let _ = self.events.send(PlayerEvent::Error(err.to_string()));
                         self.emit_state();
@@ -420,23 +545,48 @@ impl AudioThread {
             }
             LoadResponse::Sought { generation, result } => {
                 if self.loader.current_load_gen() != generation {
+                    if let Ok(loaded) = result
+                        && let Some(abort) = loaded.reader_abort
+                    {
+                        abort.abort();
+                    }
                     return;
                 }
                 self.pending_seek = None;
                 match result {
-                    Ok(prepared) => {
-                        let prepared = *prepared;
-                        let target = prepared.start;
-                        match self.backend().map(|b| b.seek_prepared(prepared)) {
+                    Ok(loaded) => {
+                        let loaded = *loaded;
+                        let target = loaded.track.start;
+                        let next_download = loaded.download;
+                        let next_abort = loaded.reader_abort;
+                        // 先唤醒旧推送线程的阻塞读，但不中止底层共享下载，保证 seek 毫秒级接管。
+                        self.abort_current_reader();
+                        match self.backend().map(|b| b.seek_prepared(loaded.track)) {
                             Some(Ok(())) => {
+                                if next_download.is_some() {
+                                    self.active_download = next_download;
+                                }
+                                self.current_reader_abort = next_abort;
                                 self.snapshot.set_position(target);
                                 self.seen_content = false;
                                 self.ended_reported = false;
+                                if self.active_download.is_some() {
+                                    self.poll_active_download();
+                                } else {
+                                    self.set_buffering(false, None);
+                                }
                             }
                             Some(Err(err)) => {
+                                if let Some(abort) = next_abort {
+                                    abort.abort();
+                                }
                                 let _ = self.events.send(PlayerEvent::Error(err.to_string()));
                             }
-                            None => {}
+                            None => {
+                                if let Some(abort) = next_abort {
+                                    abort.abort();
+                                }
+                            }
                         }
                     }
                     Err(err) => {
@@ -686,7 +836,7 @@ impl AudioThread {
             self.ended_reported = false;
             self.snapshot.set_position(position);
             self.snapshot.set_duration(duration);
-            self.set_buffering(true, None);
+            self.set_buffering(input.needs_buffering(), None);
             if self.loader.send(LoadRequest::Load {
                 generation,
                 input: input.clone(),
@@ -700,6 +850,8 @@ impl AudioThread {
             self.set_buffering(false, None);
         }
 
+        let mut next_download = None;
+        let mut next_abort = None;
         let outcome = match &input {
             MediaInput::Local(path) => self.backend().map(|backend| {
                 backend.load(path, false).and_then(|_| {
@@ -710,13 +862,25 @@ impl AudioThread {
                     }
                 })
             }),
-            _ => match loader::prepare_input(&input, position, None) {
-                Ok(prepared) => self
-                    .backend()
-                    .map(|backend| backend.load_prepared(prepared, false).map(|_| ())),
+            _ => match loader::prepare_input(&input, position, None, None) {
+                Ok(loaded) => {
+                    next_download = loaded.download;
+                    next_abort = loaded.reader_abort;
+                    self.abort_current_reader();
+                    self.backend()
+                        .map(|backend| backend.load_prepared(loaded.track, false).map(|_| ()))
+                }
                 Err(err) => Some(Err(err)),
             },
         };
+        if matches!(outcome, Some(Ok(()))) {
+            if next_download.is_some() {
+                self.active_download = next_download;
+            }
+            self.current_reader_abort = next_abort;
+        } else if let Some(abort) = next_abort {
+            abort.abort();
+        }
 
         match outcome {
             Some(Ok(())) => {
@@ -1261,6 +1425,8 @@ impl AudioThread {
 
             PlayerCommand::Stop => {
                 self.loader.cancel_all();
+                self.abort_current_reader();
+                self.cancel_previous_downloads(None);
                 self.pending_load = None;
                 self.pending_seek = None;
                 self.set_buffering(false, None);
@@ -1356,6 +1522,8 @@ impl AudioThread {
     fn tick(&mut self) {
         // 拓扑变化后的切换失败先退避重试；成功再补发那次被推迟的提示。
         self.poll_pending_switch();
+        // 渐进下载在播放、暂停或在途异步跳转期间都需要持续推送已缓冲比例并检测完成/异常。
+        self.poll_active_download();
         let Some(backend) = self.backend.as_deref_mut() else {
             return;
         };
@@ -1381,6 +1549,7 @@ impl AudioThread {
                             PlaybackState::Idle | PlaybackState::Stopped
                         )
                     {
+                        self.abort_current_reader();
                         if let Some(mut backend) = self.backend.take() {
                             backend.stop();
                         }
@@ -1420,6 +1589,8 @@ impl AudioThread {
                     duration,
                     start,
                 } => {
+                    self.active_download = None;
+                    self.current_reader_abort = None;
                     // 音频已经连续过渡，此处只更换元信息。播放或暂停状态保持不变，
                     // 因为用户恰在边界按下暂停时，下一段并未真正开始出声。
                     // 远程流的 path 就是其 display_path，保留原 `MediaInput` 以免丢掉续签/请求头。

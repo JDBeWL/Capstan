@@ -12,8 +12,8 @@ use crate::theme;
 
 /// 主导航项之间的纵向间距，滑块步进与列表排布共用此值。
 pub(super) const NAV_GAP: f32 = 2.0;
-/// 图标态方形按钮边长。
-pub(super) const ICON_TILE: f32 = 40.0;
+/// 图标态方形按钮边长，与展开态工具行高及 64px 图标栏的左右留白保持平衡。
+pub(super) const ICON_TILE: f32 = 36.0;
 
 /// 展开态主导航单行高度；默认主题为紧凑单行，工业与贴图主题留出英文眉标空间。
 pub(super) fn nav_item_height() -> f32 {
@@ -224,7 +224,7 @@ pub(super) fn nav_row(
             if selected {
                 style.text_color(selected_fg)
             } else {
-                style.bg(theme::elevated()).text_color(theme::text())
+                style.bg(theme::sidebar_hover()).text_color(theme::text())
             }
         })
         .on_click(on_click)
@@ -374,7 +374,7 @@ pub(super) fn utility_row(
             if selected {
                 style.text_color(active_text)
             } else {
-                style.bg(theme::elevated()).text_color(theme::text())
+                style.bg(theme::sidebar_hover()).text_color(theme::text())
             }
         })
         .on_click(on_click)
@@ -468,11 +468,11 @@ pub(super) fn icon_tile(
             if selected {
                 style.text_color(active_text)
             } else {
-                style.bg(theme::elevated()).text_color(theme::text())
+                style.bg(theme::sidebar_hover()).text_color(theme::text())
             }
         })
         .on_click(on_click)
-        .child(icon_inherit(glyph, 18.))
+        .child(icon_inherit(glyph, 17.))
         .tooltip(tooltip::builder(tip));
 
     if selected && draw_bg && !plain {
@@ -486,9 +486,9 @@ pub(super) fn icon_tile(
         tile = tile.child(
             div()
                 .absolute()
-                .top(px(7.))
-                .right(px(7.))
-                .size(px(7.))
+                .top(px(6.))
+                .right(px(6.))
+                .size(px(6.))
                 .rounded_full()
                 .bg(if selected && !plain {
                     theme::text_on_accent()

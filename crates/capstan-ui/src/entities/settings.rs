@@ -1,13 +1,16 @@
 //! 设置实体：偏好、主题目录与主题应用的唯一持有者。
 //! 从 `settings_panel` 抽出后，面板只负责收集意图，不再把业务状态埋在视图文件底部。
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::platform::Context;
 
 use crate::components::sidebar::Listing;
 use crate::entities::RepeatState;
-use crate::settings::{CacheBudget, LyricSize, Settings, TrackColumns, WindowRect};
+use crate::settings::{
+    CacheBudget, CachedPluginSource, LyricSize, Settings, TrackColumns, WindowRect,
+};
 use crate::shell::{Density, NavSection, PanelTab, SidebarState};
 use crate::theme;
 use capstan_analysis::AutoMixPrefs;
@@ -257,6 +260,52 @@ impl SettingsEntity {
         if self.settings.active_source != source {
             self.update_and_save(cx, |settings| settings.active_source = source);
         }
+    }
+
+    /// 记住某个插件来源上次停留的子页 ID；未变化时不触发写盘。
+    pub fn set_plugin_last_page(&mut self, plugin_id: &str, page_id: &str, cx: &mut Context<Self>) {
+        if plugin_id.trim().is_empty() || page_id.trim().is_empty() {
+            return;
+        }
+        if self
+            .settings
+            .plugin_last_pages
+            .get(plugin_id)
+            .map(String::as_str)
+            == Some(page_id)
+        {
+            return;
+        }
+        let plugin_id = plugin_id.to_owned();
+        let page_id = page_id.to_owned();
+        self.update_and_save(cx, |settings| {
+            settings.plugin_last_pages.insert(plugin_id, page_id);
+        });
+    }
+
+    /// 同步最新探测到的插件音源启动缓存，并清理已卸载插件残留的子页记录；无变化时不落盘。
+    pub fn sync_plugin_source_cache(
+        &mut self,
+        cache: BTreeMap<String, CachedPluginSource>,
+        keep_last_page: impl Fn(&str) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        let pruned_pages: BTreeMap<String, String> = self
+            .settings
+            .plugin_last_pages
+            .iter()
+            .filter(|(plugin_id, _)| keep_last_page(plugin_id))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if self.settings.plugin_source_cache == cache
+            && self.settings.plugin_last_pages == pruned_pages
+        {
+            return;
+        }
+        self.update_and_save(cx, |settings| {
+            settings.plugin_source_cache = cache;
+            settings.plugin_last_pages = pruned_pages;
+        });
     }
 
     pub fn set_recursive_import(&mut self, recursive: bool, cx: &mut Context<Self>) {

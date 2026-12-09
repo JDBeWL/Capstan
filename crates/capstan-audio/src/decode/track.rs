@@ -48,12 +48,40 @@ impl TrackDecoder {
         input: &crate::net::MediaInput,
         cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<Self> {
+        Self::open_input_hooks(input, cancel, None)
+    }
+
+    /// 同 [`Self::open_input_cancel`]，远程下载过程中同步上报缓冲比例。
+    pub fn open_input_hooks(
+        input: &crate::net::MediaInput,
+        cancel: Option<&dyn Fn() -> bool>,
+        on_progress: Option<&dyn Fn(f32)>,
+    ) -> Result<Self> {
+        let (decoder, _, _) = Self::open_input_progressive(input, cancel, on_progress, None)?;
+        Ok(decoder)
+    }
+
+    /// 打开媒体输入并返回可选的在途渐进下载与读端中止句柄，供音频控制线程跟踪缓冲进度与快速取消。
+    pub(crate) fn open_input_progressive(
+        input: &crate::net::MediaInput,
+        cancel: Option<&dyn Fn() -> bool>,
+        on_progress: Option<&dyn Fn(f32)>,
+        prepare_token: Option<crate::progressive::PrepareToken>,
+    ) -> Result<(
+        Self,
+        Option<std::sync::Arc<crate::progressive::ProgressiveDownload>>,
+        Option<crate::progressive::ProgressiveAbort>,
+    )> {
         if let crate::net::MediaInput::Local(path) = input {
-            return Self::open(path);
+            return Ok((Self::open(path)?, None, None));
         }
-        Ok(Self::Symphonia(SymphoniaDecoder::new_with_input_cancel(
-            input, cancel,
-        )?))
+        let opened = input.open_progressive_hooks(cancel, on_progress, prepare_token)?;
+        let decoder = SymphoniaDecoder::new_with_opened_source(input, opened.source)?;
+        Ok((
+            Self::Symphonia(decoder),
+            opened.download,
+            opened.reader_abort,
+        ))
     }
 
     /// 解码器名，只用于日志。

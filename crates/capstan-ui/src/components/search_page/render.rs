@@ -12,9 +12,14 @@ impl Render for SearchPage {
             - theme::PAGE_PAD * 2.0)
             .max(0.0);
 
-        let header_top = theme::GAP_XL;
-        // 侧栏处于图标态时不挂载输入框，搜索页必须自带内联输入框。
-        let inline_search = !self.shell.read(cx).sidebar().shows_labels();
+        let header_top = if theme::is_plain() {
+            theme::GAP_LG
+        } else {
+            theme::GAP_XL
+        };
+        // 极窄窗口下顶栏隐藏居中搜索胶囊，此时由搜索页内联挂载同一份搜索输入框。
+        let inline_search =
+            !crate::components::top_bar::top_bar_shows_search(self.shell.read(cx).width());
 
         let header = div()
             .flex_none()

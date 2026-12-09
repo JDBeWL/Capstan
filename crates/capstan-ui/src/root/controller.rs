@@ -140,9 +140,13 @@ impl AppController {
         super::resume::save_resume(&self.playback, &self.settings, cx);
     }
 
-    /// 启动时恢复上次曲目与位置。
-    pub(super) fn restore_resume(&self, cx: &mut App) {
-        super::resume::restore_resume(&self.playback, &self.library, cx);
+    /// 启动时恢复上次曲目与位置（本地文件直载，插件曲目延迟恢复）。
+    pub(super) fn restore_resume(
+        &self,
+        plugin_host: Option<&capstan_plugin_host::PluginHostManager>,
+        cx: &mut App,
+    ) {
+        super::resume::restore_resume(&self.playback, &self.library, plugin_host, cx);
     }
 
     /// 设置变更统一广播到外壳、曲库、播放与分析。

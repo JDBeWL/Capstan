@@ -10,8 +10,8 @@ use crate::platform::*;
 use crate::shell::{MusicSource, ShellEntity};
 use crate::theme;
 
-/// 候选面板的宽度。比搜索框（`theme::SEARCH_W`）宽，用于容纳长名字与右侧类型标签。
-const SUGGEST_W: f32 = 300.0;
+/// 候选面板的宽度，与顶栏居中搜索胶囊的展开宽度匹配，避免下拉比框更窄。
+const SUGGEST_W: f32 = 360.0;
 
 /// 面板与框之间的间距。过小会被读成框的一部分。
 const SUGGEST_GAP: f32 = 4.0;
@@ -409,18 +409,23 @@ impl Render for SearchBox {
             if focused {
                 theme::active_row_bg()
             } else {
-                theme::elevated()
+                theme::text().opacity(if dark { 0.075 } else { 0.055 })
             }
         } else {
             theme::surface()
         };
+        let pill_radius = if plain {
+            theme::radius_pill()
+        } else {
+            theme::radius_sm()
+        };
         let mut root = div()
             .flex_none()
             .relative()
-            // 宽度完全交由宿主容器决定（侧栏占满内宽，搜索页内联时按可用宽度上限裁剪）。
+            // 宽度完全交由宿主容器决定（顶栏居中胶囊或搜索页内联输入框）。
             .w_full()
             .h(px(theme::SEARCH_H))
-            .rounded(px(theme::radius_sm()))
+            .rounded(px(pill_radius))
             .flex()
             .items_center()
             .bg(pill_bg)

@@ -148,13 +148,14 @@ impl Render for BottomBar {
                 shell.right_panel(),
             )
         };
-        let (shuffle, smart_mix, repeat, count) = {
+        let (shuffle, smart_mix, repeat, count, remote_queue) = {
             let library = self.library.read(cx);
             (
                 library.is_shuffle(),
                 library.is_smart_mix(),
                 library.repeat_state(),
                 library.len(),
+                library.is_remote_queue_active(),
             )
         };
         let (live, buffering, buffered_ratio, has_current, is_remote) = {
@@ -165,7 +166,7 @@ impl Render for BottomBar {
                 playback.is_buffering(),
                 playback.buffered_ratio(),
                 current.is_some(),
-                current.is_some_and(capstan_core::Track::is_remote),
+                current.is_some_and(capstan_core::Track::is_remote) || remote_queue,
             )
         };
 
@@ -177,6 +178,8 @@ impl Render for BottomBar {
             .h(px(theme::BOTTOM_BAR_H))
             .bg(if shittim {
                 theme::topbar_bg()
+            } else if theme::is_plain() {
+                theme::sidebar_bg()
             } else {
                 theme::chrome()
             })
@@ -273,10 +276,12 @@ impl Render for BottomBar {
                 .justify_end()
                 .gap(px(4.))
                 .when(buffering, |row| {
-                    let label = buffered_ratio.map_or_else(
-                        || "缓冲中".to_owned(),
-                        |ratio| format!("缓冲 {}%", (ratio.clamp(0.0, 1.0) * 100.0).round() as u32),
-                    );
+                    let label = match buffered_ratio
+                        .map(|ratio| (ratio.clamp(0.0, 1.0) * 100.0).round() as u32)
+                    {
+                        Some(pct) if pct > 0 => format!("缓冲 {pct}%"),
+                        _ => "缓冲中".to_owned(),
+                    };
                     row.child(
                         div()
                             .flex_none()
@@ -665,12 +670,13 @@ fn more_menu(
     settings: &Entity<SettingsEntity>,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    let (shuffle, smart_mix, repeat) = {
+    let (shuffle, smart_mix, repeat, remote_queue) = {
         let library = library.read(cx);
         (
             library.is_shuffle(),
             library.is_smart_mix(),
             library.repeat_state(),
+            library.is_remote_queue_active(),
         )
     };
     let (current, is_remote) = {
@@ -678,7 +684,7 @@ fn more_menu(
         let cur = playback.current();
         (
             cur.map(|t| t.id),
-            cur.is_some_and(capstan_core::Track::is_remote),
+            cur.is_some_and(capstan_core::Track::is_remote) || remote_queue,
         )
     };
     let liked = current.is_some_and(|id| library.read(cx).is_liked(cx, id));

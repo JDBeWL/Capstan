@@ -33,7 +33,7 @@ impl Render for PluginPageView {
         );
         let subtitle = page.as_ref().and_then(|page| {
             if is_active_source {
-                Some(page.plugin_name.clone())
+                None
             } else {
                 (page.title != page.plugin_name && sibling_pages.len() <= 1)
                     .then(|| page.title.clone())
@@ -46,7 +46,11 @@ impl Render for PluginPageView {
             .max_w(px(theme::CONTENT_MAX_W))
             .mx_auto()
             .px(px(theme::PAGE_PAD))
-            .pt(px(theme::GAP_XL))
+            .pt(px(if theme::is_plain() {
+                theme::GAP_LG
+            } else {
+                theme::GAP_XL
+            }))
             .pb(px(theme::GAP_XL * 1.5))
             .flex()
             .flex_col()

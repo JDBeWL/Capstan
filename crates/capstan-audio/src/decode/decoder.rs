@@ -190,7 +190,23 @@ impl SymphoniaDecoder {
         input: &MediaInput,
         cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<Self> {
-        let mut source = input.open_with_cancel(cancel)?;
+        Self::new_with_input_hooks(input, cancel, None)
+    }
+
+    /// 同 [`Self::new_with_input_cancel`]，额外支持上报远程下载缓冲比例。
+    pub fn new_with_input_hooks(
+        input: &MediaInput,
+        cancel: Option<&dyn Fn() -> bool>,
+        on_progress: Option<&dyn Fn(f32)>,
+    ) -> Result<Self> {
+        let source = input.open_with_hooks(cancel, on_progress)?;
+        Self::new_with_opened_source(input, source)
+    }
+
+    pub(crate) fn new_with_opened_source(
+        input: &MediaInput,
+        mut source: Box<dyn MediaSource>,
+    ) -> Result<Self> {
         let seekable = source.is_seekable();
 
         // 可识别魔数的文件在格式探测前拦截。改名后的 APE、WavPack 与 Ogg-Opus

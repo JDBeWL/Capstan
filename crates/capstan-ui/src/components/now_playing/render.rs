@@ -245,10 +245,12 @@ impl Render for NowPlaying {
 
         if let Some(next) = next {
             let pair_a = track.as_ref().map(|t| t.id);
+            let current_remote = track.as_ref().is_some_and(Track::is_remote);
             let self_weak = cx.entity().downgrade();
             body = body.child(up_next(
                 &next,
                 pair_a,
+                current_remote,
                 next_analysis.as_deref(),
                 &self_weak,
                 &self.covers,
@@ -641,9 +643,11 @@ fn credit_row(label: &'static str, value: &str) -> impl IntoElement {
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn up_next(
     next: &Track,
     current_id: Option<TrackId>,
+    current_remote: bool,
     next_analysis: Option<&TrackAnalysis>,
     panel: &WeakEntity<NowPlaying>,
     covers: &Entity<CoverCache>,
@@ -691,7 +695,7 @@ fn up_next(
     let subtitle = next.subtitle();
     let activate = library.clone();
     let bpm_text = next_analysis.map(|a| format!("{:.0} BPM", a.bpm));
-    let can_edit = current_id.is_some_and(|cur| cur != id);
+    let can_edit = !current_remote && !next.is_remote() && current_id.is_some_and(|cur| cur != id);
     let edit_panel = panel.clone();
 
     let heading_row = div()
