@@ -145,12 +145,12 @@ struct FileLogger {
 
 impl log::Log for FileLogger {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= log::max_level() && is_first_party(metadata.target())
+        metadata.level() <= log::max_level() && should_log_target(metadata.target())
     }
 
     fn log(&self, record: &log::Record<'_>) {
         // `enabled` 主要服务于 `log_enabled!`；`log!` 宏会直接进来，这里再挡一次。
-        if !is_first_party(record.target()) {
+        if !should_log_target(record.target()) {
             return;
         }
         let line = format!(
@@ -179,10 +179,10 @@ impl log::Log for FileLogger {
     }
 }
 
-/// 只记录本项目 crate。打开 `CAPSTAN_LOG=debug` 后，wgpu、wasmtime、reqwest 这类
-/// 依赖的日志足以在几分钟内刷掉 5 MiB 轮转历史，把真正有用的启动与播放日志挤走。
-fn is_first_party(target: &str) -> bool {
+/// 记录本项目的日志，以及开发期 GPUI 热补丁的连接和应用结果。
+fn should_log_target(target: &str) -> bool {
     target.starts_with("capstan")
+        || (cfg!(all(debug_assertions, feature = "hot-reload")) && target == "gpui::hot_reload")
 }
 
 /// 安装全局 logger。重复调用是幂等的；`CAPSTAN_LOG` 可覆盖级别（默认 `info`）。
@@ -319,18 +319,22 @@ fn staging_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_LOG_BYTES, RotatingFile, backup_path, is_first_party, parse_level,
-        rotation_cooling_down,
+        MAX_LOG_BYTES, RotatingFile, backup_path, parse_level, rotation_cooling_down,
+        should_log_target,
     };
 
     /// 第三方依赖的日志必须被挡在落盘之前，否则 debug 级别很快冲掉轮转历史。
     #[test]
-    fn only_first_party_targets_are_logged() {
-        assert!(is_first_party("capstan_ui::entities::playback"));
-        assert!(is_first_party("capstan"));
-        assert!(is_first_party("capstan_app::single_instance"));
-        assert!(!is_first_party("wgpu_core"));
-        assert!(!is_first_party("wasmtime_runtime"));
+    fn log_targets_filter_dependencies_and_allow_debug_hot_reload() {
+        assert!(should_log_target("capstan_ui::entities::playback"));
+        assert!(should_log_target("capstan"));
+        assert!(should_log_target("capstan_app::single_instance"));
+        assert!(!should_log_target("wgpu_core"));
+        assert!(!should_log_target("wasmtime_runtime"));
+        assert_eq!(
+            should_log_target("gpui::hot_reload"),
+            cfg!(all(debug_assertions, feature = "hot-reload")),
+        );
     }
 
     #[test]

@@ -63,7 +63,17 @@ cargo run --locked -p capstan-app
 
 ~~byd这cargo包越多构建的越慢，我感觉不如直接用C#或者用Flutter开发那样编译够快~~
 
-Rust 无代码级热更新，修改 `.rs` 后需重新编译并重启；Windows 下运行中的 exe 会被锁定。
+在 Windows x64 上，可以用 GPUI 的 `hot-reload` feature 调试界面。从仓库根目录运行下面的命令。
+
+```powershell
+pwsh -File vendor/windows-hot-reload.ps1
+```
+
+脚本首次运行会在 `target/capstan-dx` 构建项目专用的 Dioxus CLI 0.7.10。补丁处理了 Cargo 的长参数和构建缓存、Windows 热补丁的跳转和线程局部存储，以及资源重复链接。[长参数修正](https://github.com/DioxusLabs/dioxus/pull/6155) · [Windows x64 跳转修正](https://github.com/DioxusLabs/dioxus/pull/5967)
+
+可以在播放时保存 `capstan-ui` 的渲染修改。涉及已有状态结构体字段的更改需要重启。连接和补丁结果记录在 `%APPDATA%\Capstan\logs\app.log`。
+
+也可以用文件监听器在保存后自动重新编译并重启。
 
 ```bash
 cargo install cargo-watch --locked

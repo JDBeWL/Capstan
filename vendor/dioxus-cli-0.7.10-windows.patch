@@ -1,0 +1,201 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -8,6 +8,8 @@
+ # If you are reading this file be aware that the original Cargo.toml
+ # will likely look very different (and much more reasonable).
+ # See Cargo.toml.orig for the original contents.
++
++[workspace]
+ 
+ [package]
+ edition = "2021"
+--- a/src/build/link.rs
++++ b/src/build/link.rs
+@@ -547,8 +547,6 @@
+             idx += 1;
+         }
+ 
+-        cmd.args(&replay_args);
+-
+         // Restore the captured environment, filtering out wrapper env vars and
+         // stale cargo jobserver vars to prevent recursive invocation and warnings.
+         let filtered_env_keys = [
+@@ -571,8 +569,13 @@
+         // Wasm hotpatches are linked as relocatable PIC modules, so replayed workspace crate
+         // compilations need to emit PIC-compatible objects too.
+         if self.is_wasm_or_wasi() {
+-            cmd.arg("-Crelocation-model=pic");
+-        }
++            replay_args.push("-Crelocation-model=pic".to_owned());
++        }
++        crate::rustcwrapper::set_replay_args(
++            &mut cmd,
++            &replay_args,
++            &self.session_cache_dir().join(format!("{crate_name}-rustc.rsp")),
++        )?;
+ 
+         let output = cmd.output().await?;
+         if !output.status.success() {
+--- a/src/build/patch.rs
++++ b/src/build/patch.rs
+@@ -942,6 +942,12 @@
+     // for each symbol we either write the address directly (as a symbol) or create a PLT/GOT entry
+     let text_section = obj.section_id(StandardSection::Text);
+     for name in undefined_symbols {
++        // The Windows loader assigns each DLL its own static TLS slot.
++        if matches!(triple.operating_system, OperatingSystem::Windows)
++            && matches!(name.as_str(), "_tls_index" | "_tls_used" | "_tls_start" | "_tls_end")
++        {
++            continue;
++        }
+         let Some(sym) = cache
+             .symbol_table
+             .get(name.as_str().trim_start_matches("__imp_"))
+@@ -1014,14 +1020,9 @@
+                     // The windows ABI and calling convention is different than the SystemV ABI.
+                     OperatingSystem::Windows => match triple.architecture {
+                         Architecture::X86_64 => {
+-                            // Windows x64 has specific requirements for alignment and position-independent code
+-                            let mut code = vec![
+-                                0x48, 0xB8, // movabs RAX, imm64 (move 64-bit immediate to RAX)
+-                            ];
+-                            // Append the absolute 64-bit address
++                            // Keep RAX intact for Windows x64 stack probes such as __chkstk.
++                            let mut code = vec![0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]; // jmp [rip+0]
+                             code.extend_from_slice(&abs_addr.to_le_bytes());
+-                            // jmp RAX (jump to the address in RAX)
+-                            code.extend_from_slice(&[0xFF, 0xE0]);
+                             code
+                         }
+                         Architecture::X86_32(_) => {
+--- a/src/build/request.rs
++++ b/src/build/request.rs
+@@ -1260,6 +1260,21 @@
+             }
+         }
+ 
++        // Cargo 1.100 stores fingerprints next to each package's build outputs.
++        let build_dir = fingerprint_dir.with_file_name("build");
++        for package in bust {
++            for entry in std::fs::read_dir(build_dir.join(package.as_str()))
++                .into_iter()
++                .flatten()
++                .flatten()
++            {
++                let fingerprints = entry.path().join("fingerprint");
++                for file in std::fs::read_dir(fingerprints).into_iter().flatten().flatten() {
++                    _ = std::fs::remove_file(file.path());
++                }
++            }
++        }
++
+         Ok(())
+     }
+ 
+@@ -1580,7 +1595,7 @@
+                 let mut cmd = Command::new("rustc");
+                 cmd.current_dir(self.workspace_dir());
+                 cmd.env_clear();
+-                cmd.args(rustc_args.args[1..].iter());
++                let mut replay_args = rustc_args.args[1..].to_vec();
+                 cmd.env_remove("RUSTC_WORKSPACE_WRAPPER");
+                 cmd.env_remove("RUSTC_WRAPPER");
+                 cmd.env_remove(DX_RUSTC_WRAPPER_ENV_VAR);
+@@ -1589,11 +1604,16 @@
+                         .iter()
+                         .map(|(k, v)| (k.as_ref(), v)),
+                 );
+-                cmd.arg(format!("-Clinker={}", Workspace::path_to_dx()?.display()));
++                replay_args.push(format!("-Clinker={}", Workspace::path_to_dx()?.display()));
+ 
+                 if self.is_wasm_or_wasi() {
+-                    cmd.arg("-Crelocation-model=pic");
+-                }
++                    replay_args.push("-Crelocation-model=pic".to_owned());
++                }
++                crate::rustcwrapper::set_replay_args(
++                    &mut cmd,
++                    &replay_args,
++                    &self.session_cache_dir().join("tip-rustc.rsp"),
++                )?;
+ 
+                 cmd.envs(rustc_args.envs.iter().cloned());
+ 
+--- a/src/build/windows.rs
++++ b/src/build/windows.rs
+@@ -41,7 +41,9 @@
+     /// it is safe to call from `cargo_build_arguments`. The pair is suitable
+     /// for `cargo rustc -L <search_path> -l <link_spec>`.
+     pub(crate) fn winres_linker_args(&self) -> Option<(String, String)> {
+-        if !matches!(self.triple.operating_system, OperatingSystem::Windows) {
++        if !self.using_dioxus_explicitly
++            || !matches!(self.triple.operating_system, OperatingSystem::Windows)
++        {
+             return None;
+         }
+ 
+@@ -65,6 +67,10 @@
+ 
+     // needs to only run when tomls are updated
+     pub(crate) fn write_winres(&self) -> Result<()> {
++        // Capstan links its own icon and version resources from build.rs.
++        if !self.using_dioxus_explicitly {
++            return Ok(());
++        }
+         let bundle = &self.config.bundle;
+         let package = self.package();
+ 
+--- a/src/rustcwrapper.rs
++++ b/src/rustcwrapper.rs
+@@ -2,9 +2,10 @@
+ use std::{
+     collections::HashMap,
+     env::{args, vars},
+-    path::PathBuf,
++    path::{Path, PathBuf},
+     process::ExitCode,
+ };
++use tokio::process::Command;
+ 
+ /// A "capture" of a workspace's rustc commands, cumulated by reading the various rustc commands
+ /// from disk.
+@@ -60,7 +61,7 @@
+     let captured_args = args().skip(1).collect::<Vec<_>>();
+ 
+     let rustc_args = RustcArgs {
+-        args: captured_args.clone(),
++        args: expand_argfiles(&captured_args),
+         envs: vars().collect::<_>(),
+     };
+ 
+@@ -91,6 +92,30 @@
+     // Spawn the process and propagate its exit code.
+     let status = cmd.status().expect("Failed to execute rustc command");
+     std::process::exit(status.code().unwrap_or(1)); // Exit with 1 if process was killed by signal
++}
++
++fn expand_argfiles(args: &[String]) -> Vec<String> {
++    args.iter()
++        .flat_map(|arg| {
++            if let Some(path) = arg.strip_prefix('@') {
++                if let Ok(contents) = std::fs::read_to_string(path) {
++                    return contents.trim_start_matches('\u{feff}').lines().map(str::to_owned).collect();
++                }
++            }
++            vec![arg.clone()]
++        })
++        .collect()
++}
++
++pub(crate) fn set_replay_args(cmd: &mut Command, args: &[String], path: &Path) -> std::io::Result<()> {
++    let length: usize = args.iter().map(|arg| arg.encode_utf16().count() + 3).sum();
++    if cfg!(windows) && length >= 16_000 && args.iter().all(|arg| !arg.contains(['\r', '\n'])) {
++        std::fs::write(path, args.join("\n"))?;
++        cmd.arg(format!("@{}", path.display()));
++    } else {
++        cmd.args(args);
++    }
++    Ok(())
+ }
+ 
+ fn write_rustc_args(args_dir: &PathBuf, rustc_args: &RustcArgs) {
