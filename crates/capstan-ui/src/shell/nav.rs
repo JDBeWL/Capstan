@@ -88,7 +88,7 @@ impl ShellEntity {
         self.nav
     }
 
-    /// 歌词全屏遮罩是否展开。它盖在主区卡片上、不改变布局，所以不牵连网格列数。
+    /// 歌词全屏遮罩是否展开。
     pub fn shows_lyrics(&self) -> bool {
         self.lyrics
     }
@@ -123,23 +123,32 @@ impl ShellEntity {
             return false;
         }
         self.nav = nav;
-        self.lyrics = false;
+        self.set_lyrics_visible(false);
         // 换区段也是一次导航，作废在途的插件补查，迟到的详情页不得抢回来。
         self.nav_epoch = self.nav_epoch.wrapping_add(1);
         true
     }
 
     pub fn toggle_lyrics(&mut self, cx: &mut Context<Self>) {
-        self.lyrics = !self.lyrics;
+        self.set_lyrics_visible(!self.lyrics);
         cx.notify();
     }
 
     /// 收起歌词遮罩，已经收着就不重绘。主区换了内容都要调它（`apply_nav`、`LibraryEvent::ScopeChanged`）。
     pub fn close_lyrics(&mut self, cx: &mut Context<Self>) {
-        if self.lyrics {
-            self.lyrics = false;
+        if self.set_lyrics_visible(false) {
             cx.notify();
         }
+    }
+
+    pub(super) fn set_lyrics_visible(&mut self, visible: bool) -> bool {
+        if self.lyrics == visible {
+            return false;
+        }
+        self.lyrics = visible;
+        // 已打开的右面板会在停靠与浮层之间切换，主区网格要同步更新。
+        self.recompute_grid_columns();
+        true
     }
 
     // 这组只维护栈本身；落点还原与作用域恢复由 `root::nav::navigate` 负责。
@@ -160,7 +169,7 @@ impl ShellEntity {
     /// 还原一条导航落点，同步激活音乐来源、插件页、详情与设置内单插件目标，不直接 notify。
     pub fn restore_spot(&mut self, spot: NavSpot) {
         self.source_switcher_open = false;
-        self.lyrics = false;
+        self.set_lyrics_visible(false);
         self.nav_epoch = self.nav_epoch.wrapping_add(1);
         let prev_source = self.active_source.clone();
         self.active_source = match spot.source {

@@ -28,7 +28,7 @@ pub(super) fn text_width(text: &str, size: f32, bold: bool) -> f32 {
 pub(super) fn breaks_after(c: char) -> bool {
     matches!(
         c,
-        '、' | '，' | '。' | '！' | '？' | '；' | '：' | '…' | ' '
+        '、' | '，' | '。' | '！' | '？' | '；' | '：' | '…' | ' ' | '\u{3000}'
     )
 }
 
@@ -89,15 +89,9 @@ pub(super) fn wrap_text(text: &str, size: f32, bold: bool, column: f32) -> Strin
     rows.join("\n")
 }
 
-/// 根据窗口、侧栏与右面板状态推算正文宽度；渲染期无法直接取得元素实际宽度。
-pub(super) fn text_budget(window: f32, sidebar: f32, panel_open: bool) -> f32 {
-    let panel = if panel_open {
-        theme::GUTTER + theme::RIGHT_PANEL_W
-    } else {
-        0.0
-    };
-    (window - 2.0 * theme::GUTTER - sidebar - panel - 2.0 * theme::GAP_XL - 2.0 * theme::GAP_LG)
-        .max(0.0)
+/// 从歌词层宽度扣除单栏排版留白。
+pub(super) fn text_budget(available: f32) -> f32 {
+    (available - 2.0 * (theme::GUTTER + theme::GAP_XL + theme::GAP_LG)).max(0.0)
 }
 
 /// 邻行字号按基准比例缩小，并限制在可读下限以上。
@@ -157,6 +151,13 @@ pub(super) fn has_romaji(lyrics: &Lyrics) -> bool {
     })
 }
 
+fn wrapped_rows(text: &str, size: f32, bold: bool, column: f32) -> usize {
+    wrap_text(text, size, bold, column)
+        .lines()
+        .map(|row| visual_rows(row, size, column, bold))
+        .sum()
+}
+
 /// 计算原文、译文与可选罗马音的总高度。次级文字使用常规字重。
 pub(super) fn pill_height(
     line: &LyricLine,
@@ -167,14 +168,11 @@ pub(super) fn pill_height(
 ) -> f32 {
     let trans = translation_size(size);
     let column = text_column(budget);
-    let original: usize = wrap_text(&line.text, size, bold, column)
-        .lines()
-        .map(|row| visual_rows(row, size, column, bold))
-        .sum();
+    let original = wrapped_rows(&line.text, size, bold, column);
     let secondary = translation_rows(line)
         .into_iter()
         .chain(romaji_rows(line, show_romaji))
-        .map(|row| visual_rows(row, trans, column, false) as f32 * line_box(trans))
+        .map(|row| wrapped_rows(row, trans, false, column) as f32 * line_box(trans))
         .sum::<f32>();
     original as f32 * line_box(size) + secondary
 }

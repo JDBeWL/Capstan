@@ -131,14 +131,28 @@ impl ShellEntity {
         self.breakpoint
     }
 
-    /// 打开着的右面板是否以浮层盖在主区上，仅窄档如此。
+    /// 窄档或歌词页中的右面板以浮层展示。
     pub fn right_panel_overlays(&self) -> bool {
-        self.right_panel.is_some() && self.breakpoint.right_panel_overlays()
+        self.right_panel.is_some()
+            && (self.breakpoint.right_panel_overlays() || self.shows_lyrics())
     }
 
-    /// 右面板是否作为同级列占宽度。窄档的浮层不占。
+    /// 右面板是否作为同级列占宽度。
     fn panel_docks(&self) -> bool {
-        self.right_panel.is_some() && !self.breakpoint.right_panel_overlays()
+        self.right_panel.is_some() && !self.right_panel_overlays()
+    }
+
+    /// 歌词层右缘到窗口右缘的距离，与主区中停靠面板的左边界对齐。
+    pub(crate) fn lyrics_right_inset(&self) -> f32 {
+        if !self.panel_docks() {
+            return 0.0;
+        }
+        let gutter = if crate::theme::is_plain() {
+            crate::theme::GUTTER
+        } else {
+            0.0
+        };
+        crate::theme::RIGHT_PANEL_W + gutter
     }
 
     /// 生效形态取手动值 `sidebar_override` 与断点控制；窄档禁止展开态。
@@ -155,7 +169,7 @@ impl ShellEntity {
 
     /// 中间卡片的宽度，不含自身内边距；必须与 `root/render.rs::main_content` 的排布一致。
     pub fn center_width(&self) -> f32 {
-        Self::center_width_for(self.width, self.sidebar(), self.right_panel.is_some())
+        Self::center_width_for(self.width, self.sidebar(), self.panel_docks())
     }
 
     /// [`Self::center_width`] 的纯函数版，不依赖实体状态。
@@ -297,8 +311,9 @@ impl ShellEntity {
         let crossed = self.breakpoint != previous_breakpoint
             || (previous_width < COMPACT_BOTTOM_MIN) != (width < COMPACT_BOTTOM_MIN);
         if crossed
-            // 窄档有浮层可用，不再需要为了腾宽度收起面板；中档仍按列占宽。
+            // 中档的停靠面板需要腾宽度，歌词页和窄档可继续使用浮层。
             && self.breakpoint == Breakpoint::Medium
+            && !self.shows_lyrics()
             && matches!(self.right_panel, Some(PanelTab::NowPlaying))
         {
             self.right_panel = None;
@@ -607,6 +622,35 @@ mod tests {
     }
 
     #[test]
+    fn right_panels_float_at_full_lyrics_width_and_dock_after_lyrics_close() {
+        for tab in [PanelTab::Queue, PanelTab::NowPlaying] {
+            let mut shell = shell_at(1360.0, None);
+            shell.recompute_grid_columns();
+            let full_center = shell.center_width();
+            let full_columns = shell.grid_columns();
+
+            shell.right_panel = Some(tab);
+            shell.recompute_grid_columns();
+            let docked_center = shell.center_width();
+            let docked_columns = shell.grid_columns();
+            assert!(!shell.right_panel_overlays());
+            assert!(docked_center < full_center);
+
+            assert!(shell.set_lyrics_visible(true));
+            assert!(shell.right_panel_overlays());
+            assert_eq!(shell.lyrics_right_inset(), 0.0);
+            assert_eq!(shell.center_width(), full_center);
+            assert_eq!(shell.grid_columns(), full_columns);
+
+            assert!(shell.set_lyrics_visible(false));
+            assert!(!shell.right_panel_overlays());
+            assert_eq!(shell.right_panel(), Some(tab));
+            assert_eq!(shell.center_width(), docked_center);
+            assert_eq!(shell.grid_columns(), docked_columns);
+        }
+    }
+
+    #[test]
     fn crossing_into_narrow_keeps_an_open_queue_as_an_overlay() {
         let mut shell = shell_at(1000.0, None);
         shell.right_panel = Some(PanelTab::Queue);
@@ -640,6 +684,16 @@ mod tests {
         shell.right_panel = Some(PanelTab::NowPlaying);
         resize(&mut shell, 1000.0);
         assert_eq!(shell.right_panel, None);
+    }
+
+    #[test]
+    fn crossing_into_medium_keeps_now_playing_floating_over_lyrics() {
+        let mut shell = shell_at(1600.0, None);
+        shell.right_panel = Some(PanelTab::NowPlaying);
+        assert!(shell.set_lyrics_visible(true));
+        resize(&mut shell, 1000.0);
+        assert_eq!(shell.right_panel(), Some(PanelTab::NowPlaying));
+        assert!(shell.right_panel_overlays());
     }
 
     /// 底栏左栏宽度必须连续，不许在 `MEDIUM_MIN` 处跳变。

@@ -397,7 +397,7 @@ impl ShellEntity {
             self.plugin_detail = None;
             if matches!(self.nav, NavSection::PluginPage | NavSection::PluginDetail) {
                 self.nav = NavSection::Home;
-                self.lyrics = false;
+                self.set_lyrics_visible(false);
             }
             changed = true;
         }
@@ -425,7 +425,7 @@ impl ShellEntity {
             self.plugin_page = replacement;
             if self.plugin_page.is_none() && self.nav == NavSection::PluginPage {
                 self.nav = NavSection::Home;
-                self.lyrics = false;
+                self.set_lyrics_visible(false);
             }
             changed = true;
         }
@@ -443,7 +443,7 @@ impl ShellEntity {
         self.pending_source = None;
         self.source_switcher_open = false;
         self.nav_epoch = self.nav_epoch.wrapping_add(1);
-        self.lyrics = false;
+        self.set_lyrics_visible(false);
         let spot = self.capture_spot(Scope::All);
         match source {
             MusicSource::Local => {
@@ -499,7 +499,7 @@ impl ShellEntity {
             .iter()
             .any(|entry| entry.plugin_id == page.plugin_id);
         if self.nav == NavSection::PluginPage && self.plugin_page.as_ref() == Some(&page) {
-            self.lyrics = false;
+            self.set_lyrics_visible(false);
             cx.notify();
             return;
         }
@@ -517,7 +517,7 @@ impl ShellEntity {
         self.plugin_page = Some(page);
         self.plugin_detail = None;
         self.nav = NavSection::PluginPage;
-        self.lyrics = false;
+        self.set_lyrics_visible(false);
         cx.notify();
     }
 
@@ -526,7 +526,7 @@ impl ShellEntity {
         self.source_switcher_open = false;
         self.nav_epoch = self.nav_epoch.wrapping_add(1);
         if self.nav == NavSection::PluginDetail && self.plugin_detail.as_ref() == Some(&detail) {
-            self.lyrics = false;
+            self.set_lyrics_visible(false);
             cx.notify();
             return;
         }
@@ -547,7 +547,7 @@ impl ShellEntity {
         }
         self.plugin_detail = Some(detail);
         self.nav = NavSection::PluginDetail;
-        self.lyrics = false;
+        self.set_lyrics_visible(false);
         cx.notify();
     }
 
@@ -560,7 +560,7 @@ impl ShellEntity {
             || self.lyrics;
         self.settings_plugin_target = None;
         self.nav = NavSection::Settings;
-        self.lyrics = false;
+        self.set_lyrics_visible(false);
         if changed {
             cx.notify();
         }
@@ -571,7 +571,7 @@ impl ShellEntity {
         self.source_switcher_open = false;
         self.nav_epoch = self.nav_epoch.wrapping_add(1);
         if self.nav == NavSection::Settings && self.settings_plugin_target == plugin_id {
-            self.lyrics = false;
+            self.set_lyrics_visible(false);
             cx.notify();
             return;
         }
@@ -579,7 +579,7 @@ impl ShellEntity {
         self.push_spot(spot);
         self.settings_plugin_target = plugin_id;
         self.nav = NavSection::Settings;
-        self.lyrics = false;
+        self.set_lyrics_visible(false);
         cx.notify();
     }
 
@@ -597,7 +597,7 @@ impl ShellEntity {
         self.push_spot(spot);
         self.settings_plugin_target = plugin_id;
         self.nav = NavSection::Settings;
-        self.lyrics = false;
+        self.set_lyrics_visible(false);
         cx.notify();
     }
 

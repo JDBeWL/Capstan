@@ -1,3 +1,43 @@
+use super::*;
+
+pub(super) fn mix_style_row(selected: StylePreference, settings: &Entity<SettingsEntity>) -> Div {
+    let trigger = button_shell("settings-mix-style", ButtonKind::Secondary)
+        .aria_label(format!("混音风格，当前为{}", selected.label()))
+        .child(selected.label())
+        .child(icon(Glyph::ChevronDown, 12., theme::text_muted()));
+    let settings = settings.clone();
+    super::appearance::row()
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(theme::GAP_SM))
+                .text_size(px(theme::FONT_BODY))
+                .text_color(theme::text())
+                .child(icon(Glyph::SmartMix, 15., theme::text_muted()))
+                .child(div().truncate().child("混音风格")),
+        )
+        .child(crate::common::menu::dropdown(
+            trigger,
+            Anchor::TopRight,
+            move |mut menu, _, _| {
+                for style in StylePreference::ALL {
+                    let settings = settings.clone();
+                    menu = menu.item(
+                        crate::common::menu::long_item_marked(style.label(), style == selected)
+                            .on_click(move |_, _, cx| {
+                                settings.update(cx, |this, cx| {
+                                    this.edit_auto_mix(cx, |mix| mix.style = style);
+                                });
+                            }),
+                    );
+                }
+                menu
+            },
+        ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::appearance::{provider_chip_colors, provider_display_order};

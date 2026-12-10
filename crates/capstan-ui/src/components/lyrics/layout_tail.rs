@@ -154,18 +154,9 @@ impl Render for LyricsView {
             });
         }
         let info_seq = self.meta.key(display.as_ref().map(|t| t.id));
-        let (avail_w, single_budget) = {
+        let avail_w = {
             let shell = self.shell.read(cx);
-            let panel_docked = shell.right_panel().is_some() && !shell.right_panel_overlays();
-            let panel = if panel_docked {
-                theme::RIGHT_PANEL_W
-            } else {
-                0.0
-            };
-            // 歌词遮罩覆盖顶栏与侧栏，横向可用宽度仅扣除停靠中的右面板。
-            let avail = (shell.width() - panel).max(0.0);
-            let single = text_budget(shell.width(), 0.0, panel_docked);
-            (avail, single)
+            (shell.width() - shell.lyrics_right_inset()).max(0.0)
         };
         let split = avail_w >= SPLIT_MIN_W;
         let avail_h =
@@ -175,7 +166,7 @@ impl Render for LyricsView {
         let budget = if split {
             split_budget(avail_w, stage)
         } else {
-            single_budget
+            text_budget(avail_w)
         };
 
         self.split = split;

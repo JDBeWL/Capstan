@@ -34,10 +34,12 @@ const DROP_HINT_ANIM: &str = "drop-hint";
 struct Frame {
     /// 右面板当前页签；`None` = 整块收起。
     right_panel: Option<PanelTab>,
-    /// 右面板是否以浮层盖在主区上（窄档）。浮层不占同级列，改由 [`RootView::overlays`] 画。
+    /// 右面板是否以浮层盖在主区上。浮层不占同级列，改由 [`RootView::overlays`] 画。
     panel_overlay: bool,
+    narrow: bool,
     /// 歌词遮罩是否正盖在主区上。
     lyrics_open: bool,
+    lyrics_right_inset: f32,
     sidebar: SidebarState,
     nav: NavSection,
     /// 底部提示条距窗口底的距离，按当前底栏高度算（窄窗口下底栏是两行、更高）。
@@ -52,7 +54,9 @@ impl Frame {
         let shell = view.shell.read(cx);
         let right_panel = shell.right_panel();
         let panel_overlay = shell.right_panel_overlays();
+        let narrow = shell.breakpoint().right_panel_overlays();
         let lyrics_open = shell.shows_lyrics();
+        let lyrics_right_inset = shell.lyrics_right_inset();
         let sidebar = shell.sidebar();
         let nav = shell.nav_section();
         let bottom_bar_h = theme::BOTTOM_BAR_H;
@@ -61,7 +65,9 @@ impl Frame {
         Self {
             right_panel,
             panel_overlay,
+            narrow,
             lyrics_open,
+            lyrics_right_inset,
             sidebar,
             nav,
             toast_bottom,
@@ -531,46 +537,54 @@ impl RootView {
             .into_any_element()
     }
 
-    /// 窄档的右面板。遮罩 + 贴右边的一列卡片，只盖顶栏与底栏之间的主区。
+    /// 浮层面板贴右显示。较宽的歌词页保留面板外的歌词交互。
     fn right_panel_overlay(&self, tab: PanelTab, frame: &Frame, closing: bool) -> AnyElement {
         let panel = match tab {
             PanelTab::NowPlaying => cached_fill(self.now_playing.clone()),
             PanelTab::Queue => cached_fill(self.queue_panel.clone()),
         };
-        let shell = self.shell.clone();
         let id = SharedString::from(format!("panel-overlay-{}", panel_id(tab)));
-
-        let backdrop = div()
-            .id("panel-overlay-backdrop")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .bg(theme::scrim())
-            // 命中测试默认会包含下层元素；若不拦截，点击遮罩会同时命中底层卡片。
-            .occlude()
-            .on_click(move |_, _, cx| {
-                shell.update(cx, ShellEntity::close_panel);
-            });
-
-        let backdrop: AnyElement = if closing {
-            backdrop
-                .with_animation(
-                    "panel-overlay-backdrop-out",
-                    Animation::new(Duration::from_millis(theme::MOTION_OVERLAY_OUT_MS))
-                        .with_easing(theme::ease_std()),
-                    |el, delta| el.opacity(1.0 - delta),
-                )
-                .into_any_element()
+        let floating_over_lyrics = frame.lyrics_open && !frame.narrow;
+        let inset = if floating_over_lyrics {
+            theme::GUTTER
         } else {
-            backdrop
-                .with_animation(
-                    "panel-overlay-backdrop-in",
-                    Animation::new(Duration::from_millis(200)).with_easing(theme::ease_std()),
-                    Styled::opacity,
-                )
-                .into_any_element()
+            0.0
         };
+
+        let backdrop = (!floating_over_lyrics).then(|| {
+            let shell = self.shell.clone();
+            let backdrop = div()
+                .id("panel-overlay-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(theme::scrim())
+                // 命中测试默认会包含下层元素；若不拦截，点击遮罩会同时命中底层卡片。
+                .occlude()
+                .on_click(move |_, _, cx| {
+                    shell.update(cx, ShellEntity::close_panel);
+                });
+
+            if closing {
+                backdrop
+                    .with_animation(
+                        "panel-overlay-backdrop-out",
+                        Animation::new(Duration::from_millis(theme::MOTION_OVERLAY_OUT_MS))
+                            .with_easing(theme::ease_std()),
+                        |el, delta| el.opacity(1.0 - delta),
+                    )
+                    .into_any_element()
+            } else {
+                backdrop
+                    .with_animation(
+                        "panel-overlay-backdrop-in",
+                        Animation::new(Duration::from_millis(200)).with_easing(theme::ease_std()),
+                        Styled::opacity,
+                    )
+                    .into_any_element()
+            }
+        });
 
         let card = div()
             .id(id.clone())
@@ -582,6 +596,12 @@ impl RootView {
             .border_l_1()
             .border_color(theme::sidebar_edge())
             .bg(theme::bg())
+            .when(floating_over_lyrics, |card| {
+                card.occlude()
+                    .border_1()
+                    .overflow_hidden()
+                    .when(theme::is_plain(), |el| el.rounded(px(theme::radius_md())))
+            })
             .child(panel);
 
         let card: AnyElement = if closing {
@@ -606,10 +626,10 @@ impl RootView {
         div()
             .absolute()
             .top(px(theme::TOP_BAR_H))
-            .bottom(px(frame.bottom_bar_h))
+            .bottom(px(frame.bottom_bar_h + inset))
             .left_0()
-            .right_0()
-            .child(backdrop)
+            .right(px(inset))
+            .children(backdrop)
             .child(card)
             .into_any_element()
     }
@@ -619,11 +639,7 @@ impl RootView {
         if !(frame.lyrics_open || self.lyrics_closing) {
             return Vec::new();
         }
-        let right_inset = if frame.right_panel.is_some() && !frame.panel_overlay {
-            theme::RIGHT_PANEL_W
-        } else {
-            0.0
-        };
+        let right_inset = frame.lyrics_right_inset;
         vec![
             self.lyrics_overlay(frame, right_inset, cx),
             // 歌词层盖住顶栏时单独挂载无缓存的拖拽条与右上角窗口控件，保持可拖动与三键可达。
@@ -631,7 +647,7 @@ impl RootView {
         ]
     }
 
-    /// 浮在整棵树与底栏之上的浮层，含窄屏右面板、过渡编辑器、歌词选择器、来源浮层与提示条。
+    /// 浮在整棵树与底栏之上的浮层，含悬浮右面板、过渡编辑器、歌词选择器、来源浮层与提示条。
     /// 返回 `Vec` 而不是包一层 `div()`，多一个 flex 子项会把根布局挤歪。
     fn overlays(&self, frame: &Frame, cx: &App) -> Vec<AnyElement> {
         let mut layers = Vec::new();

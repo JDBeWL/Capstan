@@ -200,6 +200,15 @@ fn 长句折行时优先断在标点处() {
     );
 }
 
+#[test]
+fn 日文长句在全角空格后折行() {
+    let text = "残酷な結末も　一瞬の輝きも　全部";
+    assert_eq!(
+        wrap_text(text, 34.0, true, 550.0),
+        "残酷な結末も　一瞬の輝きも\n全部"
+    );
+}
+
 /// 英文交由文本系统按词边界折行，避免拆开单词。
 #[test]
 fn 英文不手工折行() {
@@ -285,27 +294,14 @@ fn 宽度估算按全角半角分档() {
     assert_eq!(text_width("", 32.0, true), 0.0, "空行不该占宽度");
 }
 
-/// 正文预算需扣除 `root.rs` 中的全部布局留白，避免句尾被裁切。
+/// 单栏只从歌词层的可用宽度扣除自身留白。
 #[test]
-fn 预算从窗口宽一路扣到正文() {
-    let wide = text_budget(1920.0, theme::SIDEBAR_W, false);
-    assert!(
-        wide > 1500.0,
-        "最大化窗口该给正文留下 1500px 以上，实测 {wide}"
-    );
-    assert!(
-        text_budget(1920.0, theme::SIDEBAR_W, true) + theme::GUTTER + theme::RIGHT_PANEL_W == wide,
-        "右面板展开时要正好扣掉一格面板宽"
-    );
-    assert!(
-        text_budget(560.0, theme::SIDEBAR_ICON_W, true) > 0.0,
-        "最小窗口不能扣成负数"
-    );
+fn 单栏宽度从歌词层计算() {
     assert_eq!(
-        text_budget(100.0, theme::SIDEBAR_W, true),
-        0.0,
-        "扣穿了要夹到 0"
+        text_budget(560.0),
+        560.0 - 2.0 * (theme::GUTTER + theme::GAP_XL + theme::GAP_LG)
     );
+    assert_eq!(text_budget(60.0), 0.0);
 }
 
 #[test]

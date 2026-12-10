@@ -52,11 +52,22 @@ pub enum MixStyle {
     Wash,
     /// 用户手工微调后的自定义过渡。
     Custom,
+    /// 收窄两轨主唱的音量重叠，中频随音量交接错峰。
+    VocalHandoff,
+    /// 在小节线上交接底鼓和贝斯，并保留两曲其余频段的重叠。
+    BassHandoff,
 }
 
 impl MixStyle {
-    /// 可由规划器或编辑器直接套用的四种内置配方。
-    pub const RECIPES: [Self; 4] = [Self::Blend, Self::Rise, Self::Fade, Self::Wash];
+    /// 可由规划器或编辑器直接套用的内置配方。
+    pub const RECIPES: [Self; 6] = [
+        Self::Blend,
+        Self::Rise,
+        Self::Fade,
+        Self::Wash,
+        Self::VocalHandoff,
+        Self::BassHandoff,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -65,6 +76,20 @@ impl MixStyle {
             Self::Fade => "淡化",
             Self::Wash => "回声切",
             Self::Custom => "自定义",
+            Self::VocalHandoff => "人声交接",
+            Self::BassHandoff => "低频接棒",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Blend => "平滑叠合节拍，错开两轨的均衡曲线",
+            Self::Rise => "扫频积蓄张力，让后曲在高能段接管",
+            Self::Fade => "平滑淡入淡出，让前曲逐渐退远",
+            Self::Wash => "快速交接，用前曲回声散尾",
+            Self::Custom => "手工调整的过渡曲线",
+            Self::VocalHandoff => "收窄双主唱的重叠，通过中频错峰交接",
+            Self::BassHandoff => "开启低频交换后，长对拍会在小节线上交接底鼓和贝斯",
         }
     }
 }

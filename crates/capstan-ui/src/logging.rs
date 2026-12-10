@@ -10,6 +10,7 @@ use std::sync::{Mutex, Once, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::persist::data_dir;
+use crate::platform::HOT_RELOAD_LOG_TARGET;
 
 /// 单个日志文件的上限。超过后滚动到 `app.1.log`，最多保留三份历史。
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
@@ -182,7 +183,7 @@ impl log::Log for FileLogger {
 /// 记录本项目的日志，以及开发期 GPUI 热补丁的连接和应用结果。
 fn should_log_target(target: &str) -> bool {
     target.starts_with("capstan")
-        || (cfg!(all(debug_assertions, feature = "hot-reload")) && target == "gpui::hot_reload")
+        || (cfg!(all(debug_assertions, feature = "hot-reload")) && target == HOT_RELOAD_LOG_TARGET)
 }
 
 /// 安装全局 logger。重复调用是幂等的；`CAPSTAN_LOG` 可覆盖级别（默认 `info`）。
@@ -332,7 +333,7 @@ mod tests {
         assert!(!should_log_target("wgpu_core"));
         assert!(!should_log_target("wasmtime_runtime"));
         assert_eq!(
-            should_log_target("gpui::hot_reload"),
+            should_log_target(crate::platform::HOT_RELOAD_LOG_TARGET),
             cfg!(all(debug_assertions, feature = "hot-reload")),
         );
     }

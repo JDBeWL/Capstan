@@ -631,7 +631,6 @@ impl Render for SettingsPanel {
         );
         let (
             for_mix_enable,
-            for_mix_style,
             for_mix_trim,
             for_mix_len,
             for_mix_curve,
@@ -642,7 +641,6 @@ impl Render for SettingsPanel {
             for_mix_album,
             for_mix_bg,
         ) = (
-            self.settings.clone(),
             self.settings.clone(),
             self.settings.clone(),
             self.settings.clone(),
@@ -727,15 +725,6 @@ impl Render for SettingsPanel {
             let enabled = index == 0;
             for_mix_enable.update(cx, |this, cx| {
                 this.edit_auto_mix(cx, |m| m.enabled = enabled);
-            });
-        });
-        let mix_style: Picker = Rc::new(move |index: usize, cx: &mut App| {
-            let style = StylePreference::ALL
-                .get(index)
-                .copied()
-                .unwrap_or(StylePreference::Auto);
-            for_mix_style.update(cx, |this, cx| {
-                this.edit_auto_mix(cx, |m| m.style = style);
             });
         });
         let mix_trim: Picker = Rc::new(move |index: usize, cx: &mut App| {
@@ -944,14 +933,7 @@ impl Render for SettingsPanel {
         ));
         if mix.enabled {
             automix_section = automix_section
-                .child(choice_row(
-                    window,
-                    cx,
-                    Glyph::SmartMix,
-                    "混音风格",
-                    &StylePreference::ALL.map(|s| (s.label(), mix.style == s)),
-                    &mix_style,
-                ))
+                .child(super::automix::mix_style_row(mix.style, &self.settings))
                 .child(choice_row(
                     window,
                     cx,

@@ -1,5 +1,12 @@
 use super::*;
 
+const fn uses_gain_preset(style: MixStyle) -> bool {
+    matches!(
+        style,
+        MixStyle::Blend | MixStyle::Fade | MixStyle::BassHandoff
+    )
+}
+
 /// 编辑器向根视图发出的语义通知。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MixEditorEvent {
@@ -280,12 +287,11 @@ impl MixEditor {
             };
             apply_style_recipe(&mut built, MixStyle::Fade, an_a, an_b, &prefs);
         }
-        self.preset =
-            if existing.is_some() || !matches!(built.style, MixStyle::Blend | MixStyle::Fade) {
-                CurvePreset::Custom
-            } else {
-                prefs.curve
-            };
+        self.preset = if existing.is_some() || !uses_gain_preset(built.style) {
+            CurvePreset::Custom
+        } else {
+            prefs.curve
+        };
         self.plan = Some(built);
     }
 
@@ -358,7 +364,7 @@ impl MixEditor {
             };
             apply_style_recipe(&mut built, MixStyle::Fade, an_a, an_b, &prefs);
         }
-        self.preset = if matches!(built.style, MixStyle::Blend | MixStyle::Fade) {
+        self.preset = if uses_gain_preset(built.style) {
             prefs.curve
         } else {
             CurvePreset::Custom
@@ -374,7 +380,7 @@ impl MixEditor {
         let prefs = self.settings.read(cx).settings().auto_mix;
         if let Some(plan) = self.plan.as_mut() {
             apply_style_recipe(plan, style, an_a, an_b, &prefs);
-            self.preset = if matches!(style, MixStyle::Blend | MixStyle::Fade) {
+            self.preset = if uses_gain_preset(style) {
                 prefs.curve
             } else {
                 CurvePreset::Custom

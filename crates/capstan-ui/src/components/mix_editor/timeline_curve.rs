@@ -53,6 +53,8 @@ impl MixEditor {
         // 第一行用于过渡风格配方一键切换与当前编辑轨道选择。
         let mut recipe_row = div()
             .flex()
+            .min_w_0()
+            .flex_wrap()
             .items_center()
             .gap(px(theme::GAP_XS))
             .child(
@@ -76,6 +78,8 @@ impl MixEditor {
                     style.label(),
                     plan.style == style,
                 )
+                .flex_none()
+                .tooltip(crate::common::tooltip::builder(style.description()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.apply_style(style, cx);
                 })),
@@ -84,12 +88,14 @@ impl MixEditor {
 
         let lane_row = if channel.is_single_lane() {
             div()
+                .flex_none()
                 .text_size(px(theme::FONT_CAPTION))
                 .text_color(theme::text_muted())
                 .child("仅作用于前曲 A")
         } else {
             div()
                 .flex()
+                .flex_none()
                 .items_center()
                 .gap(px(theme::GAP_XS))
                 .child(

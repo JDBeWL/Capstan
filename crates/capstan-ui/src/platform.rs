@@ -12,6 +12,8 @@ pub use gpui::*;
 
 pub use gpui::prelude::*;
 
+pub(crate) const HOT_RELOAD_LOG_TARGET: &str = "gpui::hot_reload";
+
 /// 组件库的窗口根。每个窗口的根视图都必须包一层，否则主题、浮层、焦点陷阱拿不到宿主上下文。
 pub use gpui_component::Root;
 

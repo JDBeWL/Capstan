@@ -23,6 +23,9 @@ const MIN_STABILITY: f32 = 0.60;
 const LOW_SWAP_CUT_DB: f32 = -24.0;
 /// 响度匹配的最大补偿幅度（±4 dB）。
 const MAX_LOUDNESS_TRIM_DB: f32 = 4.0;
+/// 混音最多消耗 B 入点之后 45% 的可听内容。
+const MAX_INCOMING_OVERLAP: f32 = 0.45;
+const MIN_OVERLAP_SECS: f32 = 0.2;
 
 /// 自动混音的过渡风格偏好。选择 `Auto` 时由规划器结合曲目结构自动挑选配方。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -33,18 +36,25 @@ pub enum StylePreference {
     Rise,
     Fade,
     Wash,
+    VocalHandoff,
+    BassHandoff,
 }
 
 impl StylePreference {
-    pub const ALL: [Self; 5] = [Self::Auto, Self::Blend, Self::Rise, Self::Fade, Self::Wash];
+    pub const ALL: [Self; 7] = [
+        Self::Auto,
+        Self::Blend,
+        Self::Rise,
+        Self::Fade,
+        Self::Wash,
+        Self::VocalHandoff,
+        Self::BassHandoff,
+    ];
 
     pub const fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "自动",
-            Self::Blend => "融合",
-            Self::Rise => "推升",
-            Self::Fade => "淡化",
-            Self::Wash => "回声切",
+        match self.fixed_style() {
+            Some(style) => style.label(),
+            None => "自动",
         }
     }
 
@@ -55,6 +65,8 @@ impl StylePreference {
             Self::Rise => Some(MixStyle::Rise),
             Self::Fade => Some(MixStyle::Fade),
             Self::Wash => Some(MixStyle::Wash),
+            Self::VocalHandoff => Some(MixStyle::VocalHandoff),
+            Self::BassHandoff => Some(MixStyle::BassHandoff),
         }
     }
 }
@@ -199,19 +211,24 @@ pub fn plan(
         return gapless_plan(a);
     }
 
-    let min_out_lead = ctx.current_position.as_secs_f32() + ctx.min_lead.as_secs_f32();
-    // 非有限时长或尾静音会让 `clamp` 直接 panic；先退化成从头到尾都不可用。
-    let audible_end_a = if a.duration.is_finite() && a.tail_silence.is_finite() {
-        (a.duration - a.tail_silence).clamp(0.0, a.duration)
-    } else {
-        0.0
-    };
-    if audible_end_a <= min_out_lead + 0.5 || b.duration < 2.0 {
+    let min_lead = ctx.current_position.saturating_add(ctx.min_lead);
+    let mut min_out_start = min_lead.as_secs_f32();
+    if seconds(min_out_start) < min_lead {
+        min_out_start = min_out_start.next_up();
+    }
+    let a_end = audible_end(a);
+    let b_end = audible_end(b);
+    let b_start = b.lead_silence.max(0.0);
+    if a_end <= min_out_start + 0.5 || b_end - b_start < 2.0 {
         return gapless_plan(a);
     }
 
     // 评估节奏匹配与漂移预算。
     let confident = prefs.beat_match
+        && a.bpm.is_finite()
+        && a.bpm > 1.0
+        && b.bpm.is_finite()
+        && b.bpm > 1.0
         && a.bpm_confidence >= MIN_CONFIDENCE
         && b.bpm_confidence >= MIN_CONFIDENCE
         && a.tempo_stability >= MIN_STABILITY
@@ -222,129 +239,103 @@ pub fn plan(
     let (eff_b_bpm, tempo_delta, drift_max_bars) = if confident {
         tempo_compatibility(a.bpm, b.bpm)
     } else {
-        (b.bpm, 1.0, 0)
+        (a.bpm, 0.0, 0)
     };
-    // 开启变速对拍时，±8% 内不再受 40 ms 不变速漂移预算截断，可解锁完整的 4/8/16 小节锁拍。
-    let can_tempo_sync = prefs.tempo_sync && confident && tempo_delta <= MAX_TEMPO_DELTA;
-    let n_max_bars = if can_tempo_sync {
-        prefs.length.bars().max(16)
-    } else {
-        drift_max_bars
-    };
-
-    let mut kind = if !confident {
-        MixKind::Crossfade
-    } else if tempo_delta <= MAX_TEMPO_DELTA && n_max_bars >= 2 {
-        MixKind::BeatMatched
-    } else if tempo_delta <= MAX_TEMPO_DELTA && n_max_bars >= 1 {
-        MixKind::BarCrossfade
-    } else {
-        // 速度差过大时，若 A 出点能量高且 B 入点起拍有力，采用小节线硬切；否则普通交叉淡化。
-        let a_bar = a
-            .bar_at(a.outro_start)
-            .unwrap_or(a.bar_count().saturating_sub(1));
-        let b_bar = b.bar_at(b.lead_silence + 0.1).unwrap_or(0);
-        if a.bar_total_energy(a_bar) >= 0.60 && b.bar_total_energy(b_bar) >= 0.55 {
-            MixKind::Cut
-        } else {
-            MixKind::Crossfade
-        }
-    };
-
-    // 确定初步重叠时长；回声切需要 4 拍留出散尾空间。
-    let bar_a = a.bar_period();
-    let mut overlap_secs = match kind {
-        MixKind::BeatMatched => {
-            let bars = prefs.length.bars().min(n_max_bars).max(2);
-            bars as f32 * bar_a
-        }
-        MixKind::BarCrossfade => {
-            let bars = n_max_bars.clamp(1, 2);
-            bars as f32 * bar_a
-        }
-        MixKind::Cut => (a.beat_period() * 4.0).clamp(2.2, 4.5),
-        MixKind::Crossfade => prefs.length.fallback_secs(),
-        MixKind::Gapless => return gapless_plan(a),
-    };
-    if prefs.style == StylePreference::Wash {
-        overlap_secs = overlap_secs.min((a.beat_period() * 8.0).clamp(2.4, 5.0));
-    }
-
-    // 限制重叠不超过任意一首有效时长的一半，避免短曲整首都在混音。
-    let max_overlap = ((audible_end_a - min_out_lead).max(0.5))
-        .min((b.duration - b.lead_silence).max(0.5) * 0.45);
-    if overlap_secs > max_overlap {
-        if matches!(kind, MixKind::BeatMatched | MixKind::BarCrossfade) {
-            let fit_bars = (max_overlap / bar_a).floor() as usize;
-            if fit_bars >= 2 && kind == MixKind::BeatMatched {
-                overlap_secs = fit_bars as f32 * bar_a;
-            } else if fit_bars >= 1 {
-                kind = MixKind::BarCrossfade;
-                overlap_secs = fit_bars as f32 * bar_a;
-            } else {
-                kind = MixKind::Crossfade;
-                overlap_secs = max_overlap.min(prefs.length.fallback_secs());
-            }
-        } else {
-            overlap_secs = max_overlap;
-        }
-    }
-
-    // 根据速度关系确定变速对拍参数，以便联合评估 B 的实际媒体重叠时长。
-    let (tempo_mode, b_tempo_ratio, b_tempo_release) = if can_tempo_sync
-        && matches!(kind, MixKind::BeatMatched | MixKind::BarCrossfade)
-        && eff_b_bpm > 1.0
-        && a.bpm > 1.0
-    {
-        let ratio = (a.bpm / eff_b_bpm).clamp(0.88, 1.12);
-        let diff = (ratio - 1.0).abs();
-        if diff < TEMPO_SYNC_DEADBAND {
-            (TempoMode::Off, 1.0, Duration::ZERO)
-        } else if diff <= VARISPEED_MAX_DELTA {
-            let release = (diff * 60.0).clamp(1.5, 4.0);
-            (TempoMode::Varispeed, ratio, seconds(release))
-        } else {
-            let release = (diff * 60.0).clamp(2.0, 5.0);
-            (TempoMode::PitchPreserving, ratio, seconds(release))
-        }
+    let tempo_compatible = confident && tempo_delta <= MAX_TEMPO_DELTA;
+    let (tempo_mode, ratio, release) = if prefs.tempo_sync && tempo_compatible {
+        tempo_sync(a.bpm / eff_b_bpm)
     } else {
         (TempoMode::Off, 1.0, Duration::ZERO)
     };
+    let preferred_bars = if !tempo_compatible {
+        0
+    } else if tempo_mode == TempoMode::Off {
+        prefs.length.bars().min(drift_max_bars)
+    } else {
+        prefs.length.bars()
+    };
+    let prefer_cut = confident && preferred_bars == 0 && {
+        // 速度差过大时，若 A 出点能量高且 B 入点起拍有力，采用小节线硬切。
+        let a_bar = a
+            .bar_at(a.outro_start)
+            .unwrap_or(a.bar_count().saturating_sub(1));
+        let b_bar = b.bar_at(b_start + 0.1).unwrap_or(0);
+        a.bar_total_energy(a_bar) >= 0.60 && b.bar_total_energy(b_bar) >= 0.55
+    };
 
-    // 联合搜索 A 出点与 B 入点，优先避开双曲人声重叠并让 B 人声落于交接处。
-    let (out_start, mut in_start) = pick_transition_pair(
+    let search = TransitionSearch {
         a,
         b,
-        prefs.trim,
-        kind,
-        overlap_secs,
-        b_tempo_ratio,
-        min_out_lead,
-        audible_end_a,
-    );
-    let out_end = (out_start + overlap_secs).min(a.duration);
-    let actual_overlap = (out_end - out_start).max(0.0);
-    if actual_overlap < 0.2 {
+        trim: prefs.trim,
+        min_out_start: min_out_start.max(a.lead_silence),
+        a_end,
+        b_start,
+        b_end,
+        a_grid: a.downbeats(),
+        b_grid: b.downbeats(),
+    };
+    let wash_cap = (a.beat_period() * 8.0).clamp(2.4, 5.0);
+    let select_window = |cap: f32| {
+        // 从首选长度逐小节缩短，直到双方都能在有效区间内从小节线起拍。
+        for bars in (1..=preferred_bars).rev() {
+            let overlap = bars as f32 * a.bar_period();
+            if overlap > cap {
+                continue;
+            }
+            let shift = if tempo_mode == TempoMode::Off {
+                // 原速时把节拍对齐锚定在混音中点，让两端均摊漂移。
+                2.0 * bars as f32 * (60.0 / eff_b_bpm - a.beat_period())
+            } else {
+                0.0
+            };
+            if let Some(window) = search.pick(overlap, true, ratio, shift) {
+                let kind = if bars >= 2 {
+                    MixKind::BeatMatched
+                } else {
+                    MixKind::BarCrossfade
+                };
+                return Some((kind, window));
+            }
+        }
+        if prefer_cut {
+            let overlap = a.bar_period().clamp(2.2, 4.5).min(cap);
+            if let Some(window) = search.pick(overlap, true, 1.0, 0.0) {
+                return Some((MixKind::Cut, window));
+            }
+        }
+        let overlap = prefs
+            .length
+            .fallback_secs()
+            .min(cap)
+            .min((a_end - search.min_start(0.0)).max(0.0))
+            .min((b_end - b_start) * MAX_INCOMING_OVERLAP);
+        search
+            .pick(overlap, false, 1.0, 0.0)
+            .map(|window| (MixKind::Crossfade, window))
+    };
+    let initial_cap = if prefs.style == StylePreference::Wash {
+        wash_cap
+    } else {
+        f32::INFINITY
+    };
+    let Some((mut kind, mut window)) = select_window(initial_cap) else {
         return gapless_plan(a);
+    };
+    let uses_tempo = |kind| matches!(kind, MixKind::BeatMatched | MixKind::BarCrossfade);
+    let b_overlap = window.overlap * if uses_tempo(kind) { ratio } else { 1.0 };
+    let style = resolve_style(a, b, kind, tempo_delta, &window, b_overlap, prefs);
+    if style == MixStyle::Wash && window.overlap > wash_cap {
+        // 在回声切的实际长度下重选入点和出点，保持整小节与人声交接约束。
+        let Some(shorter) = select_window(wash_cap) else {
+            return gapless_plan(a);
+        };
+        (kind, window) = shorter;
     }
-
-    // 变速对拍时 B 的消费时长按 `b_tempo_ratio` 折算，入点直接锁死首拍无需中点漂移居中。
-    let b_media_overlap = actual_overlap * b_tempo_ratio;
-    if tempo_mode == TempoMode::Off
-        && kind == MixKind::BeatMatched
-        && eff_b_bpm > 1.0
-        && a.bpm > 1.0
-    {
-        let p_a = 60.0 / a.bpm;
-        let p_b = 60.0 / eff_b_bpm;
-        let beats_in_overlap = (actual_overlap / p_a).round();
-        // 把两首的节拍对齐锚定在重叠中点（两首音量相当处），两端分摊一半漂移。
-        let center_shift = 0.5 * beats_in_overlap * (p_a - p_b);
-        in_start = (in_start - center_shift).clamp(0.0, (b.duration - actual_overlap).max(0.0));
-    }
-
-    let vocal_clash =
-        measure_vocal_clash(a, out_start, actual_overlap, b, in_start, b_media_overlap);
+    let (tempo_mode, b_tempo_ratio, b_tempo_release) = if uses_tempo(kind) {
+        (tempo_mode, ratio, release)
+    } else {
+        (TempoMode::Off, 1.0, Duration::ZERO)
+    };
 
     // 选择风格配方并生成音量、三段均衡、扫频滤镜、回声与响度补偿。
     let (b_trim_db, b_trim_release) =
@@ -357,24 +348,12 @@ pub fn plan(
             (0.0, Duration::ZERO)
         };
 
-    let style = resolve_style(
-        a,
-        b,
-        kind,
-        tempo_delta,
-        out_start,
-        in_start,
-        b_media_overlap,
-        vocal_clash,
-        prefs,
-    );
-
     let mut built = MixPlan {
         kind,
         style,
-        out_start: seconds(out_start),
-        out_end: seconds(out_end),
-        in_start: seconds(in_start),
+        out_start: seconds(window.out_start),
+        out_end: seconds(window.out_start + window.overlap),
+        in_start: seconds(window.in_start),
         tempo_mode,
         b_tempo_ratio,
         b_tempo_release,
@@ -383,43 +362,43 @@ pub fn plan(
         ..MixPlan::default()
     };
     apply_style_recipe(&mut built, style, a, b, prefs);
-    // `resolve_style` 可能把 Auto 解析为 Wash，此时重叠必须限制在 5 秒内，
-    // 否则长拍曲目会出现 15~30 秒的异常长混音。不能把 `out_end` 往前收，
-    // 那会切掉 A 曲尾奏并让 B 的对齐错位；应保持原出点不变，把重叠窗口整体前移。
-    if style == MixStyle::Wash {
-        let beat = a.beat_period();
-        let cap = seconds(if beat.is_finite() {
-            (beat * 8.0).clamp(2.4, 5.0)
-        } else {
-            4.0
-        });
-        if built.out_end > built.out_start.saturating_add(cap) {
-            built.out_start = built.out_end.saturating_sub(cap);
-        }
-    }
     built
 }
 
-/// 根据曲目能量走势、速度差、调性兼容度与人声冲突度，决定本次过渡的风格配方。
-/// 把秒数夹成合法 `Duration`，NaN、±Inf、负数一律视为 0，避免 `from_secs_f32` panic。
-fn seconds(value: f32) -> Duration {
-    if value.is_finite() && value > 0.0 {
-        Duration::from_secs_f32(value)
+fn audible_end(track: &TrackAnalysis) -> f32 {
+    if track.duration.is_finite() && track.tail_silence.is_finite() {
+        (track.duration - track.tail_silence.max(0.0)).max(0.0)
     } else {
-        Duration::ZERO
+        0.0
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn tempo_sync(ratio: f32) -> (TempoMode, f32, Duration) {
+    let diff = (ratio - 1.0).abs();
+    if diff < TEMPO_SYNC_DEADBAND {
+        (TempoMode::Off, 1.0, Duration::ZERO)
+    } else if diff <= VARISPEED_MAX_DELTA {
+        let release = (diff * 60.0).clamp(1.5, 4.0);
+        (TempoMode::Varispeed, ratio, seconds(release))
+    } else {
+        let release = (diff * 60.0).clamp(2.0, 5.0);
+        (TempoMode::PitchPreserving, ratio, seconds(release))
+    }
+}
+
+/// 无效或超出范围的秒数视为零。
+fn seconds(value: f32) -> Duration {
+    Duration::try_from_secs_f32(value).unwrap_or_default()
+}
+
+/// 根据曲目能量走势、速度差、调性兼容度与人声冲突度决定本次过渡的风格。
 fn resolve_style(
     a: &TrackAnalysis,
     b: &TrackAnalysis,
     kind: MixKind,
     tempo_delta: f32,
-    out_start: f32,
-    in_start: f32,
-    overlap: f32,
-    vocal_clash: f32,
+    window: &TransitionWindow,
+    b_overlap: f32,
     prefs: &AutoMixPrefs,
 ) -> MixStyle {
     if let Some(fixed) = prefs.style.fixed_style() {
@@ -430,30 +409,54 @@ fn resolve_style(
     }
 
     let a_bar = a
-        .bar_at(out_start)
+        .bar_at(window.out_start)
         .unwrap_or(a.bar_count().saturating_sub(1));
-    let b_bar = b.bar_at(in_start).unwrap_or(0);
-    let b_after_bar = b.bar_at(in_start + overlap).unwrap_or(b_bar);
+    let b_bar = b.bar_at(window.in_start).unwrap_or(0);
+    let b_after_bar = b.bar_at(window.in_start + b_overlap).unwrap_or(b_bar);
 
     let a_energy = a.bar_total_energy(a_bar);
     let b_in_energy = b.bar_total_energy(b_bar);
     let b_after_energy = b.bar_total_energy(b_after_bar);
     let key_compat = match (a.key, b.key) {
-        (Some(ka), Some(kb)) => ka.compatibility(&kb),
+        (Some(ka), Some(kb)) if ka.confidence >= 0.40 && kb.confidence >= 0.40 => {
+            ka.compatibility(&kb)
+        }
         _ => 0.65,
     };
+    let vocal_clash = measure_vocal_clash(
+        a,
+        window.out_start,
+        window.overlap,
+        b,
+        window.in_start,
+        b_overlap,
+    );
 
-    if kind == MixKind::Crossfade {
-        // 大速差或调性反差且双曲能量较高时，改用回声切避免长时间打架。
-        if a_energy >= 0.55 && b_in_energy >= 0.45 && (key_compat <= 0.25 || tempo_delta > 0.15) {
-            return MixStyle::Wash;
-        }
-        return MixStyle::Fade;
+    // 大速差、调性反差叠加抢唱，或双方中频都很满时，优先缩短干声重叠。
+    if (kind == MixKind::Crossfade
+        && a_energy >= 0.55
+        && b_in_energy >= 0.45
+        && (key_compat <= 0.25 || tempo_delta > 0.15))
+        || (key_compat <= 0.35 && vocal_clash >= 0.45)
+        || (kind != MixKind::Crossfade
+            && key_compat <= 0.20
+            && a.bar_mid_energy(a_bar) >= 0.55
+            && b.bar_mid_energy(b_bar) >= 0.55)
+    {
+        return MixStyle::Wash;
     }
 
-    // 双曲明显人声重叠加调性冲突时，改用回声切速战速决防止抢唱打架。
-    if vocal_clash >= 0.45 && key_compat <= 0.35 {
-        return MixStyle::Wash;
+    // 旧分析缺少逐小节人声时只能估算，不据此自动套用更激进的人声交接。
+    if window.overlap >= 2.0
+        && vocal_clash >= 0.30
+        && !a.bar_vocal.is_empty()
+        && !b.bar_vocal.is_empty()
+    {
+        return MixStyle::VocalHandoff;
+    }
+
+    if kind == MixKind::Crossfade {
+        return MixStyle::Fade;
     }
 
     // 对拍或小节淡化时，若 B 入点随后进入高能落点，使用推升配方拉起张力。
@@ -461,12 +464,36 @@ fn resolve_style(
         return MixStyle::Rise;
     }
 
-    // 调性显著冲突且双曲中频都很满时，用回声切替代长重叠防止和声打架。
-    if key_compat <= 0.20 && a.bar_mid_energy(a_bar) >= 0.55 && b.bar_mid_energy(b_bar) >= 0.55 {
-        return MixStyle::Wash;
+    if prefs.low_swap && kind == MixKind::BeatMatched && window.overlap >= 2.0 && key_compat >= 0.5
+    {
+        let center = bass_handoff_progress(a, kind, window.out_start, window.overlap);
+        let a_before = window.out_start + center * window.overlap - a.beat_period() * 0.5;
+        let b_after = window.in_start + center * b_overlap + b.beat_period() * 0.5;
+        let a_low = a.bar_at(a_before).map_or(0.0, |bar| a.bar_low_energy(bar));
+        let b_low = b.bar_at(b_after).map_or(0.0, |bar| b.bar_low_energy(bar));
+        if a_low >= 0.75 && b_low >= 0.75 {
+            return MixStyle::BassHandoff;
+        }
     }
 
     MixStyle::Blend
+}
+
+/// 取重叠中点附近的小节线，非对拍过渡在中点交接。
+fn bass_handoff_progress(a: &TrackAnalysis, kind: MixKind, start: f32, overlap: f32) -> f32 {
+    if kind != MixKind::BeatMatched {
+        return 0.5;
+    }
+    let Some(bar) = a.bar_at(start + 0.5 * overlap) else {
+        return 0.5;
+    };
+    [a.bar_time(bar), a.bar_time(bar + 1)]
+        .into_iter()
+        .flatten()
+        .map(|downbeat| (downbeat - start) / overlap)
+        .filter(|progress| (0.25..=0.75).contains(progress))
+        .min_by(|a, b| (a - 0.5).abs().total_cmp(&(b - 0.5).abs()))
+        .unwrap_or(0.5)
 }
 
 /// 将指定风格配方写入已有 `MixPlan` 的音量、三段均衡、扫频滤镜与回声字段。
@@ -588,9 +615,67 @@ pub fn apply_style_recipe(
                 plan.b_low_db = Automation::low_swap_in(0.22, 0.08, -18.0);
             }
             plan.a_filter = Automation::ramp(0.05, 0.0, 0.36, 0.48);
-            plan.a_echo_send = Automation::pulse(0.02, 0.12, 0.28, 0.38, 0.72);
-            plan.echo_delay_secs = (a.beat_period() * 0.75).clamp(0.18, 0.75);
-            plan.echo_feedback = 0.56;
+            // 短过渡先缩短回声间隔，给干声切出后的回声留出衰减时间。
+            let delay = (a.beat_period() * 0.75)
+                .clamp(0.18, 0.75)
+                .min(overlap * 0.30);
+            if delay >= 0.08 {
+                plan.a_echo_send = Automation::pulse(0.02, 0.12, 0.28, 0.38, 0.72);
+                plan.echo_delay_secs = delay;
+                plan.echo_feedback = (0.30 + 0.035 * overlap / delay).min(0.56);
+            }
+        }
+        MixStyle::VocalHandoff => {
+            let vocal_entry = (b.vocal_start - plan.in_start.as_secs_f32()) / b_overlap;
+            let center = if (0.36..=0.72).contains(&vocal_entry) {
+                (vocal_entry - 0.08).max(0.36)
+            } else {
+                0.50
+            };
+            plan.a_gain = Automation::new(vec![
+                ControlPoint::new(0.0, 1.0),
+                ControlPoint::new(center - 0.22, 0.98),
+                ControlPoint::new(center, 0.71),
+                ControlPoint::new(center + 0.18, 0.22),
+                ControlPoint::new(center + 0.33, 0.0),
+                ControlPoint::new(1.0, 0.0),
+            ]);
+            plan.b_gain = Automation::new(vec![
+                ControlPoint::new(0.0, 0.0),
+                ControlPoint::new(center - 0.33, 0.0),
+                ControlPoint::new(center - 0.18, 0.22),
+                ControlPoint::new(center, 0.71),
+                ControlPoint::new(center + 0.22, 0.98),
+                ControlPoint::new(1.0, 1.0),
+            ]);
+            plan.a_mid_db = Automation::ramp(center - 0.13, 0.0, center + 0.10, -13.0);
+            plan.b_mid_db = Automation::ramp(center - 0.10, -13.0, center + 0.13, 0.0);
+            if allow_low {
+                plan.a_low_db = Automation::low_swap_out(center, 0.10, LOW_SWAP_CUT_DB);
+                plan.b_low_db = Automation::low_swap_in(center, 0.10, LOW_SWAP_CUT_DB);
+            }
+        }
+        MixStyle::BassHandoff => {
+            let center = bass_handoff_progress(a, plan.kind, plan.out_start.as_secs_f32(), overlap);
+            plan.a_gain = Automation::preset_out(prefs.curve);
+            plan.b_gain = Automation::preset_in(prefs.curve);
+            plan.a_mid_db = Automation::ramp(center, 0.0, 0.95, -4.0);
+            plan.b_high_db = Automation::ramp(0.05, -4.0, center, 0.0);
+            if allow_low {
+                let width = (0.5 * a.beat_period() / overlap).clamp(0.015, 0.12);
+                // 交接处保留两轨低频，避免对称的大幅 dB 衰减在中间挖出低频谷。
+                let low = |before, after| {
+                    Automation::new(vec![
+                        ControlPoint::new(0.0, before),
+                        ControlPoint::new(center - width, before),
+                        ControlPoint::new(center, -1.5),
+                        ControlPoint::new(center + width, after),
+                        ControlPoint::new(1.0, after),
+                    ])
+                };
+                plan.a_low_db = low(0.0, LOW_SWAP_CUT_DB);
+                plan.b_low_db = low(LOW_SWAP_CUT_DB, 0.0);
+            }
         }
         MixStyle::Custom => {}
     }
@@ -598,9 +683,6 @@ pub fn apply_style_recipe(
 
 /// 计算 B 在 `{1×, 2×, 0.5×}` 倍率中与 A 最接近的有效速度、相对偏差与允许的最大对拍小节数。
 fn tempo_compatibility(bpm_a: f32, bpm_b: f32) -> (f32, f32, usize) {
-    if bpm_a <= 1.0 || bpm_b <= 1.0 {
-        return (bpm_b, 1.0, 0);
-    }
     let mut best_b = bpm_b;
     let mut best_delta = f32::INFINITY;
     for mult in [1.0_f32, 2.0, 0.5] {
@@ -623,185 +705,196 @@ fn tempo_compatibility(bpm_a: f32, bpm_b: f32) -> (f32, f32, usize) {
     (best_b, best_delta, max_beats / 4)
 }
 
-/// 联合评估候选 `(out_start, in_start)` 组合，平衡能量回落、乐句完整、人声交接与人声冲突惩罚。
-#[allow(clippy::too_many_arguments)]
-fn pick_transition_pair(
-    a: &TrackAnalysis,
-    b: &TrackAnalysis,
+struct TransitionWindow {
+    out_start: f32,
+    in_start: f32,
+    overlap: f32,
+}
+
+struct TransitionSearch<'a> {
+    a: &'a TrackAnalysis,
+    b: &'a TrackAnalysis,
     trim: TrimLevel,
-    kind: MixKind,
-    overlap_secs: f32,
-    b_tempo_ratio: f32,
-    min_lead_time: f32,
-    audible_end: f32,
-) -> (f32, f32) {
-    let phrase_dur = f32::from(a.phrase_bars.max(4)) * a.bar_period();
-    let trim_floor = match trim {
-        TrimLevel::Off => a.outro_start.min(audible_end),
-        TrimLevel::Light => {
-            (audible_end - phrase_dur.max(overlap_secs).min(30.0)).min(a.outro_start)
-        }
-        TrimLevel::Medium => (audible_end - 60.0).min(a.outro_start),
-        TrimLevel::Aggressive => (a.duration * 0.60).min(a.outro_start),
-    };
-    let lower = trim_floor.max(min_lead_time).clamp(0.0, audible_end);
-    // 优先在能完整容纳 `overlap_secs` 的区间内找网格，避免长过渡被曲尾过早截断。
-    let full_upper = (a.duration - overlap_secs + 0.75).clamp(lower, audible_end);
-    let fallback_upper = (audible_end - overlap_secs * 0.5).max(lower);
-    let grid_aligned = matches!(
-        kind,
-        MixKind::BeatMatched | MixKind::BarCrossfade | MixKind::Cut
-    );
+    min_out_start: f32,
+    a_end: f32,
+    b_start: f32,
+    b_end: f32,
+    a_grid: Vec<f32>,
+    b_grid: Vec<f32>,
+}
 
-    let collect_out = |hi: f32| -> Vec<f32> {
-        let mut list: Vec<f32> = a
-            .phrase_boundaries()
-            .into_iter()
-            .filter(|&t| t >= lower && t <= hi)
-            .collect();
-        if list.is_empty() && grid_aligned {
-            list = a
-                .downbeats()
-                .into_iter()
-                .filter(|&t| t >= lower && t <= hi)
-                .collect();
-        }
-        // A 的人声结束点若落在合法区间内，作为额外候选纳入评估。
-        if a.vocal_end > 0.0 {
-            let vocal_cand = if grid_aligned {
-                a.snap_to_grid(a.vocal_end, false)
-            } else {
-                a.vocal_end
-            };
-            if vocal_cand >= lower
-                && vocal_cand <= hi
-                && list.iter().all(|&t| (t - vocal_cand).abs() > 0.25)
-            {
-                list.push(vocal_cand);
-            }
-        }
-        list
-    };
-
-    let mut out_candidates = collect_out(full_upper);
-    if out_candidates.is_empty() && fallback_upper > full_upper {
-        out_candidates = collect_out(fallback_upper);
-    }
-    if out_candidates.is_empty() {
-        out_candidates.push((audible_end - overlap_secs).max(lower).min(audible_end));
-    }
-
-    let key_compat = match (a.key, b.key) {
-        (Some(ka), Some(kb)) => ka.compatibility(&kb),
-        _ => 0.5,
-    };
-    let span = (audible_end - lower).max(1.0);
-    let base_entry = if grid_aligned {
-        b.next_downbeat(b.lead_silence).unwrap_or(b.lead_silence)
-    } else {
-        b.lead_silence
-    };
-
-    let mut best_pair = (
-        out_candidates[0],
-        base_entry.clamp(0.0, (b.duration - overlap_secs * b_tempo_ratio).max(0.0)),
-    );
-    let mut best_score = f32::NEG_INFINITY;
-
-    for &out_t in &out_candidates {
-        let out_end = (out_t + overlap_secs).min(a.duration);
-        let act_ov = (out_end - out_t).max(0.2);
-        let b_ov = act_ov * b_tempo_ratio;
-        let in_candidates = collect_in_candidates(b, grid_aligned, base_entry, b_ov);
-
-        let bar = a.bar_at(out_t).unwrap_or(0);
-        let prev_e = bar
-            .checked_sub(1)
-            .map_or_else(|| a.bar_total_energy(bar), |p| a.bar_total_energy(p));
-        let cur_e = a.bar_total_energy(bar);
-        let energy_drop = (prev_e - cur_e).max(0.0);
-        let closeness = 1.0 - ((audible_end - out_t) / span).clamp(0.0, 1.0);
-        let a_vocal_end_bonus = if a.vocal_end > 0.0 && out_t >= a.vocal_end - 0.5 {
-            0.22
-        } else {
-            0.0
+impl TransitionSearch<'_> {
+    fn min_start(&self, overlap: f32) -> f32 {
+        let a = self.a;
+        let phrase_dur = f32::from(a.phrase_bars.max(4)) * a.bar_period();
+        // 长过渡可向前找最后一个能容纳整段混音的小节线，保留曲尾内容。
+        let latest_bar_search = self.a_end - overlap - a.bar_period();
+        let trim_floor = match self.trim {
+            TrimLevel::Off => self.a_end,
+            TrimLevel::Light => (self.a_end - phrase_dur.min(30.0)).min(latest_bar_search),
+            TrimLevel::Medium => (self.a_end - 60.0).min(latest_bar_search),
+            TrimLevel::Aggressive => a.duration * 0.60,
         };
-        let a_overlap_vocal = mean_vocal_in_range(a, out_t, act_ov);
+        trim_floor.min(a.outro_start).max(self.min_out_start)
+    }
 
-        for in_t in in_candidates {
-            let b_end = in_t + b_ov;
-            let clash = measure_vocal_clash(a, out_t, act_ov, b, in_t, b_ov);
+    /// 联合评估能放下完整过渡的出入点，给乐句边界加分并避开双方主唱重叠。
+    fn pick(
+        &self,
+        overlap: f32,
+        grid_aligned: bool,
+        ratio: f32,
+        entry_shift: f32,
+    ) -> Option<TransitionWindow> {
+        let a = self.a;
+        let b = self.b;
+        let lower = self.min_start(overlap);
+        let upper = self.a_end - overlap;
+        if overlap < MIN_OVERLAP_SECS || lower > upper {
+            return None;
+        }
 
-            let b_handoff_bonus = if b.vocal_start > base_entry + 1.0 {
-                if (b_end - b.vocal_start).abs() <= b.bar_period() * 1.1 {
+        let b_overlap = overlap * ratio;
+        if b_overlap > (self.b_end - self.b_start) * MAX_INCOMING_OVERLAP {
+            return None;
+        }
+        let max_in = (self.b_end - b_overlap / MAX_INCOMING_OVERLAP).max(self.b_start);
+        let in_candidates =
+            self.collect_in_candidates(grid_aligned, max_in, b_overlap, entry_shift);
+        let base_entry = *in_candidates.first()?;
+
+        let span = (upper - lower).max(1.0);
+        let b_bar = b.bar_period();
+        let b_phrase = f32::from(b.phrase_bars.max(4)) * b_bar;
+        let mut best: Option<(f32, TransitionWindow)> = None;
+        let mut score_out = |out_t: f32, on_phrase: bool| {
+            let bar = a.bar_at(out_t).unwrap_or(0);
+            let cur_energy = a.bar_total_energy(bar);
+            let prev_energy = a.bar_total_energy(bar.saturating_sub(1));
+            let energy_drop = (prev_energy - cur_energy).max(0.0);
+            let closeness = 1.0 - ((upper - out_t) / span).clamp(0.0, 1.0);
+            let phrase_bonus = if on_phrase { 0.10 } else { 0.0 };
+            let vocal_end_bonus = if a.vocal_end > 0.0 && out_t >= a.vocal_end - 0.5 {
+                0.22
+            } else {
+                0.0
+            };
+            let outgoing_score =
+                0.30 * energy_drop + 0.25 * closeness + phrase_bonus + vocal_end_bonus
+                    - 0.22 * mean_vocal_in_range(a, out_t, overlap);
+
+            for &in_t in &in_candidates {
+                let b_end = in_t + b_overlap;
+                let handoff_bonus = if b.vocal_start <= base_entry + 1.0 {
+                    0.0
+                } else if (b_end - b.vocal_start).abs() <= b_bar * 1.1 {
                     0.25
                 } else if b_end < b.vocal_start {
                     0.10
                 } else {
                     0.0
+                };
+                let intro_bonus = if b.intro_end > base_entry + b_overlap + 1.0
+                    && (b_end - b.intro_end).abs() <= b_bar * 1.1
+                {
+                    0.12
+                } else {
+                    0.0
+                };
+                let skip_penalty = 0.10 * ((in_t - base_entry) / b_phrase).min(3.0);
+                let clash = measure_vocal_clash(a, out_t, overlap, b, in_t, b_overlap);
+                let score =
+                    outgoing_score + handoff_bonus + intro_bonus - skip_penalty - 0.65 * clash;
+                if best
+                    .as_ref()
+                    .is_none_or(|&(best_score, _)| score > best_score)
+                {
+                    best = Some((
+                        score,
+                        TransitionWindow {
+                            out_start: out_t,
+                            in_start: in_t,
+                            overlap,
+                        },
+                    ));
                 }
-            } else {
-                0.0
-            };
-
-            let b_intro_align_bonus = if b.intro_end > base_entry + b_ov + 1.0
-                && (b_end - b.intro_end).abs() <= b.bar_period() * 1.1
-            {
-                0.12
-            } else {
-                0.0
-            };
-
-            let score = 0.30 * energy_drop
-                + 0.25 * closeness
-                + 0.12 * a.bpm_confidence
-                + 0.12 * key_compat
-                + a_vocal_end_bonus
-                + b_handoff_bonus
-                + b_intro_align_bonus
-                - 0.22 * a_overlap_vocal
-                - 0.65 * clash;
-
-            if score > best_score {
-                best_score = score;
-                best_pair = (out_t, in_t);
+            }
+        };
+        let phrase_offset = usize::from(a.phrase_offset_bars);
+        let phrase_bars = usize::from(a.phrase_bars.max(1));
+        let first = self.a_grid.partition_point(|&t| t < lower);
+        let end = self.a_grid.partition_point(|&t| t <= upper);
+        for bar in first..end {
+            let on_phrase = phrase_offset >= self.a_grid.len()
+                || bar
+                    .checked_sub(phrase_offset)
+                    .is_some_and(|n| n.is_multiple_of(phrase_bars));
+            if grid_aligned || on_phrase {
+                score_out(self.a_grid[bar], on_phrase);
             }
         }
+        if !grid_aligned {
+            if (lower..=upper).contains(&a.vocal_end) && a.vocal_end > 0.0 {
+                score_out(a.vocal_end, false);
+            }
+            score_out(upper, false);
+        }
+        best.map(|(_, window)| window)
     }
 
-    best_pair
-}
-
-fn collect_in_candidates(
-    b: &TrackAnalysis,
-    grid_aligned: bool,
-    base_entry: f32,
-    b_media_overlap: f32,
-) -> Vec<f32> {
-    let max_in = (b.duration - b_media_overlap).max(0.0);
-    let mut out = vec![base_entry.clamp(0.0, max_in)];
-
-    let mut try_push = |target_end: f32| {
-        if target_end <= base_entry + b_media_overlap + 1.0 {
-            return;
-        }
-        let desired = (target_end - b_media_overlap).max(base_entry);
-        let aligned = if grid_aligned {
-            b.snap_to_grid(desired, false)
+    fn collect_in_candidates(
+        &self,
+        grid_aligned: bool,
+        max_in: f32,
+        overlap: f32,
+        shift: f32,
+    ) -> Vec<f32> {
+        // 首尾边界可以吸收一点中点修正，只要两端仍在漂移预算内。
+        let slack = if shift == 0.0 {
+            0.0
         } else {
-            desired
+            (DRIFT_BUDGET_SECS - shift.abs()).max(0.0)
         };
-        if aligned >= b.lead_silence
-            && aligned + b_media_overlap <= b.duration + 0.05
-            && out.iter().all(|&t| (t - aligned).abs() > 0.25)
-        {
-            out.push(aligned.clamp(0.0, max_in));
+        let earliest = self.b_start - shift - slack;
+        let latest = max_in - shift + slack;
+        let grid = &self.b_grid[self.b_grid.partition_point(|&t| t < earliest)
+            ..self.b_grid.partition_point(|&t| t <= latest)];
+        let entry_at = |t: f32| (t + shift).clamp(self.b_start, max_in);
+        let base_entry = if grid_aligned {
+            let Some(&first) = grid.first() else {
+                return Vec::new();
+            };
+            entry_at(first)
+        } else {
+            self.b_start
+        };
+        let mut candidates = Vec::with_capacity(5);
+        candidates.push(base_entry);
+        let mut push = |time: f32| {
+            if candidates.iter().all(|&t| (t - time).abs() > 0.001) {
+                candidates.push(time);
+            }
+        };
+        for target in [self.b.intro_end, self.b.vocal_start] {
+            if !target.is_finite() || target <= base_entry + overlap + 1.0 {
+                continue;
+            }
+            let desired = target - overlap;
+            if grid_aligned {
+                let next = grid.partition_point(|&t| t + shift < desired);
+                // 比较目标两侧的小节线，避免只评估夹在主唱起点之后的交接。
+                if let Some(&t) = grid.get(next) {
+                    push(entry_at(t));
+                }
+                if let Some(&t) = next.checked_sub(1).and_then(|prev| grid.get(prev)) {
+                    push(entry_at(t));
+                }
+            } else if desired <= max_in {
+                push(desired);
+            }
         }
-    };
-
-    try_push(b.intro_end);
-    try_push(b.vocal_start);
-    out
+        candidates
+    }
 }
 
 /// 沿重叠区间中心加权采样双曲人声存在度的乘积，返回 0..=1 的同步人声冲突度。

@@ -495,7 +495,7 @@ pub(super) fn lyric_row(
                 .opacity(opacity)
                 .text_size(px(trans_size))
                 .text_color(theme::text_faint())
-                .child(part.to_owned()),
+                .child(wrap_text(part, trans_size, false, text_w)),
         );
     }
 
@@ -515,7 +515,7 @@ pub(super) fn lyric_row(
                 .opacity(opacity)
                 .text_size(px(trans_size))
                 .text_color(theme::text_muted())
-                .child(part.to_owned()),
+                .child(wrap_text(part, trans_size, false, text_w)),
         );
     }
 
