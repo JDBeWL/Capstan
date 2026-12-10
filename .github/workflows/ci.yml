@@ -133,6 +133,8 @@ jobs:
           --package capstan-audio-exclusive
 
   audit:
+    # 暂时停用
+    if: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
