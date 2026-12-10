@@ -50,27 +50,6 @@ jobs:
       - name: Tests
         run: cargo test --workspace
 
-      # 网易云插件与它的打包器不在 workspace 里（目标 wasm32，依赖 wit-bindgen），
-      # 而 `packages/` 又被 .gitignore 排除在仓库外，检出后可能根本不存在。
-      # 存在时就把组件打包链路整条跑一遍，缺失则明确跳过，而不是留一个永远失败的 job。
-      - name: Build NetEase plugin component (when packages/ is present)
-        shell: bash
-        run: |
-          set -euo pipefail
-          plugin=packages/capstan-plugin-netease
-          if [ ! -f "$plugin/Cargo.toml" ]; then
-            echo "packages/ 不在本仓库跟踪范围，跳过插件组件打包验证"
-            exit 0
-          fi
-          rustup target add wasm32-unknown-unknown
-          ( cd "$plugin" \
-            && cargo build --release --target wasm32-unknown-unknown \
-            && cargo run --release --manifest-path packer/Cargo.toml )
-          test -f "$plugin/dist/unpacked/plugin.wasm"
-          test -f "$plugin/dist/unpacked/manifest.toml"
-          ls "$plugin"/dist/*.capstan-pkg > /dev/null
-          test -s "$plugin/dist/SHA256SUMS"
-
   cross-platform:
     name: check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -133,12 +112,16 @@ jobs:
           --package capstan-audio-exclusive
 
   audit:
-    # 暂时停用
-    if: false
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
-      # 依赖安全与许可门禁：已知漏洞直接失败；由 Cargo.lock 决定的锁定版本为准。
-      - uses: rustsec/audit-check@v2
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          toolchain: "1.100.1"
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+      # 已知漏洞使任务失败。上游停止维护等信息保留为警告，便于后续跟踪。
+      - name: Audit Cargo.lock
+        run: cargo audit --file Cargo.lock

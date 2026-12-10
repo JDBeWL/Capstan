@@ -44,14 +44,24 @@
 
 ## 快速上手开发
 
-需要 Rust 1.100.1 以上。首次构建需编译约 900 个包的完整 GPUI 依赖树，耗时数分钟，此后增量构建较快。
-
-~~byd这cargo包越多构建的越慢，我感觉不如直接用C#或者用Flutter开发那样编译够快~~
+需要 Rust 1.100.1 以上。Windows 需要 Visual Studio Build Tools 的「使用 C++ 的桌面开发」工作负载，并在 Git Bash 中执行下面的命令。macOS 需要 Xcode Command Line Tools。Ubuntu / Debian 需要安装与 [CI](.github/workflows/ci.yml) 相同的窗口和音频开发包：
 
 ```bash
-cargo run -p capstan-app                # 启动
-cargo run -p capstan-app -- <path-to-file>    # 启动并导入这个文件 / 目录
+sudo apt-get update
+sudo apt-get install libasound2-dev libdbus-1-dev libfontconfig1-dev libfreetype6-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libvulkan-dev pkg-config
 ```
+
+在仓库根目录先运行初始化脚本，下载并应用 [GPUI 补丁](vendor/PATCH.md)。Cargo 在所有平台都会解析这个本地补丁，首次构建前都需要执行。更换 GPUI 版本或更新补丁后可直接重跑脚本。
+
+```bash
+bash vendor/fetch_gpui_pre_windows.sh
+cargo run --locked -p capstan-app
+```
+
+首次构建需编译完整 GPUI 依赖树。要在启动时导入文件或目录，可以追加 `-- "路径"`。
+
+~~byd这cargo包越多构建的越慢，我感觉不如直接用C#或者用Flutter开发那样编译够快~~
 
 Rust 无代码级热更新，修改 `.rs` 后需重新编译并重启；Windows 下运行中的 exe 会被锁定。
 
@@ -68,11 +78,9 @@ cargo c    # clippy --workspace --all-targets -- -D warnings
 cargo t    # test --workspace
 ```
 
-CI 另有三类门禁：`gpui` 只允许出现在 `crates/capstan-ui/src/platform.rs` 的 grep 断言；
-Windows 上完整跑 fmt / clippy / test
-`cargo check --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、平台敏感 crate 测试
-与带 broken-intra-doc-links 检查的 `cargo doc --workspace --no-deps`；另有 `cargo-audit` 依赖漏洞门禁。
-打 `v*` 标签会触发 Release 工作流，Windows 分发包包含 `capstan.exe` 与用于崩溃行号的 `capstan.pdb`。
+Windows CI 完整运行 fmt、Clippy 和测试，并检查 GPUI 导入边界。三平台矩阵运行 `cargo check`、Clippy、平台敏感 crate 的测试，以及 Rustdoc 链接检查。`cargo audit` 扫描 `Cargo.lock`，发现已知漏洞时使审计任务失败，维护状态等信息仍以警告报告。
+
+打 `v*` 标签会触发 Release 工作流。工作流将 `capstan.exe` 和用于崩溃行号的 `capstan.pdb` 打包，在隔离的数据目录中启动 ZIP 解压出的程序并等待启动健康检查通过，再上传同一份 ZIP。
 
 Capstan 是单实例程序：同一数据目录只允许一个主进程。再次启动时，命令行路径会转发给
 已运行的窗口并直接退出，不会并发写 SQLite 或 JSON 状态。

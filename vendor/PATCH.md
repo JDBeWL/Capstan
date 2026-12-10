@@ -11,6 +11,8 @@
 bash vendor/fetch_gpui_pre_windows.sh
 ```
 
+脚本按上游版本和补丁内容判断是否需要重新生成，生成完成后才替换旧副本。
+
 当前基线 `gpui-pre-windows 0.3.16`，对应 `gpui-pre =0.3.16`、`gpui-component 0.13.0`、
 `gpui-base 0.13.0`，需要 rustc 1.100 以上（`gpui-pre-macros` 用了 `trim_prefix_suffix`）。
 
@@ -70,8 +72,7 @@ bash vendor/fetch_gpui_pre_windows.sh
    diff -urN --label a/src/events.rs --label b/src/events.rs <上游>/src/events.rs <合并后>/src/events.rs
    ```
 
-5. 删掉 `vendor/gpui-pre-windows/`，重跑 `vendor/fetch_gpui_pre_windows.sh`，确认没有 `.rej`
-   且能编过。
+5. 重跑 `vendor/fetch_gpui_pre_windows.sh`，再用 `cargo check --locked -p capstan-app` 验证。
 
 ## 迁到 0.3.16 时踩到的点
 
