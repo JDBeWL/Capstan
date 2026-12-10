@@ -95,7 +95,7 @@ fn oversized_request_body_is_rejected_before_reaching_proxy() {
 fn proxy_hostname_resolves_past_the_public_only_resolver() {
     let proxy = FakeProxy::start();
     // 生产环境的系统代理常配置成 `http://localhost:7890`。这里刻意用主机名而不是
-    // 字面量 IP，让连接期解析器真正解析代理主机；否则 `127.0.0.1` 会在解析期被拦下。
+    // 字面量 IP，让连接期解析器真正解析代理主机；否则 `127.0.0.1` 会在解析期被拦截。
     let proxy_url = format!("http://localhost:{}", proxy.addr.port());
     let http = proxy_client(&["1.1.1.1"], &proxy_url);
 

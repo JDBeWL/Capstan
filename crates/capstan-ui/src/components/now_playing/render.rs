@@ -263,7 +263,7 @@ impl Render for NowPlaying {
             .flex_none()
             .relative()
             .w(px(theme::RIGHT_PANEL_W))
-            // flex 默认 `min-width: auto`，长歌名会撑宽面板。
+            // flex 默认 `min-width: auto`，长标题会撑宽面板。
             // 宽度须由 `min_w` 与 `max_w` 共同约束，单靠 `w()` 无法限制内容。
             .min_w(px(theme::RIGHT_PANEL_W))
             .max_w(px(theme::RIGHT_PANEL_W))

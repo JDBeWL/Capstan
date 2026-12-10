@@ -300,7 +300,7 @@ pub struct Settings {
     pub resume_position: bool,
     /// 统一缓存上限（封面内存与磁盘缓存 + 远程流媒体缓存），默认 1 GB。
     pub cache_budget: CacheBudget,
-    /// 缓存根目录。`None` 表示跟随数据目录；改动时旧位置上的封面与流媒体缓存整体搬过去。
+    /// 缓存根目录。`None` 表示跟随数据目录；改动时旧位置上的封面与流媒体缓存整体迁移过去。
     pub cache_dir: Option<std::path::PathBuf>,
     /// 网络请求是否跟随系统代理。默认开启；关闭后所有客户端显式直连。
     /// 仅在客户端构建时读取，切换后需重启生效。
@@ -331,7 +331,7 @@ pub struct Settings {
     pub repeat: RepeatState,
     /// 曲库列表的排序键。曲目顺序本身随 `library.json` 落盘，这里记住的是用户选的是哪一档。
     pub sort_key: SortKey,
-    /// 自动切歌时列表是否把当前曲滚进视野（曲库工具条的「跟随播放」）。
+    /// 自动换曲时列表是否把当前曲滚进视野（曲库工具条的「跟随播放」）。
     pub follow_playback: bool,
     /// 上次退出时的窗口位置与尺寸。`None` 表示首次启动，按默认尺寸居中。
     pub window: Option<WindowRect>,

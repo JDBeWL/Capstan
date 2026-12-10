@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-/// 音乐文件夹及其曲目数。
+/// 音乐目录及其曲目数。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RootSnapshot {
     pub path: PathBuf,

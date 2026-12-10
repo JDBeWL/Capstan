@@ -21,7 +21,7 @@ pub enum BackendNotice {
         track_id: Option<capstan_core::TrackId>,
         duration: Duration,
         start: Duration,
-        /// 预载阶段建立的渐进下载；接管后继续上报缓冲进度并在切歌与停止时取消。
+        /// 预载阶段建立的渐进下载；接管后继续上报缓冲进度并在换曲与停止时取消。
         download: Option<Arc<ProgressiveDownload>>,
         /// 预载阶段的读端中止句柄；接管后用于唤醒阻塞读，避免换曲时卡住推送线程。
         reader_abort: Option<ProgressiveAbort>,

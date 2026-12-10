@@ -297,39 +297,36 @@ const fn u16_to_u8(value: u16) -> Option<u8> {
     })
 }
 
-/// 只读容器/流头，不解码。给 CUE 子轨统一套规格用。
+/// 只读容器与流头，不解码。给 CUE 子轨统一套规格用。
 #[must_use]
 pub fn probe_audio_info(path: &Path) -> AudioInfo {
     match extension_of(path).as_deref() {
-        Some("tta") => tta_meta::read_meta(path)
-            .map(|meta| AudioInfo {
-                sample_rate: Some(meta.info.sample_rate).filter(|rate| *rate > 0),
-                bit_depth: u16_to_u8(meta.info.bit_depth),
-                bitrate: meta.info.bitrate(meta.file_bytes),
-            })
-            .unwrap_or_default(),
-        Some("tak") => tak_meta::read_head(path)
-            .map(|(info, file_bytes, _)| AudioInfo {
+        Some("tta") => tta_meta::read_meta(path).map_or_default(|meta| AudioInfo {
+            sample_rate: Some(meta.info.sample_rate).filter(|rate| *rate > 0),
+            bit_depth: u16_to_u8(meta.info.bit_depth),
+            bitrate: meta.info.bitrate(meta.file_bytes),
+        }),
+        Some("tak") => {
+            tak_meta::read_head(path).map_or_default(|(info, file_bytes, _)| AudioInfo {
                 sample_rate: Some(info.sample_rate).filter(|rate| *rate > 0),
                 bit_depth: u16_to_u8(info.bit_depth),
                 bitrate: info.bitrate(file_bytes),
             })
-            .unwrap_or_default(),
+        }
         _ => Probe::open(path)
             .and_then(lofty::probe::Probe::read)
-            .map(|tagged| {
+            .map_or_default(|tagged| {
                 let props = tagged.properties();
                 AudioInfo {
                     sample_rate: props.sample_rate().filter(|rate| *rate > 0),
                     bit_depth: props.bit_depth().filter(|bits| *bits > 0),
                     bitrate: props.overall_bitrate().filter(|rate| *rate > 0),
                 }
-            })
-            .unwrap_or_default(),
+            }),
     }
 }
 
-/// 容器/流头给出的总时长，不解码。
+/// 容器与流头给出的总时长，不解码。
 #[must_use]
 pub fn probe_duration(path: &Path) -> Option<Duration> {
     match extension_of(path).as_deref() {
@@ -430,31 +427,27 @@ struct AudioHead {
 
 fn probe_audio_head(path: &Path) -> AudioHead {
     match extension_of(path).as_deref() {
-        Some("tta") => tta_meta::read_meta(path)
-            .map(|meta| AudioHead {
-                duration: meta.info.duration(),
-                info: AudioInfo {
-                    sample_rate: Some(meta.info.sample_rate).filter(|rate| *rate > 0),
-                    bit_depth: u16_to_u8(meta.info.bit_depth),
-                    bitrate: meta.info.bitrate(meta.file_bytes),
-                },
-                has_cover: meta.tag.cover.is_some(),
-            })
-            .unwrap_or_default(),
-        Some("tak") => tak_meta::read(path)
-            .map(|meta| AudioHead {
-                duration: meta.info.duration(),
-                info: AudioInfo {
-                    sample_rate: Some(meta.info.sample_rate).filter(|rate| *rate > 0),
-                    bit_depth: u16_to_u8(meta.info.bit_depth),
-                    bitrate: meta.info.bitrate(meta.file_bytes),
-                },
-                has_cover: meta.tag.cover.is_some(),
-            })
-            .unwrap_or_default(),
+        Some("tta") => tta_meta::read_meta(path).map_or_default(|meta| AudioHead {
+            duration: meta.info.duration(),
+            info: AudioInfo {
+                sample_rate: Some(meta.info.sample_rate).filter(|rate| *rate > 0),
+                bit_depth: u16_to_u8(meta.info.bit_depth),
+                bitrate: meta.info.bitrate(meta.file_bytes),
+            },
+            has_cover: meta.tag.cover.is_some(),
+        }),
+        Some("tak") => tak_meta::read(path).map_or_default(|meta| AudioHead {
+            duration: meta.info.duration(),
+            info: AudioInfo {
+                sample_rate: Some(meta.info.sample_rate).filter(|rate| *rate > 0),
+                bit_depth: u16_to_u8(meta.info.bit_depth),
+                bitrate: meta.info.bitrate(meta.file_bytes),
+            },
+            has_cover: meta.tag.cover.is_some(),
+        }),
         _ => Probe::open(path)
             .and_then(lofty::probe::Probe::read)
-            .map(|tagged| {
+            .map_or_default(|tagged| {
                 let props = tagged.properties();
                 let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
                 AudioHead {
@@ -466,8 +459,7 @@ fn probe_audio_head(path: &Path) -> AudioHead {
                     },
                     has_cover: tag.is_some_and(|tag| !tag.pictures().is_empty()),
                 }
-            })
-            .unwrap_or_default(),
+            }),
     }
 }
 
@@ -576,7 +568,7 @@ fn build_cue_tracks(
             *pregap_start = entry.pregap_start;
         }
 
-        // 标题/艺术家优先用音轨自己的，其次专辑级，最后退回文件名。
+        // 标题与艺术家优先取音轨自身标签，其次专辑级，最后退回文件名。
         let stem = audio
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned());

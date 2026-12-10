@@ -10,3 +10,6 @@
 
 # 本地验收用的开发主题包；正式主题包在独立仓库发布
 /packages/
+
+# 由 tools/fetch_gpui_pre_windows.sh 从上游拉取并打补丁生成，只保留 patch 本身入库
+/vendor/gpui-pre-windows/

@@ -42,7 +42,7 @@ pub fn fetch_remote_bytes_guarded(
     max_bytes: usize,
     guard: &UrlGuard,
 ) -> Result<Vec<u8>> {
-    // 客户端策略必须与调用方门控一致，已授权局域网的门控不能再被公网解析器拦下。
+    // 客户端策略必须与调用方门控一致，已授权局域网的门控不能再被公网解析器拦截。
     let client = remote_client(guard.allows_private_network())?;
     fetch_remote_bytes_via(client, url, headers, max_bytes, guard)
 }

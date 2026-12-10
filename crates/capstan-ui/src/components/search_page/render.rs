@@ -500,7 +500,7 @@ impl SearchPage {
             let id = track.id;
             let title = track.title.clone();
             let subtitle = track.subtitle();
-            let duration = track.duration.map(format_duration).unwrap_or_default();
+            let duration = track.duration.map_or_default(format_duration);
             let cover = thumb(
                 &self.covers,
                 &self.library,

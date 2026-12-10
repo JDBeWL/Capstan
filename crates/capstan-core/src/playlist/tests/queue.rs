@@ -335,7 +335,7 @@ fn a_pinned_queue_walks_only_its_own_tracks() {
     );
 }
 
-/// `None` 把队列还原为整库。在曲库视图中点歌走的就是这条，此时无作用域、无搜索词。
+/// `None` 把队列还原为整库。在曲库视图中点选曲目走的就是这条，此时无作用域、无搜索词。
 #[test]
 fn clearing_the_queue_brings_the_whole_library_back() {
     let mut p = playlist(5);
@@ -361,7 +361,7 @@ fn a_queue_silently_drops_unknown_and_duplicate_ids() {
     assert_eq!(p.order().to_vec(), vec![track(1).id, track(0).id]);
 }
 
-/// 曲目被移出曲库时队列里那一份也要跟着消失，否则 `order` 会指向一首已经不在的歌。
+/// 曲目被移出曲库时队列里那一份也要跟着消失，否则 `order` 会指向一首已经不在库的曲目。
 #[test]
 fn removing_a_track_drops_it_from_the_queue() {
     let mut p = playlist(3);
@@ -401,7 +401,7 @@ fn importing_does_not_extend_a_pinned_queue() {
     assert_eq!(p.order().len(), 4);
 }
 
-/// 队列已定时改排序键只动 `tracks`，不重排正在听的东西。
+/// 队列已定时改排序键只动 `tracks`，不重排正在播放的曲目。
 #[test]
 fn sorting_does_not_reorder_a_pinned_queue() {
     let mut p = playlist(4);

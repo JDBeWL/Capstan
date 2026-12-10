@@ -6,18 +6,15 @@ impl Render for PluginPageView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync(cx);
         let page = self.current(cx);
-        let sibling_pages: Vec<PluginPageRef> = page
-            .as_ref()
-            .map(|current| {
-                self.shell
-                    .read(cx)
-                    .plugin_pages()
-                    .iter()
-                    .filter(|entry| entry.plugin_id == current.plugin_id)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let sibling_pages: Vec<PluginPageRef> = page.as_ref().map_or_default(|current| {
+            self.shell
+                .read(cx)
+                .plugin_pages()
+                .iter()
+                .filter(|entry| entry.plugin_id == current.plugin_id)
+                .cloned()
+                .collect()
+        });
         let is_active_source = page.as_ref().is_some_and(|current| {
             self.shell.read(cx).active_source().plugin_id() == Some(current.plugin_id.as_str())
         });
@@ -146,8 +143,7 @@ impl Render for PluginPageView {
         if sibling_pages.len() > 1 && !is_active_source {
             let current_page_id = page
                 .as_ref()
-                .map(|current| current.page_id.as_str())
-                .unwrap_or_default();
+                .map_or_default(|current| current.page_id.as_str());
             let mut tabs = div()
                 .w_full()
                 .flex()

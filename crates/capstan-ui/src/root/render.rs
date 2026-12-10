@@ -81,7 +81,7 @@ impl Render for RootView {
         // 只写缓存里的一个 Cell，不触发重绘，子视图随后读到的是本帧的值。
         let scale = window.scale_factor();
         self.covers.read(cx).set_scale(scale);
-        // 任务栏头部与 tooltip 的名字由窗口标题决定；这里顺带把无障碍标题跟上。
+        // 任务栏头部与 tooltip 的名字由窗口标题决定；这里一并把无障碍标题跟上。
         let title = self.taskbar_title(cx);
         if title != self.window_title {
             window.set_window_title(&title);
@@ -188,7 +188,7 @@ impl Render for RootView {
                 this.library.update(cx, LibraryEntity::toggle_shuffle);
             }))
             // 按载荷类型筛。列表内拖拽排序也会置起 `active_drag`，
-            // 用 `has_active_drag()` 判就会在排歌序时弹出导入遮罩。
+            // 用 `has_active_drag()` 判就会在重排曲目顺序时弹出导入遮罩。
             .on_drag_move::<ExternalPaths>(cx.listener(
                 |this, _: &DragMoveEvent<ExternalPaths>, _window, cx| {
                     if !this.drop_active {
@@ -437,12 +437,10 @@ impl RootView {
             match frame.nav {
                 NavSection::PluginPage => shell
                     .plugin_page()
-                    .map(|p| format!("{}-{}", p.plugin_id, p.page_id))
-                    .unwrap_or_default(),
+                    .map_or_default(|p| format!("{}-{}", p.plugin_id, p.page_id)),
                 NavSection::PluginDetail => shell
                     .plugin_detail()
-                    .map(|d| format!("{}-{}", d.plugin_id, d.node_id))
-                    .unwrap_or_default(),
+                    .map_or_default(|d| format!("{}-{}", d.plugin_id, d.node_id)),
                 NavSection::Settings => shell
                     .settings_plugin_target()
                     .unwrap_or("overview")

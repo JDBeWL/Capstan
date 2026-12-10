@@ -35,7 +35,7 @@ pub struct SettingsPanel {
     pub(super) drop_active: bool,
     /// 根视图推入的只读快照，包含输出格式、窗口宽度与曲库统计。
     pub(super) snapshot: SettingsSnapshot,
-    /// 正在把旧缓存搬到新位置；期间禁用迁移与清理按钮，避免并发操作。
+    /// 正在把旧缓存迁移到新位置；期间禁用迁移与清理按钮，避免并发操作。
     pub(super) cache_moving: bool,
     /// 正在主动清理缓存；期间禁用迁移与清理按钮，避免并发操作。
     pub(super) cache_clearing: bool,
@@ -158,7 +158,7 @@ impl SettingsPanel {
         self.start_theme_install(path.to_string_lossy().into_owned(), false, cx);
     }
 
-    /// 检查已安装主题包的远端更新（依据 `source.json` 溯源记录）。
+    /// 检查已安装主题包的远程更新（依据 `source.json` 溯源记录）。
     pub(super) fn check_theme_update(&mut self, theme_id: &str, cx: &mut Context<Self>) {
         if self.installing_theme {
             return;
@@ -408,7 +408,7 @@ impl SettingsPanel {
         .detach();
     }
 
-    /// 换缓存位置。先在后台把旧缓存整体搬过去，成功后才切换根目录并落盘设置；
+    /// 换缓存位置。先在后台把旧缓存整体迁移过去，成功后才切换根目录并落盘设置；
     /// 失败时根目录不动，缓存仍在原位置可用。
     pub(super) fn start_cache_move(&mut self, target: Option<PathBuf>, cx: &mut Context<Self>) {
         if self.cache_busy() {
@@ -433,7 +433,7 @@ impl SettingsPanel {
             cx.notify();
             return;
         }
-        // 互为父子时迁移会把缓存搬进自己里面，目录结构直接坏掉，必须先拒绝。
+        // 互为父子时迁移会把缓存移入自身目录，目录结构随即损坏，必须先拒绝。
         if to_cmp.starts_with(&from_cmp) || from_cmp.starts_with(&to_cmp) {
             self.cache_status = Some("新位置不能是当前缓存目录本身或其子目录".to_owned());
             cx.notify();
@@ -474,7 +474,7 @@ impl SettingsPanel {
         cx.notify();
     }
 
-    /// 独占协商到的口径。非独占或还没协商到时没有可显示的东西。
+    /// 独占协商到的口径。非独占或尚未协商时没有可显示的内容。
     fn output_detail(&self) -> Option<impl IntoElement> {
         if !self.snapshot.exclusive_output {
             return None;

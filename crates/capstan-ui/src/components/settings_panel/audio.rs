@@ -534,8 +534,8 @@ pub(super) fn data_section(
         .child(block_row(storage_block))
 }
 
-/// 音乐文件夹。把「记住哪些目录」摆出来，并且能加、能重扫、能移除。
-/// 曲库只存曲目，不存「这首是从哪个文件夹扫来的」，所以这层关系只能显式记一份根。
+/// 音乐文件夹。列出「记住哪些目录」，并且能添加、重扫与移除。
+/// 曲库只存曲目，不存「这首是从哪个目录扫来的」，所以这层关系只能显式记一份根。
 pub(super) fn roots_block(
     library: &LibrarySnapshot,
     window: &mut Window,

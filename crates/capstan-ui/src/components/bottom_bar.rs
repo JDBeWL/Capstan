@@ -298,7 +298,7 @@ impl Render for BottomBar {
                 .flex()
                 .items_center()
                 .gap(px(theme::GAP_XS))
-                // 精简布局同样要显示缓冲进度与 LIVE，否则窄窗下看不出播放状态。
+                // 精简布局同样要显示缓冲进度与 LIVE，否则窄窗下无法判断播放状态。
                 .children(status_badges(buffering, buffered_ratio, live))
                 .child(self.volume.clone())
                 .child(queue_button(
@@ -316,7 +316,7 @@ impl Render for BottomBar {
                     cx,
                 ));
 
-            // 歌词页上方已经有歌名与歌手，这里只撤掉信息，播控仍然居中。
+            // 歌词页上方已经有标题与艺术家，这里只撤掉信息，播控仍然居中。
             let row = div()
                 .flex_1()
                 .w_full()
@@ -357,7 +357,7 @@ impl Render for BottomBar {
         let center_transport =
             center_transport_group(self.transport.clone(), &self.library, modes, show_smart_mix);
 
-        // 歌词页已显示歌名，底栏无需重复；其余布局按宽度显示完整版或紧凑版信息。
+        // 歌词页已显示标题，底栏无需重复；其余布局按宽度显示完整版或紧凑版信息。
         let mini: Option<AnyElement> = if lyrics_open {
             None
         } else if width >= MEDIUM_MIN {
@@ -678,7 +678,7 @@ fn more_button(
 }
 
 /// 「更多」面板包含随机、循环、智能混排、收藏、音量与输出设备。
-/// 音量不拆成几个档位，直接把底栏那份滑杆搬进来，手感与宽屏一致。
+/// 音量不拆成几个档位，直接复用底栏那份滑杆，手感与宽屏一致。
 fn more_menu(
     menu: PopupMenu,
     window: &mut Window,

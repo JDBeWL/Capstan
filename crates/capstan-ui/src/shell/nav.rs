@@ -101,7 +101,7 @@ impl ShellEntity {
     }
 
     /// `set_nav` 的状态变更本体，不 notify。
-    /// 换区段顺带收起歌词遮罩。它盖住整块主区，保留会遮挡新区段。
+    /// 换区段一并收起歌词遮罩。它盖住整块主区，保留会遮挡新区段。
     /// 保留最近打开的插件页标识，从插件页进设置或搜索后再后退回来时，仍能恢复原插件页。
     fn apply_nav(&mut self, mut nav: NavSection) -> bool {
         self.source_switcher_open = false;

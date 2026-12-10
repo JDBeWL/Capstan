@@ -212,7 +212,7 @@ impl Render for QueuePanel {
         div()
             .flex_none()
             .w(px(theme::RIGHT_PANEL_W))
-            // 只写 `w()` 压不住内容。flex 默认 `min-width: auto`，长歌名会把面板撑宽，
+            // 只写 `w()` 压不住内容。flex 默认 `min-width: auto`，长标题会把面板撑宽，
             // 需要 `min_w` 与 `max_w` 共同约束。
             .min_w(px(theme::RIGHT_PANEL_W))
             .max_w(px(theme::RIGHT_PANEL_W))
@@ -825,7 +825,7 @@ fn index_cell(
         .into_any_element()
 }
 
-/// 队列行标题格的副标题。优先艺术家，缺失时退回专辑；专辑等于文件所在文件夹名时视为未填。
+/// 队列行标题格的副标题。优先艺术家，缺失时退回专辑；专辑等于文件所在目录名时视为未填。
 /// 队列是有序的行，专辑名不参与辨认，只在没有艺术家时兜底。
 fn title_cell(
     number: usize,

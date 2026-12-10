@@ -463,7 +463,7 @@ impl Render for SearchBox {
                 ))
             })
             .border_1()
-            // Shittim 的框线是贴图自己画的（`SearchField` 边沿自带一条灰线）。
+            // Shittim 的框线由贴图自身绘制，`SearchField` 边沿自带一条灰线。
             // 盒子再描一圈会落在贴图外沿，和那条灰线错开 1px，看起来就像外面又套了一层。
             // 所以这里的描边只服务另外两套风格，Shittim 的高亮改用贴图内沿的一圈细线。
             .border_color(if shittim {

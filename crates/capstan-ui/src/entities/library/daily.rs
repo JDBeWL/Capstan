@@ -1,11 +1,11 @@
 //! 每日推荐以日期为种子，从可播曲目中确定性选取 [`DAILY_LIMIT`] 首。
-//! 同日重复生成结果一致，跨日自动更新；收藏、同歌手或同专辑拓展、长尾三池配比。
+//! 同日重复生成结果一致，跨日自动更新；收藏、同艺术家或同专辑拓展、长尾三池配比。
 //! 每位艺术家最多 [`ARTIST_CAP`] 首，避免大合集占满名额。
 
 use std::collections::{HashMap, HashSet};
 
 use capstan_core::{Track, TrackId, UNKNOWN_ALBUM, UNKNOWN_ARTIST, album_key, artist_keys};
-use chrono::{Datelike, Local};
+use jiff::ZonedDateTime;
 
 use crate::platform::*;
 
@@ -23,7 +23,7 @@ const FAVORITE_PERCENT: usize = 35;
 const AFFINITY_PERCENT: usize = 35;
 /// 「久未播放」的窗口内，最近这么多首播放史里的曲目不算长尾。
 pub(crate) const RECENT_WINDOW: usize = 30;
-/// 最近这么多首刚播过的歌降权，避免每天推刚听过的。
+/// 最近这么多首刚播放过的曲目降权，避免每天推刚听过的。
 const RECENT_HEAVY: usize = 10;
 
 /// 当日推荐缓存。曲目集合与收藏都没变时直接复用。
@@ -39,17 +39,17 @@ pub struct DailyCache {
 }
 
 /// `YYYYMMDD`。用本地时区，跨零点就换一天。
-pub fn date_key(now: chrono::DateTime<Local>) -> u32 {
-    now.year() as u32 * 10_000 + now.month() * 100 + now.day()
+pub fn date_key(now: &ZonedDateTime) -> u32 {
+    now.year() as u32 * 10_000 + now.month() as u32 * 100 + now.day() as u32
 }
 
 /// 「11 月 29 日」。
-pub fn today_label(now: chrono::DateTime<Local>) -> String {
+pub fn today_label(now: &ZonedDateTime) -> String {
     format!("{} 月 {} 日", now.month(), now.day())
 }
 
 /// 卡片角标「NOV 29」。
-pub fn today_badge(now: chrono::DateTime<Local>) -> String {
+pub fn today_badge(now: &ZonedDateTime) -> String {
     const MONTHS: [&str; 12] = [
         "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
     ];
@@ -246,7 +246,7 @@ fn shuffle(ids: &mut [TrackId], rng: &mut Rng) {
 impl LibraryEntity {
     /// 今日推荐曲目 id。同一天内缓存复用；换日、曲目集合或收藏变化后重算。
     pub fn daily_mix_ids(&self, cx: &App) -> Vec<TrackId> {
-        let date = date_key(Local::now());
+        let date = date_key(&ZonedDateTime::now());
         let tracks = self.groups_generation();
         let likes = self.liked_fingerprint();
         if let Some(cache) = self.user.daily_cache.borrow().as_ref()
@@ -318,13 +318,13 @@ mod tests {
 
     #[test]
     fn date_key_is_yyyymmdd_in_local_time() {
-        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 29)
-            .and_then(|d| d.and_hms_opt(12, 0, 0))
-            .and_then(|d| d.and_local_timezone(chrono::Local).single())
+        let date = jiff::civil::date(2026, 11, 29)
+            .at(12, 0, 0, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
             .expect("测试日期应当有效");
-        assert_eq!(date_key(date), 20_261_129);
-        assert_eq!(today_label(date), "11 月 29 日");
-        assert_eq!(today_badge(date), "NOV 29");
+        assert_eq!(date_key(&date), 20_261_129);
+        assert_eq!(today_label(&date), "11 月 29 日");
+        assert_eq!(today_badge(&date), "NOV 29");
     }
 
     #[test]

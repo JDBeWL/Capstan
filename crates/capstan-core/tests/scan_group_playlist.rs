@@ -184,7 +184,7 @@ fn the_scanned_tracks_flow_through_queue_grouping_and_undo() {
         Some(victim.title.as_str())
     );
 
-    // 打乱只是换顺序，曲目集合必须原封不动（这是「随机播放丢歌」那类事故的哨兵）
+    // 打乱只是换顺序，曲目集合必须原封不动（这是「随机播放丢失曲目」那类事故的哨兵）
     playlist.set_order_mode(OrderMode::Shuffle, 0x1234_5678);
     let shuffled: Vec<String> = playlist
         .tracks()

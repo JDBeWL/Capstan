@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 const SECRET_KEY_INDEX: &str = ".secret-keys.json";
-/// 单插件允许记录的凭据键上限。恶意插件不能向系统凭据库无限灌入条目。
+/// 单插件允许记录的凭据键上限。恶意插件不能向系统凭据库无限写入条目。
 const MAX_SECRET_KEYS: usize = 64;
 /// 单条凭据值的上限。Windows Credential Manager 的 `CredentialBlob` 上限为
 /// 2560 字节（`CRED_MAX_CREDENTIAL_BLOB_SIZE = 5 * 512`），这里取 1024 字节
@@ -60,7 +60,7 @@ pub fn record_secret_key(plugin_data_dir: &Path, key: &str) -> Result<(), String
 }
 
 /// 从索引中移除一个凭据键。调用方应在系统凭据删除成功后同步调用，
-/// 否则频繁轮换键名的插件会一直累积旧键，最终撞上 `MAX_SECRET_KEYS` 上限。
+/// 否则频繁轮换键名的插件会一直累积旧键，最终触及 `MAX_SECRET_KEYS` 上限。
 pub fn remove_secret_key(plugin_data_dir: &Path, key: &str) -> Result<(), String> {
     let _guard = SECRET_INDEX_LOCK
         .lock()

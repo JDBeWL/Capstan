@@ -44,7 +44,7 @@ pub enum RenderCommand {
     Pause,
     Stop,
     SetVolume(f32),
-    /// 环里残留的样本作废，播放位置归零；切歌与 seek 均走这条。
+    /// 环里残留的样本作废，播放位置归零；换曲与 seek 均走这条。
     /// 携带控制线程推进后的新代次，读取端按世代丢掉旧存量，新写进来的采样照常交付。
     Flush {
         epoch: u64,
@@ -79,14 +79,14 @@ pub struct RenderShared {
     /// 已写进设备的样本数，控制线程据此算播放位置。
     pub written: Arc<AtomicU64>,
     /// 当前曲目自然放完并排空时写入的代次。只有与 `flush_epoch` 相等才算当前代次已放完，
-    /// 避免旧曲排空在 `Flush` 到达前误标刚切入的新曲。
+    /// 避免旧曲目排空在 `Flush` 到达前误标刚切入的新曲目。
     finished_epoch: Arc<AtomicU64>,
-    /// 每次切歌或 seek 由控制线程递增；从 1 起算，`finished_epoch == 0` 表示尚未放完。
+    /// 每次换曲或 seek 由控制线程递增；从 1 起算，`finished_epoch == 0` 表示尚未放完。
     flush_epoch: Arc<AtomicU64>,
     /// 累计欠载采样数，即环内无数据、只能以静音填充的那部分。
     /// 仅在推送线程尚未报告完工时计入；曲尾按 `DRAIN_LINGER` 有意补齐的静音不计。
     pub starved: Arc<AtomicU64>,
-    /// 流起播次数。同一台设备上切歌不应使其增长；一旦增长即表示流被停止后重新启动，
+    /// 流起播次数。同一台设备上换曲不应使其增长；一旦增长即表示流被停止后重新启动，
     /// 而重新抢占设备与锁定时钟在独占模式下可以听出。
     pub stream_starts: Arc<AtomicU64>,
 }
@@ -107,8 +107,8 @@ impl RenderShared {
         }
     }
 
-    /// 控制线程在切歌或 seek 时同步推进代次并清零位置，返回新代次随 `RenderCommand::Flush` 下发。
-    /// 即使渲染线程在 `Flush` 到达前刚好完成旧曲排空，它写回的仍是旧代次，不会把新曲误判为已播完。
+    /// 控制线程在换曲或 seek 时同步推进代次并清零位置，返回新代次随 `RenderCommand::Flush` 下发。
+    /// 即使渲染线程在 `Flush` 到达前刚好完成旧曲目排空，它写回的仍是旧代次，不会把新曲目误判为已播完。
     pub fn begin_flush(&self) -> u64 {
         let next = self.flush_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.written.store(0, Ordering::SeqCst);
@@ -330,7 +330,7 @@ impl Renderer {
             RenderCommand::Flush { epoch } => {
                 self.epoch = epoch;
                 self.shared.written.store(0, Ordering::SeqCst);
-                // 跳转与切歌后从静音起，随后的 `Start` 才会真正淡入，而不是停在 1.0。
+                // 跳转与换曲后从静音起，随后的 `Start` 才会真正淡入，而不是停在 1.0。
                 self.fade = Fade::silent();
                 // 暂停态不 pump，上一世代的残留会一直占着水位，让新推送线程误判环已满。
                 // 在 Flush 时直接丢弃旧世代样本，新世代样本不受影响。
@@ -347,7 +347,7 @@ impl Renderer {
         self.release_deadline = None;
         if self.playing {
             // 30ms 淡出窗口内出现 pause→play 时，取消 FadeThen::Pause/Stop 并淡回 1.0。
-            // Seek 与同采样率切歌会先 `Flush`（增益清零但 `playing` 仍为真）再 `Start`，
+            // Seek 与同采样率换曲会先 `Flush`（增益清零但 `playing` 仍为真）再 `Start`，
             // 此处必须同样在增益未到 1.0 时重新淡入，否则 `pump` 会一直乘 0.0 永久静音。
             if matches!(self.fade.then, FadeThen::Pause | FadeThen::Stop) || self.fade.target < 1.0
             {

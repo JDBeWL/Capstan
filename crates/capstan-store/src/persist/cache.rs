@@ -1,5 +1,5 @@
-//! 缓存根目录。默认与数据目录同处；用户可以在设置里改到任意文件夹，
-//! 改动时把已有的封面缩略图与流媒体缓存整体搬到新位置。
+//! 缓存根目录。默认与数据目录同处；用户可以在设置里改到任意目录，
+//! 改动时把已有的封面缩略图与流媒体缓存整体迁移到新位置。
 
 use std::fs;
 use std::io::{self, Write as _};
@@ -45,7 +45,7 @@ pub fn stream_dir() -> Option<PathBuf> {
     root().map(|dir| dir.join(STREAM_SUBDIR))
 }
 
-/// 一次迁移搬走了多少东西。
+/// 一次迁移移动了多少条目。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Migration {
     pub files: u64,
@@ -164,19 +164,19 @@ fn clear_dir_contents(dir: &Path, report: &mut ClearReport) {
     }
 }
 
-/// 把 `from` 下的缓存整体搬到 `to`。同卷走 `rename`；跨卷或目标已存在时逐个文件
-/// 「先复制、核对大小、再删源」，中途失败时源文件都还在，重跑一次即可接着搬。
+/// 把 `from` 下的缓存整体迁移到 `to`。同卷走 `rename`；跨卷或目标已存在时逐个文件
+/// 「先复制、核对大小、再删源」，中途失败时源文件都还在，重跑一次即可继续迁移。
 pub fn migrate(from: &Path, to: &Path) -> io::Result<Migration> {
     let mut report = Migration::default();
     // `from == to` 只比较字面量，Windows 盘符大小写、尾部分隔符或符号链接指向同一
-    // 目录时，会把 `index.log` 追加给自己，再删光所有缓存。
+    // 目录时，会把 `index.log` 追加到自身，再删光所有缓存。
     let from_c = match fs::canonicalize(from) {
         Ok(path) => path,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(report),
         Err(error) => return Err(error),
     };
     // 目标目录可能还不存在。必须在创建任何目录之前完成父子校验，否则拒绝迁移到
-    // 子目录时会在旧缓存目录下留下刚建好的空文件夹。
+    // 子目录时会在旧缓存目录下留下刚建好的空目录。
     let to_c = canonicalize_existing_ancestor(to)?;
     let from_key = path_key(&from_c);
     let to_key = path_key(&to_c);

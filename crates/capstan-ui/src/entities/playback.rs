@@ -33,7 +33,7 @@ pub enum PlaybackEvent {
     DevicesChanged,
     /// 实际生效的输出模式（或独占协商到的格式）变了。
     OutputModeChanged,
-    /// 一首歌自然播完了，由上层决定下一曲还是循环。
+    /// 一首曲目自然播完了，由上层决定下一曲还是循环。
     Finished,
     /// 音频已无缝或混音接入预载的下一首。上层据此将 `path` 解析为完整曲目，再调用 [`PlaybackEntity::adopt`]。
     /// `track_id` 存在时优先用它定位，同一镜像的 CUE 子轨共用一个 `path`。
@@ -96,9 +96,9 @@ pub struct PlaybackEntity {
     auto_mix: bool,
     /// 最近一次触发自动混音前的上一首曲目，供过渡期间界面显示「A → B BPM」。
     previous_track: Option<Track>,
-    /// 换曲代次。UI 的切歌过渡拿它当动画键，连点快切时新键直接顶掉上一段。
+    /// 换曲代次。UI 的换曲过渡拿它当动画键，连点快速换曲时新键直接顶掉上一段。
     track_seq: u64,
-    /// 后台异步解析代次。每次点击或切曲都推进，慢返回的旧请求不得写回播放状态。
+    /// 后台异步解析代次。每次点击或换曲都推进，慢返回的旧请求不得写回播放状态。
     load_epoch: u64,
     /// 已经下发给音频线程的独占开关。
     exclusive_wanted: bool,
@@ -110,10 +110,10 @@ pub struct PlaybackEntity {
     buffering: bool,
     /// 远程流缓冲进度（`None` 表示不定，如直播或建连中）。
     buffered_ratio: Option<f32>,
-    /// 切歌后屏蔽 Snapshot 里旧曲残留的缓冲态，直到新曲事件（Loaded/TrackStarted/Error 或新代次 Buffering）到达。
+    /// 换曲后屏蔽 Snapshot 里旧曲目残留的缓冲态，直到新曲目事件（Loaded/TrackStarted/Error 或新代次 Buffering）到达。
     /// 缓冲状态的唯一写者是音频线程，UI 只做本地屏蔽，避免进度条闪出上一首的旧缓冲比例。
     suppress_snapshot_buffering: bool,
-    /// 发起装载时音频线程的曲目代次；不晚于它的 Buffering 事件属于旧曲，必须丢弃。
+    /// 发起装载时音频线程的曲目代次；不晚于它的 Buffering 事件属于旧曲目，必须丢弃。
     buffering_epoch_floor: u64,
 
     /// 事件任务。持有它任务才不会被提前中断。
@@ -313,7 +313,7 @@ impl PlaybackEntity {
         self.auto_mix
     }
 
-    /// 换曲代次。每装载一首新曲加一，动画以它为键。
+    /// 换曲代次。每装载一首新曲目加一，动画以它为键。
     pub const fn track_seq(&self) -> u64 {
         self.track_seq
     }
@@ -326,7 +326,7 @@ impl PlaybackEntity {
         self.load_epoch
     }
 
-    /// 后台结果写回前核对代次，防止慢返回的旧曲覆盖用户刚点的歌。
+    /// 后台结果写回前核对代次，防止慢返回的旧曲目覆盖用户刚点的曲目。
     #[must_use]
     pub const fn is_current_async_load(&self, ticket: u64) -> bool {
         self.load_epoch == ticket
@@ -368,8 +368,8 @@ impl PlaybackEntity {
     }
 
     /// 界面展示用曲目，混音未超过 [`MIX_TITLE_HANDOFF`] 时取退场曲，
-    /// 否则取当前曲。仅影响展示，播放控制、进度、队列与切歌仍读 [`Self::current`]；
-    /// 混音中断后立即恢复当前曲，标题不会停留在旧曲。
+    /// 否则取当前曲。仅影响展示，播放控制、进度、队列与换曲仍读 [`Self::current`]；
+    /// 混音中断后立即恢复当前曲，标题不会停留在旧曲目。
     pub fn display_track(&self) -> Option<&Track> {
         handoff_track(
             self.current.as_ref(),
@@ -481,7 +481,7 @@ impl PlaybackEntity {
         let prev_ratio = self.buffered_ratio;
         self.buffering = command_needs_buffering(&command, &track);
         self.buffered_ratio = None;
-        // 缓冲态只由音频线程写 Snapshot；这里记录基线并屏蔽旧曲残留比例，
+        // 缓冲态只由音频线程写 Snapshot；这里记录基线并屏蔽旧曲目残留比例，
         // 避免从缓冲中的远程曲切到未缓存曲时闪出上一首的 95%。
         self.suppress_snapshot_buffering = true;
         self.buffering_epoch_floor = self.snapshot.track_epoch();
@@ -498,7 +498,7 @@ impl PlaybackEntity {
         } else {
             position
         };
-        // 切到新曲时乐观同步快照位置，普通换曲清零，延迟续播保留目标进度避免闪回 0:00。
+        // 切到新曲目时乐观同步快照位置，普通换曲清零，延迟续播保留目标进度避免闪回 0:00。
         self.snapshot.set_position(start_pos);
 
         self.send(command);
@@ -526,7 +526,7 @@ impl PlaybackEntity {
         let command = load_command_for(&track, false, self.plugin_host.as_ref());
         self.buffering = command_needs_buffering(&command, &track);
         self.buffered_ratio = None;
-        // 同 `load_with_command_at`，不写 Snapshot，只屏蔽旧曲残留的缓冲回退。
+        // 同 `load_with_command_at`，不写 Snapshot，只屏蔽旧曲目残留的缓冲回退。
         self.suppress_snapshot_buffering = true;
         self.buffering_epoch_floor = self.snapshot.track_epoch();
         self.state = PlaybackState::Paused;
@@ -610,7 +610,7 @@ impl PlaybackEntity {
             let was_buffering = self.buffering;
             self.buffering = true;
             self.buffered_ratio = None;
-            // 解析期间没有新的装载，旧曲残留的缓冲事件与比例必须屏蔽。
+            // 解析期间没有新的装载，旧曲目残留的缓冲事件与比例必须屏蔽。
             self.suppress_snapshot_buffering = true;
             self.buffering_epoch_floor = self.snapshot.track_epoch();
             if !was_buffering {
@@ -766,7 +766,7 @@ impl PlaybackEntity {
         self.pending_plugin_resolve = None;
         self.state = PlaybackState::Playing;
         self.duration = from.duration.unwrap_or(Duration::ZERO);
-        // 试听链路同样是本地解码，旧曲残留的缓冲态不应延续到这次过渡。
+        // 试听链路同样是本地解码，旧曲目残留的缓冲态不应延续到这次过渡。
         let had_buffering = self.buffering || self.buffered_ratio.is_some();
         self.buffering = false;
         self.buffered_ratio = None;
@@ -857,7 +857,7 @@ impl PlaybackEntity {
                 if duration > Duration::ZERO {
                     self.duration = duration;
                 }
-                // 新曲已装载，Snapshot 已被音频线程重置，可以恢复快照回退。
+                // 新曲目已装载，Snapshot 已被音频线程重置，可以恢复快照回退。
                 self.suppress_snapshot_buffering = false;
                 if self.buffering || self.buffered_ratio.is_some() {
                     self.buffering = false;
@@ -887,7 +887,7 @@ impl PlaybackEntity {
                 if duration > Duration::ZERO {
                     self.duration = duration;
                 }
-                // 无缝或混音换段后旧曲的缓冲态必须清零；新段若仍在下载，紧随其后的
+                // 无缝或混音换段后旧曲目的缓冲态必须清零；新段若仍在下载，紧随其后的
                 // Buffering 事件会带上新的曲目代次再把它点亮。
                 self.suppress_snapshot_buffering = false;
                 if self.buffering || self.buffered_ratio.is_some() {
@@ -922,7 +922,7 @@ impl PlaybackEntity {
             }
 
             PlayerEvent::OutputModeChanged { mode, detail } => {
-                // 口径会在切歌、换设备时重协商，值没变就不必惊动界面。
+                // 口径会在换曲、换设备时重协商，值没变就不必惊动界面。
                 if self.output_mode != mode || self.output_detail != detail {
                     self.output_mode = mode;
                     self.output_detail = detail;
@@ -935,8 +935,8 @@ impl PlaybackEntity {
                 ratio,
                 epoch,
             } => {
-                // 切歌后旧曲的 Buffering 可能晚于新曲 Load 到达；代次不超过基线的一律丢弃，
-                // 否则会把新曲的缓冲态改回旧曲的值。
+                // 换曲后旧曲目的 Buffering 可能晚于新曲目 Load 到达；代次不超过基线的一律丢弃，
+                // 否则会把新曲目的缓冲态改回旧曲目的值。
                 if self.suppress_snapshot_buffering && epoch <= self.buffering_epoch_floor {
                     return;
                 }
@@ -1031,7 +1031,7 @@ fn media_input_for(track: &Track, plugin_host: Option<&Arc<PluginHostManager>>) 
                 let host = Arc::clone(host);
                 let plugin_id = plugin_id.to_owned();
                 // 与首次播放路径保持一致，插件拿到 network.private 时，媒体抓取
-                // 不能再用公网-only 解析器，否则局域网串流在重建或续播时会被拦下。
+                // 不能再用公网-only 解析器，否则局域网串流在重建或续播时会被拦截。
                 let allows_private = host.plugin_allows_private_network(&plugin_id);
                 input = input.with_url_guard(
                     UrlGuard::new(move |target: &str| {
@@ -1138,7 +1138,7 @@ mod tests {
         }
     }
 
-    /// 混音被打断时 `is_mixing` 立刻为假，标题必须立刻回到当前曲，不滞留旧歌名。
+    /// 混音被打断时 `is_mixing` 立刻为假，标题必须立刻回到当前曲，不滞留旧标题。
     #[test]
     fn 中断混音立刻回到当前曲() {
         let current = track("b.flac");
@@ -1253,7 +1253,7 @@ mod tests {
     #[test]
     fn stale_buffering_event_after_track_change_is_dropped() {
         let mut playback = super::PlaybackEntity::for_test();
-        // 切歌瞬间，旧曲仍在缓冲 95%，UI 已记录代次基线并屏蔽快照回退。
+        // 换曲瞬间，旧曲目仍在缓冲 95%，UI 已记录代次基线并屏蔽快照回退。
         playback.buffering = true;
         playback.buffered_ratio = Some(0.95);
         playback.suppress_snapshot_buffering = true;
@@ -1276,7 +1276,7 @@ mod tests {
         );
         assert!(emitted.is_empty());
 
-        // 新曲代次的事件正常生效，并解除快照屏蔽。
+        // 新曲目代次的事件正常生效，并解除快照屏蔽。
         playback.apply(
             super::PlayerEvent::Buffering {
                 active: true,

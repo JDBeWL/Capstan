@@ -473,7 +473,7 @@ pub fn toggle_chip(
     div()
         .id(id)
         .relative()
-        // 可收缩而不是 `flex_none`。详情页头图那一排在 560px 窗口下放不下四件东西，
+        // 可收缩而不是 `flex_none`。详情页头图那一排在 560px 窗口下放不下四个元素，
         // 不伸缩时最右的「更多」会被主区卡片裁掉。文字由下面的 `truncate` 兜住。
         .min_w_0()
         .flex()

@@ -21,7 +21,7 @@ fn a_collaboration_credit_lists_each_artist() {
     );
 }
 
-/// 拆出来的名字必须与艺术家分组同名，否则统计与关注按钮查不到东西。
+/// 拆出来的名字必须与艺术家分组同名，否则统计与关注按钮查不到对应条目。
 #[test]
 fn split_names_match_the_artist_groups() {
     let track = capstan_core::Track {

@@ -1,6 +1,6 @@
 [package]
 name = "capstan-ui"
-version = "0.9.3"
+version = "0.9.4"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -31,8 +31,9 @@ serde_json = { workspace = true }
 log = { workspace = true }
 # 持久化边界：SQLite 与 JSON 数据目录都在 capstan-store，视图层不直接依赖 rusqlite。
 thiserror = { workspace = true }
-# 只为「按时间问候」取本地小时数；gpui 已依赖 chrono，不新增依赖树。
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# 取本地时间用，覆盖问候语、日期角标与日志时间戳。
+# jiff 是 gpui 新版换用的时间库，这里提前对齐，升级时不必再改一遍调用点。
+jiff = { version = "1", default-features = false, features = ["std", "tz-system"] }
 image = { version = "0.25", default-features = false, features = [
     "jpeg",
     "png",

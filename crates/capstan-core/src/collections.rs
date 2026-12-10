@@ -1,5 +1,5 @@
 //! 用户自建歌单，一组有序的曲目引用。与播放队列 [`crate::Playlist`] 是两件事，后者回答
-//! 「接下来按什么顺序播」，会随切歌、洗牌、排序重排；`Collection` 只回答「在不在、排第几」。
+//! 「接下来按什么顺序播」，会随换曲、洗牌、排序重排；`Collection` 只回答「在不在、排第几」。
 
 use std::collections::HashSet;
 use std::path::PathBuf;

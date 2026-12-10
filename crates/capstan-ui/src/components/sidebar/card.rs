@@ -203,9 +203,7 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let pages: Vec<PluginPageRef> = source_info
-            .map(|info| info.pages.clone())
-            .unwrap_or_default();
+        let pages: Vec<PluginPageRef> = source_info.map_or_default(|info| info.pages.clone());
 
         if pages.is_empty() {
             let needs_auth = source_info.is_some_and(|info| info.supports_auth && !info.connected);
@@ -551,9 +549,7 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let source_name = source_info.map_or(plugin_id, |info| info.name.as_str());
-        let pages: Vec<PluginPageRef> = source_info
-            .map(|info| info.pages.clone())
-            .unwrap_or_default();
+        let pages: Vec<PluginPageRef> = source_info.map_or_default(|info| info.pages.clone());
 
         if pages.is_empty() {
             let target = plugin_id.to_owned();

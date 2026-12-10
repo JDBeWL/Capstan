@@ -92,7 +92,7 @@ impl HttpProxy {
         // 否则 `nas.local` / `navidrome.lan` 这类域名会在建连解析期被无条件拒绝。
         if !gate.permissions().allows_private_network() {
             // 显式代理的主机名（如 `localhost`）也要在建连解析期放行，否则请求
-            // 还没到达代理就会被自己的公网解析器拦下。
+            // 尚未到达代理就会被自身的公网解析器拦截。
             builder = match proxy_url {
                 Some(proxy_url) => {
                     builder.dns_resolver(Arc::new(ProxyAwareResolver::from_proxy_url(proxy_url)))
@@ -189,7 +189,7 @@ impl HttpProxy {
 
 /// 插件不能覆写的逐跳与路由头。`Host` 会绕过虚拟主机与 SNI 判定，
 /// `Proxy-Authorization` 会泄露宿主代理凭据，`Content-Length`/`Transfer-Encoding`
-/// 与 reqwest 自己算出的长度冲突时可能造成请求阱歧义。
+/// 与 reqwest 自身算出的长度冲突时可能造成请求边界歧义。
 fn is_forbidden_header(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -282,7 +282,7 @@ mod tests {
         let response = proxy
             .fetch(HostRequest {
                 method: "GET".to_owned(),
-                // 无条件挂 PublicOnlyResolver 会让 `localhost` 在建连解析期被拦下。
+                // 无条件挂 PublicOnlyResolver 会让 `localhost` 在建连解析期被拦截。
                 url: format!("http://localhost:{port}/ping"),
                 headers: Vec::new(),
                 body: None,

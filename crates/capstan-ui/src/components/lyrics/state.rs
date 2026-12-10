@@ -164,7 +164,7 @@ pub struct LyricsView {
     pub(super) active_visible: bool,
     /// 上一帧遮罩是否展开。重新打开的那一帧要把滚动直接吸附到当前句，见 [`Self::sync_active`]。
     pub(super) was_open: bool,
-    /// 切歌过渡，封面交叉淡化与信息滑入共用同一份序号与方向。
+    /// 换曲过渡，封面交叉淡化与信息滑入共用同一份序号与方向。
     pub(super) swap: CoverSwap,
     /// 展示曲目的换题序号。混音跨过 `MIX_TITLE_HANDOFF` 时推进一次，点标题的换题动效。
     pub(super) meta: MetaHandoff,
@@ -183,7 +183,7 @@ pub struct LyricsView {
     /// 混音结束后等淡出播完再通知一帧，把胶囊和它的音柱动画摘掉。
     #[allow(dead_code)]
     pub(super) mix_hide: Option<Task<()>>,
-    /// 上一次渲染时屏上的大封面，切歌时留作交叉淡化的底层。
+    /// 上一次渲染时屏上的大封面，换曲时留作交叉淡化的底层。
     pub(super) shown_cover: Option<Arc<RenderImage>>,
     pub(super) _subs: Vec<Subscription>,
 }
@@ -661,7 +661,7 @@ impl LyricsView {
         self.heights.clear();
         self.heights_key = None;
         self.heights_stale = false;
-        // 丢弃旧歌的滚动进度，新歌词出现时按自己的高度表直接定位。
+        // 丢弃旧曲目的滚动进度，新歌词出现时按自身高度表直接定位。
         self.scroll.jump_to(0.0);
         self.shown_offset = 0.0;
         self.manual_offset = None;

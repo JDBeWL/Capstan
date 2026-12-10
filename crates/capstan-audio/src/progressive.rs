@@ -3,7 +3,7 @@
 //! 点播流拿到 `Content-Length` 后起后台线程顺序写入临时文件，读取端通过
 //! `Mutex + Condvar` 跟踪已写入偏移 `written`。首包满 256 KiB 即可交由解码器探测
 //! 并开播，后台继续下满整首后原子转正为 `streams/<hash>.media`。同路径在途下载
-//! 通过弱引用表复用，播放中拖动进度条不会重复建连，切歌或停止时立即唤醒并中止。
+//! 通过弱引用表复用，播放中拖动进度条不会重复建连，换曲或停止时立即唤醒并中止。
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -68,7 +68,7 @@ impl PrepareToken {
     }
 }
 
-/// 单个读端的独立中止句柄，用于同曲 Seek 或换曲时立即唤醒旧 `PushThread` 的阻塞读，
+/// 单个读端的独立中止句柄，用于同一曲目 Seek 或换曲时立即唤醒旧 `PushThread` 的阻塞读，
 /// 而不破坏正在复用的后台下载任务。
 #[derive(Clone, Debug)]
 pub struct ProgressiveAbort {
@@ -84,7 +84,7 @@ impl ProgressiveAbort {
     }
 
     /// 退出 `AudioLoader` 准备阶段、转入播放推送阶段后解除世代令牌检查，
-    /// 避免后续同曲 Seek 在新流尚未就绪前提前掐断当前播放中的音频。
+    /// 避免后续同一曲目 Seek 在新流尚未就绪前提前掐断当前播放中的音频。
     pub(crate) fn finish_prepare(&self) {
         self.in_prepare.store(false, Ordering::Release);
     }
@@ -148,7 +148,7 @@ impl ProgressiveDownload {
 
     fn try_commit_temp(&self) -> bool {
         if fs::rename(&self.temp_path, &self.final_path).is_ok() {
-            // 保护刚转正的文件，单曲大于预算时不能让它被自己触发的这次淘汰立刻删掉。
+            // 保护刚转正的文件，单曲大于预算时不能被自身触发的本次淘汰立即删除。
             prune_stream_cache_keeping(
                 &self.cache_dir,
                 stream_cache_budget(),
@@ -267,7 +267,7 @@ pub(crate) fn start_progressive(
             "远程媒体超过 {MAX_STREAM_DOWNLOAD_BYTES} 字节上限"
         )));
     }
-    // 建连与预热期间用户可能已经切歌，启动后台线程前先检查一次，避免为废弃曲目开下载。
+    // 建连与预热期间用户可能已经换曲，启动后台线程前先检查一次，避免为废弃曲目开下载。
     if cancel.is_some_and(|check| check()) {
         return Err(AudioError::Network("下载已取消".to_owned()));
     }
@@ -610,7 +610,7 @@ impl ProgressiveHttpMediaSource {
         }
         if let Some(err) = &guard.error {
             // 不能用 `UnexpectedEof`，解码器会把它当成正常播完，进而自动跳下一首。
-            // 下载中途失败必须当作连接中断上报，才能让 UI 停在错误态而不是切歌。
+            // 下载中途失败必须当作连接中断上报，才能让 UI 停在错误态而不是换曲。
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.clone()));
         }
         Ok(guard.written)
@@ -676,7 +676,7 @@ mod tests {
 
     use super::{ProgressiveStart, attach_in_flight, cancel_for_path, start_progressive};
 
-    /// 启动一个可控分两段吐数据的本地 HTTP 服务，第一段发完后停在门闩上，
+    /// 启动一个可控、分两段推送数据的本地 HTTP 服务，第一段发完后停在门闩上，
     /// 用来严格证明「第二段还没发完之前，渐进流就已经可以打开并读取播放」。
     fn spawn_gated_http_server(
         first_chunk: Vec<u8>,

@@ -372,7 +372,7 @@ pub fn track_context_menu(
     }
 }
 
-/// 分组卡（专辑与艺术家）代表的东西。
+/// 分组卡代表的对象，即专辑与艺术家。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupKind {
     Album,

@@ -270,8 +270,8 @@ mod hardware {
         panic!("等了 {limit:?} 这一首还没放完");
     }
 
-    /// 独占下切歌不重开流。停流再起要重新抢占设备、锁时钟，接缝处的停顿可以听出。
-    /// 放完后留 `IDLE_GRACE` 宽限，下一首接在同一条流上；宽限过了没新曲，设备才让出去。
+    /// 独占下换曲不重开流。停流再起要重新抢占设备、锁时钟，接缝处的停顿可以听出。
+    /// 放完后留 `IDLE_GRACE` 宽限，下一首接在同一条流上；宽限过了没新曲目，设备才让出去。
     #[test]
     #[ignore = "需要真实声卡，会独占默认输出设备"]
     fn a_track_change_reuses_the_running_stream() {
@@ -423,7 +423,7 @@ mod hardware {
     }
 }
 
-/// 注入式测试设施，假设备流 + 不碰声卡的 WAV 素材。真机用例仍走 `hardware`。
+/// 注入式测试设施，假设备流与不接触声卡的 WAV 素材。真机用例仍走 `hardware`。
 #[cfg(all(test, windows))]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 pub(crate) mod test_support {
@@ -445,7 +445,7 @@ pub(crate) mod test_support {
         block_align: 8,
     };
 
-    /// 用例摆布假流行为的旋钮。流被渲染线程持有后，测试仍通过它注入故障。
+    /// 用于控制假流行为的参数。流被渲染线程持有后，测试仍通过它注入故障。
     pub struct FakeControl {
         pub wait_calls: AtomicUsize,
         pub write_calls: AtomicUsize,

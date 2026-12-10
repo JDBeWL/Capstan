@@ -61,9 +61,7 @@ impl SliceDecoder {
         };
         let duration = match end {
             Some(end) => end.saturating_sub(start),
-            None => total
-                .map(|total| total.saturating_sub(start))
-                .unwrap_or_default(),
+            None => total.map_or_default(|total| total.saturating_sub(start)),
         };
         if !start.is_zero() {
             inner.seek(start)?;

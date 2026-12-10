@@ -48,7 +48,7 @@ mod tests {
 
     use capstan_core::TrackId;
 
-    /// 临时目录；名字带 pid，避免并行测试撞车。
+    /// 临时目录。名字带 pid，避免并行测试互相覆盖。
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("mp-next-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

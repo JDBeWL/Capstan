@@ -187,7 +187,7 @@ pub fn load_or_none<T: DeserializeOwned>(file: &str) -> Option<T> {
 }
 
 /// 写 JSON，带缩进；条目可能上千的 `library.json` 走 [`save_compact_lossy`]。
-/// 值交给后台写线程，调用线程不序列化也不碰磁盘。
+/// 值交给后台写线程，调用线程不序列化，也不访问磁盘。
 pub fn save_lossy<T: Serialize + Send + 'static>(file: &'static str, value: T) {
     writer().enqueue_save(file, value, render_pretty);
 }

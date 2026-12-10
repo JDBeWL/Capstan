@@ -41,7 +41,7 @@ enum ScanTick {
     Found(usize),
     /// 筛掉库里已有的之后，这一轮实际要读的份数，即进度分母。
     ToRead(usize),
-    /// 补扫走完目录后发现已经不在磁盘上的曲目。用这一趟目录遍历顺带核对，
+    /// 补扫走完目录后发现已经不在磁盘上的曲目。用这一趟目录遍历一并核对，
     /// 不再对整库逐条 stat。
     Vanished(Vec<TrackId>),
     Tracks(Vec<Track>),
@@ -76,7 +76,7 @@ impl LibraryEntity {
         *self.catalog_state.scanning.borrow()
     }
 
-    /// 已记住的音乐文件夹。设置页要列出来，重扫从这里出发。
+    /// 已记住的音乐目录。设置页要列出来，重扫从这里出发。
     pub fn roots(&self) -> Vec<PathBuf> {
         self.catalog_state.roots.borrow().items().to_vec()
     }
@@ -87,7 +87,7 @@ impl LibraryEntity {
             directories: true,
             multiple: true,
             // 这个串是确定按钮的文案（Windows 走 `SetOkButtonLabel`）。
-            // 写长了整颗按钮被撑满一行；Windows 的文件夹选择器本来也只能一次选一个。
+            // 写长了整颗按钮被撑满一行；Windows 的目录选择器本来也只能一次选一个。
             prompt: Some(SharedString::from("导入")),
         });
 
@@ -174,7 +174,7 @@ impl LibraryEntity {
     }
 
     /// 移除一个曲库根。只停止跟踪，不动已经入库的曲目。
-    /// 顺带删曲目是另一回事，不能藏在一个「移除文件夹」里。
+    /// 在移除目录时一并删除曲目是另一回事，不能藏在「移除文件夹」按钮里。
     pub fn forget_root(&mut self, path: &Path, cx: &mut Context<Self>) {
         if self.catalog_state.roots.borrow_mut().remove(path) {
             crate::roots_store::save(&self.catalog_state.roots.borrow());
@@ -338,14 +338,14 @@ impl LibraryEntity {
         // 收尾时一并核对幽灵行，改名之后旧路径不会自动从库里消失。
         let task = cx.spawn(async move |this, cx| {
             // 三个计数各有用处。`scanned` 是扫到的文件数（含已在库的），`added` 是新入库的，
-            // `refreshed` 是重读过标签的。只报 `added` 的话，空文件夹和「全都已在库」都是 0。
+            // `refreshed` 是重读过标签的。只报 `added` 的话，空目录和「全都已在库」都是 0。
             let mut scanned = 0usize;
             let mut added = 0usize;
             let mut refreshed = 0usize;
             let mut to_read: Option<usize> = None;
             // 收尾是否已经跑过。通道提前判定关闭时会绕过循环内的收尾，循环后据此补跑。
             let mut finished = false;
-            // 目录遍历顺带核对出的幽灵行。比逐条 stat 少一整趟文件系统访问。
+            // 目录遍历一并核对出的幽灵行。比逐条 stat 少一整趟文件系统访问。
             let mut vanished: Vec<TrackId> = Vec::new();
             // 这一轮真正读回来了哪些 id。与 `expected` 对账就知道哪些文件已经不在了。
             let mut seen: HashSet<TrackId> = HashSet::new();
@@ -469,7 +469,7 @@ impl LibraryEntity {
     ) {
         let mut dropped = 0usize;
         // 与 `expected` 对账，请它读却一首都没读回来的，就是已经改名或删掉的文件。
-        // 留着它们，重新扫到的新条目会和这些幽灵并排显示成同一首歌的两份。
+        // 留着它们，重新扫到的新条目会和这些幽灵并排显示成同一曲目的两份。
         let missing = vanished_tracks(expected, seen);
         if !missing.is_empty() {
             dropped += self.forget_tracks(&missing, cx).len();
@@ -495,7 +495,7 @@ impl LibraryEntity {
         if added > 0 || dropped > 0 || !quiet {
             self.persist();
         }
-        // 进度条消失是唯一的结束信号，空文件夹时更是全程无反馈，所以这里必须发事件。
+        // 进度条消失是唯一的结束信号，空目录时更是全程无反馈，所以这里必须发事件。
         if refresh {
             // 用户主动点的一次刷新，文案不该说「已在曲库里」
             cx.emit(LibraryEvent::Refreshed {
@@ -554,7 +554,7 @@ fn run_scan(
     }
 
     // 重复段统计对全部发现的音频算一次，含已知曲目，因此预切片与补扫只传新增文件
-    // 都不会割裂同目录信号。纯字符串统计，不碰磁盘。
+    // 都不会割裂同目录信号。纯字符串统计，不访问磁盘。
     let siblings = sibling_index(&plan.audio);
     let fresh = fresh_plan(plan, &known, &known_cues);
     // 进度分母。用真正要读的份数，磁盘上找到多少首由 `Found` 报给结果汇总，两者不是一回事。
@@ -737,7 +737,7 @@ mod tests {
             .collect()
     }
 
-    /// 「新增的歌会不会被扫到」全靠这一层筛。在库的要排除，不在库的要保留。
+    /// 「新增的曲目会不会被扫到」全靠这一层筛。在库的要排除，不在库的要保留。
     #[test]
     fn 补扫只挑库里没有的() {
         let found = fresh_paths(
@@ -755,7 +755,7 @@ mod tests {
     }
 
     /// 重读全部标签时，「请它读了却没读回来」的路径就是改名或删除之后的幽灵行。
-    /// 留着它们，重新扫到的新条目会和它们并排显示成同一首歌的两份。
+    /// 留着它们，重新扫到的新条目会和它们并排显示成同一曲目的两份。
     #[test]
     fn 读不回来的路径才算幽灵() {
         let a = TrackId::from_path(Path::new("/m/a.flac"));

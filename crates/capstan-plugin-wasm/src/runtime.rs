@@ -46,7 +46,7 @@ const MAX_INSTANCE_TABLE_ELEMENTS: usize = 1_000_000;
 /// 合集一次最多返回的条目数。
 pub(super) const MAX_BROWSE_ITEMS: usize = 10_000;
 /// 单次 `search` / `list_roots` / `browse(limit > 0)` 返回条目上限。正常情况下 UI 只取
-/// 几十到几百条，2000 足够覆盖合法插件，又能挡住恶意插件把返回值当内存放大器。
+/// 几十到几百条，2000 足够覆盖合法插件，又能拦截恶意插件把返回值当内存放大器。
 pub(super) const MAX_RETURNED_ITEMS: usize = 2_000;
 /// 单次 `ui_render` 返回的块数上限。
 pub(super) const MAX_RENDER_BLOCKS: usize = 512;
@@ -85,7 +85,7 @@ impl Default for RuntimeConfig {
     }
 }
 
-/// 已编译、只读的插件运行时。`Engine` 与 `Linker` 均可跨线程共享；每个实例有自己的 `Store`。
+/// 已编译、只读的插件运行时。`Engine` 与 `Linker` 均可跨线程共享；每个实例持有独立的 `Store`。
 pub struct PluginRuntime {
     engine: Engine,
     linker: Linker<HostState>,

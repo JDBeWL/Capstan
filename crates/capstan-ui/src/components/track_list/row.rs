@@ -75,7 +75,7 @@ pub(super) fn column_header(env: &RowEnv, list: WeakEntity<TrackList>) -> impl I
                 .w(px(env.title_width))
                 .flex()
                 .items_center()
-                // 标题格前面还有封面缩略图；列头让出同一段宽度才和歌名同一条竖线。
+                // 标题格前面还有封面缩略图；列头让出同一段宽度才和标题同一条竖线。
                 .pl(px(env.thumb_size() + theme::GAP_MD))
                 .child(div().min_w_0().truncate().child("标题"))
                 .child(columns::handle(

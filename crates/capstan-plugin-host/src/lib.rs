@@ -39,7 +39,7 @@ pub use watchdog::{Watchdog, WatchdogConfig};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// 进程内原子序号。只靠 PID 作临时文件名时，同进程多线程写同一个键会碰撞。
+/// 进程内原子序号。只靠 PID 作临时文件名时，同进程多线程写同一个键会冲突。
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 生成 `pid.seq` 形式的临时文件后缀，`seq` 在进程内全局递增。

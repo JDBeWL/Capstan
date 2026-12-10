@@ -49,7 +49,7 @@ impl LibraryEntity {
             self.browse_state.focus.set(target);
             self.emit_browse(cx);
         }
-        // 歌不在可见列表里时无需滚动，不应退回到列表开头。
+        // 曲目不在可见列表里时无需滚动，不应退回到列表开头。
         if self.queue_state.list_follows_playback.get()
             && let Some(row) = row
         {
@@ -57,7 +57,7 @@ impl LibraryEntity {
         }
     }
 
-    /// 自动切歌时列表是否跟着把当前曲滚进视野。手动点歌本来就会滚，这个开关只管自动推进。
+    /// 自动换曲时列表是否跟着把当前曲滚进视野。手动点选曲目本来就会滚，这个开关只管自动推进。
     pub fn list_follows_playback(&self) -> bool {
         self.queue_state.list_follows_playback.get()
     }
@@ -156,7 +156,7 @@ impl LibraryEntity {
         });
 
         if let Some(id) = found {
-            // 详情页的播放键同样要先换队列，从别处切进来时旧队列里没有这张专辑与艺术家的歌。
+            // 详情页的播放键同样要先换队列，从别处切进来时旧队列里没有这张专辑与艺术家的曲目。
             return self.activate_in_view(id, cx);
         }
 

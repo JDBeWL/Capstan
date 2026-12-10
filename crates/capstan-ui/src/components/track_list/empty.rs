@@ -94,7 +94,7 @@ pub(super) fn empty_scope(
     cx: &mut App,
 ) -> impl IntoElement {
     let name = scope.unwrap_or_else(|| "这里".to_owned());
-    // 「可能已被移除」只对专辑与艺术家成立。歌单的成员不会随曲库消失，新歌单从来没装过东西。
+    // 「可能已被移除」只对专辑与艺术家成立。歌单成员不随曲库消失，新歌单从未包含曲目。
     let (title, hint) = if from_list {
         (
             format!("「{name}」还没有曲目"),

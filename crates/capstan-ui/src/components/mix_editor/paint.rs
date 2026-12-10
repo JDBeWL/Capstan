@@ -34,11 +34,14 @@ pub fn paint_rect(window: &mut Window, x: f32, y: f32, w: f32, h: f32, color: Rg
     if w <= 0.0 || h <= 0.0 {
         return;
     }
-    let mut path = Path::new(point(px(x), px(y)));
+    let mut path = PathBuilder::fill();
+    path.move_to(point(px(x), px(y)));
     path.line_to(point(px(x + w), px(y)));
     path.line_to(point(px(x + w), px(y + h)));
     path.line_to(point(px(x), px(y + h)));
-    window.paint_path(path, color);
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
 }
 
 /// 绘制连续折线。交给 `PathBuilder` 描边后一次提交，拐点由同一个 tessellator 做斜接，

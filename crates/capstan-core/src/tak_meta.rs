@@ -31,9 +31,9 @@ const BPS_MIN: u16 = 8;
 /// `STREAMINFO` 里的编码参数。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TakInfo {
-    /// 编码类型。2 = 单/立体声，4 = 多声道。
+    /// 编码类型。2 表示单声道或立体声，4 表示多声道。
     pub codec: u8,
-    /// 数据格式（整数/浮点等），仅记录。
+    /// 数据格式，如整数或浮点，仅记录。
     pub data_type: u8,
     pub sample_rate: u32,
     pub channels: u16,
@@ -161,7 +161,7 @@ pub fn read(path: &Path) -> Result<TakMeta> {
     })
 }
 
-/// 只读 `STREAMINFO`（及文件字节数、尾帧结束偏移），不碰标签。
+/// 只读 `STREAMINFO`（及文件字节数、尾帧结束偏移），不读取标签。
 pub fn read_head(path: &Path) -> Result<(TakInfo, u64, Option<u64>)> {
     let mut file = std::fs::File::open(path).map_err(|source| CoreError::Io {
         path: path.to_path_buf(),
@@ -252,7 +252,7 @@ pub fn read_head(path: &Path) -> Result<(TakInfo, u64, Option<u64>)> {
     Ok((info, file_bytes, data_end))
 }
 
-/// 只读 `STREAMINFO`，不碰标签。扫描路径上最常用。
+/// 只读 `STREAMINFO`，不读取标签。扫描路径上最常用。
 pub fn read_info(path: &Path) -> Result<TakInfo> {
     read_head(path).map(|(info, _, _)| info)
 }

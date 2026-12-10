@@ -1,4 +1,4 @@
-//! 首页的数据派生。把曲目与专辑分组折成卡片，这一层不碰 gpui。
+//! 首页的数据派生。把曲目与专辑分组归并为卡片，这一层不依赖 gpui。
 
 use capstan_core::{AlbumGroup, Track, TrackId};
 
@@ -13,7 +13,7 @@ pub struct RecentCard {
 }
 
 /// 按专辑名去重（保留最近那次），顺序由近及远，卡片位置由这张专辑最近一次播放决定。
-/// 前提。`tracks` 已由近及远排好（`recent_tracks` 即此顺序），乱序会弄错顺序与代表曲目。
+/// 前提。`tracks` 已由近及远排好，即 `recent_tracks` 的顺序；乱序会导致顺序与代表曲目错误。
 pub fn recent_cards(tracks: &[Track], limit: usize) -> Vec<RecentCard> {
     let mut out: Vec<RecentCard> = Vec::new();
 

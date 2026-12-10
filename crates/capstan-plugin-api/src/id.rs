@@ -1,4 +1,4 @@
-//! 插件包标识。命名空间形态（`com.example.navidrome`）保证社区包不会与内置能力撞名。
+//! 插件包标识。命名空间形态（`com.example.navidrome`）保证社区包不会与内置能力重名。
 
 use std::fmt;
 

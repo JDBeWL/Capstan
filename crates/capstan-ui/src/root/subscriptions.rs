@@ -72,7 +72,7 @@ impl RootView {
                     this.sync_resume_watcher(cx);
                     this.sync_taskbar_state(cx);
                 }
-                // `load` 是唯一的装载口，续播、点歌、队列跳转都会走到这里。
+                // `load` 是唯一的装载口，续播、点选曲目、队列跳转都会走到这里。
                 PlaybackEvent::TrackChanged => {
                     let played = this
                         .playback
@@ -209,7 +209,7 @@ impl RootView {
                     quiet,
                 } => {
                     // 补扫没有新增时不提示用户，开机时状态未变无需通知。
-                    // 放在最前面，空文件夹这类结果也别每次都报一遍。
+                    // 放在最前面，空目录这类结果也别每次都报一遍。
                     if *quiet && *added == 0 {
                         return;
                     }
@@ -250,7 +250,7 @@ impl RootView {
                     this.dispatch_plugin_event("library_updated", payload);
                 }
                 // 这些曲目的分析结果过期了，文件被换过，或者行已经被剔出曲库。
-                // 内存结果按 id 缓存，不丢掉的话同一首歌会一直显示上一份音频的 BPM 与调性。
+                // 内存结果按 id 缓存，不丢掉的话同一曲目会一直显示上一份音频的 BPM 与调性。
                 LibraryEvent::AnalysisDropped(ids) => {
                     let ids = ids.clone();
                     this.analysis
@@ -268,7 +268,7 @@ impl RootView {
                     let id = *id;
                     let liked = *liked;
                     // 同一曲目已有同步在途时只记下最新意图，由在途任务收尾后补发，
-                    // 避免连点产生同曲并发请求、响应乱序把远端状态改回旧值。
+                    // 避免连点产生同一曲目并发请求、响应乱序把远程状态改回旧值。
                     if let Some(job) = this.plugin_like_jobs.get_mut(&id) {
                         job.desired = liked;
                         return;

@@ -15,10 +15,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Materialize patched gpui-pre-windows
+        shell: bash
+        run: bash vendor/fetch_gpui_pre_windows.sh
+
       - name: Install rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.1"
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
@@ -86,10 +90,14 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libx11-xcb-dev libvulkan-dev pkg-config
 
+      - name: Materialize patched gpui-pre-windows
+        shell: bash
+        run: bash vendor/fetch_gpui_pre_windows.sh
+
       - name: Install rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.1"
           # 该 action 以 minimal profile 安装工具链，不声明组件就没有 clippy，
           # `cargo clippy` 会直接报 cargo-clippy.exe 不存在。
           components: clippy

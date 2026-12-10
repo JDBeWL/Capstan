@@ -4,7 +4,7 @@ use super::*;
 
 impl Render for TrackList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 查询、作用域、删歌都会让可见投影换代；只有这时才需要清掉看不见的勾选。
+        // 查询、作用域、删除曲目都会让可见投影换代；只有这时才需要清掉看不见的勾选。
         let generation = self.library.read(cx).visible_generation();
         let content_revision = self.library.read(cx).content_revision();
         self.track_cache
@@ -130,7 +130,7 @@ impl Render for TrackList {
             columns: self.columns,
         };
 
-        // 页头并入滚动区只发生在两种页面，即搜索结果与专辑或艺人详情。
+        // 页头并入滚动区只发生在两种页面，即搜索结果与专辑或艺术家详情。
         // 曲库页没有页头，工具条固定、只滚行。
         let current_scope = self.library.read(cx).scope().clone();
         let hero: Option<HeroInfo> = if self.shell.read(cx).nav_section() == NavSection::Tracks {

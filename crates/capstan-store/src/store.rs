@@ -1,5 +1,5 @@
 //! SQLite 持久化。曲库、分析缓存、收藏、关注、最近播放与自建歌单都放在一个库里。
-//! 写入由 [`crate::persist`] 的单写线程统一执行，读侧另开只读连接，渲染路径不碰 SQL；
+//! 写入由 [`crate::persist`] 的单写线程统一执行，读侧另开只读连接，渲染路径不访问 SQL；
 //! 曲库按 id 增量 upsert，分析结果按曲目单行覆盖，设置与队列等小文件仍走 JSON。
 
 use std::collections::{HashMap, HashSet};
@@ -169,7 +169,7 @@ impl Store {
     }
 
     /// 只读查询连接。用读写句柄打开后再设 `query_only`。WAL 库的读者需要能创建、映射
-    /// `-shm`，严格只读句柄在最后一个写连接退出后可能读不到任何东西。
+    /// `-shm`，严格只读句柄在最后一个写连接退出后可能读不到数据。
     pub fn open_read(path: &Path) -> Result<Self, StoreError> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
@@ -261,7 +261,7 @@ impl Store {
         Ok(loaded)
     }
 
-    /// 测试与小批量直接使用；写线程会自己开事务并调用 `write_*`。
+    /// 测试与小批量直接使用；写线程自行开启事务并调用 `write_*`。
     pub fn replace_tracks(
         &mut self,
         tracks: &[Track],

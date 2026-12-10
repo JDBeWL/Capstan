@@ -196,7 +196,7 @@ fn daily_hero(library: &LibraryEntity, cx: &App) -> HeroInfo {
         tag: crate::entities::DAILY_NAME,
         subtitle: format!(
             "{} · 根据收藏与曲库生成",
-            crate::entities::today_label(chrono::Local::now())
+            crate::entities::today_label(&jiff::ZonedDateTime::now())
         ),
         meta,
         cover_id: cover,
@@ -400,7 +400,7 @@ fn subtitle_row(
     .into_any_element()
 }
 
-/// 头图外框。`默认` 为大圆角（艺人正圆）配柔阴影，`Endfield` 为切角配斜线阴影，`Shittim` 为双层相框。
+/// 头图外框。`默认` 为大圆角（艺术家正圆）配柔阴影，`Endfield` 为切角配斜线阴影，`Shittim` 为双层相框。
 pub(crate) fn framed_cover(cover: AnyElement, kind: HeroKind) -> AnyElement {
     let cover_px = cover_size();
     let plain = theme::is_plain();

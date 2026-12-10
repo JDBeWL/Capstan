@@ -141,7 +141,7 @@ pub(super) fn materialize_hls(
                         if Instant::now() >= deadline {
                             return Err(AudioError::Network("HLS 下载超时".to_owned()));
                         }
-                        // 每个分片之间检查一次，切歌与退出时不必等整份 HLS 拼完。
+                        // 每个分片之间检查一次，换曲与退出时不必等整份 HLS 拼完。
                         if is_cancelled(cancel) {
                             return Err(AudioError::Network("下载已取消".to_owned()));
                         }

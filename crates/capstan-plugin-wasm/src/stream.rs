@@ -5,7 +5,7 @@ use super::*;
 /// 持有存活 WASM 实例的自定义字节流读取器，把 `read-stream` / `seek-stream` / `close-stream`
 /// 适配成宿主原生 `Read + Seek`。
 pub(super) struct PluginCustomStream {
-    /// 与后端实例缓存共用同一实例，避免每次切歌都重建整套 WASM 实例与 `HttpProxy` 线程。
+    /// 与后端实例缓存共用同一实例，避免每次换曲都重建整套 WASM 实例与 `HttpProxy` 线程。
     pub(super) instance: Arc<Mutex<PluginInstance>>,
     /// 损坏实例驱逐需要访问后端缓存，实例在解码线程也必须能自行清理。
     pub(super) instances: Arc<Mutex<HashMap<String, CachedInstance>>>,
@@ -51,7 +51,7 @@ impl Drop for PluginCustomStream {
             .close_stream(self.handle);
         if let Err(error) = result {
             // `Drop` 不能返回错误，但关闭失败通常意味着 Store 已 trap 或超时后
-            // 处于不一致状态；必须驱逐缓存实例，否则下一次切歌会继续复用坏 Store。
+            // 处于不一致状态；必须驱逐缓存实例，否则下一次换曲会继续复用坏 Store。
             log::warn!(
                 "关闭插件自定义字节流失败，驱逐实例 {}：{error}",
                 self.cache_key

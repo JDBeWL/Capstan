@@ -148,7 +148,8 @@ fn main() {
         };
 
         // 开窗失败只记日志退出，不 panic，release 下没有控制台。
-        let open_result = cx.open_window(options, |window, cx| {
+        // gpui 新版要求开窗闭包为 'static，持久化句柄与其后的入参一并移交。
+        let open_task = cx.open_window(options, move |window, cx| {
             let view = cx.new(|cx| {
                 RootView::new(window, exclusive_factory(), &persistence, plugin_host, cx)
             });
@@ -181,8 +182,11 @@ fn main() {
             // 窗口根必须包一层组件库的 Root，否则主题、浮层、焦点陷阱拿不到 Context。
             capstan_ui::platform::rooted(view, window, cx)
         });
-        match open_result {
-            Ok(_) => {
+        // `open_window` 在 gpui 新版返回 `Task`。开窗请求排进前台队列，由主循环执行。
+        // 这里不能 `block_on` 等它。前台队列正是靠主循环推进的，主循环里阻塞就是死锁，
+        // 表现为进程活着、窗口永不出现。改为挂一个前台任务等结果。
+        cx.spawn(async move |cx| match open_task.await {
+            Ok(_) => cx.update(|cx| {
                 // 自动安全模式只是临时降级，插件已被全部停用，若本次启动能正常退出，
                 // 就清零崩溃计数，下次启动重新尝试正常模式。显式 `--safe-mode` 则保留
                 // 计数，避免一次安全模式下的正常退出掩盖上一轮插件崩溃。
@@ -204,12 +208,13 @@ fn main() {
                         startup_guard.mark_healthy();
                     });
                 }
-            }
+            }),
             Err(err) => {
                 log::error!("打开主窗口失败：{err}");
-                cx.quit();
+                cx.update(|cx| cx.quit());
             }
-        }
+        })
+        .detach();
     });
 }
 

@@ -1,4 +1,4 @@
-//! 搜索页。未输入时画探索网格（从专辑分组派生），输入中画「最佳结果」+「艺人、专辑、歌单」区块。
+//! 搜索页。未输入时画探索网格（从专辑分组派生），输入中画「最佳结果」+「艺术家、专辑、歌单」区块。
 //! 输入框只有顶栏那一份；曲目结果由 [`crate::components::TrackList`]（曲库可见投影）承载，这里不另建列表。
 
 use std::collections::HashSet;
@@ -159,9 +159,9 @@ pub struct SearchPage {
     covers: Entity<CoverCache>,
     playback: Entity<PlaybackEntity>,
     toast: Entity<ToastEntity>,
-    /// 已启用插件的搜索聚合。`None` 时不发远端请求。
+    /// 已启用插件的搜索聚合。`None` 时不发远程请求。
     plugin_host: Option<Arc<PluginHostManager>>,
-    /// 顶栏放不下输入框时，这一页自己画一份；与顶栏共用同一个实例，查询状态只有一份。
+    /// 顶栏放不下输入框时，这一页单独绘制一份；与顶栏共用同一个实例，查询状态只有一份。
     search: Entity<SearchBox>,
     scroll: ScrollHandle,
     scope_tab: SearchScopeTab,

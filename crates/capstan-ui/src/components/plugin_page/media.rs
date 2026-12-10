@@ -44,7 +44,7 @@ pub(crate) fn item_album_id(item: &MediaItem) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// 从插件媒体条目的扩展字段中提取 `(艺术家名, 远端艺术家 ID)` 列表。
+/// 从插件媒体条目的扩展字段中提取 `(艺术家名, 远程艺术家 ID)` 列表。
 pub(crate) fn item_artist_links(item: &MediaItem) -> Vec<(String, String)> {
     if let Some(raw) = item.extra.get("artist_links")
         && let Ok(parsed) = serde_json::from_str::<Vec<(String, String)>>(raw)
@@ -78,7 +78,7 @@ pub(crate) fn item_artist_links(item: &MediaItem) -> Vec<(String, String)> {
     Vec::new()
 }
 
-/// 从插件媒体条目按艺术家名匹配对应的远端艺术家节点 ID。
+/// 从插件媒体条目按艺术家名匹配对应的远程艺术家节点 ID。
 pub(crate) fn item_artist_id_for(item: &MediaItem, name: &str) -> Option<String> {
     let needle = name.trim();
     if needle.is_empty() {

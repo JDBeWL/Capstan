@@ -422,7 +422,7 @@ fn proxy_resolution_active() -> bool {
 }
 
 /// 系统代理自身的主机名。代理常配置为 `localhost` 或局域网域名，连接期解析器
-/// 必须放行代理主机，否则所有经代理的请求都会在建连前被自己的守卫拦下。
+/// 必须放行代理主机，否则所有经代理的请求都会在建连前被自身守卫拦截。
 fn system_proxy_hosts() -> Vec<String> {
     static HOSTS: OnceLock<Mutex<Option<ProxyCache>>> = OnceLock::new();
     let cache = HOSTS.get_or_init(|| Mutex::new(None));
@@ -484,7 +484,7 @@ where
 /// 只在 `=` 左边是裸 scheme（如 Windows 注册表的 `http=host:port`）时才把它当键值
 /// 分割；否则整条交给 URL 解析器。按最后一个 `=` 切分会把
 /// `http://u:a=b@proxy:8080`、`http://proxy:8080/?x=1` 这类写法的代理主机切丢，
-/// 导致代理主机未被豁免、所有经代理的请求被自己的守卫拦下。
+/// 导致代理主机未被豁免，所有经代理的请求被自身守卫拦截。
 fn proxy_entry_host(entry: &str) -> Option<String> {
     let entry = entry.trim();
     if entry.is_empty() {

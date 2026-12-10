@@ -682,7 +682,7 @@ impl SettingsPanel {
         if self.plugins.busy {
             return;
         }
-        // Windows 原生对话框不能在同一窗口同时选文件和文件夹，拆开两个按钮便于直接选压缩包。
+        // Windows 原生对话框不能在同一窗口同时选文件和目录，拆开两个按钮便于直接选压缩包。
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,

@@ -794,10 +794,13 @@ fn theme_card(
                     move |bounds, (), window, _cx| {
                         let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
                         let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                        let mut path = Path::new(point(px(x), px(y + h)));
+                        let mut path = PathBuilder::fill();
+                        path.move_to(point(px(x), px(y + h)));
                         path.line_to(point(px(x + w), px(y)));
                         path.line_to(point(px(x + w), px(y + h)));
-                        window.paint_path(path, panel_bg);
+                        if let Ok(path) = path.build() {
+                            window.paint_path(path, panel_bg);
+                        }
                     },
                 )
                 .absolute()

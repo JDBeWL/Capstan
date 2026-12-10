@@ -396,7 +396,7 @@ impl CoverCache {
         }
     }
 
-    /// 按需下载并缓存一张远程封面图（按 URL 归档）。`plugin_id` 非空时走插件的媒体权限门控。
+    /// 按需下载并缓存一张远程封面（按 URL 归档）。`plugin_id` 非空时走插件的媒体权限门控。
     pub fn request_remote(
         &mut self,
         plugin_id: Option<&str>,

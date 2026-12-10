@@ -275,7 +275,7 @@ pub(crate) fn trace_for(palette: &Palette) -> Rgba {
 pub fn text() -> Rgba {
     c(palette().ink)
 }
-/// 歌手、专辑、时长这类次要信息。
+/// 艺术家、专辑、时长这类次要信息。
 pub fn text_muted() -> Rgba {
     c(palette().ink2)
 }

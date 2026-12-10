@@ -23,7 +23,7 @@ pub enum ExclusiveError {
     #[error("{0}")]
     Decode(String),
 
-    /// 推送线程还没结束就失效了（切歌、设备切换）。
+    /// 推送线程还没结束就失效了（换曲、设备切换）。
     #[error("独占输出已取消")]
     Cancelled,
 

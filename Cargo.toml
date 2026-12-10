@@ -21,11 +21,11 @@ members = [
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.99.1"
+rust-version = "1.100.1"
 license = "MIT OR Apache-2.0"
 
 [workspace.metadata.product]
-version = "0.9.3"
+version = "0.9.4"
 
 [workspace.dependencies]
 capstan-core = { path = "crates/capstan-core" }
@@ -55,13 +55,13 @@ rustfft = "6"
 rubato = { version = "5", default-features = false }
 audioadapter-buffers = "5"
 
-# gpui-pre 是 Zed main 的快照分叉，必须与 gpui-component 0.8.1 钉的版本一致（`=0.3.10`），
+# gpui-pre 是 Zed main 的快照分叉，必须与 gpui-component 0.13.0 钉的版本一致（`=0.3.16`），
 # 否则会解析出两份 gpui 而类型不匹配。
-gpui = { package = "gpui-pre", version = "=0.3.10" }
-gpui-platform = { package = "gpui-pre-platform", version = "=0.3.10" }
-gpui-component = "0.8.1"
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.16" }
+gpui-component = "0.13.0"
 # 与 gpui-component 同版本；只取它的 keyed transition 动效工具。
-gpui-base = "0.8.1"
+gpui-base = "0.13.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -111,6 +111,8 @@ debug = "line-tables-only"
 strip = "none"
 panic = "abort"
 
-# vendor 的 gpui-pre-windows 补齐无标题栏窗口四边四角的缩放热区；改动与重做步骤见 `vendor/gpui-pre-windows/PATCH.md`。
+# vendor 的 gpui-pre-windows 补齐无标题栏窗口四边四角的缩放热区。目录由
+# `vendor/fetch_gpui_pre_windows.sh` 按上面的钉版本拉取并套 `vendor/gpui-pre-windows.patch` 生成，
+# 四处改动与换版步骤见 `vendor/PATCH.md`。
 [patch.crates-io]
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }

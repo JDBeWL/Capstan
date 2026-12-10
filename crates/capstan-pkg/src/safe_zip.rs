@@ -213,7 +213,7 @@ fn normalize_entry_name(raw: &str, max_depth: usize) -> Result<String, PkgError>
         )));
     }
     for segment in &segments {
-        // 末尾的点和空格会被 Windows 静默裁掉，可能造成路径碰撞。
+        // 末尾的点和空格会被 Windows 静默裁掉，可能造成路径冲突。
         if matches!(*segment, "." | "..") || segment.ends_with('.') || segment.ends_with(' ') {
             return Err(PkgError::UnsafeEntry(format!(
                 "ZIP 条目 {raw:?} 含非法路径分段 {segment:?}"

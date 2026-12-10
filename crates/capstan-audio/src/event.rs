@@ -63,14 +63,14 @@ pub enum PlayerEvent {
     /// 曲目装载完成，附带解码出的时长。
     Loaded {
         path: PathBuf,
-        /// 曲目身份。CUE 子轨共用音频路径，只能靠它区分；整轨本地/远程入口为 `None`。
+        /// 曲目身份。CUE 子轨共用音频路径，只能靠它区分；本地或远程整轨入口为 `None`。
         track_id: Option<capstan_core::TrackId>,
         duration: Duration,
     },
     State(PlaybackState),
     /// 一首曲目自然播放结束。由 UI 决定下一曲还是循环。
     Ended,
-    /// 已无缝或混音接入预载的下一首。`start` 为新曲起始媒体位置。
+    /// 已无缝或混音接入预载的下一首。`start` 为新曲目起始媒体位置。
     TrackStarted {
         path: PathBuf,
         track_id: Option<capstan_core::TrackId>,
@@ -91,7 +91,7 @@ pub enum PlayerEvent {
         detail: String,
     },
     /// 网络流或慢速媒体正在缓冲。`ratio` 为 `None` 表示进度不定（如直播流或正在建立连接）。
-    /// `epoch` 是音频线程发送时的曲目代次，用于让界面丢弃切歌后迟到的旧曲事件。
+    /// `epoch` 是音频线程发送时的曲目代次，用于让界面丢弃换曲后迟到的旧曲目事件。
     Buffering {
         active: bool,
         ratio: Option<f32>,

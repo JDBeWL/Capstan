@@ -237,7 +237,7 @@ fn play_daily_mix_queues_exactly_todays_list(cx: &mut TestAppContext) {
     assert_eq!(daily_len, crate::entities::DAILY_LIMIT);
 }
 
-/// 听歌会推进数据代次，但不该让当天的推荐重排。这里只改内存里的播放史，绕开落盘。
+/// 播放会推进数据代次，但不该让当天的推荐重排。这里只改内存里的播放史，绕开落盘。
 #[ui_test]
 fn daily_mix_survives_new_listening_history_within_the_day(cx: &mut TestAppContext) {
     use super::LibraryEntity;
@@ -394,7 +394,7 @@ fn remote_tracks_never_pollute_local_recents(cx: &mut TestAppContext) {
             assert_eq!(recents.len(), 1);
             assert_eq!(recents[0].id, local_id);
 
-            // 即使历史存储里已残留远端 ID，首页读取也必须过滤掉临时插件曲目。
+            // 即使历史存储里已残留远程 ID，首页读取也必须过滤掉临时插件曲目。
             lib.user.recents.record(remote_id);
             let filtered = lib.recent_tracks(8);
             assert_eq!(filtered.len(), 1);

@@ -163,7 +163,7 @@ fn plugin_decodable_slot() -> &'static std::sync::RwLock<HashSet<String>> {
     SLOT.get_or_init(|| std::sync::RwLock::new(HashSet::new()))
 }
 
-/// 由装配层在插件启用/停用后刷新。空集合表示没有任何解码插件可用。
+/// 由装配层在插件启用或停用后刷新。空集合表示没有任何解码插件可用。
 pub fn install_plugin_decodable(formats: impl IntoIterator<Item = String>) {
     if let Ok(mut slot) = plugin_decodable_slot().write() {
         *slot = formats
@@ -187,8 +187,7 @@ pub fn is_plugin_decodable(ext: &str) -> bool {
 pub fn plugin_decodable_snapshot() -> HashSet<String> {
     plugin_decodable_slot()
         .read()
-        .map(|slot| slot.clone())
-        .unwrap_or_default()
+        .map_or_default(|slot| slot.clone())
 }
 
 /// 引导文案里点名的解码器名。未收录的扩展名回退为常见写法的大写形式。
@@ -392,7 +391,7 @@ where
     F: FnMut(Vec<Track>),
 {
     let chunk = chunk.max(1);
-    // 分组统计只碰字符串不碰磁盘，先全算完再读，避免为「同目录一致性」重扫每批目录。
+    // 分组统计只处理字符串，不访问磁盘。先全算完再读，避免为「同目录一致性」重扫每批目录。
     // 调用方预切 paths 时必须注入覆盖全目录的索引，否则各片自行统计会切散同目录信号。
     let owned_siblings;
     let siblings = if let Some(injected) = scan.siblings {
@@ -832,7 +831,7 @@ mod tests {
         assert_eq!(titles, vec!["夜航西飞"], "读不出标签时应当用文件名兜底");
     }
 
-    /// 一个目录里十首都是「歌名 - 歌手」写法时，根据重复出现的一侧重置方向判定。
+    /// 一个目录里十首都是「标题 - 艺术家」写法时，根据重复出现的一侧重置方向判定。
     /// 单个文件无法提供这一信号，因此分批扫描不能割裂目录统计。
     #[test]
     fn 同目录里重复的那一侧被认成艺术家() {

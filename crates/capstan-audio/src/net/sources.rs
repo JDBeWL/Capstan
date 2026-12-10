@@ -22,7 +22,7 @@ use super::guard::{
 };
 use super::hls::materialize_hls;
 
-/// 下载取消检查。返回 `true` 表示这次下载已过期（切歌、新一次加载或退出），应尽快中断。
+/// 下载取消检查。返回 `true` 表示这次下载已过期（换曲、新一次加载或退出），应尽快中断。
 pub(crate) type CancelCheck<'a> = Option<&'a dyn Fn() -> bool>;
 
 /// 下载进度回调，参数为 `0.0..=1.0` 的已缓冲比例。
@@ -49,7 +49,7 @@ pub(crate) fn map_stream_error(error: std::io::Error) -> AudioError {
     }
 }
 
-/// 包装读取器，在每次读之前检查下载是否已过期。切歌与退出时能把长下载尽快打断。
+/// 包装读取器，在每次读之前检查下载是否已过期。换曲与退出时能把长下载尽快打断。
 pub(crate) struct CancelReader<'a, R> {
     pub(crate) inner: R,
     pub(crate) cancel: CancelCheck<'a>,
@@ -226,7 +226,7 @@ impl MediaInput {
         self
     }
 
-    /// 入口的显式曲目身份。整轨本地/远程入口为 `None`，由调用方按路径判定。
+    /// 入口的显式曲目身份。本地或远程整轨入口为 `None`，由调用方按路径判定。
     #[must_use]
     pub const fn track_id(&self) -> Option<TrackId> {
         match self {
@@ -455,7 +455,7 @@ impl MediaInput {
     }
 
     /// 打开媒体源，并在远程下载过程中周期性检查 `cancel`。
-    /// 返回 `true` 表示这次下载已过期，应立即中断，避免切歌与退出被慢速下载卡住。
+    /// 返回 `true` 表示这次下载已过期，应立即中断，避免换曲与退出被慢速下载卡住。
     pub fn open_with_cancel(
         &self,
         cancel: Option<&dyn Fn() -> bool>,
@@ -776,7 +776,7 @@ impl BufferedHttpMediaSource {
             on_progress,
         )?;
         // 缓存预算由设置面板驱动，不能写死默认值，否则设置项对点播路径无效。
-        // 先打开文件再淘汰并保护它，避免大文件刚下载完就被自己的这次淘汰清掉。
+        // 先打开文件再淘汰并保护它，避免大文件刚下载完就被自身本次淘汰清理。
         let source = Self::from_cache(&cache)?;
         prune_stream_cache_keeping(cache_dir, stream_cache_budget(), Some(&cache));
         Ok(OpenedMedia {
@@ -882,7 +882,7 @@ impl HlsMediaSource {
             fs::create_dir_all(cache_dir).map_err(AudioError::FileOpen)?;
             materialize_hls(url, &cache, headers, guard, cancel, on_progress)?;
             if !live {
-                // 先打开再按预算淘汰，并保护刚写入的文件，避免大文件被自己这次淘汰清掉。
+                // 先打开再按预算淘汰，并保护刚写入的文件，避免大文件被自身本次淘汰清理。
                 let source = BufferedHttpMediaSource::from_cache(&cache)?;
                 prune_stream_cache_keeping(cache_dir, stream_cache_budget(), Some(&cache));
                 return Ok(Self {

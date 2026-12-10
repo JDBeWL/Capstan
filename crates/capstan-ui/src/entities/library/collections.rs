@@ -203,7 +203,7 @@ impl LibraryEntity {
     }
 
     /// 拖拽排序，把可见行 `from` 插到第 `gap` 行之前（`gap` 可以是行数本身 = 末尾）。
-    /// 只在歌单作用域里成立。专辑、艺术家、收藏的顺序由曲库决定，拖动它们改不了任何东西。
+    /// 只在歌单作用域里成立。专辑、艺术家、收藏的顺序由曲库决定，拖动不会改变任何内容。
     pub fn reorder_collection(&mut self, from: usize, gap: usize, cx: &mut Context<Self>) -> bool {
         let scope = self.browse_state.scope.borrow().clone();
         let Scope::Collection(id) = scope else {

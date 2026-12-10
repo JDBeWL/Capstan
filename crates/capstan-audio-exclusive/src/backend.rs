@@ -263,8 +263,8 @@ impl ExclusiveBackend {
             preinstalled,
             move || {
                 // 同步推进代次并清零位置，再随 `Flush` 下发新代次：
-                // 即使渲染线程在 `Flush` 到达前刚好排空旧曲，它写回的仍是旧代次，
-                // 不会把新曲误标为已播完。
+                // 即使渲染线程在 `Flush` 到达前刚好排空旧曲目，它写回的仍是旧代次，
+                // 不会把新曲目误标为已播完。
                 let epoch = shared.begin_flush();
                 let _ = commands.send(RenderCommand::Flush { epoch });
             },
@@ -273,8 +273,8 @@ impl ExclusiveBackend {
         if autoplay {
             let _ = self.commands.send(RenderCommand::Start);
         } else {
-            // 非自动播放的新曲只发 Flush 会把增益清零但 `playing` 仍为真，
-            // 渲染线程继续静音消费样本，进度条会自己走到结尾。必须显式暂停。
+            // 非自动播放的新曲目只发 Flush 会把增益清零但 `playing` 仍为真，
+            // 渲染线程继续静音消费样本，进度条会自行走到结尾。必须显式暂停。
             let _ = self.commands.send(RenderCommand::Pause);
         }
         Ok(duration)

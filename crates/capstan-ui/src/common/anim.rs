@@ -98,18 +98,24 @@ where
                         }
                         let cover_w = w * (1.0 - revealed);
                         let cover_x = x + w - cover_w;
-                        let mut cover = Path::new(point(px(cover_x), px(y)));
+                        let mut cover = PathBuilder::fill();
+                        cover.move_to(point(px(cover_x), px(y)));
                         cover.line_to(point(px(x + w), px(y)));
                         cover.line_to(point(px(x + w), px(y + h)));
                         cover.line_to(point(px(cover_x), px(y + h)));
-                        window.paint_path(cover, theme::bg());
+                        if let Ok(cover) = cover.build() {
+                            window.paint_path(cover, theme::bg());
+                        }
 
                         let edge = 2.0;
-                        let mut line = Path::new(point(px(cover_x), px(y)));
+                        let mut line = PathBuilder::fill();
+                        line.move_to(point(px(cover_x), px(y)));
                         line.line_to(point(px(cover_x + edge), px(y)));
                         line.line_to(point(px(cover_x + edge), px(y + h)));
                         line.line_to(point(px(cover_x), px(y + h)));
-                        window.paint_path(line, theme::text().opacity(0.85));
+                        if let Ok(line) = line.build() {
+                            window.paint_path(line, theme::text().opacity(0.85));
+                        }
                     },
                 )
                 .absolute()
@@ -165,7 +171,7 @@ fn slide(
     )
 }
 
-/// 切歌时封面交叉淡化的时长。蔚蓝档案轻快，终末地更硬更快，默认居中。
+/// 换曲时封面交叉淡化的时长。蔚蓝档案轻快，终末地更硬更快，默认居中。
 pub fn cover_fade_ms() -> u64 {
     match theme::flavor() {
         theme::Flavor::Textured => 200,
@@ -174,7 +180,7 @@ pub fn cover_fade_ms() -> u64 {
     }
 }
 
-/// 切歌过渡的共享状态。曲目序号驱动文字入场，封面序号只在封面真正就绪时推进一次，
+/// 换曲过渡的共享状态。曲目序号驱动文字入场，封面序号只在封面真正就绪时推进一次，
 /// 旧封面留作交叉淡化的底层，直到新封面淡入完成才释放。
 pub struct CoverSwap {
     track_key: u64,
@@ -216,7 +222,7 @@ impl CoverSwap {
         self.dir
     }
 
-    /// 切到新一曲。`shown` 是切歌前屏上的封面；取不到时保留更早那张，不能用空值盖掉有效旧图。
+    /// 换到新曲目。`shown` 是换曲前屏上的封面；取不到时保留更早那张，不能用空值盖掉有效旧图。
     pub fn on_track(&mut self, dir: i8, shown: Option<Arc<RenderImage>>) {
         if let Some(image) = shown {
             self.prev = Some(image);
@@ -250,7 +256,7 @@ impl CoverSwap {
         self.fade_key
     }
 
-    /// 新封面第一次可用时重开淡入动画并开始释放计时。骨架期间不碰，旧图留在底层。
+    /// 新封面第一次可用时重开淡入动画并开始释放计时。骨架期间不修改，旧图留在底层。
     fn mark_ready(&mut self, duration_ms: u64) {
         if !self.pending_top {
             return;
@@ -280,7 +286,7 @@ impl CoverSwap {
     }
 }
 
-/// 封面槽的切歌过渡。顶层新封面按序号淡入；新封面还在解码时直接显示旧封面，
+/// 封面槽的换曲过渡。顶层新封面按序号淡入；新封面还在解码时直接显示旧封面，
 /// 不闪骨架。`pending` 为假表示 `placeholder` 就是最终画面（无封面），旧图立即让位。
 /// 返回绝对定位、铺满父格的一层，父容器需自带圆角与裁切。
 pub fn cover_crossfade(
@@ -341,7 +347,7 @@ fn image_fill(image: Arc<RenderImage>, radius: f32) -> AnyElement {
 
 /// 展示曲目的换题时刻。混音跨过一半时展示曲目从 A 换成 B，键随之推进一次，
 /// 视图以它作为曲目信息动画的键；底栏与歌词页因此能在同一拍换题。
-/// 普通切歌同样会推进，那时展示曲目也真的换了。
+/// 普通换曲同样会推进，那时展示曲目也真的换了。
 #[derive(Default)]
 pub struct MetaHandoff {
     shown: Option<TrackId>,
@@ -358,7 +364,7 @@ impl MetaHandoff {
         self.seq
     }
 
-    /// 不做动画地接受当前曲目。续播这类「不算一次切歌」的场景用它落位。
+    /// 不做动画地接受当前曲目。续播这类「不算一次换曲」的场景用它落位。
     pub const fn accept(&mut self, shown: Option<TrackId>) {
         self.shown = shown;
     }

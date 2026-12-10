@@ -75,9 +75,9 @@ pub enum LibraryEvent {
     /// 需要由上层结合离线分析结果对指定自建歌单执行一次性智能重排。
     SmartReorderCollection(CollectionId),
     /// 这些曲目的离线分析结果作废了，文件内容被换过，或者这几行已经被剔出曲库。
-    /// 分析结果按 id 缓存，上层不丢掉它们，同一首歌的旧 BPM 与调性会一直跟着新文件走。
+    /// 分析结果按 id 缓存，上层不丢掉它们，同一曲目的旧 BPM 与调性会一直跟着新文件走。
     AnalysisDropped(Vec<TrackId>),
-    /// 远端插件曲目的红心状态切换请求，交由根视图在后台调用插件 `sync_like` 同步。
+    /// 远程插件曲目的红心状态切换请求，交由根视图在后台调用插件 `sync_like` 同步。
     PluginLikeRequested {
         id: TrackId,
         plugin_id: String,
@@ -100,7 +100,7 @@ pub struct LibraryEntity {
     persistence: crate::persist::PersistenceHandle,
     /// 收藏与关注的状态与通知所有者。
     user_data: Option<Entity<UserDataEntity>>,
-    /// 队列偏好、种子与切歌方向的状态所有者。
+    /// 队列偏好、种子与换曲方向的状态所有者。
     queue: Option<Entity<QueueEntity>>,
     /// 供同步读写的共享队列状态。
     queue_state: Rc<QueueState>,
@@ -168,7 +168,7 @@ impl LibraryEntity {
         let browse_state = browse.read(cx).state();
         catalog_state.loading.set(true);
         *catalog_state.roots.borrow_mut() = crate::roots_store::load();
-        // 建库与读取都交给后台一次性完成，UI 线程不碰 SQLite。
+        // 建库与读取都交给后台一次性完成，UI 线程不访问 SQLite。
         let mut this = Self {
             persistence: persistence.clone(),
             user_data: Some(user_data),
@@ -335,16 +335,16 @@ impl LibraryEntity {
         cx.emit(LibraryEvent::Loaded);
         self.emit_catalog(cx);
         self.emit_queue(cx);
-        // 有曲库根时，下面的静默补扫本来就要遍历整个目录；让它顺带核对幽灵行，
+        // 有曲库根时，下面的静默补扫本来就要遍历整个目录；让它一并核对幽灵行，
         // 不再为整库做第二趟逐条 stat。没有根（只导入过单文件）才单独核对。
         if self.catalog_state.roots.borrow().is_empty() {
             self.verify_files(cx);
         } else {
-            // 根目录内的行由静默补扫的 WalkDir 顺带核对；这里只补上单独导入、
+            // 根目录内的行由静默补扫的 WalkDir 一并核对；这里只补上单独导入、
             // 不在任何根下的曲目，避免漏掉幽灵行。
             self.verify_files_outside_roots(cx);
         }
-        // 上次退出之后新加进这些文件夹的歌，在这里补进来；
+        // 上次退出之后新加入这些目录的曲目，在这里补进来；
         // 排在 `Loaded` 之后，续播先按旧曲库装好位置，补扫只往后追加。
         if !self.catalog_state.roots.borrow().is_empty() {
             self.rescan_quietly(cx);
@@ -432,7 +432,7 @@ impl LibraryEntity {
         {
             self.browse_state.focus.set(None);
         }
-        // 曲目没了，它的 BPM 与调性也没有意义。分析缓存里的 JSON 由分析实体自己按这份名单清。
+        // 曲目被移除后，它的 BPM 与调性也没有意义。分析缓存里的 JSON 由分析实体按这份名单清理。
         self.playlist.forget_analyzed_bpms(&removed);
         cx.emit(LibraryEvent::AnalysisDropped(removed.clone()));
         removed
@@ -674,7 +674,7 @@ impl LibraryEntity {
         self.queue_state.seed.get()
     }
 
-    /// 不随播放史变化的代次。搜索页、侧栏、音乐库聚合页用它，避免听一首歌就整页重算。
+    /// 不随播放史变化的代次。搜索页、侧栏、音乐库聚合页用它，避免播放一首曲目就整页重算。
     pub fn content_revision(&self) -> u64 {
         self.catalog_state.content_revision.get()
     }

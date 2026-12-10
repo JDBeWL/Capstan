@@ -588,10 +588,7 @@ pub(super) fn block_to_api(
                 .map(|action| action.id.clone()),
         })
         .collect();
-    let action_id = actions
-        .first()
-        .map(|action| action.id.clone())
-        .unwrap_or_default();
+    let action_id = actions.first().map_or_default(|action| action.id.clone());
     let action_primary = actions.first().is_none_or(|action| action.primary);
 
     Ok(match block.kind {

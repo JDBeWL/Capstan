@@ -229,7 +229,7 @@ impl TrackCatalog {
         &self.analyzed_bpm
     }
 
-    /// 丢掉这些曲目的离线分析 BPM，返回是否真的删掉了东西。
+    /// 丢弃这些曲目的离线分析 BPM，返回是否实际删除了数据。
     pub fn forget_analyzed_bpms(&mut self, ids: &[TrackId]) -> bool {
         let mut changed = false;
         for id in ids {

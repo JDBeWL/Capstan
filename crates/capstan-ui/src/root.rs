@@ -16,7 +16,7 @@ use crate::components::{
     TrackListEvent, Transport, TransportEvent, VolumeControl,
 };
 use crate::cover::{CoverCache, CoverCacheEvent};
-// `Scope` 必须显式导入。`platform::*` 里带着 `gpui::Scope<'_>`，靠 glob 引进来会撞名。
+// `Scope` 必须显式导入。`platform::*` 里带着 `gpui::Scope<'_>`，靠 glob 引入会重名。
 use crate::entities::{
     AnalysisEntity, AnalysisEvent, LibraryEntity, LibraryEvent, LyricsEntity, PlaybackEntity,
     PlaybackEvent, Scope,
@@ -47,7 +47,7 @@ pub use nav::{
 };
 
 /// 一条在途的插件红心同步任务。`desired` 是用户最新意图：
-/// 等待期间再点同一首只更新它，请求完成后再补发一次，避免同曲并发与乱序回滚。
+/// 等待期间再点同一首只更新它，请求完成后再补发一次，避免同一曲目并发与乱序回滚。
 struct PluginLikeJob {
     plugin_id: String,
     item_id: String,
@@ -405,7 +405,7 @@ impl RootView {
     fn apply_cache_budget(&self, cx: &mut Context<Self>) {
         let budget = self.settings.read(cx).settings_ref().cache_budget;
         capstan_audio::set_stream_cache_budget(budget.stream_disk_bytes());
-        // 启动或调整预算时顺带清理超出预算的旧缓存与崩溃留下的过期 `.tmp`。
+        // 启动或调整预算时一并清理超出预算的旧缓存与崩溃留下的过期 `.tmp`。
         // 目录扫描不能放 UI 线程，丢到后台执行。
         if let Some(dir) = crate::persist::stream_dir() {
             let limit = capstan_audio::stream_cache_budget();
@@ -839,7 +839,7 @@ const WINDOW_SAVE_DELAY_MS: u64 = 600;
 
 /// 窗口在窗口态下的位置与尺寸。最大化与全屏时 gpui 报的是还原尺寸，存下来会让下次
 /// 以窗口态开局，与用户关窗时的状态不符，因此只认窗口态。
-/// 副标题里的一份迷你信息被点了一下，封面与歌名进歌词，艺术家名与专辑名按来源进对应详情。
+/// 副标题里的一份迷你信息被点了一下，封面与标题进歌词，艺术家名与专辑名按来源进对应详情。
 fn handle_mini_player_event(this: &mut RootView, event: &MiniPlayerEvent, cx: &mut App) {
     match event {
         MiniPlayerEvent::OpenNowPlaying => open_lyrics(this, cx),
@@ -938,20 +938,18 @@ fn seed_plugin_catalog(
     let mut avatars = Vec::new();
     for entry in host.seed_music_sources() {
         let cached = cache.get(&entry.plugin_id);
-        let source_pages: Vec<crate::shell::PluginPageRef> = cached
-            .map(|item| {
-                item.pages
-                    .iter()
-                    .map(|page| crate::shell::PluginPageRef {
-                        plugin_id: entry.plugin_id.clone(),
-                        plugin_name: entry.name.clone(),
-                        page_id: page.id.clone(),
-                        title: page.title.clone(),
-                        icon: page.icon.clone(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let source_pages: Vec<crate::shell::PluginPageRef> = cached.map_or_default(|item| {
+            item.pages
+                .iter()
+                .map(|page| crate::shell::PluginPageRef {
+                    plugin_id: entry.plugin_id.clone(),
+                    plugin_name: entry.name.clone(),
+                    page_id: page.id.clone(),
+                    title: page.title.clone(),
+                    icon: page.icon.clone(),
+                })
+                .collect()
+        });
         pages.extend(source_pages.clone());
         let (connected, supports_auth, status_summary, account_name, avatar_url) = match cached {
             Some(item) => (

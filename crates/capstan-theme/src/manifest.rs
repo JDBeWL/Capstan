@@ -835,9 +835,7 @@ impl ThemeManifest {
             let tokens = &theme.tokens;
             let paper = tokens.paper;
             if paper.a != 255 {
-                let variant = variant
-                    .map(|variant| format!(" 变体 {variant}"))
-                    .unwrap_or_default();
+                let variant = variant.map_or_default(|variant| format!(" 变体 {variant}"));
                 return Err(ThemeError::Manifest(format!(
                     "{appearance:?}{variant} 的 paper 必须完全不透明（alpha=255），当前为 {}",
                     paper.a
@@ -863,9 +861,7 @@ impl ThemeManifest {
                 let foreground = flatten_over(foreground, background);
                 let ratio = foreground.contrast_ratio(background);
                 if ratio + 1e-3 < minimum {
-                    let variant = variant
-                        .map(|variant| format!(" 变体 {variant}"))
-                        .unwrap_or_default();
+                    let variant = variant.map_or_default(|variant| format!(" 变体 {variant}"));
                     return Err(ThemeError::LowContrast(format!(
                         "{appearance:?}{variant} {label} 仅 {ratio:.2}:1，低于 {minimum:.1}:1"
                     )));

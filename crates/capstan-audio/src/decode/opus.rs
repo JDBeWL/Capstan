@@ -452,7 +452,7 @@ struct DecodedPacket {
 }
 
 impl PageIndex {
-    /// 只读页头建立索引，不碰音频包，也不校验 CRC。
+    /// 只读页头建立索引，不读取音频包，也不校验 CRC。
     fn scan(path: &Path, serial: u32) -> Result<Self> {
         let mut file = File::open(path).map_err(AudioError::FileOpen)?;
         let len = file

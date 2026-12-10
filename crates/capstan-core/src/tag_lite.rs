@@ -2,7 +2,7 @@
 //!
 //! 这两个容器在 TLMC 曲库里普遍挂着 `ID3v2` 封面或 `APEv2` 文本标签，而 lofty 0.25
 //! 既没有 True Audio 也没有 TAK 的文件类型。与其为了读几个字段把整份文件交给通用解析器，
-//! 不如按规范各写一个只读实现，顺带把 `CUESHEET` 字段拿出来供内嵌歌本使用。
+//! 不如按规范各写一个只读实现，一并把 `CUESHEET` 字段拿出来供内嵌歌本使用。
 
 use std::path::{Path, PathBuf};
 
@@ -51,7 +51,7 @@ impl LiteTag {
     }
 }
 
-/// 读一份文件的标签。ID3v2 先读、APEv2 补空缺，最后再看 ID3v1（年/标题这类老字段）。
+/// 读一份文件的标签。ID3v2 先读、APEv2 补空缺，最后再看 ID3v1，年份与标题这类老字段都在这里。
 #[must_use]
 pub fn read(path: &Path) -> LiteTag {
     let mut tag = read_id3v2(path);
@@ -350,7 +350,7 @@ pub fn apev2_items(bytes: &[u8]) -> Option<ApeV2Items> {
     Some((items, start))
 }
 
-/// `ID3v1` 尾标签（128 字节）。只有老资源会写，留作最后的标题/年份兜底。
+/// `ID3v1` 尾标签（128 字节）。只有老资源会写，留作最后的标题与年份兜底。
 fn read_id3v1(path: &Path) -> LiteTag {
     use std::io::{Read, Seek, SeekFrom};
 

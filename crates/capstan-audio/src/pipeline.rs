@@ -90,7 +90,7 @@ impl Default for ProducerSync {
 /// 已由异步加载器在后台线程打开、定位并预填的曲目。
 pub struct PreparedTrack {
     pub path: PathBuf,
-    /// 曲目身份。整轨本地/远程入口为 `None`，CUE 子轨带上它以便上层区分同一镜像的各轨。
+    /// 曲目身份。本地或远程整轨入口为 `None`，CUE 子轨带上它以便上层区分同一镜像的各轨。
     pub track_id: Option<capstan_core::TrackId>,
     pub decoder: TrackDecoder,
     pub duration: Duration,
@@ -102,9 +102,9 @@ pub struct PreparedNext {
     pub(crate) next: NextTrack,
     pub(crate) decoder: TrackDecoder,
     pub(crate) in_start: Duration,
-    /// 预载远程流时由加载线程建立的渐进下载；无缝接管后继续上报缓冲进度并在切歌时取消。
+    /// 预载远程流时由加载线程建立的渐进下载；无缝接管后继续上报缓冲进度并在换曲时取消。
     pub(crate) download: Option<Arc<ProgressiveDownload>>,
-    /// 预载远程流的读端中止句柄；无缝接管后用于唤醒阻塞读，避免切歌时卡住推送线程。
+    /// 预载远程流的读端中止句柄；无缝接管后用于唤醒阻塞读，避免换曲时卡住推送线程。
     pub(crate) reader_abort: Option<ProgressiveAbort>,
 }
 

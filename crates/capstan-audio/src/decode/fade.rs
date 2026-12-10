@@ -1,4 +1,4 @@
-//! 增益包络。起播与 seek 后的淡入，以及 stop、切歌、换设备时的淡出。
+//! 增益包络。起播与 seek 后的淡入，以及 stop、换曲、换设备时的淡出。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};

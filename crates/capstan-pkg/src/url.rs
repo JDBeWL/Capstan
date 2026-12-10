@@ -301,7 +301,7 @@ fn parse_http(raw: &str) -> Result<ParsedSource, PkgError> {
             "链接不允许包含 userinfo（user@host 形式）".to_owned(),
         ));
     }
-    // `Url::parse` 会把 `..` 归一化掉，原始链接里的路径穿越必须在归一化前拦下，
+    // `Url::parse` 会把 `..` 归一化掉，原始链接里的路径穿越必须在归一化前拦截，
     // 否则 `.../tree/main/../escape` 会被悄悄折叠成一个看似合法的路径。
     let raw_path = raw
         .split_once("://")
@@ -527,7 +527,7 @@ fn normalize_repo(segments: &[&str]) -> Result<String, PkgError> {
                 "仓库路径含非法分段 {segment:?}"
             )));
         }
-        // `.git` 本身是合法字符组合，剥掉后缀后可能变成空串，必须在这里拦下。
+        // `.git` 本身是合法字符组合，剥掉后缀后可能变成空串，必须在这里拦截。
         let trimmed = segment.strip_suffix(".git").unwrap_or(segment);
         if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
             return Err(PkgError::InvalidUrl(format!(

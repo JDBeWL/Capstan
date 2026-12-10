@@ -380,7 +380,7 @@ pub(crate) fn track_from_plugin_item(plugin_id: &str, item: &MediaItem) -> Track
     track
 }
 
-/// 从插件返回的 `MediaItem.extra["liked"]` 批量同步远端红心状态到运行时收藏集（不写入本地 likes.json）。
+/// 从插件返回的 `MediaItem.extra["liked"]` 批量同步远程红心状态到运行时收藏集（不写入本地 likes.json）。
 pub(crate) fn sync_likes_from_plugin_items_app(
     plugin_id: &str,
     items: &[MediaItem],
@@ -476,7 +476,7 @@ pub(crate) fn play_plugin_item_in_queue<V: 'static>(
     );
 }
 
-/// 队列切歌命中插件曲目时按需解析最新流地址并播放（`&mut App` 版本）。
+/// 队列换曲命中插件曲目时按需解析最新流地址并播放（`&mut App` 版本）。
 pub(crate) fn resolve_and_play_plugin_track_app(
     host: Arc<PluginHostManager>,
     plugin_id: String,
@@ -564,7 +564,7 @@ pub(crate) fn resolve_and_play_plugin_track_at_app(
             .spawn(async move { host_for_open.open_stream(&plugin_for_open, &item_for_open, true) })
             .await;
         cx.update(|cx| {
-            // 用户已经切到别的曲目（或又点了别的歌），这次慢返回的解析结果直接丢弃，
+            // 用户已经切到别的曲目（或又点了别的曲目），这次慢返回的解析结果直接丢弃，
             // 不得覆盖正在播放的 B，也不弹过期错误提示。
             if !playback.read(cx).is_current_async_load(ticket) {
                 return;
@@ -607,7 +607,7 @@ pub(crate) fn resolve_and_play_plugin_track_at_app(
     .detach();
 }
 
-/// 延迟续播或队列切歌命中插件曲目时，按需解析最新流地址并跳转到指定进度后播放。
+/// 延迟续播或队列换曲命中插件曲目时，按需解析最新流地址并跳转到指定进度后播放。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_and_play_plugin_track_at<V: 'static>(
     host: Arc<PluginHostManager>,
@@ -667,7 +667,7 @@ pub(crate) fn plugin_display_name(host: &PluginHostManager, plugin_id: &str) -> 
         .unwrap_or_else(|| plugin_id.to_owned())
 }
 
-/// 把收藏状态同步回来源账号的「我喜欢的音乐」并弹 Toast 提示；失败时自动回滚远端收藏态。
+/// 把收藏状态同步回来源账号的「我喜欢的音乐」并弹 Toast 提示；失败时自动回滚远程收藏态。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_plugin_like<V: 'static>(
     host: Arc<PluginHostManager>,

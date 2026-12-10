@@ -13,8 +13,8 @@
 
 ## 技术栈
 
-- **语言**：Rust edition 2024，MSRV 1.99.1
-- **UI**：`gpui-pre` 0.3.10，Zed main 的快照分叉，配 `gpui-component` 0.8.1 提供输入框 / 菜单 / 浮层
+- **语言**：Rust edition 2024，MSRV 1.100.1
+- **UI**：`gpui-pre` 0.3.16，Zed main 的快照分叉，配 `gpui-component` 0.13.0 提供输入框 / 菜单 / 浮层
 - **音频输出**：`cpal` 共享输出 + `wasapi` 独占输出，自建无锁采样环与推流线程
 - **解码**：`symphonia` 0.6 为主，`ape-decoder` / `opus-pure` / `oxideav-wavpack` / `oxideav-tta` 补齐 APE / Opus / WavPack / TTA；`rubato` 重采样。`.tak` 走可选 WASM 解码插件（`ExternalAudioSource` 抽象），主程序零 C/FFI
 - **歌本编码**：`chardetng` 统计检测 + `encoding_rs` 解码，覆盖 Shift-JIS / GB18030 / BIG5 / EUC-JP
@@ -44,7 +44,7 @@
 
 ## 快速上手开发
 
-需要 Rust 1.99.1 以上。首次构建需编译约 900 个包的完整 GPUI 依赖树，耗时数分钟，此后增量构建较快。
+需要 Rust 1.100.1 以上。首次构建需编译约 900 个包的完整 GPUI 依赖树，耗时数分钟，此后增量构建较快。
 
 ~~byd这cargo包越多构建的越慢，我感觉不如直接用C#或者用Flutter开发那样编译够快~~
 

@@ -19,7 +19,7 @@ pub(crate) struct KugouCandidate {
     pub accesskey: String,
 }
 
-/// 一次检索最多试几份音源。同一首歌在酷狗曲库里有多个 hash（原版、试听、LIVE…），
+/// 一次检索最多试几份音源。同一曲目在酷狗曲库里有多个 hash（原版、试听、LIVE…），
 /// 命中的那份才带歌词；试多了只是白等节流，两次足够覆盖常见情形。
 const HASH_LOOKUPS: usize = 2;
 
@@ -40,7 +40,7 @@ pub(crate) fn search(
         .duration
         .ok_or_else(|| LyricsError::InvalidPayload("酷狗歌词搜索需要曲目时长".into()))?;
     // 主路径先在曲库里找到对应曲目，拿它的音源 hash，再按 hash 取歌词。
-    // 歌词接口只对「官方推荐」那一小部分词条建了关键词索引，日文歌、OST、翻唱几乎
+    // 歌词接口只对「官方推荐」那一小部分词条建了关键词索引，日文曲目、OST、翻唱几乎
     // 只有 UGC 词条，不带 hash 一律返回空数组。不管换什么关键词都搜不到。
     let mut candidates = match by_hash(http, query, duration, control) {
         Ok(items) => items,
@@ -59,7 +59,7 @@ pub(crate) fn search(
     Ok(candidates)
 }
 
-/// 关键词入口。它按歌名整串匹配，带上歌手名就整条对不上，所以只传标题。
+/// 关键词入口。它按标题整串匹配，带上艺术家名就整条对不上，所以只传标题。
 fn by_keyword(
     http: &HttpClient,
     query: &SearchQuery,
@@ -141,7 +141,7 @@ fn song_hits_from(response: &Value) -> Vec<SongHit> {
         .collect()
 }
 
-/// 同一首歌的多份音源按匹配度排序。试听版、翻唱、LIVE 都会被排到后面，
+/// 同一曲目的多份音源按匹配度排序。试听版、翻唱、LIVE 都会被排到后面，
 /// 排在前面的那份通常就是原曲。
 fn rank_hits<'a>(hits: &'a [SongHit], query: &SearchQuery, fallback: Duration) -> Vec<&'a SongHit> {
     let mut scored: Vec<(u8, &SongHit)> = hits
@@ -164,15 +164,13 @@ fn rank_hits<'a>(hits: &'a [SongHit], query: &SearchQuery, fallback: Duration) -
 }
 
 fn artist_list(singer: Option<&str>) -> Vec<String> {
-    singer
-        .map(|singer| {
-            capstan_core::artist_keys_str(Some(singer))
-                .into_iter()
-                .filter(|artist| *artist != capstan_core::UNKNOWN_ARTIST)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    singer.map_or_default(|singer| {
+        capstan_core::artist_keys_str(Some(singer))
+            .into_iter()
+            .filter(|artist| *artist != capstan_core::UNKNOWN_ARTIST)
+            .map(str::to_owned)
+            .collect()
+    })
 }
 
 /// 歌词接口。`keyword` 与 `hash` 二选一。有关键词走关键词索引，有 hash 走词条定位。
@@ -514,8 +512,7 @@ mod tests {
                     .url
                     .query_pairs()
                     .find(|(key, _)| key == "hash")
-                    .map(|(_, value)| value.into_owned())
-                    .unwrap_or_default();
+                    .map_or_default(|(_, value)| value.into_owned());
                 let body = if hash == "full" {
                     json!({"status": 200, "candidates": [{
                         "id": "302", "accesskey": "key", "song": "Hello",
@@ -546,7 +543,7 @@ mod tests {
         );
     }
 
-    /// 关键词入口按歌名整串匹配，带上歌手名就一条都对不上。回落到它时必须只传歌名。
+    /// 关键词入口按标题整串匹配，带上艺术家名就一条都对不上。回落到它时必须只传标题。
     #[test]
     fn 关键词回落只传歌名() {
         let server = TestServer::start();
@@ -602,7 +599,7 @@ mod tests {
         assert!(song_hits_from(&json!({"data": {}})).is_empty());
     }
 
-    /// 高压缩比的 KRC 正文在解密前必须被拦下，不能等 `read_to_end` 把整段膨胀完。
+    /// 高压缩比的 KRC 正文在解密前必须被拦截，不能等 `read_to_end` 把整段膨胀完。
     #[test]
     fn decompression_bomb_is_rejected_before_krc_decryption() {
         let body = "a".repeat(17 * 1024 * 1024);

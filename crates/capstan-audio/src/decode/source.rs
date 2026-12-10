@@ -71,7 +71,7 @@ struct DecodeJob {
     finished: Arc<AtomicBool>,
 }
 
-/// 轻量级可复用解码线程池。切歌、seek、预载不再反复创建与销毁 OS 线程；
+/// 轻量级可复用解码线程池。换曲、seek、预载不再反复创建与销毁 OS 线程；
 /// 空闲时工作线程阻塞等待任务，零 CPU 唤醒。本地与远程任务分属不同池，
 /// 连续卡死的远程直播源不会连带阻塞本地 FLAC/MP3 解码。
 struct DecoderPool {
@@ -167,9 +167,9 @@ impl DecoderPool {
                     if let Some(job) = next {
                         run_decode_job(job);
                     } else {
-                        // 空闲超时。用一次原子扣减判定是否真的多余，扣减后剩余数仍不少于
-                        // 核心数才退出并保留扣减；否则说明别的临时线程已先退出，把自己加回来常驻，
-                        // 避免并发超时把所有工作线程一起清空。
+                        // 空闲超时。用一次原子扣减判定是否真的多余。扣减后剩余数仍不少于核心数
+                        // 才退出并保留扣减；否则说明其他临时线程已先退出，将计数加回并保持常驻，
+                        // 避免并发超时清空所有工作线程。
                         if total.fetch_sub(1, Ordering::AcqRel) > core_workers {
                             return;
                         }
@@ -442,7 +442,7 @@ impl PcmStream for LockFreeSource {
                 Fetched::Done => break,
                 Fetched::Starved => {
                     self.stalled = true;
-                    // 欠载补静音必须补完整帧。只写 1 个采样会让后续整首歌的交错数据
+                    // 欠载补静音必须补完整帧。只写 1 个采样会让后续整首曲目的交错数据
                     // 偏移一个声道（立体声即永久 L/R 互换）。一次补满本次缓冲区剩余
                     // 空间后立即归还控制权，`fetch()` 单次最多阻塞一个 `WAIT_LIMIT`；
                     // 在循环里逐帧补静音会让慢速流把 `read_interleaved` 卡住上千秒，

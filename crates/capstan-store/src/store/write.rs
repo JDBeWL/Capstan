@@ -8,8 +8,8 @@ pub(crate) fn write_track_delta(
     deletes: &[TrackId],
 ) -> Result<usize, StoreError> {
     let mut bytes = 0usize;
-    // 先删后写，因为 `tracks.path` 有 UNIQUE 约束，同一路径换了 TrackId（远程曲目身份升级、
-    // 文件改名后重新导入）时，先 upsert 会撞上旧行的 path，导致整批写入失败。
+    // 先删后写，因为 `tracks.path` 有 UNIQUE 约束。同一路径换了 TrackId，即远程曲目身份
+    // 升级或文件改名后重新导入时，先 upsert 会与旧行的 path 冲突，导致整批写入失败。
     if !deletes.is_empty() {
         let mut delete = conn.prepare("DELETE FROM tracks WHERE id = ?1")?;
         for id in deletes {
@@ -17,8 +17,8 @@ pub(crate) fn write_track_delta(
         }
     }
     if !upserts.is_empty() {
-        // `INSERT OR REPLACE`。同一批里两首曲目互换 `path` 时，按 id 的 UPDATE 会先撞上
-        // 对方仍占着的旧路径，触发 UNIQUE 失败并丢掉整批保存。REPLACE 先删冲突行再插入，
+        // `INSERT OR REPLACE`。同一批里两首曲目互换 `path` 时，按 id 的 UPDATE 会先与
+        // 对方仍占着的旧路径冲突，触发 UNIQUE 失败并丢弃整批保存。REPLACE 先删冲突行再插入，
         // 冲突行仍在同一批里稍后写回，因此互换也能一次成功。
         let mut insert = conn.prepare(
             "INSERT OR REPLACE INTO tracks
@@ -183,7 +183,7 @@ pub(crate) fn write_tracks(
         }
     }
 
-    // 先删除不再存在的行，再 upsert；否则同一路径换了 TrackId 时会撞上 `path` 唯一约束。
+    // 先删除不再存在的行，再 upsert；否则同一路径换了 TrackId 时会违反 `path` 唯一约束。
     {
         let keep: HashSet<TrackId> = import_seq
             .iter()
@@ -246,7 +246,7 @@ pub(crate) fn write_tracks(
 
 pub(crate) fn write_likes(conn: &Connection, ids: &[TrackId]) -> Result<usize, StoreError> {
     conn.execute("DELETE FROM likes", [])?;
-    // 内存侧可能因为重复点击带上重复 id；OR IGNORE 让整批继续，而不是撞主键后清空入库失败。
+    // 内存侧可能因为重复点击带上重复 id；OR IGNORE 让整批继续，而不是主键冲突后整批入库失败。
     let mut insert = conn.prepare("INSERT OR IGNORE INTO likes (track_id) VALUES (?1)")?;
     for id in ids {
         insert.execute([id_to_sql(*id)])?;

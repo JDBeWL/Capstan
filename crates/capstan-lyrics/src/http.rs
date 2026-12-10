@@ -467,7 +467,7 @@ fn read_capped(
     {
         return Err(LyricsError::ResponseTooLarge);
     }
-    // `reqwest` 的 `.timeout()` 不覆盖响应体读取。服务端每十几秒吐 1 字节就能长期
+    // `reqwest` 的 `.timeout()` 不覆盖响应体读取。服务端每十几秒推送 1 字节就能长期
     // 锁死调用线程与 provider 信号量。这里再套一层总截止时间，滴流到点即失败。
     let deadline = control
         .deadline

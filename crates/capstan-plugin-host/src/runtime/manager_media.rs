@@ -18,7 +18,7 @@ use super::sanitize::sanitize_item_cover;
 impl PluginHostManager {
     /// 按扩展名查找已启用且拥有 `audio.decoder` 权限的插件，打开一份独立本地文件解码会话。
     /// 无匹配插件或安全模式激活时返回 `Ok(None)`；有匹配插件但打开失败时返回 `Err(...)`，
-    /// 运行期 trap/超时/实例化失败计入熔断器。
+    /// 运行期 trap、超时与实例化失败计入熔断器。
     pub fn open_audio_decoder(
         &self,
         path: &Path,
@@ -233,14 +233,14 @@ impl PluginHostManager {
     }
 
     /// 插件是否显式获得 `network.private`。媒体抓取据此决定是否启用仅公网 DNS 解析器，
-    /// 否则拿到局域网授权的插件仍会在建连解析期被拦下。安全模式、停用、熔断时视为未授权。
+    /// 否则拿到局域网授权的插件仍会在建连解析期被拦截。安全模式、停用、熔断时视为未授权。
     #[must_use]
     pub fn plugin_allows_private_network(&self, plugin_id: &str) -> bool {
         self.runnable_plugin_permissions(plugin_id)
             .is_ok_and(|(_, _, permissions)| permissions.allows_private_network())
     }
 
-    /// 解析远端流，并在放行给宿主音频引擎前强制执行 `authorize_media_url`（防 SSRF）。
+    /// 解析远程流，并在放行给宿主音频引擎前强制执行 `authorize_media_url`（防 SSRF）。
     pub fn resolve_stream(
         &self,
         plugin_id: &str,

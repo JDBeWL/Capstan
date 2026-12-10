@@ -64,7 +64,7 @@ impl TrackList {
         cx.notify();
     }
 
-    /// 可见投影换代后清掉已经看不见的选择。只在查询、作用域、删歌发生时调用，
+    /// 可见投影换代后清掉已经看不见的选择。只在查询、作用域、删除曲目发生时调用，
     /// 渲染路径因此不必每帧扫全部可见行。
     pub(super) fn prune_selection(&mut self, cx: &mut App) {
         if self.selected.is_empty() {

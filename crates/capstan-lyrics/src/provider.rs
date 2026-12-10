@@ -23,13 +23,12 @@ pub(crate) fn names(value: &Value, key: &str) -> Vec<String> {
     value
         .get(key)
         .and_then(Value::as_array)
-        .map(|items| {
+        .map_or_default(|items| {
             items
                 .iter()
                 .filter_map(|item| string_value(item, "name"))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 pub(crate) fn duration_millis(value: &Value, key: &str) -> Option<Duration> {

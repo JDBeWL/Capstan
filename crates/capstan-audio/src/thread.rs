@@ -191,7 +191,7 @@ struct AudioThread {
     next_input: Option<MediaInput>,
     /// 当前曲目的在途渐进下载，用于每拍推送进度条已缓冲比例并在停播与换曲时取消。
     active_download: Option<Arc<ProgressiveDownload>>,
-    /// 当前播放推送线程持有的渐进流读端中止句柄；同曲 Seek 或停流前先唤醒旧读端，避免 `PushThread::join` 卡住。
+    /// 当前播放推送线程持有的渐进流读端中止句柄；同一曲目 Seek 或停流前先唤醒旧读端，避免 `PushThread::join` 卡住。
     current_reader_abort: Option<ProgressiveAbort>,
 }
 
@@ -353,7 +353,7 @@ impl AudioThread {
                 deferred_next: DeferredNext::Unset,
             });
             if remote {
-                // 切到远程流时立即停住旧曲输出，避免下载缓冲期间旧曲继续出声并把进度条留在旧位置。
+                // 切到远程流时立即停住旧曲目输出，避免下载缓冲期间旧曲目继续出声并把进度条留在旧位置。
                 if let Some(backend) = self.backend.as_deref_mut() {
                     backend.stop();
                 }
@@ -1577,7 +1577,7 @@ impl AudioThread {
         for notice in notices {
             match notice {
                 BackendNotice::Lost(err) => {
-                    // 远程流的后端只认 `display_path`，自己重开会把 https 当本地文件。
+                    // 远程流的后端只认 `display_path`，自行重开会将 https 当作本地文件。
                     // 控制线程手上还有原始 `MediaInput`（含请求头、续签回调），直接按它
                     // 重建一条新流并恢复到快照位置，比等后端退避重试更彻底。
                     if self.current.as_ref().is_some_and(MediaInput::is_remote)
@@ -1630,7 +1630,7 @@ impl AudioThread {
                     reader_abort,
                 } => {
                     // 接管预载阶段的渐进下载与读端句柄，换段后仍能上报缓冲比例，
-                    // 切歌与停止时也能唤醒阻塞在网络上的推送线程。旧段可能仍处在混音
+                    // 换曲与停止时也能唤醒阻塞在网络上的推送线程。旧段可能仍处在混音
                     // 叠加期，不能在这里取消它的下载或中止读端，否则会切断尾奏。
                     self.active_download = download;
                     self.current_reader_abort = reader_abort;
@@ -1679,7 +1679,7 @@ impl AudioThread {
         }
 
         // 异步装载或异步跳转在途期间，旧后端仍可能停在旧位置、空缓冲或刚好播到尾帧：
-        // 这里跳过位置回写与自然播完检测，防止进度条回弹或误发 `Ended` 跳歌。
+        // 这里跳过位置回写与自然播完检测，防止进度条回弹或误发 `Ended` 触发换曲。
         if self.pending_load.is_some() || self.pending_seek.is_some() {
             return;
         }

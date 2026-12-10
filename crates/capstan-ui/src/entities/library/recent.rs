@@ -63,7 +63,7 @@ impl LibraryEntity {
             .filter(|track| !track.is_remote())
     }
 
-    /// 本地曲库范围内最近播放的前 `limit` 首曲目 ID，跳过失效或历史残留的远端 ID。
+    /// 本地曲库范围内最近播放的前 `limit` 首曲目 ID，跳过失效或历史残留的远程 ID。
     pub(super) fn local_recent_ids(&self, limit: usize) -> Vec<TrackId> {
         self.user
             .recents
@@ -90,7 +90,7 @@ impl LibraryEntity {
         }
     }
 
-    /// 首页要的「最近播放」。仅从本地曲库解析，最近在前，跳过已移出曲库或历史残留的远端 ID。
+    /// 首页要的「最近播放」。仅从本地曲库解析，最近在前，跳过已移出曲库或历史残留的远程 ID。
     pub fn recent_tracks(&self, limit: usize) -> Vec<Track> {
         self.user
             .recents

@@ -102,7 +102,7 @@ impl LibraryEntity {
         }
     }
 
-    /// 上层「把某首送进播放器」时调用，只在真的变了时 `notify`，顺带把光标也挪过来。
+    /// 上层「把某首曲目交给播放器」时调用，只在真的变了时 `notify`，一并把光标移过来。
     pub fn set_now_playing(&mut self, id: Option<TrackId>, cx: &mut Context<Self>) {
         if self.queue_state.now_playing.get() != id {
             self.queue_state.now_playing.set(id);
@@ -309,7 +309,7 @@ impl LibraryEntity {
         self.queue_state.fm_active.get()
     }
 
-    /// 启动私人漫游，队列换成整库、打开智能混排，并以 `seed_hint`（或其后的随机好歌）起手。
+    /// 启动私人漫游，队列换成整库、打开智能混排，并以 `seed_hint`（或其后的随机曲目）起手。
     /// 曲目播完由列表循环兜住，不会停在队尾。
     pub fn start_personal_fm(
         &mut self,
@@ -331,7 +331,7 @@ impl LibraryEntity {
         let seed_id = if let Some(id) = seed_hint.filter(|id| playable.contains(id)) {
             id
         } else {
-            // 优先最近没播过的歌，每次起手都不重复上一轮。
+            // 优先最近没播放过的曲目，每次起手都不重复上一轮。
             let recent: HashSet<TrackId> = self
                 .local_recent_ids(super::daily::RECENT_WINDOW)
                 .into_iter()
@@ -383,7 +383,7 @@ impl LibraryEntity {
         }
     }
 
-    /// 换一首随机起手，丢弃当前种子，从全库重新抽一首未听过的歌。
+    /// 换一首随机起手，丢弃当前种子，从全库重新抽一首未播放过的曲目。
     pub fn reroll_personal_fm(&mut self, cx: &mut Context<Self>) -> Option<Track> {
         self.start_personal_fm(None, cx)
     }
@@ -434,7 +434,7 @@ impl LibraryEntity {
         Some(track)
     }
 
-    /// 引擎播不了时弹一条说明，队列、光标、`now_playing`、播放器都不动。返回 `true` 表示已拦下。
+    /// 引擎无法播放时弹一条说明，队列、光标、`now_playing`、播放器都不动。返回 `true` 表示已拦截。
     fn refuse_unplayable(&self, id: TrackId, cx: &mut Context<Self>) -> bool {
         // 查不到的 id 交给各自的原有逻辑处理（通常是静默失败），这里只管「引擎播不了」。
         let Some(reason) = self.playlist.by_id(id).and_then(Track::unplayable_reason) else {
@@ -462,7 +462,7 @@ impl LibraryEntity {
         }
     }
 
-    /// 一首歌自然播完该去哪。单曲循环在这里生效。
+    /// 一首曲目自然播完该去哪。单曲循环在这里生效。
     pub fn step_on_end(&mut self) -> Step {
         self.queue_state.switch_dir.set(1);
         match self.playlist.on_track_ended() {

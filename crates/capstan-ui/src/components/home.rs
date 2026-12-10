@@ -6,13 +6,12 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use capstan_core::{AlbumGroup, TrackId};
-use chrono::Timelike as _;
 
 use crate::common::anim::{self, CoverSwap};
 use crate::common::thousands;
 use crate::components::detail::{HeroInfo, hero_for};
 use crate::cover::{CoverCache, CoverCacheEvent};
-// `Scope` 必须显式导入。`platform::*` 里带着 `gpui::Scope<'_>`，靠 glob 引进来会撞名。
+// `Scope` 必须显式导入。`platform::*` 里带着 `gpui::Scope<'_>`，靠 glob 引入会重名。
 use crate::entities::{LibraryEntity, PlaybackEntity, PlaybackEvent, Scope};
 use crate::icon::{Glyph, icon_inherit};
 use crate::platform::*;
@@ -45,7 +44,7 @@ fn greeting(hour: u32) -> &'static str {
 
 /// 读一次系统时钟；换算「距上次渲染多久」会在休眠唤醒后错得离谱。
 fn local_hour() -> u32 {
-    chrono::Local::now().hour()
+    jiff::ZonedDateTime::now().hour() as u32
 }
 
 fn greeting_hint(empty: bool, has_recents: bool) -> &'static str {
@@ -90,9 +89,9 @@ pub struct HomeView {
     /// 播放实体当前是否在出声、播的是哪一首。只跟着 Track/State 事件更新，不听 10Hz 进度。
     playing: bool,
     current: Option<TrackId>,
-    /// 漫游卡的切歌过渡状态。
+    /// 漫游卡的换曲过渡状态。
     swap: CoverSwap,
-    /// 上一次渲染时漫游卡上的封面，切歌时留作交叉淡化的底层。
+    /// 上一次渲染时漫游卡上的封面，换曲时留作交叉淡化的底层。
     shown_cover: Option<std::sync::Arc<RenderImage>>,
     _subs: Vec<Subscription>,
 }
@@ -128,7 +127,7 @@ impl HomeView {
             .map(|signal| cx.subscribe(&signal, |_, _, _, cx| cx.notify()));
         let observe_shell = cx.observe(&shell, |_, _, cx| cx.notify());
         // 不整体 observe 播放实体，每 100ms 的进度通知会带着首页整页重绘。
-        // 只订阅曲目与播放状态，漫游卡片的封面与歌名才能实时跟上。
+        // 只订阅曲目与播放状态，漫游卡片的封面与标题才能实时跟上。
         let on_playback = cx.subscribe(&playback, |this, _, event: &PlaybackEvent, cx| {
             if !matches!(
                 event,

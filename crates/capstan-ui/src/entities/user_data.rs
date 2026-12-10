@@ -1,5 +1,5 @@
 //! 用户数据实体，持有喜欢与关注的状态。它独立于曲库目录与播放队列持有
-//! `Likes` 与 `Follows`，变更时只发自己的事件，不调用 `LibraryEntity::notify`；
+//! `Likes` 与 `Follows`，变更时只发出自身事件，不调用 `LibraryEntity::notify`；
 //! 曲库通过 `Entity<UserDataEntity>` 读写。
 
 use std::collections::HashSet;
@@ -21,7 +21,7 @@ pub enum UserDataEvent {
 
 pub struct UserDataEntity {
     liked: Likes,
-    /// 插件远端曲目的内存收藏态（与本地 likes.json 隔离，由插件返回与红心同步操作驱动）。
+    /// 插件远程曲目的内存收藏态（与本地 likes.json 隔离，由插件返回与红心同步操作驱动）。
     remote_likes: HashSet<TrackId>,
     followed: Follows,
     liked_fingerprint: u64,

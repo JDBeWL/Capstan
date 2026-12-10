@@ -259,7 +259,7 @@ pub const FONT_MICRO: f32 = 10.0;
 pub const FONT_CAPTION: f32 = 12.0;
 /// 列表副标题、按钮、导航项。
 pub const FONT_BODY: f32 = 14.0;
-/// 列表主标题，即歌名。
+/// 列表主标题，即曲目标题。
 pub const FONT_TRACK: f32 = 15.0;
 /// 面板标题、底栏当前曲名。
 pub const FONT_SUBTITLE: f32 = 16.0;
@@ -290,7 +290,7 @@ pub const WEIGHT_TITLE: FontWeight = FontWeight::BOLD;
 pub const WEIGHT_SUBTITLE: FontWeight = FontWeight::SEMIBOLD;
 /// 按钮与导航项的字重，600。
 pub const WEIGHT_BUTTON: FontWeight = FontWeight::SEMIBOLD;
-/// 列表歌名。常态 regular，播放态额外加粗，见 `track_list`。
+/// 列表标题。常态 regular，播放态额外加粗，见 `track_list`。
 pub const WEIGHT_TRACK: FontWeight = FontWeight::NORMAL;
 
 /// 形状圆角按风格分派。`默认` 依次为 8、12、16、999，
@@ -378,7 +378,7 @@ pub const SIDEBAR_ICON_W: f32 = 52.0;
 pub const SIDEBAR_ITEM_H: f32 = 48.0;
 pub const SIDEBAR_INDICATOR_W: f32 = 4.0;
 pub const RIGHT_PANEL_W: f32 = 360.0;
-/// 底栏左栏满宽，即曲目身份区。要放得下 52px 封面、一个不太早截断的歌名和音质徽章；
+/// 底栏左栏满宽，即曲目身份区。要放得下 52px 封面、一个不太早截断的标题和音质徽章；
 /// 240 只够四个汉字，长一点的日文曲名一律变成「ありが…」。
 pub const BOTTOM_LEFT_W: f32 = 360.0;
 /// 中档窗口（[`crate::shell::MEDIUM_MIN`]）下的左栏宽度。那一档主区只剩一条传输带，

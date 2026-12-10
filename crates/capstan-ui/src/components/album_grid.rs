@@ -388,7 +388,7 @@ fn grid_row(index: usize, cards: &[Card], columns: usize, ctx: RowCtx<'_>) -> An
     row.into_any_element()
 }
 
-/// 撑开一格但不画任何东西，用于补齐末行的空位。
+/// 撑开一格但不绘制任何内容，用于补齐末行的空位。
 fn filler(index: usize, card_h: f32) -> impl IntoElement {
     div()
         .id(("grid-filler", index))
@@ -419,7 +419,7 @@ fn card_item(
     };
 
     let cover = cover_cell(covers, library, card, cover_h, cx);
-    // 用 `scope_key` 区分同名不同社团的专辑卡，避免两张卡撞 id 或悬停态联动。
+    // 用 `scope_key` 区分同名不同社团的专辑卡，避免两张卡共用 id 或悬停态联动。
     let group = SharedString::from(format!("card-{}", card.scope_key));
     let scope_for_play = card.scope_key.clone();
     let track_id = card.id;
@@ -436,7 +436,7 @@ fn card_item(
     let artist_round = card.kind == NavSection::Artists && !theme::is_industrial();
 
     div()
-        // id 用作用域键而不是 `representative` 或裸标题，避免跨社团同名专辑撞 id。
+        // id 用作用域键而不是 `representative` 或裸标题，避免跨社团同名专辑共用 id。
         .id(SharedString::from(format!("album-card-{}", card.scope_key)))
         .group(group.clone())
         .flex_1()

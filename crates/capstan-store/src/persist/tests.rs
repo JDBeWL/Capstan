@@ -19,7 +19,7 @@ fn write_atomic_replaces_existing_and_leaves_no_temp() {
 }
 
 /// 两个渲染器不能接反。小文件靠缩进可 diff，`library.json` 靠紧凑控制体积。
-/// 句柄必须只作用于自己的根目录，测试可以完全不碰真实用户数据。
+/// 句柄必须只作用于自身的根目录，测试可以完全不接触真实用户数据。
 #[test]
 fn a_handle_is_bound_to_its_own_root() {
     use super::PersistenceHandle;

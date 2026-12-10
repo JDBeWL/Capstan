@@ -298,7 +298,7 @@ fn 后曲放大时胶囊抢先退场() {
     let handoff = dual_cover_layout(stage, HANDOFF_BEGIN);
     assert!(handoff.capsule > 0.99, "交接开始前胶囊仍是满亮");
 
-    // 阶段三自己的时钟还没走完四分之一，胶囊就该收干净了。
+    // 阶段三自身的时钟尚未走完四分之一，胶囊应当完全收起。
     for t in [CAPSULE_OUT, 0.35, 0.5, 0.8, 1.0] {
         let p = HANDOFF_BEGIN + (1.0 - HANDOFF_BEGIN) * t;
         let layout = dual_cover_layout(stage, p);

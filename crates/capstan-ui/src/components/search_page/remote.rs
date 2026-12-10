@@ -1,4 +1,4 @@
-//! 流媒体插件搜索结果的分区渲染，与本地搜索保持一致的「最佳结果 + 艺术家、专辑、歌单 + 歌曲表格」布局。
+//! 流媒体插件搜索结果的分区渲染，与本地搜索保持一致的「最佳结果 + 艺术家、专辑、歌单 + 曲目表格」布局。
 
 use super::*;
 
@@ -723,7 +723,6 @@ impl SearchPage {
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn remote_track_row(
         &self,

@@ -197,7 +197,7 @@ mod tests {
         collection
     }
 
-    /// 全在里面才算 ✓，少一首就不算。判错会把没加进去的歌从歌单里移出。
+    /// 全在里面才算 ✓，少一首就不算。判错会把没加进去的曲目从歌单里移出。
     #[test]
     fn a_checkmark_needs_every_chosen_track_inside() {
         let collection = collection_with(&[1, 2, 3]);

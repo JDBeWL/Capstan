@@ -814,7 +814,7 @@ impl PluginHostManager {
 
         for (dir_name, error) in guard.registry.load_errors() {
             // 目录名与清单 ID 不一致的副本会以插件 ID 作为错误键；若同 ID 插件已成功加载，
-            // 再追加一条同 ID 的错误行会让 UI 出现重复 ID（元素 ID 也会撞名）。
+            // 再追加一条同 ID 的错误行会让 UI 出现重复 ID，元素 ID 也会重名。
             if rows.iter().any(|row| row.id == *dir_name) {
                 continue;
             }

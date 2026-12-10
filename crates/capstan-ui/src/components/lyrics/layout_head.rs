@@ -132,8 +132,7 @@ pub(super) fn line_box(size: f32) -> f32 {
 }
 
 pub(super) fn text_rows(text: Option<&str>) -> Vec<&str> {
-    text.map(|text| text.lines().filter(|row| !row.trim().is_empty()).collect())
-        .unwrap_or_default()
+    text.map_or_default(|text| text.lines().filter(|row| !row.trim().is_empty()).collect())
 }
 
 /// 提取非空译文行，各行的换行情况分别参与高度计算。

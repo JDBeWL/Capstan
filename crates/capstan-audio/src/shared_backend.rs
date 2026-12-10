@@ -45,11 +45,11 @@ pub struct SharedSinkState {
     /// 已交给设备的有效样本数。
     pub written: AtomicU64,
     /// 当前曲目自然播完并排空时记录对应代次。只有与 `flush_epoch` 相同
-    /// 才算「这一代播完」，避免旧曲排空后误标刚切入的新曲。
+    /// 才算「这一代播完」，避免旧曲目排空后误标刚切入的新曲目。
     pub finished_epoch: AtomicU64,
     /// 累计欠载样本数（仅统计推送未完工时的补白）。
     pub starved: AtomicU64,
-    /// 切歌或 seek 时递增，回调感知后立刻重置排空倒计时并从 0 爬升增益。
+    /// 换曲或 seek 时递增，回调感知后立刻重置排空倒计时并从 0 爬升增益。
     flush_epoch: AtomicU64,
     /// 输出流发生底层错误时由 cpal 错误回调置位。
     stream_error: AtomicBool,
@@ -93,7 +93,7 @@ impl SharedSinkState {
     fn flush(&self, autoplay: bool) {
         self.written.store(0, Ordering::SeqCst);
         // 先清「已播完」，再推进代次，即使回调恰好在这两步之间写入旧代次，
-        // `finished_epoch != flush_epoch` 也会让新曲继续被判定为未播完。
+        // `finished_epoch != flush_epoch` 也会让新曲目继续被判定为未播完。
         self.finished_epoch.store(0, Ordering::SeqCst);
         self.playing.store(autoplay, Ordering::Release);
         self.fade_target_bits.store(
@@ -169,7 +169,7 @@ impl CallbackRender {
         };
 
         // 完全静默且增益已归零时直接输出静音，不消费采样环，暂停位置精确不动。
-        // 但仍要丢弃上一世代的残留样本，seek、切歌时暂停态不会读环，残留会一直占着
+        // 但仍要丢弃上一世代的残留样本，seek、换曲时暂停态不会读环，残留会一直占着
         // 水位，让新推送线程误判环已满而停止推送，恢复播放瞬间出现 underrun。
         if target_gain == 0.0 && self.gain == 0.0 {
             self.reader.discard_stale();
@@ -216,7 +216,7 @@ impl CallbackRender {
                 let left = self.drain_remaining.get_or_insert(self.drain_frames_total);
                 *left = left.saturating_sub(frames_in_chunk.max(1));
                 if *left == 0 {
-                    // 写前复核代次，旧曲排空后控制线程可能已 flush 切入新曲，
+                    // 写前复核代次，旧曲目排空后控制线程可能已 flush 切入新曲目，
                     // 此时不能把 `finished` 标到新代次上。
                     let current_epoch = self.state.flush_epoch.load(Ordering::Acquire);
                     if current_epoch == flush_epoch {
@@ -548,7 +548,7 @@ impl SharedBackend {
     }
 
     /// 若挂起交接的目标与即将操作的曲目一致（或未指定目标），立即落地交接。
-    /// 否则淡出窗口内的 seek 会作用在旧曲上，或因为 `pipeline.current` 仍是旧路径被静默丢弃。
+    /// 否则淡出窗口内的 seek 会作用在旧曲目上，或因为 `pipeline.current` 仍是旧路径被静默丢弃。
     fn settle_pending_for(&mut self, path: Option<&Path>) {
         let matches = self
             .pending
@@ -969,7 +969,7 @@ impl AudioBackend for SharedBackend {
 
     fn seek_prepared(&mut self, prepared: PreparedTrack) -> Result<()> {
         self.sweep();
-        // 切换淡出窗口内的 seek 目标就是挂起的新曲，立刻落地交接再按目标位置重建。
+        // 切换淡出窗口内的 seek 目标就是挂起的新曲目，立刻落地交接再按目标位置重建。
         self.settle_pending_for(Some(&prepared.path));
         let Some(current) = self.pipeline.current() else {
             return Ok(());

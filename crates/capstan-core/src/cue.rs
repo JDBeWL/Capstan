@@ -117,7 +117,7 @@ pub struct CueEntry {
     pub isrc: Option<String>,
 }
 
-/// 音频容器扩展名按「无损优先、可播优先」排序，`FILE` 里写 `.wav` 而磁盘上是别的东西时按它命中。
+/// 音频容器扩展名按「无损优先、可播优先」排序，`FILE` 里写 `.wav` 而磁盘上是其他文件时按它命中。
 const AUDIO_PREFERENCE: &[&str] = &[
     "flac", "tta", "wav", "wave", "tak", "wv", "ape", "alac", "aiff", "aif", "m4a", "opus", "ogg",
     "mp3", "aac",
@@ -354,7 +354,7 @@ fn tokenize(rest: &str) -> Vec<String> {
     tokens
 }
 
-/// 把参数重新拼成字符串。文件名/标题里的空格要保留。
+/// 把参数重新拼成字符串。文件名与标题里的空格要保留。
 fn joined(tokens: &[String]) -> Option<String> {
     let text = tokens.join(" ");
     let text = text.trim();
@@ -407,7 +407,7 @@ pub fn parse_timestamp(raw: &str) -> Option<Duration> {
 
 /// 把 `FILE` 里的名字落到磁盘上的真实音频文件。
 ///
-/// 严格限定在 `.cue` 同目录内。先剥盘符/反斜杠前缀再拼接，禁止 `..` 穿越。
+/// 严格限定在 `.cue` 同目录内。先剥盘符与反斜杠前缀再拼接，禁止 `..` 穿越。
 /// 四级容错依次是精确匹配、ASCII 大小写不敏感、同 stem 换扩展名、单 `FILE` 改名兜底。
 #[must_use]
 pub fn resolve_audio(cue_path: &Path, file_name: &str) -> Option<PathBuf> {
@@ -585,8 +585,7 @@ pub fn embedded_entries(audio_path: &Path, text: &str) -> Vec<CueEntry> {
         sheet.files.push(CueFile {
             name: audio_path
                 .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+                .map_or_default(|name| name.to_string_lossy().into_owned()),
             kind: "WAVE".to_owned(),
             tracks: Vec::new(),
         });

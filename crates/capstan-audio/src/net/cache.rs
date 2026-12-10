@@ -44,7 +44,7 @@ pub fn prune_stream_cache(dir: &Path, budget: u64) {
 }
 
 /// 与 [`prune_stream_cache`] 相同，但始终保留 `keep` 指向的文件。
-/// 刚落盘与刚打开的缓存必须受保护，否则单曲大于预算时会被自己触发的一次淘汰立刻删掉。
+/// 刚落盘与刚打开的缓存必须受保护，否则单曲大于预算时会被自身触发的淘汰立即删除。
 pub(crate) fn prune_stream_cache_keeping(dir: &Path, budget: u64, keep: Option<&Path>) {
     let Ok(read_dir) = fs::read_dir(dir) else {
         return;

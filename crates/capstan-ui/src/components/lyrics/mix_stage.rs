@@ -1,6 +1,6 @@
 use super::*;
 
-/// 页面顶部，包含眉标、关闭按钮、歌名、元信息与分隔线。
+/// 页面顶部，包含眉标、关闭按钮、标题、元信息与分隔线。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn header(
     track: Option<&Track>,
@@ -109,7 +109,7 @@ pub(super) fn navigable_artist_field(
         ))
 }
 
-/// 歌名下方的元信息行，可截断文本字段，数值与规格保持单行。
+/// 标题下方的元信息行，可截断文本字段，数值与规格保持单行。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn meta_row(
     track: Option<&Track>,

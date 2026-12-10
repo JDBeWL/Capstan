@@ -39,7 +39,7 @@ impl Render for HomeView {
         let endfield = theme::is_industrial();
 
         if endfield {
-            let stamp = chrono::Local::now().format("%Y.%m.%d").to_string();
+            let stamp = jiff::ZonedDateTime::now().strftime("%Y.%m.%d").to_string();
             let left_card = div()
                 .flex_1()
                 .min_w_0()
@@ -355,7 +355,7 @@ impl HomeView {
             let open_lib = self.library.clone();
             let open_shell = self.shell.clone();
             let play_lib = self.library.clone();
-            let badge = crate::entities::today_badge(chrono::Local::now());
+            let badge = crate::entities::today_badge(&jiff::ZonedDateTime::now());
             let bg_cover =
                 match crate::common::cover::cover_image(&self.covers, &self.library, id, 360.0, cx)
                 {

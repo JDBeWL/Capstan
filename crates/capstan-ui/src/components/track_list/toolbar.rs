@@ -270,7 +270,7 @@ fn toggle_pill(
         })
 }
 
-/// 「跟随播放」开关。只管自动推进，手动点歌本来就会把那一行滚进视野。
+/// 「跟随播放」开关。只管自动推进，手动点选曲目本来就会把那一行滚进视野。
 fn follow_toggle(library: Entity<LibraryEntity>, on: bool) -> impl IntoElement {
     toggle_pill(
         "header-follow",

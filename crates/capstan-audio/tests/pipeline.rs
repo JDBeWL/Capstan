@@ -1,5 +1,5 @@
 //! 音频链路集成测试，通过假后端覆盖命令、线程、事件与快照，无需声卡。
-//! 重点验证切歌瞬间不会误报播放结束。
+//! 重点验证换曲瞬间不会误报播放结束。
 //! `clippy.toml` 不适用于独立测试 crate，故显式允许 `unwrap` 与 `expect`。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -20,11 +20,11 @@ struct FakeState {
     volume_bits: AtomicU32,
     /// 后端收到的 `set_device` 参数，按调用顺序。
     device_calls: Mutex<Vec<Option<String>>>,
-    /// `describe_output` 要报的口径，由用例摆布。
+    /// `describe_output` 要报的口径，由用例设定。
     reported: Mutex<String>,
 }
 
-/// 不碰声卡的后端，行为完全由测试摆布。
+/// 不接触声卡的后端，行为完全由测试控制。
 struct FakeBackend {
     state: Arc<FakeState>,
 }
@@ -95,7 +95,7 @@ impl AudioBackend for FakeBackend {
             .flatten()
     }
 
-    /// 真实的 `RodioBackend` 在共享模式返回空串，这里由用例摆布，验证控制线程有没有把口径变化如实播报。
+    /// 真实的 `RodioBackend` 在共享模式返回空串，这里由用例设定，验证控制线程是否把口径变化如实播报。
     fn describe_output(&self) -> String {
         self.state.reported.lock().unwrap().clone()
     }
@@ -268,7 +268,7 @@ fn natural_end_is_reported_exactly_once() {
     });
     wait_for(&rx, |e| matches!(e, PlayerEvent::Loaded { .. }));
 
-    // 先播放一段时间。线程需观察到一次「未播空」，之后 `empty()` 的结论才被采信，以防切歌瞬间误报。
+    // 先播放一段时间。线程需观察到一次「未播空」，之后 `empty()` 的结论才被采信，以防换曲瞬间误报。
     std::thread::sleep(Duration::from_millis(150));
 
     state.finished.store(true, Relaxed);
@@ -591,7 +591,7 @@ fn the_backend_output_detail_is_announced_after_every_load() {
         .expect("创建后端时应当报一次输出模式");
 
     // 模拟一次重新协商。独占会按新曲目的声源格式重开流，上报的格式随之变化。
-    // 若只在创建后端时上报一次，界面会一直沿用第一首的格式，表现为「切歌后未重新协商」。
+    // 若只在创建后端时上报一次，界面会一直沿用第一首的格式，表现为「换曲后未重新协商」。
     *state.reported.lock().unwrap() = "44100 Hz / 2 声道 / 32-bit int".to_owned();
     handle.send(PlayerCommand::Load {
         path: PathBuf::from("/music/夏の終わり.flac"),

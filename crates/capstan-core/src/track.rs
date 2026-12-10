@@ -53,7 +53,7 @@ impl TrackId {
         )
     }
 
-    /// 远程曲目使用独立命名空间，避免同一字符串在本地路径与 URL 之间碰撞。
+    /// 远程曲目使用独立命名空间，避免同一字符串在本地路径与 URL 之间冲突。
     pub fn from_remote(url: &str) -> Self {
         Self::hash("remote:", url.trim())
     }
@@ -532,7 +532,7 @@ impl Track {
         self.source.plugin_artist_links()
     }
 
-    /// 按艺术家名查找插件侧对应的远端艺术家节点 ID（大小写无关匹配）。
+    /// 按艺术家名查找插件侧对应的远程艺术家节点 ID（大小写无关匹配）。
     #[must_use]
     pub fn plugin_artist_id_for(&self, name: &str) -> Option<&str> {
         let needle = name.trim();
@@ -556,7 +556,7 @@ impl Track {
         None
     }
 
-    /// 为插件远程曲目附带专辑与艺术家远端节点 ID，供底栏、正在播放、歌词与队列直达插件详情页。
+    /// 为插件远程曲目附带专辑与艺术家远程节点 ID，供底栏、正在播放、歌词与队列直达插件详情页。
     pub fn with_plugin_nav(
         mut self,
         album_id: Option<String>,
@@ -609,7 +609,7 @@ impl Track {
         self.source.cover_url()
     }
 
-    /// 曲目是否有可用封面（内嵌封面、远程封面或同目录/图包外置封面）。
+    /// 曲目是否有可用封面，来源包括内嵌封面、远程封面与同目录或图包中的外置封面。
     #[must_use]
     pub const fn has_any_cover(&self) -> bool {
         self.has_cover || self.external_cover.is_some()
@@ -685,8 +685,7 @@ impl Track {
                 .path
                 .parent()
                 .and_then(|p| p.file_name())
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+                .map_or_default(|s| s.to_string_lossy().into_owned()),
         }
     }
 
@@ -786,7 +785,7 @@ impl Track {
 }
 
 impl AudioInfo {
-    /// 三项里有没有任何一项，决定徽章点开有没有东西可看。
+    /// 三项中任意一项非空，徽章点开后就有内容可显示。
     pub fn is_empty(&self) -> bool {
         self.sample_rate.is_none() && self.bit_depth.is_none() && self.bitrate.is_none()
     }

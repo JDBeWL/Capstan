@@ -88,9 +88,9 @@ fn pick(index: &DirIndex, stems: &[&str]) -> Option<PathBuf> {
         .front
         .clone()
         .or_else(|| first_non_excluded(&index.images))
-        // `Scans/` 等图包里的正面图优先于根目录里的背面图/盘面图。
+        // `Scans/` 等图包里的正面图优先于根目录里的背面图与盘面图。
         .or_else(|| index.pack.clone())
-        // 目录里只有背面图/盘面图时，聊胜于无。
+        // 目录里只有背面图或盘面图时，聊胜于无。
         .or_else(|| index.images.first().cloned())
 }
 
@@ -124,8 +124,7 @@ fn scan_pack_dirs(dir: &Path) -> Option<PathBuf> {
         }
         let named = path
             .file_name()
-            .map(|name| name.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
+            .map_or_default(|name| name.to_string_lossy().to_lowercase());
         if PACK_DIRS.iter().any(|known| named == *known) {
             dirs.push(path);
         }
@@ -134,8 +133,7 @@ fn scan_pack_dirs(dir: &Path) -> Option<PathBuf> {
     dirs.sort_by_key(|path| {
         let lower = path
             .file_name()
-            .map(|name| name.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
+            .map_or_default(|name| name.to_string_lossy().to_lowercase());
         PACK_DIRS
             .iter()
             .position(|known| *known == lower)

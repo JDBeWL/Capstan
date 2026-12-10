@@ -186,7 +186,7 @@ fn track_numbers_start_at_one_without_a_divider() {
     assert_eq!(numbers(&rows), [1, 2]);
 }
 
-/// 点击曲库中靠后的歌时，光标前的歌也属于队列，面板必须把整条 order 都列出来。
+/// 点击曲库中靠后的曲目时，光标前的曲目也属于队列，面板必须把整条 order 都列出来。
 #[test]
 fn the_queue_panel_lists_the_entire_order() {
     let order: Vec<TrackId> = (0..10).map(|i| id(&format!("t{i}"))).collect();
@@ -261,7 +261,7 @@ fn the_second_line_prefers_the_artist() {
     assert_eq!(super::queue_meta(&track), "陈屿");
 }
 
-/// 一个标签都没有的曲目。`subtitle()` 会用文件夹名兜底，队列这一列不使用该兜底。
+/// 一个标签都没有的曲目。`subtitle()` 会用目录名兜底，队列这一列不使用该兜底。
 #[test]
 fn a_track_without_tags_gets_no_second_line() {
     let track = capstan_core::Track::fallback(Path::new("/music/TestMusic/x.wav"));

@@ -243,7 +243,7 @@ fn seek_before_first_decode_is_deferred_not_an_error() {
         frame as f32 / FRAMES as f32
     });
 
-    // 解码器还没初始化就 seek，切歌后立刻点进度条就是这个顺序，不该报错。
+    // 解码器还没初始化就 seek，换曲后立刻点进度条就是这个顺序，不该报错。
     let mut decoder = SymphoniaDecoder::new(&path).unwrap();
     decoder
         .seek(Duration::from_millis(500))

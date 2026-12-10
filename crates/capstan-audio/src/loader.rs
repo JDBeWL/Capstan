@@ -1,6 +1,6 @@
 //! 后台异步文件打开、跳转与预填工作线程（`capstan-audio-loader`）。将磁盘打开、
 //! 容器索引（如 `WavPack` 整文件读取）与 `prefill` 从控制线程剥离，确保慢盘或大文件
-//! 切歌期间仍能微秒级响应暂停、音量与快切；世代号 `load_gen` 与 `preload_gen` 丢弃过期请求。
+//! 换曲期间仍能微秒级响应暂停、音量与快速换曲；世代号 `load_gen` 与 `preload_gen` 丢弃过期请求。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -237,7 +237,7 @@ fn run_loader(
                 if latest_load.load(Ordering::Acquire) != generation {
                     continue;
                 }
-                // 把世代检查传给下载层，切歌或退出时正在进行的远程缓存下载能立刻中断，
+                // 把世代检查传给下载层，换曲或退出时正在进行的远程缓存下载能立刻中断，
                 // 不必等 300s/600s 超时。
                 let cancel = || latest_load.load(Ordering::Acquire) != generation;
                 let progress = |ratio: f32| {
@@ -301,7 +301,7 @@ fn run_loader(
                 if latest_preload.load(Ordering::Acquire) != generation {
                     continue;
                 }
-                // 预载同样要能随切歌与退出中断，远程流的下载会阻塞在解码器里。
+                // 预载同样要能随换曲与退出中断，远程流的下载会阻塞在解码器里。
                 let cancel = || latest_preload.load(Ordering::Acquire) != generation;
                 let token = PrepareToken::new(Arc::clone(latest_preload), generation);
                 // 有完整媒体入口时按入口打开，保留请求头、格式提示与续签回调；

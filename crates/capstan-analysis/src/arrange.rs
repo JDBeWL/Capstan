@@ -1,5 +1,5 @@
 //! 智能混排队列编排器。综合 BPM 兼容度（含倍速与半速）、Camelot 调性、
-//! 能量走势、响度接近度与艺人及专辑多样性，为自动混音生成过渡最顺滑的播放顺序。
+//! 能量走势、响度接近度与艺术家及专辑多样性，为自动混音生成过渡最顺滑的播放顺序。
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -24,7 +24,7 @@ pub struct ArrangeItem {
     pub energy: Option<f32>,
     /// 积分响度（LUFS），低于 -60 LUFS 时视作无效。
     pub loudness_lufs: Option<f32>,
-    /// 艺术家指纹（0 表示未知），用于平分时避免同艺人扎堆。
+    /// 艺术家指纹（0 表示未知），用于平分时避免同艺术家扎堆。
     pub artist_hash: u64,
     /// 专辑指纹（0 表示未知），用于平分时避免同专辑连续扎堆。
     pub album_hash: u64,
@@ -120,7 +120,7 @@ pub fn arrange_queue(items: &[ArrangeItem], anchor: Option<TrackId>, seed: u64) 
         return result;
     }
 
-    // 锚点有 BPM 时直接以它为路径起点；锚点无 BPM 时先保留在队首，再从已知集合里挑首曲。
+    // 锚点有 BPM 时直接以它为路径起点；锚点无 BPM 时先保留在队首，再从已知集合里挑一首起始曲目。
     let mut route_items: Vec<&ArrangeItem> = Vec::with_capacity(known.len() + 1);
     let fixed_head = match anchor_item {
         Some(head) if head.bpm.is_some() => {
@@ -431,7 +431,7 @@ fn improve_two_opt(route: &mut [usize], items: &[&ArrangeItem], max_span: usize,
     }
 }
 
-/// 没有固定锚点时，从中等速度区间（第 25–75 百分位）按种子挑选开场曲，避免落在极端慢曲或快曲上。
+/// 没有固定锚点时，从中等速度区间（第 25–75 百分位）按种子挑选开场曲，避免落在极慢或极快的曲目上。
 fn pick_opener(items: &[&ArrangeItem], seed: u64) -> usize {
     let mut indices: Vec<usize> = (0..items.len()).collect();
     indices.sort_by(|&a, &b| {
@@ -627,7 +627,7 @@ mod tests {
         assert_eq!(order, vec![TrackId(1), TrackId(3), TrackId(2), TrackId(4)]);
     }
 
-    /// 单桶超大队列，桶内候选用 `swap_remove` 移除，但每个候选都必须被尝试到，路线不得丢歌或重复。
+    /// 单桶超大队列，桶内候选用 `swap_remove` 移除，但每个候选都必须被尝试到，路线不得遗漏或重复曲目。
     #[test]
     fn single_large_bucket_visits_every_candidate() {
         let mut items = Vec::with_capacity(700);

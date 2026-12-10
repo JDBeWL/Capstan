@@ -370,13 +370,13 @@ fn configure_echoes_its_request_id() {
     }
 }
 
-/// 切歌与 Seek 推进代次后、`Flush` 尚未被渲染线程处理前，旧代次排空不得把新代次误标为已播完。
+/// 换曲与 Seek 推进代次后、`Flush` 尚未被渲染线程处理前，旧代次排空不得把新代次误标为已播完。
 #[test]
 fn stale_drain_before_flush_does_not_mark_new_epoch_finished() {
     let (mut renderer, _responses, _controls) = configured();
     let stale_epoch = renderer.epoch;
 
-    // 模拟旧曲推送线程已结束且 `DRAIN_LINGER` 倒计时已到期。
+    // 模拟旧曲目推送线程已结束且 `DRAIN_LINGER` 倒计时已到期。
     let first_gen = renderer.shared.begin_producer();
     renderer
         .shared
@@ -384,7 +384,7 @@ fn stale_drain_before_flush_does_not_mark_new_epoch_finished() {
         .store(first_gen, Ordering::Release);
     renderer.drain_deadline = Instant::now().checked_sub(Duration::from_secs(1));
 
-    // 控制线程在 `Flush` 被渲染线程消费之前先调用 `begin_flush()`（如 Seek 或切歌）。
+    // 控制线程在 `Flush` 被渲染线程消费之前先调用 `begin_flush()`（如 Seek 或换曲）。
     let next_epoch = renderer.shared.begin_flush();
     assert_ne!(next_epoch, stale_epoch);
 
@@ -399,7 +399,7 @@ fn stale_drain_before_flush_does_not_mark_new_epoch_finished() {
         "旧代次被拦截后不应启动设备释放倒计时"
     );
 
-    // 渲染线程消费 `Flush` 后对齐到新代次，此后新曲真正排空才上报完工。
+    // 渲染线程消费 `Flush` 后对齐到新代次，此后新曲目真正排空才上报完工。
     renderer.handle(RenderCommand::Flush { epoch: next_epoch });
     assert_eq!(renderer.epoch, next_epoch);
     let second_gen = renderer.shared.begin_producer();

@@ -1,0 +1,327 @@
+--- a/src/events.rs
++++ b/src/events.rs
+@@ -33,6 +33,18 @@
+ 
+ const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+ 
++/// 窗口移动的最后一次上报定时器。见 `handle_move_msg`。
++const MOVE_SETTLE_TIMER_ID: usize = 2;
++/// 停止移动后多久上报。拖动时 `WM_MOVE` 每 8~9 ms 一条，该间隔须大于鼠标停顿，
++/// 又须小到释放后位置立即生效。
++const MOVE_SETTLE_MS: u32 = 120;
++
++/// 拖动边框缩放时的最小帧间隔。每条 `WM_SIZE` 与每次 vsync 各引来一次 `WM_PAINT`，
++/// 约 180 次/秒，比显示器快两倍；跳过的帧不会丢内容，见 `draw_window`。
++const RESIZE_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
++/// 最后一次 `WM_SIZE` 之后多久仍算拖动中。鼠标停住后须尽快把终值画上去。
++const RESIZE_BURST: std::time::Duration = std::time::Duration::from_millis(200);
++
+ /// Coordinates window draws on the UI thread. Owned by the platform and
+ /// shared with every window (like `WindowsPlatformState::cursor_visible`),
+ /// because the coordination is inherently cross-window: while window A is
+@@ -108,7 +120,7 @@
+             WM_DISPLAYCHANGE => self.handle_display_change_msg(handle),
+             WM_NCHITTEST => self.handle_hit_test_msg(handle, lparam),
+             WM_PAINT => self.handle_paint_msg(handle),
+-            WM_CLOSE => self.handle_close_msg(),
++            WM_CLOSE => self.handle_close_msg(handle),
+             WM_DESTROY => self.handle_destroy_msg(),
+             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
+             WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
+@@ -201,9 +213,24 @@
+                 )?);
+             }
+         }
+-        if let Some(mut callback) = self.state.callbacks.moved.take() {
+-            callback();
+-            self.state.callbacks.moved.set(Some(callback));
++        // 不在此处上报。拖动窗口时 `WM_MOVE` 随鼠标逐像素到达，约 110 次/秒，而 `moved`
++        // 回调经 `Window::bounds_changed` → `refresh()` 把整个窗口标脏，下一帧整棵树重排
++        // 重画。窗口位置与布局无关，这些帧与上一帧逐像素相同。故改为停止后再报，每条
++        // `WM_MOVE` 只重置一个 120 ms 的单次定时器，`WM_EXITSIZEMOVE` 立即补发终值。
++        self.state.move_settle_pending.set(true);
++        let timer = unsafe {
++            SetTimer(
++                Some(handle),
++                MOVE_SETTLE_TIMER_ID,
++                MOVE_SETTLE_MS,
++                None,
++            )
++        };
++        if timer == 0 {
++            log::error!(
++                "unable to create move settle timer: {}",
++                std::io::Error::last_os_error()
++            );
+         }
+         Some(0)
+     }
+@@ -265,9 +292,24 @@
+         let new_logical_size = device_size.to_pixels(scale_factor);
+ 
+         self.state.logical_size.set(new_logical_size);
+-        if should_resize_renderer {
+-            self.state.renderer.borrow_mut().resize(device_size);
+-        }
++        // 渲染器尺寸推迟到绘制之前再提交。拖动边框时每条 `WM_SIZE` 都经过这里，
++        // 约 90 次/秒，而画面每秒仅四十余帧，中间那几十次 `ResizeBuffers` 重建后
++        // 立即作废。见 `draw_window` 里的 `apply_pending_size`。
++        // 合并而不是覆盖：上一个待处理项若要求重建 swap chain，在被消费前到来的
++        // `false`（如最小化还原）不能把 `true` 抹掉，否则这次尺寸永远不会交给渲染器。
++        // 尺寸始终取最新值，待处理项在 `apply_pending_size` 里消费后自然清零。
++        let should_resize_renderer = should_resize_renderer
++            || self
++                .state
++                .pending_renderer_size
++                .get()
++                .is_some_and(|(_, pending)| pending);
++        self.state
++            .pending_renderer_size
++            .set(Some((device_size, should_resize_renderer)));
++        self.state
++            .last_size_change
++            .set(Some(std::time::Instant::now()));
+         if let Some(mut callback) = self.state.callbacks.resize.take() {
+             callback(new_logical_size, scale_factor);
+             self.state.callbacks.resize.set(Some(callback));
+@@ -296,10 +338,40 @@
+         unsafe {
+             KillTimer(Some(handle), SIZE_MOVE_LOOP_TIMER_ID).log_err();
+         }
++        // 释放鼠标即上报终值，使窗口位置立即传递到应用层。
++        self.report_move_settled(handle);
+         None
+     }
+ 
++    /// 把挂起的窗口尺寸交给渲染器。只在绘制之前调用，一次绘制最多重建一次 swap chain。
++    fn apply_pending_size(&self) {
++        let Some((device_size, should_resize_renderer)) = self.state.pending_renderer_size.take()
++        else {
++            return;
++        };
++        if !should_resize_renderer {
++            return;
++        }
++        self.state.renderer.borrow_mut().resize(device_size);
++    }
++
++    /// 把挂起的移动上报给 GPUI，并停止定时器。定时器到点与拖动结束都经由此处。
++    fn report_move_settled(&self, handle: HWND) {
++        unsafe { KillTimer(Some(handle), MOVE_SETTLE_TIMER_ID).log_err() };
++        if !self.state.move_settle_pending.replace(false) {
++            return;
++        }
++        if let Some(mut callback) = self.state.callbacks.moved.take() {
++            callback();
++            self.state.callbacks.moved.set(Some(callback));
++        }
++    }
++
+     fn handle_timer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
++        if wparam.0 == MOVE_SETTLE_TIMER_ID {
++            self.report_move_settled(handle);
++            return None;
++        }
+         if wparam.0 == SIZE_MOVE_LOOP_TIMER_ID {
+             let mut runnables = self.main_receiver.clone().try_iter();
+             while let Some(Ok(runnable)) = runnables.next() {
+@@ -315,7 +387,9 @@
+         self.draw_window(handle, false)
+     }
+ 
+-    fn handle_close_msg(&self) -> Option<isize> {
++    fn handle_close_msg(&self, handle: HWND) -> Option<isize> {
++        // 先补发挂起的移动，否则拖动后立即关窗会丢失最后一次位置。
++        self.report_move_settled(handle);
+         if let Some(mut callback) = self.state.callbacks.should_close.take() {
+             let should_close = callback();
+             self.state.callbacks.should_close.set(Some(callback));
+@@ -1010,37 +1084,68 @@
+         let dpi = unsafe { GetDpiForWindow(handle) };
+         // We do not use the OS title bar, so the default `DefWindowProcW` will only register a 1px edge for resizes
+         // We need to calculate the frame thickness ourselves and do the hit test manually.
+-        let frame_y = get_frame_thicknessx(dpi);
+-        let frame_x = get_frame_thicknessy(dpi);
+-        let mut cursor_point = POINT {
++        // [PATCH by Capstan] 轴向修正：水平边框用 CX 厚度，垂直边框用 CY 厚度。
++        let frame_x = get_frame_thicknessx(dpi);
++        let frame_y = get_frame_thicknessy(dpi);
++        // `WM_NCHITTEST` 的 lparam 是屏幕坐标。
++        let point = POINT {
+             x: lparam.signed_loword().into(),
+             y: lparam.signed_hiword().into(),
+         };
+ 
+-        unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
+-        if self.is_resizable
+-            && !self.state.is_maximized()
+-            && 0 <= cursor_point.y
+-            && cursor_point.y <= frame_y
+-        {
+-            // x-axis actually goes from -frame_x to 0
+-            return Some(if cursor_point.x <= 0 {
+-                HTTOPLEFT
+-            } else {
+-                let mut rect = Default::default();
+-                unsafe { GetWindowRect(handle, &mut rect) }.log_err();
+-                // right and bottom bounds of RECT are exclusive, thus `-1`
+-                let right = rect.right - rect.left - 1;
+-                // the bounds include the padding frames, so accommodate for both of them
+-                if right - 2 * frame_x <= cursor_point.x {
+-                    HTTOPRIGHT
+-                } else {
+-                    HTTOP
+-                }
+-            } as _);
++        if !self.is_resizable || self.state.is_maximized() {
++            return drag_area;
+         }
+ 
+-        drag_area
++// [PATCH by Capstan] 上游只识别顶边与上面两个角，左、右、下三边因此无法缩放。
++// 应用侧若用 `Window::resize` 兜底，`SWP_NOMOVE` 会使拖左边变成反向拉伸。
++// 这里补齐四边四角，只返回 `HT*` 码，缩放本身交给 Windows 处理。见 `PATCH.md`。
++        let mut rect = Default::default();
++        unsafe { GetWindowRect(handle, &mut rect) }.log_err();
++        // right and bottom bounds of RECT are exclusive, thus `-1`
++        let right = rect.right - rect.left - 1;
++        let bottom = rect.bottom - rect.top - 1;
++        // 命中测试统一用窗口坐标（屏幕坐标减窗口原点），与 `GetWindowRect` 的宽高同坐标系。
++        // 之前用 `ScreenToClient` 的客户区坐标去比窗口宽高，右侧被客户区左缘的缩进抵消，
++        // 结果只有最外侧 1px 的不可见阴影能命中，可见右边框抓不到。
++        let x = point.x - rect.left;
++        let y = point.y - rect.top;
++
++        // 角比边放宽 `CORNER_GRAB_SCALE` 倍，否则对角热区仅 8×8，偏移数像素即退化为单向边缩放。
++        const CORNER_GRAB_SCALE: i32 = 2;
++        let corner_x = frame_x * CORNER_GRAB_SCALE;
++        let corner_y = frame_y * CORNER_GRAB_SCALE;
++
++        let near_left = x <= corner_x;
++        let near_right = right - corner_x <= x;
++        let near_top = y <= corner_y;
++        let near_bottom = bottom - corner_y <= y;
++
++        let on_left = x <= frame_x;
++        let on_right = right - frame_x <= x;
++        let on_top = y <= frame_y;
++        let on_bottom = bottom - frame_y <= y;
++
++        // 角优先于边，因为角的热区已放宽，而边仍按原边框厚度判定。
++        let frame_hit = match (near_left, near_right, near_top, near_bottom) {
++            (true, _, true, _) => Some(HTTOPLEFT),
++            (_, true, true, _) => Some(HTTOPRIGHT),
++            (true, _, _, true) => Some(HTBOTTOMLEFT),
++            (_, true, _, true) => Some(HTBOTTOMRIGHT),
++            _ => None,
++        }
++        .or(match (on_left, on_right, on_top, on_bottom) {
++            (true, _, _, _) => Some(HTLEFT),
++            (_, true, _, _) => Some(HTRIGHT),
++            (_, _, true, _) => Some(HTTOP),
++            (_, _, _, true) => Some(HTBOTTOM),
++            _ => None,
++        });
++
++        match frame_hit {
++            Some(code) => Some(code as isize),
++            None => drag_area,
++        }
+     }
+ 
+     fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+@@ -1406,10 +1511,40 @@
+             // will rebuild the scene with fresh atlas textures.
+             self.state.renderer.borrow_mut().mark_drawable();
+         }
++        // 拖动边框缩放时一帧只画一次。每条 `WM_SIZE` 与每次 vsync 都会使窗口失效并发来
++        // `WM_PAINT`，约 180 次/秒，而显示器并未换帧，多画的帧会被下一帧整幅覆盖。
++        // 跳过时照旧校验客户区，vsync 线程每拍 `RDW_INVALIDATE`，下一拍必然再收到
++        // `WM_PAINT`，不会漏画。
++        let resizing = self
++            .state
++            .last_size_change
++            .get()
++            .is_some_and(|at| at.elapsed() < RESIZE_BURST);
++        if !force_render
++            && resizing
++            && self
++                .state
++                .last_draw
++                .get()
++                .is_some_and(|at| at.elapsed() < RESIZE_FRAME_INTERVAL)
++        {
++            unsafe { ValidateRect(Some(handle), None).ok().log_err() };
++            self.state.callbacks.request_frame.set(Some(request_frame));
++            return Some(0);
++        }
++
+         let (signal_at, signal_source) = self.state.frame_signal.take().map_or(
+             (None, FrameRequestSource::NativeCallback),
+             |(at, source)| (Some(at), source),
+         );
++        // 记录绘制起点而不是结束点：`request_frame` 同步绘制一帧要 2.5–6 ms，若在
++        // 绘制结束后记 `last_draw`，下一拍 vsync 的 `elapsed()` 只剩 10–14 ms，恒小于
++        // 16 ms 而被跳过，60 Hz 会被压成 30 fps（120 Hz 只剩 40–48 fps）。按起点计时，
++        // 下一拍间隔就是完整 vsync 周期，60 Hz 每拍画、120 Hz 两拍画一次，上限不变。
++        self.state.last_draw.set(Some(std::time::Instant::now()));
++        // 先应用待处理的尺寸再请求帧：反过来的话，本帧仍按上一拍的 SwapChain
++        // 尺寸绘制，拖边缩放期间会持续闪一帧。
++        self.apply_pending_size();
+         request_frame(RequestFrameOptions {
+             require_presentation: false,
+             force_render,
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -84,6 +84,15 @@
+     pub nc_button_pressed: Cell<Option<u32>>,
+ 
+     pub display: Cell<WindowsDisplay>,
++    /// 有一次窗口移动尚未上报给 GPUI。见 `events.rs::handle_move_msg`。
++    pub move_settle_pending: Cell<bool>,
++    /// 最后一次收到 `WM_SIZE` 的时刻。见 `events.rs::draw_window` 的限帧。
++    pub last_size_change: Cell<Option<Instant>>,
++    /// 尚未交给渲染器的尺寸，以及是否重建 swap chain。
++    /// 拖动边框时每条 `WM_SIZE` 都会到达，而绘制仅每秒四十余次，见 `draw_window`。
++    pub pending_renderer_size: Cell<Option<(Size<DevicePixels>, bool)>>,
++    /// 上一次真正开始绘制 gpui 帧的时刻，限帧用。
++    pub last_draw: Cell<Option<Instant>>,
+     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
+     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
+     fullscreen: Cell<Option<StyleAndBounds>>,
+@@ -187,6 +196,10 @@
+             current_cursor: Cell::new(current_cursor),
+             cursor_visible,
+             nc_button_pressed: Cell::new(nc_button_pressed),
++            move_settle_pending: Cell::new(false),
++            last_size_change: Cell::new(None),
++            pending_renderer_size: Cell::new(None),
++            last_draw: Cell::new(None),
+             display: Cell::new(display),
+             fullscreen: Cell::new(fullscreen),
+             initial_placement: Cell::new(initial_placement),
+@@ -966,11 +979,22 @@
+     }
+ 
+     fn zoom(&self) {
++        // GPUI 把这个入口当作「切换最大化」用（见 `Window::zoom_window` 的文档），
++        // 但 Win32 的 SW_MAXIMIZE 对已最大化的窗口是空操作，必须显式还原。
+         unsafe {
+             if IsWindowVisible(self.inner.hwnd).as_bool() {
+-                ShowWindowAsync(self.inner.hwnd, SW_MAXIMIZE).ok().log_err();
++                let command = if self.state.is_maximized() {
++                    SW_RESTORE
++                } else {
++                    SW_MAXIMIZE
++                };
++                ShowWindowAsync(self.inner.hwnd, command).ok().log_err();
+             } else if let Some(mut status) = self.state.initial_placement.take() {
+-                status.state = WindowOpenState::Maximized;
++                status.state = if matches!(status.state, WindowOpenState::Maximized) {
++                    WindowOpenState::Windowed
++                } else {
++                    WindowOpenState::Maximized
++                };
+                 self.state.initial_placement.set(Some(status));
+             }
+         }

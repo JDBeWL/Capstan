@@ -591,8 +591,8 @@ fn tab(id: &'static str, label: &str, active: bool) -> Stateful<Div> {
     .child(label.to_owned())
 }
 
-/// 预览区的空态。撑满滚动视口并居中，否则提示贴在左上角，右侧一大片空白
-/// 看起来更像布局没做完，而不是「还没选东西」。
+/// 预览区的空态。撑满滚动视口并居中，否则提示贴在左上角，右侧大片空白
+/// 看起来更像布局未完成，而不是「尚未选择内容」。
 fn empty_preview(message: &'static str) -> AnyElement {
     div()
         .size_full()

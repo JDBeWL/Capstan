@@ -1,11 +1,11 @@
 //! 从文件名推断缺失的标签，用目录结构与同目录重复信息判定字段方向。
-//! 单个文件名无法区分歌手与歌名；调用方仅在结果通过置信度门限时采用。
-//! 缺少外部证据时采用「歌手在前」先验，证据不足则由调用方保留原值。
+//! 单个文件名无法区分艺术家与标题；调用方仅在结果通过置信度门限时采用。
+//! 缺少外部证据时采用「艺术家在前」先验，证据不足则由调用方保留原值。
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-/// 「歌手在前」的位置先验。权重较低，任意一条外部证据即可推翻。
+/// 「艺术家在前」的位置先验。权重较低，任意一条外部证据即可推翻。
 const PRIOR_ARTIST_FIRST: i32 = 2;
 /// 认定一个候选成立所需的最低分。
 const ACCEPT: i32 = 2;
@@ -43,7 +43,7 @@ pub struct Guess {
 }
 
 /// 名字的比较形式。全角折半角、各种破折号统一、压掉多余空白，再做小写。
-/// 落盘的已知艺人集合与这里的所有比较都必须走它，否则全角半角会被当成两个人。
+/// 落盘的已知艺术家集合与这里的所有比较都必须走它，否则全角半角会被当成两个人。
 pub fn artist_key(name: &str) -> String {
     normalise(name).to_lowercase()
 }
@@ -76,7 +76,7 @@ pub fn hints_for(path: &Path) -> DirHints<'_> {
 }
 
 /// 同一目录里各文件「首段与次段」的出现次数。专辑目录中艺术家重复、标题不重复，
-/// `歌名 - 歌手` 目录则次段重复；该判断不依赖词典，是整张表里唯一能自动适应压制者习惯的信号。
+/// `标题 - 艺术家` 目录则次段重复；该判断不依赖词典，是整张表里唯一能自动适应压制者习惯的信号。
 #[derive(Clone, Debug, Default)]
 pub struct Siblings {
     heads: HashMap<String, usize>,
@@ -341,7 +341,7 @@ fn score(candidate: &Candidate, dirs: DirHints<'_>, folder: &FolderContext<'_>) 
             score += 3;
         }
 
-        // 专辑名当成了艺术家，说明切反了，或者把「专辑 - 曲目」当成了「歌手 - 歌名」
+        // 专辑名当成了艺术家，说明切反了，或者把「专辑 - 曲目」当成了「艺术家 - 标题」
         if matches_dir(dirs.album, artist) {
             score -= 6;
         }
@@ -777,7 +777,7 @@ pub struct TlmcHints {
 }
 
 /// 从路径推断 TLMC 线索。只认「括号里带日期」或「以方括号开头」这两种典型写法，
-/// 普通中文/西文曲库目录不会被改动。
+/// 普通中文与西文曲库目录不会被改动。
 #[must_use]
 pub fn tlmc_hints(path: &Path) -> TlmcHints {
     let mut hints = TlmcHints::default();
@@ -874,8 +874,8 @@ fn strip_tlmc_noise(name: &str) -> String {
         };
         rest = stripped.get(end + 1..).unwrap_or("").trim();
     }
-    // 反复剥尾部括号组，直到不再变化；组内含字母/数字/点/加号都视为元信息，
-    // 只有像标题的括号（中文/日文正文）才保留。
+    // 反复剥尾部括号组，直到不再变化；组内含字母、数字、点与加号都视为元信息，
+    // 只有中文或日文正文这类像标题的括号才保留。
     loop {
         let trimmed = rest.trim_end();
         let Some(open) = trimmed.rfind('(') else {

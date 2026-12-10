@@ -66,7 +66,7 @@ pub struct MiniNowPlaying {
     liked: bool,
     /// 屏上那张封面，只用来察觉缓存里的图换了或被淘汰。
     cover: Option<Arc<RenderImage>>,
-    /// 切歌过渡的序号、方向与旧封面。
+    /// 换曲过渡的序号、方向与旧封面。
     swap: CoverSwap,
     /// 展示曲目的换题序号。混音跨过一半时推进，与歌词页同拍翻页。
     meta: MetaHandoff,
@@ -130,7 +130,7 @@ impl MiniNowPlaying {
                     this.swap.on_track(dir, this.cover.clone());
                     this.sync(cx);
                 }
-                // 续播不是切歌，直接落到目标画面。
+                // 续播不是换曲，直接落到目标画面。
                 PlaybackEvent::Restored => {
                     this.swap.clear();
                     let restored = this.playback.read(cx).current().map(|track| track.id);
@@ -141,7 +141,7 @@ impl MiniNowPlaying {
                     if this.playback.read(cx).is_mixing() {
                         this.mix_hide = None;
                     } else {
-                        // 淡出动画自己不会让视图重绘，补一次通知把胶囊摘干净，顺带停掉音柱动画。
+                        // 淡出动画本身不会触发视图重绘，因此补一次通知将胶囊完全移除，同时停止音柱动画。
                         let executor = cx.background_executor().clone();
                         this.mix_hide = Some(cx.spawn(async move |this, cx| {
                             executor.timer(Duration::from_millis(220)).await;
@@ -269,7 +269,7 @@ impl Render for MiniNowPlaying {
             )
         };
         let shown_id = display.as_ref().map(|track| track.id);
-        // 展示曲目换了，封面与歌名必须同一拍翻。旧图留作交叉淡化的底层。
+        // 展示曲目换了，封面与标题必须同一拍翻。旧图留作交叉淡化的底层。
         if self.shown != shown_id {
             self.shown = shown_id;
             let dir = self.library.read(cx).switch_dir();
@@ -305,7 +305,7 @@ impl Render for MiniNowPlaying {
             .map(|analysis| analysis.bpm);
         let capsule_visible = self.mix_capsule.visible(mixing, 200);
 
-        // 还在解码的曲目不能落到首字块，否则切歌会先闪一下字母再换成封面。
+        // 还在解码的曲目不能落到首字块，否则换曲会先闪一下字母再换成封面。
         let pending = has_cover
             && cover.is_none()
             && shown_id.is_some_and(|id| !self.covers.read(cx).is_missing(id, self.cover_px));
@@ -320,7 +320,7 @@ impl Render for MiniNowPlaying {
                 theme::radius_sm(),
             )
         };
-        // 底栏不做图片级混音过渡，封面照常切歌，混音只由 MIX 胶囊提示。
+        // 底栏不做图片级混音过渡，封面照常随换曲切换，混音只由 MIX 胶囊提示。
         let cover_layer = crate::common::anim::cover_crossfade(
             "mini-cover",
             &mut self.swap,

@@ -359,8 +359,8 @@ impl PluginPageView {
         let Some(host) = self.host.clone() else {
             return;
         };
-        // 拉取合集也要先占票据，期间用户切去别的歌，迟到的列表不得把播放劫持回来。
-        // 同时放弃在途的延迟续播解析，避免旧曲的缓冲态一直挂着。
+        // 拉取合集也要先占票据，期间用户切到别的曲目，迟到的列表不得把播放劫持回来。
+        // 同时放弃在途的延迟续播解析，避免旧曲目的缓冲态一直挂着。
         let ticket = self.playback.update(cx, |playback, cx| {
             playback.abort_plugin_resolve(cx);
             playback.begin_async_load()

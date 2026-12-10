@@ -234,7 +234,7 @@ fn overwrite_sidecars(
 
 /// 回读校验，写出去的内容必须还能被读回来。逐字区间允许零时长，QQ 把 `(`、`”`、
 /// `・` 这类不发声的符号标成 `(t,0)`，导出为 `{\kf0}`，读回来正好是起点等于终点
-/// 的字；要求严格正时长会把整首歌判成坏时间轴。
+/// 的字；要求严格正时长会把整份歌词判成坏时间轴。
 fn validate_body(body: &str) -> Result<(), LyricsError> {
     let parsed = capstan_core::lyrics::parse_document(body);
     if parsed.lines.is_empty() {
@@ -253,7 +253,7 @@ fn validate_body(body: &str) -> Result<(), LyricsError> {
         .lines
         .windows(2)
         // 允许同一时刻起两行，对唱轨、双语行和 10ms 精度截断都会产生相等的时间戳，
-        // 严格要求递增会把整首歌判成坏时间轴而拒绝落盘。
+        // 严格要求递增会把整份歌词判成坏时间轴而拒绝落盘。
         .all(|pair| pair[0].start <= pair[1].start);
     valid
         .then_some(())
@@ -637,7 +637,7 @@ mod tests {
     }
 
     /// 真实载荷取自 QQ 音乐《散り散り》，空格与 `・` 的逐字标签是 0 时长。
-    /// 它们导出成 `{\kf0}`，回读后起点等于终点。要求严格正时长会把整首歌判成坏时间轴，
+    /// 它们导出成 `{\kf0}`，回读后起点等于终点。要求严格正时长会把整份歌词判成坏时间轴，
     /// 用户看到的是「歌词保存失败，请检查权限」，而文件根本没问题。
     #[test]
     fn zero_duration_punctuation_still_writes() {

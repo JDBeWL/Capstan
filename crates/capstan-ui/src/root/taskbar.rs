@@ -1,5 +1,5 @@
 //! 任务栏联动，负责窗口标题、缩略图封面、缩略图按钮与点击分发。
-//! 窗口过程把点击放进队列，这里用定时泵搬到 UI 线程；Windows 之外整体是空实现。
+//! 窗口过程把点击放进队列，这里用定时泵转投到 UI 线程；Windows 之外整体是空实现。
 
 use std::sync::OnceLock;
 
@@ -143,7 +143,7 @@ impl RootView {
         });
     }
 
-    /// 封面解码完成。只认任务栏档位与当前曲，迟到的旧曲事件直接丢弃。
+    /// 封面解码完成。只认任务栏档位与当前曲，迟到的旧曲目事件直接丢弃。
     pub(super) fn on_cover_ready(&mut self, key: CoverKey, cx: &App) {
         if key.bucket() != TASKBAR_BUCKET {
             return;

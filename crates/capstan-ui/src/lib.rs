@@ -28,7 +28,7 @@ pub mod recents;
 /// 上次播放位置的读写（`resume.json`）。
 pub mod resume;
 pub mod root;
-/// 曲库根（`roots.json`）读写。记住导入过的文件夹，补扫从这里出发。
+/// 曲库根（`roots.json`）读写。记住导入过的目录，补扫从这里出发。
 pub mod roots_store;
 /// 最近搜索（`search-history.json`）。
 pub mod search_history;

@@ -44,7 +44,7 @@ pub struct NowPlaying {
     plugin_host: Option<Arc<PluginHostManager>>,
     /// 这一栏正在画的两张封面（当前曲 + 下一首），用来判断缓存的 notify 到底有没有改变画面。
     shown: [Option<Arc<RenderImage>>; 2],
-    /// 切歌过渡的序号、方向与旧封面。
+    /// 换曲过渡的序号、方向与旧封面。
     swap: CoverSwap,
     /// 混音胶囊的显隐窗口。
     mix_capsule: MixPresence,
@@ -83,7 +83,7 @@ impl NowPlaying {
                     this.refresh_covers(cx);
                     cx.notify();
                 }
-                // 续播不是切歌，直接落到目标画面。
+                // 续播不是换曲，直接落到目标画面。
                 PlaybackEvent::Restored => {
                     this.swap.clear();
                     this.refresh_covers(cx);
@@ -195,7 +195,7 @@ impl NowPlaying {
         }
     }
 
-    /// 从曲库派生的三样东西，即当前曲的艺术家、每位艺术家的分组统计与队列里的下一首。
+    /// 从曲库派生的三项数据，即当前曲的艺术家、每位艺术家的分组统计与队列里的下一首。
     /// 全部读缓存与只取两首，适合每帧调用。
     fn derived(&self, track: Option<&Track>, cx: &mut App) -> Derived {
         App::update_entity(cx, &self.library, |library, app| {

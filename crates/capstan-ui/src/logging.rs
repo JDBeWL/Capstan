@@ -155,7 +155,7 @@ impl log::Log for FileLogger {
         }
         let line = format!(
             "[{}] {:<5} {}: {}\n",
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S"),
             record.level(),
             record.target(),
             record.args()
@@ -253,7 +253,7 @@ fn format_panic_report(info: &PanicHookInfo<'_>) -> String {
     let thread = std::thread::current();
     format!(
         "\n[{}] thread '{}' panicked at {location}:\n{payload}\nbacktrace:\n{}\n",
-        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S"),
         thread.name().unwrap_or("<unnamed>"),
         Backtrace::force_capture()
     )

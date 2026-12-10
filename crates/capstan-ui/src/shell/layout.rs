@@ -284,7 +284,7 @@ impl ShellEntity {
     }
 
     /// 重算宽度、断点与网格列数，返回是否需要重绘，即是否跨断点或列数变化。
-    /// 不碰 `sidebar_override`，改写它会使手动收起的侧栏重新展开。
+    /// 不改动 `sidebar_override`，改写它会令手动收起的侧栏重新展开。
     fn resize_to(&mut self, width: f32) -> bool {
         if (width - self.width).abs() < f32::EPSILON {
             return false;

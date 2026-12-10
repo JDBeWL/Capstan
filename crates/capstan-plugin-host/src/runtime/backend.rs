@@ -157,7 +157,7 @@ pub trait PluginRuntimeBackend: Send + Sync {
         Err(CallError::unsupported("当前运行时后端不支持合集浏览"))
     }
 
-    /// 解析远端播放地址；数据面仍由宿主原生音频引擎完成。
+    /// 解析远程播放地址；数据面仍由宿主原生音频引擎完成。
     fn resolve_stream(
         &self,
         _call: &PluginCall<'_>,

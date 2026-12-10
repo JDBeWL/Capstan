@@ -332,7 +332,7 @@ impl RootView {
     }
 
     /// 按曲目串行同步插件红心。等待期间用户再次点击只更新任务里的最新意图，
-    /// 本次请求完成后再补发一次，保证远端最终状态与界面一致。
+    /// 本次请求完成后再补发一次，保证远程最终状态与界面一致。
     pub(super) fn spawn_plugin_like_sync(&mut self, id: TrackId, cx: &mut Context<Self>) {
         let Some(job) = self.plugin_like_jobs.get(&id) else {
             return;
@@ -379,7 +379,7 @@ impl RootView {
                         None
                     }
                     Err(error) => {
-                        // 失败时远端仍是本轮请求前的状态，界面回滚到 `!sent` 即与之一致；
+                        // 失败时远程仍是本轮请求前的状态，界面回滚到 `!sent` 即与之一致；
                         // 期间积攒的新意图不再补发，避免基于错误前提继续翻转。
                         library.update(cx, |lib, cx| {
                             lib.set_remote_like(id, !sent, cx);

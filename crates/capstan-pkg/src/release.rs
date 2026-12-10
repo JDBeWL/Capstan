@@ -124,7 +124,7 @@ fn extract_asset_pairs(release: &Value, provider: Provider) -> Vec<(String, Stri
             .get("assets")
             .and_then(|assets| assets.get("links"))
             .and_then(Value::as_array)
-            .map(|links| {
+            .map_or_default(|links| {
                 links
                     .iter()
                     .filter_map(|link| {
@@ -136,12 +136,11 @@ fn extract_asset_pairs(release: &Value, provider: Provider) -> Vec<(String, Stri
                         Some((name.to_owned(), url.to_owned()))
                     })
                     .collect()
-            })
-            .unwrap_or_default(),
+            }),
         Provider::GitHub | Provider::Gitea | Provider::Codeberg => release
             .get("assets")
             .and_then(Value::as_array)
-            .map(|assets| {
+            .map_or_default(|assets| {
                 assets
                     .iter()
                     .filter_map(|asset| {
@@ -153,8 +152,7 @@ fn extract_asset_pairs(release: &Value, provider: Provider) -> Vec<(String, Stri
                         Some((name.to_owned(), url.to_owned()))
                     })
                     .collect()
-            })
-            .unwrap_or_default(),
+            }),
         Provider::Direct | Provider::Local => Vec::new(),
     }
 }

@@ -20,7 +20,7 @@ impl LibraryEntity {
             .map_or(0, |user| user.read(cx).liked_count())
     }
 
-    /// 切换收藏状态并返回切换后的值。本地曲目落盘，插件曲目仅更新远端内存收藏态并触发同步事件。
+    /// 切换收藏状态并返回切换后的值。本地曲目落盘，插件曲目仅更新远程内存收藏态并触发同步事件。
     pub fn toggle_like(&mut self, id: TrackId, cx: &mut Context<Self>) -> bool {
         let Some(user) = self.user_data.clone() else {
             return false;

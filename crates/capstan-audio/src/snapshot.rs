@@ -6,8 +6,8 @@ use crate::event::PlaybackState;
 /// 缓冲进度未知时的哨兵值（如正在建立连接或直播流）。
 const BUFFERED_UNKNOWN: u16 = u16::MAX;
 
-/// 一致性快照视图，经由无锁序列锁（seqlock）一次读出，杜绝切歌瞬间读到
-/// 「新曲 duration 配旧曲 position」的跨曲撕裂帧。
+/// 一致性快照视图，经由无锁序列锁（seqlock）一次读出，杜绝换曲瞬间读到
+/// 「新曲目 duration 配旧曲目 position」的跨曲撕裂帧。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SnapshotView {
     pub track_epoch: u64,
@@ -38,7 +38,7 @@ impl SnapshotView {
 pub struct Snapshot {
     /// 序列锁，偶数为稳定态，奇数为写入中。单写多读无需互斥量。
     seq: AtomicU64,
-    /// 曲目代次，每次装载新曲、试听混音或无缝与混音换段时递增。
+    /// 曲目代次，每次装载新曲目、试听混音或无缝与混音换段时递增。
     track_epoch: AtomicU64,
     position_ms: AtomicU64,
     duration_ms: AtomicU64,
@@ -83,7 +83,7 @@ impl Snapshot {
         self.seq.fetch_add(1, Ordering::Release);
     }
 
-    /// 原子切换曲目元数据，避免读者看到新曲 `duration` 搭配旧曲 `position`。
+    /// 原子切换曲目元数据，避免读者看到新曲目 `duration` 搭配旧曲目 `position`。
     pub fn begin_track(&self, position: Duration, duration: Duration, state: PlaybackState) -> u64 {
         let mut epoch = 0;
         self.write_locked(|| {
@@ -218,7 +218,7 @@ impl Snapshot {
         });
     }
 
-    /// 已播比例，`0.0..=1.0`。通过一致性视图计算，避免切歌瞬间新旧曲目错配。
+    /// 已播比例，`0.0..=1.0`。通过一致性视图计算，避免换曲瞬间新旧曲目错配。
     pub fn progress(&self) -> f32 {
         self.read_consistent().progress()
     }

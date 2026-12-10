@@ -1,5 +1,5 @@
 //! `source.json` 溯源记录。每个通过链接安装的包旁边都落一份，
-//! 「检查更新」用它比对远端版本与权限增量，卸载时随目录一起清理。
+//! 「检查更新」用它比对远程版本与权限增量，卸载时随目录一起清理。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ pub const SOURCE_FILE: &str = "source.json";
 /// 当前溯源格式版本。
 pub const SOURCE_SCHEMA_VERSION: u32 = 1;
 
-/// 进程内递增序号。仅用 PID 时，并发写同一目录会撞上同一个临时文件名，
+/// 进程内递增序号。仅用 PID 时，并发写同一目录会得到同一个临时文件名，
 /// 互相截断或删掉对方正在准备的内容。
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 

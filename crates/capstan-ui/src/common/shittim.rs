@@ -43,7 +43,7 @@ pub fn parallelogram_points(ox: f32, oy: f32, w: f32, h: f32) -> [Point<Pixels>;
     ]
 }
 
-fn fill_polygon(pts: [Point<Pixels>; 4]) -> Option<Path<Pixels>> {
+fn fill_polygon(pts: [Point<Pixels>; 4]) -> Option<Path> {
     let mut builder = PathBuilder::fill();
     builder.add_polygon(&pts, true);
     builder.build().ok()
@@ -134,28 +134,20 @@ pub fn stripe_37_fill(color: Rgba, stroke_px: f32, pitch_px: f32) -> impl IntoEl
                 let step = pitch_px * INV_SIN_37_DEG;
                 let run = h * COT_37_DEG;
 
-                let mut path: Option<Path<Pixels>> = None;
+                let mut path = PathBuilder::fill();
                 let mut start = -(run + band);
                 while start < w {
                     let p0 = point(px(x + start), px(y + h));
                     let p1 = point(px(x + start + band), px(y + h));
                     let p2 = point(px(x + start + run + band), px(y));
                     let p3 = point(px(x + start + run), px(y));
-                    if let Some(existing) = path.as_mut() {
-                        existing.move_to(p0);
-                        existing.line_to(p1);
-                        existing.line_to(p2);
-                        existing.line_to(p3);
-                    } else {
-                        let mut created = Path::new(p0);
-                        created.line_to(p1);
-                        created.line_to(p2);
-                        created.line_to(p3);
-                        path = Some(created);
-                    }
+                    path.move_to(p0);
+                    path.line_to(p1);
+                    path.line_to(p2);
+                    path.line_to(p3);
                     start += step;
                 }
-                if let Some(path) = path {
+                if let Ok(path) = path.build() {
                     window.paint_path(path, color);
                 }
             },
@@ -186,7 +178,7 @@ fn build_arc_stroke(
     start_deg: f32,
     sweep_deg: f32,
     stroke_width: f32,
-) -> Option<Path<Pixels>> {
+) -> Option<Path> {
     if radius <= 1.0 || sweep_deg.abs() < 1.0 {
         return None;
     }
@@ -205,7 +197,7 @@ fn build_arc_stroke(
     builder.build().ok()
 }
 
-fn build_four_point_sparkle(cx: f32, cy: f32, outer_r: f32, inner_r: f32) -> Option<Path<Pixels>> {
+fn build_four_point_sparkle(cx: f32, cy: f32, outer_r: f32, inner_r: f32) -> Option<Path> {
     let pts = [
         point(px(cx), px(cy - outer_r)),
         point(px(cx + inner_r), px(cy - inner_r)),

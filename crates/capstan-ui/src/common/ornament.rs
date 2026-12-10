@@ -76,7 +76,8 @@ pub fn cut_corner_raw(corner: capstan_theme::Corner, size: f32, backdrop: Rgba) 
         move |bounds, (), window, _cx| {
             let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
             let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-            let mut path = Path::new(match corner {
+            let mut path = PathBuilder::fill();
+            path.move_to(match corner {
                 capstan_theme::Corner::Tl => point(px(x), px(y)),
                 capstan_theme::Corner::Tr => point(px(x + w), px(y)),
                 capstan_theme::Corner::Bl => point(px(x), px(y + h)),
@@ -100,7 +101,9 @@ pub fn cut_corner_raw(corner: capstan_theme::Corner, size: f32, backdrop: Rgba) 
                     path.line_to(point(px(x + w), px(y)));
                 }
             }
-            window.paint_path(path, backdrop);
+            if let Ok(path) = path.build() {
+                window.paint_path(path, backdrop);
+            }
         },
     )
     .absolute();
@@ -149,7 +152,7 @@ pub fn stripe_fill(angle: f32, width: f32, gap: f32, color: Rgba) -> AnyElement 
             let slope = angle.to_radians().tan().max(0.05);
             let shift = h / slope;
             let mut start = -shift;
-            let mut path = Path::new(point(px(x), px(y + h)));
+            let mut path = PathBuilder::fill();
             while start < w + shift {
                 path.move_to(point(px(x + start), px(y + h)));
                 path.line_to(point(px(x + start + width), px(y + h)));
@@ -157,7 +160,9 @@ pub fn stripe_fill(angle: f32, width: f32, gap: f32, color: Rgba) -> AnyElement 
                 path.line_to(point(px(x + start + shift), px(y)));
                 start += step;
             }
-            window.paint_path(path, color);
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
         },
     )
     .absolute()
