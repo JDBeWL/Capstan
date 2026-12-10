@@ -36,7 +36,7 @@ pub enum TrackDecoder {
 
 impl TrackDecoder {
     pub fn open(path: &Path) -> Result<Self> {
-        // 跳过 ID3v2 再读魔数：TLMC 的 `.tta` 常在 `TTA1` 前挂一整块封面标签。
+        // 跳过 ID3v2 再读魔数，TLMC 的 `.tta` 常在 `TTA1` 前挂一整块封面标签。
         let signature =
             probe_file_signature(path).map_err(|err| AudioError::ReadPacket(err.to_string()))?;
         match signature {

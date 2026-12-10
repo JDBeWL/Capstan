@@ -1,8 +1,8 @@
 //! 外部（插件）解码器的解耦边界。
 //!
-//! `capstan-audio` 不认识 `wasmtime`、也不认识插件宿主。它只要求「给我一个按 `f32`
-//! 交错吐样本、能跳转、能报时长的东西」。装配层（`capstan-app`）把插件宿主的
-//! `WasmAudioSource` 包成 [`ExternalAudioSource`] 塞进这里，于是 `.tak` 这类
+//! `capstan-audio` 不认识 `wasmtime`、也不认识插件宿主。它只要求一个按 `f32`
+//! 交错输出、能跳转、能报时长的音源。装配层（`capstan-app`）把插件宿主的
+//! `WasmAudioSource` 包成 [`ExternalAudioSource`] 注入这里，于是 `.tak` 这类
 //! 内置引擎解不了的格式也能走同一套 `SliceDecoder`，自动获得 CUE 区间截断、
 //! 精准跳转、无缝衔接与离线分析。
 
@@ -14,7 +14,7 @@ use capstan_core::Signature;
 
 use crate::error::Result;
 
-/// 外部解码器产出的音源。语义与内置解码器一致：逐样本交错输出 `f32`。
+/// 外部解码器产出的音源。语义与内置解码器一致，逐样本交错输出 `f32`。
 pub trait ExternalAudioSource: Iterator<Item = f32> + Send {
     /// 解码器名，只用于日志。
     fn kind(&self) -> &'static str;

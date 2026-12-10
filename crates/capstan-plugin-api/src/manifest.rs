@@ -516,7 +516,7 @@ impl PluginManifest {
                 )));
             }
         }
-        // 声明了解码格式却没有 `audio.decoder` 权限属于越权：宿主不会把该格式算作可播。
+        // 声明了解码格式却没有 `audio.decoder` 权限属于越权，宿主不会把该格式算作可播。
         for format in &self.contributions.decoder_formats {
             let valid = !format.is_empty()
                 && format.len() <= 16

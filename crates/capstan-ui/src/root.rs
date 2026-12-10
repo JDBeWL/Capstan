@@ -220,7 +220,7 @@ impl RootView {
             .read(cx)
             .set_background_enabled(stored.auto_mix.background_analyze);
         let overrides = cx.new(|_| MixOverridesEntity::new(MixOverrides::load()));
-        // 偏好要在启动时显式应用进 shell / library，只存着不会生效。
+        // 偏好要在启动时显式应用进 shell 与 library，只存着不会生效。
         // 音源插件结合注册表与轻量缓存直接播种，首帧即可落到上次插件来源与子页，避免先闪本地页再动画切换。
         let (seeded_pages, seeded_sources, seeded_avatars) =
             seed_plugin_catalog(plugin_host.as_deref(), &stored.plugin_source_cache);

@@ -1,7 +1,7 @@
 //! 目录外置封面探测。TLMC 的专辑目录里通常没有内嵌封面，只放一张 `cover.jpg`，
 //! 或者把图包放在 `Scans/` / `Booklet/` / `Artwork/` 子目录。
 //!
-//! 探测结果按「目录 + 目录修改时间」记忆：一次导入里同一目录有十几轨，
+//! 探测结果按「目录 + 目录修改时间」记忆。一次导入里同一目录有十几轨，
 //! 每轨都 `read_dir` 一遍纯属浪费；目录里增删文件会改变 mtime，缓存自然失效。
 
 use std::collections::HashMap;
@@ -113,7 +113,7 @@ fn build_index(dir: &Path) -> DirIndex {
     }
 }
 
-/// 在 `Scans/` 这类图包里找正面图：先看文件名关键字，再退回第一张图。
+/// 在 `Scans/` 这类图包里找正面图。先看文件名关键字，再退回第一张图。
 fn scan_pack_dirs(dir: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -178,7 +178,7 @@ fn is_image(path: &Path) -> bool {
             })
 }
 
-/// 按关键字优先级挑正面图。关键字是「包含」判定：`bk01.jpg` 命中 `bk`，
+/// 按关键字优先级挑正面图。关键字是「包含」判定。`bk01.jpg` 命中 `bk`，
 /// `AlbumArtSmall.jpg` 命中 `albumart`。先跳过带排除词的文件（如 `back_cover.jpg`），
 /// 防止背面图借着 `cover` 关键字压过真正的正面图。
 fn front(images: &[PathBuf]) -> Option<PathBuf> {

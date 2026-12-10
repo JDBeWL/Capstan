@@ -145,7 +145,7 @@ impl PluginRegistry {
         let root = self.root.join(id.as_str());
         match LoadedPlugin::load(&root, &self.host_api, &self.host_capstan) {
             Ok(plugin) => {
-                // 热挂载同样校验目录名与清单 ID，避免把另一个插件塞进这个 ID 的槽位。
+                // 热挂载同样校验目录名与清单 ID，避免另一个插件占用这个 ID 的槽位。
                 if plugin.id() != id {
                     let error = HostError::LoadFailed {
                         plugin: id.to_string(),

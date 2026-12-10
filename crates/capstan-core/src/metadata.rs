@@ -33,8 +33,8 @@ pub fn read_track(path: &Path) -> Result<Track> {
 /// 读取一首曲目及同目录上下文。字段按「标签 → 文件名 → 目录名」三级依次后备，
 /// 标签优先，标签缺失的字段才从文件名推断；三级均无结果时留空，不使用占位值。
 pub fn read_track_in(path: &Path, folder: &FolderContext<'_>) -> Result<Track> {
-    // lofty 不认识 TTA / TAK。这两个容器的头与标签由本 crate 自己读，
-    // 既避免扫描时把整份文件塞进通用探测，也让「插件未装也能入库」成立。
+    // lofty 不认识 TTA 与 TAK。这两个容器的头与标签由本 crate 直接读，
+    // 既避免扫描时把整份文件交给通用探测，也让「插件未装也能入库」成立。
     match extension_of(path).as_deref() {
         Some("tta") => return Ok(read_tta_track(path, folder)),
         Some("tak") => return Ok(read_tak_track(path, folder)),
@@ -172,7 +172,7 @@ fn external_cover_for(path: &Path, has_embedded: bool) -> Option<std::path::Path
     external_cover_for_cue(path, None, has_embedded)
 }
 
-/// 为普通音轨或 CUE 子轨查找外置封面：先匹配音频同名图，其次 `.cue` 同名图，
+/// 为普通音轨或 CUE 子轨查找外置封面。先匹配音频同名图，其次 `.cue` 同名图，
 /// 再按封面关键字、图包目录与分碟上级目录回退。
 fn external_cover_for_cue(
     audio_path: &Path,
@@ -480,7 +480,7 @@ fn vorbis_cuesheet(path: &Path) -> Option<String> {
     if &magic != b"fLaC" {
         return None;
     }
-    // 元数据块链：1 字节（末块标记 | 类型）+ 3 字节大端长度。
+    // 元数据块链，1 字节（末块标记 | 类型）+ 3 字节大端长度。
     for _ in 0..64 {
         let mut header = [0u8; 4];
         file.read_exact(&mut header).ok()?;
@@ -545,7 +545,7 @@ fn build_cue_tracks(
     }
     let embedded = !crate::scanner::is_cue_file(cue_path);
     let cue_stamp = FileStamp::of(cue_path);
-    // 一份镜像只探一次容器头（时长、规格、内嵌封面）：N 轨共用 1 次 IO。
+    // 一份镜像只探一次容器头（时长、规格、内嵌封面），N 轨共用 1 次 IO。
     let mut heads: HashMap<&Path, AudioHead> = HashMap::new();
     let mut tracks = Vec::with_capacity(entries.len());
 

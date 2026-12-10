@@ -21,7 +21,7 @@ fn snap(ratio: f32) -> f32 {
 }
 
 /// 指针的横坐标 → 音量比例。轨道两端各让出一个滑块半径，滑块中心才不会探出轨道端点；
-/// 越出这段行程的像素由 `clamp` 收在 0 / 1 上。
+/// 越出这段行程的像素由 `clamp` 收在 0 与 1 上。
 fn ratio_in_track(x: f32, origin: f32, width: f32) -> f32 {
     let usable = width - 2.0 * THUMB_R;
     if usable <= 0.0 {
@@ -303,7 +303,7 @@ impl Render for VolumeControl {
             );
 
         let bubble = self.drag.map(|value| {
-            // 跟随滑块中心，但两端夹进轨道内，否则 0% / 100% 时气泡会超出底栏边缘。
+            // 跟随滑块中心，但两端夹进轨道内，否则 0% 与 100% 时气泡会超出底栏边缘。
             let center = THUMB_R + value * (BAR_W - 2.0 * THUMB_R);
             let left = (center - BUBBLE_W / 2.0).clamp(0.0, BAR_W - BUBBLE_W);
             div()

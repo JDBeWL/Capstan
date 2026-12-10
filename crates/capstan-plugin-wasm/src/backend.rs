@@ -105,7 +105,7 @@ impl WasmRuntimeBackend {
     }
 
     /// 取得音频读取专用的插件实例。与 [`Self::instance`] 分开缓存与加锁，
-    /// 避免 UI 的长请求占住同一把锁而让解码线程断流。
+    /// 避免 UI 的长请求占用同一个锁而让解码线程断流。
     fn stream_instance(
         &self,
         call: &PluginCall<'_>,

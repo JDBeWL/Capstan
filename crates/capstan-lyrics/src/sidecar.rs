@@ -77,7 +77,7 @@ pub fn write_sidecar_for_track_with(
     write_at(&track.path, &base, document, &existing, mode)
 }
 
-/// 公共写入流程：按 `base` 决定目标名，`existing` 是要被顶掉的旧侧文件。
+/// 公共写入流程。按 `base` 决定目标名，`existing` 是要被顶掉的旧侧文件。
 fn write_at(
     audio: &Path,
     base: &str,
@@ -266,7 +266,7 @@ fn existing_sidecars(audio: &Path) -> Result<Vec<PathBuf>, LyricsError> {
 
 /// 按候选清单收集真实存在的旧侧文件。
 ///
-/// 必须按规范化后的真实路径去重：`song.lrc` 与 `song.LRC` 在 Windows 上指向同一个文件，
+/// 必须按规范化后的真实路径去重。`song.lrc` 与 `song.LRC` 在 Windows 上指向同一个文件，
 /// 不去重会在备份阶段对同一份文件改名两次，第二次报「找不到文件」。
 fn existing_sidecars_of(
     candidates: impl IntoIterator<Item = PathBuf>,
@@ -281,7 +281,7 @@ fn existing_sidecars_of(
             write_error(format!("cannot inspect {}: {error}", candidate.display()))
         })?;
         if seen.insert(identity.clone()) {
-            // 用规范化路径：大小写与实际文件名一致，后续 rename 才不会失败。
+            // 用规范化路径。大小写与实际文件名一致，后续 rename 才不会失败。
             out.push(identity);
         }
     }

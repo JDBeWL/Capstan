@@ -1013,7 +1013,7 @@ impl ThemeManifest {
     }
 }
 
-/// 解析完成、可直接喂给 UI 的主题。
+/// 解析完成、可直接供给 UI 的主题。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Theme {
     pub id: ThemeId,

@@ -203,7 +203,7 @@ struct Lock {
 #[cfg(unix)]
 impl Drop for Lock {
     fn drop(&mut self) {
-        // 正常退出时顺手清理 socket 文件；崩溃残留由下次 `lock` 的连接探测识别。
+        // 正常退出时一并清理 socket 文件；崩溃残留由下次 `lock` 的连接探测识别。
         let _ = std::fs::remove_file(&self.path);
     }
 }

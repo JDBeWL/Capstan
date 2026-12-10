@@ -713,7 +713,7 @@ decoder_formats = ["tak"]
                 .expect("未匹配格式返回 Ok(None)")
                 .is_none()
         );
-        // 匹配的 .tak 路由到 dummy 组件并安全隔离 trap
+        // 匹配的 .tak 路由到 dummy 组件并安全隔离 trap。
         let err = manager
             .open_audio_decoder(&audio_file, "tak")
             .err()

@@ -1,7 +1,7 @@
-//! TTA / TAK 这类 lofty 不认识的容器所需的最小标签读取：ID3v2（头部）与 APEv2（尾部）。
+//! TTA / TAK 这类 lofty 不认识的容器所需的最小标签读取，ID3v2（头部）与 APEv2（尾部）。
 //!
 //! 这两个容器在 TLMC 曲库里普遍挂着 `ID3v2` 封面或 `APEv2` 文本标签，而 lofty 0.25
-//! 既没有 True Audio 也没有 TAK 的文件类型。与其为了读几个字段把整份文件塞进通用解析器，
+//! 既没有 True Audio 也没有 TAK 的文件类型。与其为了读几个字段把整份文件交给通用解析器，
 //! 不如按规范各写一个只读实现，顺带把 `CUESHEET` 字段拿出来供内嵌歌本使用。
 
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ pub struct LiteTag {
     pub year: Option<u16>,
     /// 内嵌 `CUESHEET` 文本（`Vorbis Comment` / `APEv2` 的文本项）。
     pub cuesheet: Option<String>,
-    /// 内嵌封面：原始字节与 MIME。
+    /// 内嵌封面，原始字节与 MIME。
     pub cover: Option<(Vec<u8>, Option<String>)>,
 }
 
@@ -98,7 +98,7 @@ fn read_id3v2(path: &Path) -> LiteTag {
     parse_id3v2_frames(version, body)
 }
 
-/// 按 ID3v2.2 / 2.3 / 2.4 的帧结构逐帧解析。遇到填充或非法帧就停。
+/// 按 ID3v2.2、2.3、2.4 的帧结构逐帧解析。遇到填充或非法帧就停。
 fn parse_id3v2_frames(version: u8, body: &[u8]) -> LiteTag {
     let mut tag = LiteTag::default();
     let header_len = if version <= 2 { 6 } else { 10 };
@@ -158,7 +158,7 @@ fn apply_frame(tag: &mut LiteTag, id: &str, frame: &[u8]) {
     }
 }
 
-/// 文本帧：首字节是编码，剩余是内容。多值用 `\0` 分隔，只取第一段。
+/// 文本帧。首字节是编码，剩余是内容。多值用 `\0` 分隔，只取第一段。
 fn text_frame(frame: &[u8]) -> Option<String> {
     let (&encoding, body) = frame.split_first()?;
     let text = decode_text(encoding, body)?;
@@ -199,7 +199,7 @@ fn decode_utf16(body: &[u8], bom_allowed: bool) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// `APIC`：编码(1) MIME\0 图片类型(1) 描述\0 数据。v2.2 的 `PIC` 用 3 字节格式码代替 MIME。
+/// `APIC`，编码(1) MIME\0 图片类型(1) 描述\0 数据。v2.2 的 `PIC` 用 3 字节格式码代替 MIME。
 fn parse_apic(frame: &[u8], legacy: bool) -> Option<(Vec<u8>, Option<String>)> {
     let (&encoding, rest) = frame.split_first()?;
     let (mime, rest) = if legacy {
@@ -313,7 +313,7 @@ fn mime_for_name(name: &str) -> Option<String> {
     Some(mime.to_owned())
 }
 
-/// `APEv2` 项列表：键值对，以及标签在文件中的起始偏移。
+/// `APEv2` 项列表。键值对，以及标签在文件中的起始偏移。
 pub type ApeV2Items = (Vec<(String, Vec<u8>)>, usize);
 
 /// 解析 `APEv2` 项列表。返回 `(键值对, 标签起始偏移)`。

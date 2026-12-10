@@ -5,7 +5,7 @@
 //! TTA 的压缩数据比解出的 PCM 小一个数量级，整轨 700 MB 的极端情形与 `WavPack`
 //! 现有实现同量级；换来的是按样本区间精确解码，不必自己维护帧内游标。
 //!
-//! 每次 `pump` 解约 4 秒的样本：一次头 + seek table 解析摊到 4 张帧上，
+//! 每次 `pump` 解约 4 秒的样本。一次头 + seek table 解析摊到 4 张帧上，
 //! 60 分钟整轨也只是一千次左右的轻量解析。
 
 use std::fs::File;
@@ -24,7 +24,7 @@ pub struct TtaSource {
     bytes: Arc<Vec<u8>>,
     channels: usize,
     rate: u32,
-    /// 样本归一化除数：`2^(bits-1)`。
+    /// 样本归一化除数，`2^(bits-1)`。
     scale: f32,
     total: u64,
     /// 每声道当前样本位置。

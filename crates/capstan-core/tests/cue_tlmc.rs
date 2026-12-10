@@ -1,4 +1,4 @@
-//! CUE 与 TLMC 目录的端到端测试：歌本解析 → 认领音频 → 子轨区间 → 分组隔离。
+//! CUE 与 TLMC 目录的端到端测试，歌本解析 → 认领音频 → 子轨区间 → 分组隔离。
 //! `clippy.toml` 的 `allow-*-in-tests` 不覆盖独立集成测试 crate，故此处显式允许。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -184,7 +184,7 @@ fn 补扫时歌本指纹未变则一条都不重读() {
     scan_plan_into_tracks_with(&plan, 8, context, |chunk| second.extend(chunk));
     assert!(second.is_empty(), "音频与歌本都没变，不该重读");
 
-    // 只改歌本：音频指纹不变，`cue_stamp` 变了，必须重读。
+    // 只改歌本。音频指纹不变，`cue_stamp` 变了，必须重读。
     std::thread::sleep(Duration::from_millis(5));
     fs::write(
         root.join("Album.cue"),

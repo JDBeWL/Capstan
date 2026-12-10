@@ -430,7 +430,7 @@ impl SearchPage {
             .into_any_element()
     }
 
-    /// 全部来源模式下的本地歌曲命中预览（点击播放或切换到本地列表查看全部）。
+    /// 全部来源模式下的本地曲目命中预览（点击播放或切换到本地列表查看全部）。
     fn local_tracks_preview(&self, cx: &mut Context<Self>) -> AnyElement {
         let (total, preview_tracks) = App::update_entity(cx, &self.library, |library, _| {
             let total = library.visible_len();

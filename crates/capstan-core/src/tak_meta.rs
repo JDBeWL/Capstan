@@ -1,6 +1,6 @@
 //! TAK（`.tak`）元数据块解析。纯 Rust、零插件、零实例化开销。
 //!
-//! 解码要装 `capstan-plugin-tak` 插件，但扫描不该等插件：`tBaK` 之后的元数据块链里
+//! 解码要装 `capstan-plugin-tak` 插件，但扫描不该等插件，`tBaK` 之后的元数据块链里
 //! 已经有采样率、声道、位深与总样本数。这里按 `FFmpeg` `tak_parse_streaminfo` 的位序
 //! 逐位读出来（55 位信息全部 `LSB-first`），再补上文件尾的 `APEv2` 标签。
 //!
@@ -31,7 +31,7 @@ const BPS_MIN: u16 = 8;
 /// `STREAMINFO` 里的编码参数。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TakInfo {
-    /// 编码类型：2 = 单/立体声，4 = 多声道。
+    /// 编码类型。2 = 单/立体声，4 = 多声道。
     pub codec: u8,
     /// 数据格式（整数/浮点等），仅记录。
     pub data_type: u8,
@@ -257,7 +257,7 @@ pub fn read_info(path: &Path) -> Result<TakInfo> {
     read_head(path).map(|(info, _, _)| info)
 }
 
-/// 文件是否看起来像 TAK：读 4 字节魔数。`ID3v2` 前缀同样跳过。
+/// 文件是否看起来像 TAK，读 4 字节魔数。`ID3v2` 前缀同样跳过。
 #[must_use]
 pub fn looks_like_tak(path: &Path) -> bool {
     let Ok(mut file) = std::fs::File::open(path) else {

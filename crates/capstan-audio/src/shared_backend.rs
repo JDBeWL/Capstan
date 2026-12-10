@@ -644,7 +644,7 @@ impl SharedBackend {
 
         if let Some((decoder, path, start, playing)) = reopen {
             let sink = Arc::clone(&self.sink);
-            // 换设备不是换曲：沿用当前曲目身份，否则子轨高亮会掉回整轨。
+            // 换设备不是换曲。沿用当前曲目身份，否则子轨高亮会掉回整轨。
             let track_id = self.pipeline.current().and_then(|current| current.track_id);
             self.pipeline.rebuild_with_next(
                 self.format,

@@ -51,7 +51,7 @@ pub fn application() -> Application {
     gpui_platform::application()
 }
 
-/// 内嵌的 Saira 静态切字。100% / 112% / 125% 三种宽度，各带常用字重。
+/// 内嵌的 Saira 静态切字。100%、112% 与 125% 三种宽度，各带常用字重。
 /// gpui 没有 `font-stretch`，宽度只能在字体文件里切好，再用不同族名选用。
 const UI_FONTS: [&[u8]; 8] = [
     include_bytes!("../assets/fonts/Saira-Regular.ttf"),

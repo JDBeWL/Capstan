@@ -1,4 +1,4 @@
-//! 源自 `Shittim Canvas NEXT` 的界面贴图解码、配色烘焙与 3-slice / 9-slice 绘制基元。
+//! 源自 `Shittim Canvas NEXT` 的界面贴图解码、配色烘焙与 3-slice、9-slice 绘制基元。
 //! 贴图按需解码并烘焙为 `BGRA` 放入每线程 LRU，淘汰时及时从窗口图集释放。
 
 use std::cell::RefCell;
@@ -686,7 +686,7 @@ pub fn slice9_asset(
     .into_any_element()
 }
 
-/// 普通图片槽位。按 `ImageFit` 处理 cover / contain / tile；容器负责裁剪溢出部分。
+/// 普通图片槽位。按 `ImageFit` 处理 cover、contain 与 tile；容器负责裁剪溢出部分。
 pub fn image_asset(asset: &str, fit: ImageFit, opacity: f32) -> AnyElement {
     let asset = asset.to_owned();
     div()

@@ -1,6 +1,6 @@
 //! 横向滚动区块，以及区块里的三种卡（专辑海报卡、歌单卡、最近播放卡）。
 //! `overflow_x_scroll` 的偏移存在帧状态里没有 getter，箭头滚动只能走 [`ScrollHandle`]。
-//! 不挂 `.track_scroll()` 时 `bounds_for_item` 恒为 `None`，步长就没法算。
+//! 不挂 `.track_scroll()` 时 `bounds_for_item` 恒为 `None`，步长就无法计算。
 
 use capstan_core::TrackId;
 
@@ -17,7 +17,7 @@ use super::HomeView;
 use super::cards::RecentCard;
 
 const RECENT_PAD: f32 = theme::GAP_SM;
-/// 两行文字的预留高度。字号 15 / 12 的常规行高合计约 38px，留 44 才不会被下一节压住。
+/// 两行文字的预留高度。字号 15 与 12 的常规行高合计约 38px，留 44 才不会被下一节压住。
 const RECENT_TEXT_H: f32 = 44.0;
 /// 横向滚动区块里每张海报的封面边长（整卡宽 = 它 + 左右内边距）。
 const POSTER_COVER: f32 = 160.0;

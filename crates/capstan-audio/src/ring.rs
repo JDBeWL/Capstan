@@ -70,7 +70,7 @@ impl SampleRing {
     /// 作废之后写进来的属于新世代，照常交付。
     pub fn invalidate(&self) {
         let _producer = self.lock();
-        // 与写入端共用同一把生产者锁，拿到的 `total_pushed` 与环内实际样本严格对应。
+        // 与写入端共用同一个生产者锁，拿到的 `total_pushed` 与环内实际样本严格对应。
         let total = self.total_pushed.load(Ordering::Acquire);
         self.discard_until.store(total, Ordering::Release);
         self.epoch.fetch_add(1, Ordering::Release);

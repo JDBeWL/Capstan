@@ -179,7 +179,7 @@ impl log::Log for FileLogger {
     }
 }
 
-/// 只记录本项目 crate。打开 `CAPSTAN_LOG=debug` 后，wgpu / wasmtime / reqwest 这类
+/// 只记录本项目 crate。打开 `CAPSTAN_LOG=debug` 后，wgpu、wasmtime、reqwest 这类
 /// 依赖的日志足以在几分钟内刷掉 5 MiB 轮转历史，把真正有用的启动与播放日志挤走。
 fn is_first_party(target: &str) -> bool {
     target.starts_with("capstan")

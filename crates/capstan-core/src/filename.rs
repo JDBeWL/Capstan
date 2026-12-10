@@ -763,11 +763,9 @@ pub fn part_number(name: &str) -> Option<u32> {
 
 /// TLMC 目录命名给出的额外线索，与 [`DirHints`] 分开。
 ///
-/// 东方同人碟的目录通常是 `[社团] 专辑 (YYYY.MM.DD)(tta+cue)`，
-/// 社团名与发行年份都在目录名里而不在标签里。把它们取出来，才能：
-/// * 用社团隔离不同社团的同名专辑（`BEST` / `SELECTION` 满天飞）；
-/// * 按发行年份排序；
-/// * 在多碟目录里按 `Disc 1` / `CD2` 拿到碟号。
+/// 东方同人碟的目录通常是 `[社团] 专辑 (YYYY.MM.DD)(tta+cue)`，社团名与发行年份
+/// 都在目录名里而不在标签里。它们用于隔离不同社团的同名专辑（`BEST`、`SELECTION`
+/// 这类名字满天飞）、按发行年份排序，以及从 `Disc 1`、`CD2` 取出碟号。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TlmcHints {
     /// 目录名剥掉 `[...]` 后的专辑名；不是 TLMC 命名时为 `None`，调用方保留原值。
@@ -828,7 +826,7 @@ pub fn tlmc_hints(path: &Path) -> TlmcHints {
     hints
 }
 
-/// 像不像 TLMC 命名：以方括号开头，或括号里带四位年份。
+/// 像不像 TLMC 命名。以方括号开头，或括号里带四位年份。
 fn is_tlmc_shaped(name: &str) -> bool {
     let trimmed = name.trim();
     trimmed.starts_with('[') || year_of(trimmed).is_some()

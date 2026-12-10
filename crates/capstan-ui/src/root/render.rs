@@ -93,7 +93,7 @@ impl Render for RootView {
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &TogglePlay, window, cx| {
-                // gpui 内建会把 Enter / Space 转成聚焦控件的 click，这里再放一次就是一次按键干两件事。
+                // gpui 内建会把 Enter 或 Space 转成聚焦控件的 click，这里再放一次就是一次按键干两件事。
                 if control_has_focus(window, cx) {
                     return;
                 }
@@ -380,7 +380,7 @@ impl RootView {
                 .child(cached_fill(self.home.clone()))
                 .into_any_element(),
             NavSection::Search => {
-                // 本地来源下有歌曲命中时整页交给 TrackList，其余模式（流媒体来源、全部来源或探索页）由 SearchPage 自带滚动容器呈现。
+                // 本地来源下有曲目命中时整页交给 TrackList，其余模式（流媒体来源、全部来源或探索页）由 SearchPage 自带滚动容器呈现。
                 if self.search_page.read(cx).prefers_local_track_list(cx) {
                     div()
                         .flex_1()

@@ -47,9 +47,9 @@ const CHECK_DOT: f32 = 6.0;
 const THUMB: f32 = 40.0;
 /// 紧凑密度下的封面边长，40px 行高容纳不下 40px 封面与文字。
 const THUMB_COMPACT: f32 = 32.0;
-/// 双行阈值。行高 >= 它才画两行，缩略图也用大号。必须落在两档行高（40 / 52）之间。
+/// 双行阈值。行高 >= 它才画两行，缩略图也用大号。必须落在两档行高（40 与 52）之间。
 const TWO_LINE_MIN: f32 = 48.0;
-/// 收藏列宽。容得下表头「LIKE / 喜欢」和居中的心形，并和右侧时长留出间隔。
+/// 收藏列宽。容得下表头「LIKE」与中文标签以及居中的心形，并与右侧时长留出间隔。
 const LIKE_W: f32 = 88.0;
 /// BPM 与调性列宽，容得下 `128 · 8B`，在启用自动混音、智能混排或按 BPM 排序时展示。
 const BPM_W: f32 = 82.0;
@@ -91,7 +91,7 @@ pub struct TrackList {
     search_page: Entity<SearchPage>,
     /// 列宽的落盘点。拖动只改内存，停手后经它写 settings.json。
     settings: Entity<SettingsEntity>,
-    /// 曲目分析缓存，用于在「BPM / 调性」列展示 Camelot 调性短码。
+    /// 曲目分析缓存，用于在「BPM 与调性」列展示 Camelot 调性短码。
     analysis: Entity<AnalysisEntity>,
     /// NO. 与专辑的存储宽度及列尾空白；标题列占用剩余宽度，时长是常量。
     columns: TrackColumns,

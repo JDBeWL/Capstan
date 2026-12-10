@@ -162,7 +162,7 @@ impl Eq for CustomSourceFactory {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MediaInput {
     Local(PathBuf),
-    /// CUE 子轨：同一个音频文件里的一段。`track_id` 让上层事件能区分同一镜像的各条子轨。
+    /// CUE 子轨，同一个音频文件里的一段。`track_id` 让上层事件能区分同一镜像的各条子轨。
     LocalSlice {
         path: PathBuf,
         start: std::time::Duration,

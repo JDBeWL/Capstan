@@ -428,7 +428,7 @@ mod tests {
         let scope_a = capstan_core::album_scope_key("東方紅魔郷", Some("Circle Alpha"));
         let scope_b = capstan_core::album_scope_key("東方紅魔郷", Some("Circle Beta"));
 
-        // 1. 通过完整 scope_key 进入社团 A 的同名专辑：只看到 A 的曲目，头图副标题也是 A。
+        // 完整 scope_key 进入社团 A 的同名专辑，只看到 A 的曲目，头图副标题也是 A。
         cx.update(|app| {
             library.update(app, |library, cx| library.enter_album(scope_a.clone(), cx));
         });
@@ -444,7 +444,7 @@ mod tests {
             assert_eq!(hero.subtitle, "Circle Alpha");
         });
 
-        // 2. 切到社团 B：只看到 B 的曲目，两者互不串台。
+        // 切到社团 B，只看到 B 的曲目，两者互不串台。
         cx.update(|app| {
             library.update(app, |library, cx| library.enter_album(scope_b.clone(), cx));
         });
@@ -453,7 +453,7 @@ mod tests {
             assert_eq!(visible, vec![id2]);
         });
 
-        // 3. 兼容只传纯专辑名的旧入口：仍能看到曲目而不是空页。
+        // 兼容只传纯专辑名的旧入口，仍能看到曲目而不是空页。
         cx.update(|app| {
             library.update(app, |library, cx| library.enter_album("東方紅魔郷", cx));
         });

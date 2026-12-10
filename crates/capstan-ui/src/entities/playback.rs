@@ -36,7 +36,7 @@ pub enum PlaybackEvent {
     /// 一首歌自然播完了，由上层决定下一曲还是循环。
     Finished,
     /// 音频已无缝或混音接入预载的下一首。上层据此将 `path` 解析为完整曲目，再调用 [`PlaybackEntity::adopt`]。
-    /// `track_id` 存在时优先用它定位：同一镜像的 CUE 子轨共用一个 `path`。
+    /// `track_id` 存在时优先用它定位，同一镜像的 CUE 子轨共用一个 `path`。
     TrackStarted {
         path: PathBuf,
         track_id: Option<TrackId>,
@@ -1012,7 +1012,7 @@ fn load_command_for(
 fn media_input_for(track: &Track, plugin_host: Option<&Arc<PluginHostManager>>) -> MediaInput {
     match &track.source {
         TrackSource::Local => MediaInput::local(track.path.clone()),
-        // CUE 子轨走区间入口：路径仍是真实音频文件，起止由歌本给出。
+        // CUE 子轨走区间入口。路径仍是真实音频文件，起止由歌本给出。
         TrackSource::Cue { .. } => {
             let (start, end) = track.source.cue_range().unwrap_or_default();
             MediaInput::local_slice(track.path.clone(), start, end).with_track_id(Some(track.id))

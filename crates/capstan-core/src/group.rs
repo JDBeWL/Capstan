@@ -1,6 +1,6 @@
 //! 按专辑与艺术家聚合成分组视图，纯函数 `&[Track] -> Vec<AlbumGroup>`。
-//! 专辑按 `(专辑名, 专辑艺术家)` 分组：存在 `album_artist` 时用它隔离同名的不同社团碟，
-//! 缺失时退回纯专辑名——`feat.` 把一张专辑拆成十几张的老问题不会复现。
+//! 专辑按 `(专辑名, 专辑艺术家)` 分组。存在 `album_artist` 时用它隔离同名的不同社团碟，
+//! 缺失时退回纯专辑名。`feat.` 把一张专辑拆成十几张的老问题不会复现。
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -46,7 +46,7 @@ impl AlbumKey {
 pub struct AlbumGroup {
     /// 专辑名，永远非空。无标签曲目归入 [`UNKNOWN_ALBUM`]。
     pub title: String,
-    /// 分组用的专辑艺术家 / 社团名。存在时是同名专辑的隔离键。
+    /// 分组用的专辑艺术家，即社团名。存在时是同名专辑的隔离键。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album_artist: Option<String>,
     /// 组内出现过的艺术家，去重后按首次出现顺序排列。
@@ -78,7 +78,7 @@ pub struct ArtistGroup {
 impl AlbumGroup {
     /// 艺术家显示口径。存在 `album_artist` 时优先完整社团名（不按 `,` / `/` 拆，
     /// 因为 `Alstroemeria Records, Masayoshi Minoshima` 这类写法里社团本身带逗号）。
-    /// 否则：0 位 → 空串，1 位 → 原名，多位 → [`VARIOUS_ARTISTS`]。
+    /// 否则按人数分档，0 位 → 空串，1 位 → 原名，多位 → [`VARIOUS_ARTISTS`]。
     pub fn display_artist(&self) -> String {
         if let Some(album_artist) = self.album_artist.as_deref()
             && !album_artist.trim().is_empty()
@@ -221,7 +221,7 @@ impl Accumulate for ArtistGroup {
 
 /// 按专辑聚合。结果按专辑名升序，[`UNKNOWN_ALBUM`] 永远在最后。
 ///
-/// 分组键是 `(专辑名, 专辑艺术家)`：有 `album_artist` 时同名专辑按社团隔离，
+/// 分组键是 `(专辑名, 专辑艺术家)`。有 `album_artist` 时同名专辑按社团隔离，
 /// 没有时退回纯专辑名，与既有库口径一致。
 pub fn group_by_album(tracks: &[Track]) -> Vec<AlbumGroup> {
     let mut order: Vec<AlbumKey> = Vec::new();
@@ -275,7 +275,7 @@ pub fn group_by_album(tracks: &[Track]) -> Vec<AlbumGroup> {
 }
 
 /// 专辑内按 `(碟号, 音轨号)` 排序。只有全组两列都齐、且 `(碟号, 音轨号)` 组合唯一时才重排；
-/// 否则保持输入顺序——多碟专辑缺碟号时重排会把两张碟交错。
+/// 否则保持输入顺序。多碟专辑缺碟号时重排会把两张碟交错。
 fn sort_albums_by_track_no(groups: &mut [AlbumGroup], tracks: &[Track]) {
     if !tracks.iter().any(|track| track.track_no.is_some()) {
         return;

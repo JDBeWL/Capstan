@@ -245,7 +245,7 @@ fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
         // 绘制仍由脏标记与逐帧回调驱动，窗口没有变化时不会凭空出帧，关掉限流不等于空转。
         inactive_frame_interval: None,
         // Linux 的窗口管理器默认画服务端标题栏，会和自绘顶栏叠成两条。请求客户端
-        // 装饰；Windows / macOS 会忽略这个字段，各自沿用透明标题栏方案。
+        // 装饰；Windows 与 macOS 会忽略这个字段，各自沿用透明标题栏方案。
         window_decorations: Some(WindowDecorations::Client),
         titlebar: Some(TitlebarOptions {
             // `appears_transparent: true` 关闭系统标题栏，仅 macOS 与 Windows 支持。

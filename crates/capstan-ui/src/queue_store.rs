@@ -1,4 +1,4 @@
-//! 播放队列落盘到 `queue.json`。存 `Track::storage_key()`：整轨本地曲目就是路径本身
+//! 播放队列落盘到 `queue.json`。存 `Track::storage_key()`，整轨本地曲目就是路径本身
 //! （与旧文件完全同形），CUE 子轨是 `cue:<歌本>#<轨号>`，远程曲目是 `remote:` / `plugin:`
 //! 前缀。`None` 表示队列跟着曲库走（没有显式队列），文件里写 `null`。
 //! `queue-order.json` 只存智能混排产出的顺序，`queue.json` 始终保留混排前的原队列。

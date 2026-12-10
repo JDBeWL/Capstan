@@ -250,7 +250,7 @@ impl LibraryEntity {
             HashSet::new()
         };
         // 同一批路径也带下去，目录走完后直接按「找到的文件」核对幽灵行。
-        // 只收整轨本地曲目：CUE 子轨多条共用一个音频路径，按路径建表会互相覆盖。
+        // 只收整轨本地曲目。CUE 子轨多条共用一个音频路径，按路径建表会互相覆盖。
         let known_paths: HashMap<PathBuf, TrackId> = if request.fresh_only {
             let roots = self.catalog_state.roots.borrow();
             self.playlist
@@ -335,7 +335,7 @@ impl LibraryEntity {
         let quiet = request.quiet;
         let refresh = request.force;
         // 用户点的补扫（不是开机的静默补扫，也不是单首导入）走完了目录的全貌，
-        // 收尾时顺手核对一遍幽灵行，改名之后旧路径不会自己从库里消失。
+        // 收尾时一并核对幽灵行，改名之后旧路径不会自动从库里消失。
         let task = cx.spawn(async move |this, cx| {
             // 三个计数各有用处。`scanned` 是扫到的文件数（含已在库的），`added` 是新入库的，
             // `refreshed` 是重读过标签的。只报 `added` 的话，空文件夹和「全都已在库」都是 0。
@@ -485,7 +485,7 @@ impl LibraryEntity {
                 self.playlist.apply_current_sort();
             }
         }
-        // 集合或元数据有变就得重算投影，否则筛选、作用域视图的可见行仍指向旧下标，
+        // 集合或元数据有变时必须重算投影，否则筛选、作用域视图的可见行仍指向旧下标，
         // 排序非 `ImportOrder` 时会显示错位曲目，`ImportOrder` 下新增项也不会出现。
         if (added > 0 || refreshed > 0 || dropped > 0) && self.is_filtering() {
             self.recompute_visible(cx);
@@ -527,7 +527,7 @@ fn run_scan(
     cancel: Arc<AtomicBool>,
     tx: async_channel::Sender<ScanTick>,
 ) {
-    // 目录级清单：先认领歌本，再把剩余音频当单首。
+    // 目录级清单。先认领歌本，再把剩余音频当单首。
     let plan = plan_scan(&inputs, recursive);
     let mut vanished = vanished_paths(&plan.audio, &plan.claimed, &known_paths);
     // 歌本被删掉或改名时，它名下的子轨要整组剔除。
@@ -654,7 +654,7 @@ fn vanished_paths(
 
 /// 挑出库里还没有的音频文件。`known` 为空表示这次不筛（整目录导入要刷新已有曲目的标签）。
 ///
-/// 歌本一律保留：要知道它有没有变化，必须先解析；解析之后由 `CachedStamp` 逐轨判定是否跳过，
+/// 歌本一律保留。要知道它有没有变化，必须先解析；解析之后由 `CachedStamp` 逐轨判定是否跳过，
 /// 未变的子轨不会产出、也不会计入「已刷新」。
 fn fresh_plan(
     plan: capstan_core::ScanPlan,

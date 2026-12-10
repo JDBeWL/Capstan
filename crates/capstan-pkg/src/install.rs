@@ -323,7 +323,7 @@ secrets = true
         .expect("v2 暂存");
         assert_eq!(pending_v2.existing_version.as_deref(), Some("1.0.0"));
         assert!(pending_v2.requires_permission_reconfirm());
-        // 模拟用户取消确认，Drop 必须清理暂存目录
+        // 模拟用户取消确认，Drop 必须清理暂存目录。
         let staged_dir = pending_v2.staged.staging_dir.clone();
         drop(pending_v2);
         assert!(!staged_dir.exists(), "取消确认卡后必须自动清理暂存目录");
@@ -636,7 +636,7 @@ entrypoint = "plugin.wasm"
         fs::create_dir_all(&target).expect("target");
         fs::write(repo.join("Cargo.toml"), "[package]\nname=\"demo\"\n").expect("Cargo.toml");
         fs::write(repo.join("manifest.toml"), manifest).expect("manifest");
-        // 放一个占空间的伪构建产物，验证不会误触发包体积上限
+        // 放一个占空间的伪构建产物，验证不会误触发包体积上限。
         fs::write(target.join("huge.bin"), vec![0u8; 1024 * 1024]).expect("target");
         let pkg_path = dist.join("demo-v1.0.0.capstan-pkg");
         {

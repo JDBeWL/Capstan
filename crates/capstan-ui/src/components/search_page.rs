@@ -1,5 +1,5 @@
 //! 搜索页。未输入时画探索网格（从专辑分组派生），输入中画「最佳结果」+「艺人、专辑、歌单」区块。
-//! 输入框只有顶栏那一份；歌曲结果由 [`crate::components::TrackList`]（曲库可见投影）承载，这里不另建列表。
+//! 输入框只有顶栏那一份；曲目结果由 [`crate::components::TrackList`]（曲库可见投影）承载，这里不另建列表。
 
 use std::collections::HashSet;
 use std::rc::Rc;

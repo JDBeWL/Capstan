@@ -11,7 +11,7 @@ use crate::shell::ShellEntity;
 
 use super::RootView;
 
-/// 键盘焦点是否落在可 Tab 到的控件上。gpui 内建会将 Enter / Space 转为聚焦控件自身的 `on_click`，
+/// 键盘焦点是否落在可 Tab 到的控件上。gpui 内建会将 Enter 或 Space 转为聚焦控件自身的 `on_click`，
 /// 而这两个键已绑定播放动作；鼠标点击按钮同样留下焦点，故还需判定「上一次输入为键盘」。
 pub(super) fn control_has_focus(window: &Window, cx: &App) -> bool {
     window.last_input_was_keyboard() && window.focused(cx).is_some_and(|handle| handle.tab_stop)

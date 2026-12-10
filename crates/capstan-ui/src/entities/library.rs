@@ -62,7 +62,7 @@ pub enum LibraryEvent {
     Refreshed {
         /// 真正重读了几首。
         count: usize,
-        /// 顺手剔掉了几首已经不在磁盘上的曲目（改名、删除、换盘符）。
+        /// 一并剔掉了几首已经不在磁盘上的曲目（改名、删除、换盘符）。
         dropped: usize,
     },
     /// 一次操作未能完成，附带的文案直接展示给用户，即底部提示。
@@ -413,7 +413,7 @@ impl LibraryEntity {
     }
 
     /// 把这几首从曲库里剔掉，连带作废它们的分析结果，返回真正删掉的 id。
-    /// 不落盘也不重算投影，调用方通常在一次更大的事务里，自己知道该在什么时候收尾。
+    /// 不落盘也不重算投影，收尾交给调用方，它通常在一次更大的事务里完成。
     pub(super) fn forget_tracks(
         &mut self,
         ids: &[TrackId],
@@ -568,7 +568,7 @@ impl LibraryEntity {
     /// 把落盘的 `storage_key` 解析成当前库里的曲目 id。
     ///
     /// 纯路径（旧文件与整轨本地曲目）直接算 id；`cue:` / `embedcue:` / `remote:` / `plugin:`
-    /// 前缀必须回查曲库——子轨 id 由歌本路径与轨号决定，无法从音频路径反推。
+    /// 前缀必须回查曲库。子轨 id 由歌本路径与轨号决定，无法从音频路径反推。
     /// 查不到的条目会被 `set_queue` 当作失效项自然剔除。
     fn resolve_storage_keys(&self, keys: &[String]) -> Vec<TrackId> {
         let tracks = self.playlist.tracks();

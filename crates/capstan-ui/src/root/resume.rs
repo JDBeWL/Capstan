@@ -137,7 +137,7 @@ pub(super) fn restore_resume(
         return;
     }
 
-    // 优先按 `storage_key` 定位：同一镜像的十几条 CUE 子轨共用一个路径，只比路径会永远
+    // 优先按 `storage_key` 定位。同一镜像的十几条 CUE 子轨共用一个路径，只比路径会永远
     // 恢复到第一轨。旧存档没有该字段时才退回按路径匹配。
     let track = {
         let library = library.read(cx);

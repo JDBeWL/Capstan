@@ -267,7 +267,7 @@ pub struct PermissionSpec {
     pub media_cdn: bool,
     /// 允许宿主音频与封面引擎拉取的显式媒体域名通配列表（与 `media_cdn` 互补）。
     pub media_domains: Vec<String>,
-    /// 显式放行局域网与本机自建服务（如 Navidrome / Jellyfin），否则一律防 SSRF 拦截。
+    /// 显式放行局域网与本机自建服务（如 Navidrome、Jellyfin），否则一律防 SSRF 拦截。
     pub allow_private_network: bool,
     pub secrets: bool,
     pub storage: bool,

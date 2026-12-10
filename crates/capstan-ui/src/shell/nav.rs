@@ -285,7 +285,7 @@ pub fn enter_scope(
     });
 }
 
-/// 换页时要不要顺手清掉搜索词。搜索框是搜索页的输入，离开那一屏它就作废；
+/// 换页时是否一并清除搜索词。搜索框是搜索页的输入，离开那一屏它就作废；
 /// 进搜索页当然不清，那里正要接着用框里这个词。
 pub(crate) fn drops_query_on(section: NavSection) -> bool {
     section != NavSection::Search

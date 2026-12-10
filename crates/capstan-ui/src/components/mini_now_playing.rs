@@ -625,7 +625,7 @@ fn quality_badge(
         .py(px(1.))
         .rounded(px((theme::radius_sm() * 0.67).round()))
         // 音质是标签，不是「当前位置、可点、需要查看」，不占强调色。
-        // 与列表里的 wav / mp3 格式标签同一种底，黄色留给需要强调的元素。
+        // 与列表里的 wav、mp3 格式标签同一种底，黄色留给需要强调的元素。
         .bg(theme::tag_bg())
         .text_size(px(theme::FONT_TAG))
         .font_weight(theme::WEIGHT_BUTTON)

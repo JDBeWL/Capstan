@@ -245,7 +245,7 @@ pub(super) fn album_cell(
     library: Entity<LibraryEntity>,
     list: WeakEntity<TrackList>,
 ) -> AnyElement {
-    // 空 / 「未知专辑」不可点，点进去是空作用域。
+    // 空与「未知专辑」都不可点，点进去是空作用域。
     let known = capstan_core::album_key_str(album) != UNKNOWN_ALBUM;
     let text = album.unwrap_or("—").to_owned();
 

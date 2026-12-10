@@ -231,7 +231,7 @@ pub fn navigate(
     let section = spot.section;
     let scope = spot.scope.clone();
     library.update(cx, |library, cx| {
-        // 与 `go_to` 同一条规则，搜索词只属于搜索页，退到别处就别再拿它过滤落点。
+        // 与 `go_to` 同一条规则，搜索词只属于搜索页，退到别处不得再用它过滤落点。
         // 少了这一步，从搜索页按下 ← 会回到一个仍被上次搜索过滤的列表，像没退出去。
         if drops_query_on(section) && library.has_query() {
             library.clear_query(cx);

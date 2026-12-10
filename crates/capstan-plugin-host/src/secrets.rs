@@ -92,7 +92,7 @@ pub fn remove_secret_key(plugin_data_dir: &Path, key: &str) -> Result<(), String
 /// 读取插件写入过的凭据键索引；索引不存在时返回空列表。
 #[must_use]
 pub fn recorded_secret_keys(plugin_data_dir: &Path) -> Vec<String> {
-    // 与写入共用一把锁，避免读到写一半的临时状态。
+    // 与写入共用同一个锁，避免读到写一半的临时状态。
     let _guard = SECRET_INDEX_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);

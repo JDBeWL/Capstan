@@ -37,7 +37,7 @@ impl TrackId {
     }
 
     /// 外置 `.cue` 子轨的身份。同一份 `.cue` 的第 N 轨永远落在同一个 id 上，
-    /// 与音频文件路径无关：重新抓轨换掉 `Album.flac` 时收藏与歌单仍然指得回来。
+    /// 与音频文件路径无关，重新抓轨换掉 `Album.flac` 时收藏与歌单仍然指得回来。
     pub fn from_cue(cue_path: &Path, track_index: u16) -> Self {
         Self::hash(
             "cue:",
@@ -338,8 +338,8 @@ pub struct Track {
     /// 标签里写明的 BPM，供节奏分析作先验参考。缺失或超出合理区间时留空。
     #[serde(default)]
     pub bpm_tag: Option<f32>,
-    /// 专辑艺术家 / 东方同人社团（标签 `ALBUMARTIST`、CUE 顶层 `PERFORMER` 或社团目录）。
-    /// 与 `artist` 分开：一张合辑里每轨艺术家不同，但社团是同一个，分组靠它。
+    /// 专辑艺术家，即东方同人社团（标签 `ALBUMARTIST`、CUE 顶层 `PERFORMER` 或社团目录）。
+    /// 与 `artist` 分开。一张合辑里每轨艺术家不同，但社团是同一个，分组靠它。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album_artist: Option<String>,
     /// 碟号（标签 `DISCNUMBER`、CUE `REM DISCNUMBER` 或 `Disc 1` / `CD2` 目录）。

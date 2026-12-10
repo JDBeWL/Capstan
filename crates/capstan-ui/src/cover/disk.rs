@@ -354,7 +354,7 @@ pub(super) fn load_file(
     Some(decoded)
 }
 
-/// 去掉网易云旧缓存遗留的固定尺寸参数（`param=...`），统一按歌曲原封面拉取一次再本地按档位缩放。
+/// 去掉网易云旧缓存遗留的固定尺寸参数（`param=...`），统一按曲目原封面拉取一次再本地按档位缩放。
 pub(super) fn canonical_remote_cover_url(url: &str) -> Cow<'_, str> {
     let (without_frag, frag) = url
         .split_once('#')

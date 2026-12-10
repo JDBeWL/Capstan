@@ -101,7 +101,7 @@ fn id3v2_len(head: &[u8]) -> Option<u64> {
         return None;
     }
     let flags = head[5];
-    // syncsafe：每字节只用低 7 位。
+    // syncsafe，每字节只用低 7 位。
     let size = head
         .get(6..10)?
         .iter()
@@ -264,9 +264,9 @@ where
     scan_into_tracks_with(paths, chunk, ScanContext::default(), on_chunk)
 }
 
-/// 一次扫描的输入清单：未被 `.cue` 认领的音频文件、歌本文件，以及被认领的音频路径。
+/// 一次扫描的输入清单。未被 `.cue` 认领的音频文件、歌本文件，以及被认领的音频路径。
 ///
-/// 认领必须在扫描前算清楚：一份 `.cue` 与其镜像音频是两个文件，但只应产出 N 条子轨，
+/// 认领必须在扫描前算清楚。一份 `.cue` 与其镜像音频是两个文件，但只应产出 N 条子轨，
 /// 不能再额外产出「整轨」那一首。
 #[derive(Clone, Debug, Default)]
 pub struct ScanPlan {
@@ -436,12 +436,10 @@ where
     total
 }
 
-/// 按 [`ScanPlan`] 扫描：先展开歌本，再收剩余音频。
+/// 按 [`ScanPlan`] 扫描。先展开歌本，再收剩余音频。
 ///
-/// * 外置 `.cue` 认领的音频不再产出整轨那一首；
-/// * 未被认领的音频先尝试内嵌 `CUESHEET`，没有才按单文件读；
-/// * 每首产出前比对 `(音频指纹, cue 指纹)`，都没变就跳过。
-///
+/// 外置 `.cue` 认领的音频不再产出整轨那一首；未被认领的音频先尝试内嵌 `CUESHEET`，
+/// 没有才按单文件读；每首产出前比对 `(音频指纹, cue 指纹)`，都没变就跳过。
 /// 返回实际读出的曲目数。
 #[allow(clippy::implicit_hasher)]
 pub fn scan_plan_into_tracks_with<F>(
@@ -474,7 +472,7 @@ where
         }
     };
 
-    // 歌本先扫：同一目录的 `.cue` 有时比音频还多，先让它们占好位置。
+    // 歌本先扫。同一目录的 `.cue` 有时比音频还多，先让它们占好位置。
     for cue in &plan.cues {
         let folder = FolderContext {
             known_artists: scan.known_artists,
@@ -482,7 +480,7 @@ where
         };
         let tracks = crate::metadata::read_cue_tracks(cue, &folder);
         if tracks.is_empty() {
-            // 孤儿或畸形歌本：音频回退为普通单文件，不在这里报错。
+            // 孤儿或畸形歌本。音频回退为普通单文件，不在这里报错。
             log::debug!("歌本未能展开出子轨：{}", cue.display());
             continue;
         }

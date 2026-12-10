@@ -1,6 +1,6 @@
-//! CUE 歌本解析：编码嗅探、语法容错、`FILE` 音频路径匹配与子轨区间计算。
+//! CUE 歌本解析，涵盖编码嗅探、语法容错、`FILE` 音频路径匹配与子轨区间计算。
 //!
-//! TLMC 的抓轨流程（EAC / CUERipper）产出的 `.cue` 有几种常见的不规整写法：
+//! TLMC 的抓轨流程（EAC、CUERipper）产出的 `.cue` 有几种常见的不规整写法：
 //! Shift-JIS 编码、`FILE "Album.wav" WAVE` 而磁盘上是 `.tta`/`.flac`、以及一整份
 //! `.cue` 只引用一条 `FILE` 但文件名与目录名无关。这几种情况都必须能认出来，
 //! 否则整张专辑会退化成「一首整轨」。
@@ -53,7 +53,7 @@ impl CueTrack {
         self.kind.eq_ignore_ascii_case("AUDIO")
     }
 
-    /// 起播点：优先 `INDEX 01`，缺失时退回 `INDEX 00`（部分抓轨工具省掉了 01 行）。
+    /// 起播点优先取 `INDEX 01`，缺失时退回 `INDEX 00`（部分抓轨工具省掉了 01 行）。
     #[must_use]
     pub fn start(&self) -> Option<Duration> {
         self.index01.or(self.index00)
@@ -74,7 +74,7 @@ impl CueTrack {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CueSheet {
     pub title: Option<String>,
-    /// 专辑艺术家 / 东方同人社团。
+    /// 专辑艺术家，即东方同人社团。
     pub performer: Option<String>,
     pub genre: Option<String>,
     /// `REM DATE`，形如 `2007` 或 `2007-08-17`。原样保留。
@@ -124,7 +124,7 @@ const AUDIO_PREFERENCE: &[&str] = &[
 ];
 
 /// 读一份 `.cue` 并解码。文件读不到时返回 [`CoreError::Io`]；内容畸形只影响解析结果，
-/// 不会报错——半份歌本总比整张专辑消失好。
+/// 不会报错。半份歌本总比整张专辑消失好。
 pub fn read(path: &Path) -> Result<CueSheet> {
     let bytes = std::fs::read(path).map_err(|source| CoreError::Io {
         path: path.to_path_buf(),
@@ -407,7 +407,7 @@ pub fn parse_timestamp(raw: &str) -> Option<Duration> {
 
 /// 把 `FILE` 里的名字落到磁盘上的真实音频文件。
 ///
-/// 严格限定在 `.cue` 同目录内：先剥盘符/反斜杠前缀再拼接，禁止 `..` 穿越。
+/// 严格限定在 `.cue` 同目录内。先剥盘符/反斜杠前缀再拼接，禁止 `..` 穿越。
 /// 四级容错依次是精确匹配、ASCII 大小写不敏感、同 stem 换扩展名、单 `FILE` 改名兜底。
 #[must_use]
 pub fn resolve_audio(cue_path: &Path, file_name: &str) -> Option<PathBuf> {
@@ -461,7 +461,7 @@ pub fn resolve_audio(cue_path: &Path, file_name: &str) -> Option<PathBuf> {
     None
 }
 
-/// 单 `FILE` 改名兜底：整份 `.cue` 只引用一条 `FILE` 却没命中时，按 `.cue` 自身的
+/// 单 `FILE` 改名兜底。整份 `.cue` 只引用一条 `FILE` 却没命中时，按 `.cue` 自身的
 /// stem 找同目录音频。TLMC 里 `[社团] Album (2007)/track.cue` 配 `Album.tta` 很常见。
 #[must_use]
 pub fn resolve_by_cue_stem(cue_path: &Path) -> Option<PathBuf> {
@@ -501,7 +501,7 @@ pub fn resolve_by_cue_stem(cue_path: &Path) -> Option<PathBuf> {
 
 /// 剥掉盘符与目录部分，只留文件名。`..` 一律拒绝。
 fn sanitize_file_name(raw: &str) -> Option<String> {
-    // 先按键段检查 `..`，再取末段：`../evil.flac` 的末段看起来完全无害。
+    // 先按键段检查 `..`，再取末段，`../evil.flac` 的末段看起来完全无害。
     if raw
         .split(['\\', '/'])
         .any(|part| part.trim().trim_matches('"') == "..")
@@ -524,7 +524,7 @@ fn sanitize_file_name(raw: &str) -> Option<String> {
 /// 把歌本展开成子轨条目。区间按 `[track[i].index01, track[i+1].index01)` 切分，
 /// 末轨 `end = None`（播到文件尾）。
 ///
-/// 返回空表示这整份歌本不可用：孤儿 `.cue`（没有对应音频）、全是数据轨、
+/// 返回空表示这整份歌本不可用，可能是孤儿 `.cue`（没有对应音频）、全是数据轨、
 /// 或区间倒挂（`start >= end`）。调用方据此把音频回退成普通单文件。
 #[must_use]
 pub fn expand(cue_path: &Path, sheet: &CueSheet) -> Vec<CueEntry> {
@@ -591,7 +591,7 @@ pub fn embedded_entries(audio_path: &Path, text: &str) -> Vec<CueEntry> {
             tracks: Vec::new(),
         });
     }
-    // 内嵌歌本的所有 `FILE` 都必须指向当前音频：外置 `.cue` 才有多文件语义。
+    // 内嵌歌本的所有 `FILE` 都必须指向当前音频，外置 `.cue` 才有多文件语义。
     for file in &mut sheet.files {
         file.name = audio_path.file_name().map_or_else(
             || file.name.clone(),

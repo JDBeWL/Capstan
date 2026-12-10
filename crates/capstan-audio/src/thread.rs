@@ -1023,7 +1023,7 @@ impl AudioThread {
     /// 失败只返回原因，由调用方决定如何提示与是否重试。
     fn switch_output(&mut self, id: Option<&str>) -> std::result::Result<(), String> {
         // 远程流没有本地路径供后端直接 TrackDecoder::open，停旧流后通过 restore_after_switch
-        // 按最新目标设备重建输出流并恢复到原位置，避免「打开输出设备失败 / 找不到文件」。
+        // 按最新目标设备重建输出流并恢复到原位置，避免「打开输出设备失败或找不到文件」。
         if self.current.as_ref().is_some_and(MediaInput::is_remote) && self.backend.is_some() {
             let prev_target = self.last_target.clone();
             // 远程流的推送线程可能阻塞在网络读上，先中止读端再停流。

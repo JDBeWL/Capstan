@@ -38,7 +38,7 @@ pub struct Card {
     /// 用来取封面的曲目，不一定是第一首，见 `capstan_core::group` 的规则④。
     id: TrackId,
     title: String,
-    /// 作用域键：专辑带社团名（`标题\u{1f}社团`），艺术家即自身名字。
+    /// 作用域键。专辑带社团名（`标题\u{1f}社团`），艺术家即自身名字。
     scope_key: String,
     /// 副标题。艺术家卡留空，否则恒等于其标题。
     subtitle: String,

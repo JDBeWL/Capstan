@@ -170,7 +170,7 @@ pub fn parse(text: &str) -> Lyrics {
     lyrics
 }
 
-/// 解析 ASS / SSA 歌词。取 `[Events]` 的 Dialogue 行，字段顺序由 `Format:` 声明决定。
+/// 解析 ASS 与 SSA 歌词。取 `[Events]` 的 Dialogue 行，字段顺序由 `Format:` 声明决定。
 pub fn parse_ass(text: &str) -> Lyrics {
     let mut lyrics = Lyrics::default();
     let mut section = Section::Other;
@@ -698,16 +698,12 @@ pub fn sidecar_path(audio: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// 歌曲的侧文件候选，CUE 子轨优先按 `.<轨号>` 命名。
+/// 曲目的侧文件候选，CUE 子轨优先按轨号命名。
 ///
-/// 同一份镜像的十几轨共用一个音频文件，若都退回 `Album.lrc`，每首歌会互相覆盖、
-/// 显示同一份歌词。因此子轨先找：
-/// 1. `<歌本 stem>.<NN>.*`（内嵌歌本为 `<音频 stem>.<NN>.*`）
-/// 2. `<NN> - <标题>.*`
-/// 3. `<NN>. <标题>.*`
-/// 4. `<标题>.*`
-///
-/// 最后才退回 [`sidecar_candidates`] 的整轨命名，保证老库里的 `Album.lrc` 仍能被读到。
+/// 同一份镜像的十几轨共用一个音频文件，若都退回 `Album.lrc`，各曲目会互相覆盖、
+/// 显示同一份歌词。因此子轨依次尝试 `<歌本 stem>.<NN>.*`、`<NN> - <标题>.*`、
+/// `<NN>. <标题>.*` 与 `<标题>.*`，最后才退回 [`sidecar_candidates`] 的整轨命名，
+/// 让老库里的 `Album.lrc` 仍能被读到。
 #[must_use]
 pub fn sidecar_candidates_for_track(track: &crate::track::Track) -> Vec<PathBuf> {
     let Some(track_no) = track.track_no else {

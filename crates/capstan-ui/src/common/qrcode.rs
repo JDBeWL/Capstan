@@ -296,17 +296,17 @@ fn push_bits(bits: &mut Vec<bool>, value: u32, count: usize) {
 fn encode_byte_data(data: &[u8], spec: VersionSpec) -> Vec<u8> {
     let cap_bits = spec.total_data_codewords() * 8;
     let mut bits = Vec::with_capacity(cap_bits);
-    // Byte 模式标识 0100
+    // Byte 模式标识 0100。
     push_bits(&mut bits, 0b0100, 4);
     let count_bits = if spec.version <= 9 { 8 } else { 16 };
     push_bits(&mut bits, data.len() as u32, count_bits);
     for &byte in data {
         push_bits(&mut bits, u32::from(byte), 8);
     }
-    // 终止符最多 4 位 0
+    // 终止符最多 4 位 0。
     let term = (cap_bits - bits.len()).min(4);
     bits.extend(std::iter::repeat_n(false, term));
-    // 补齐到字节边界
+    // 补齐到字节边界。
     while !bits.len().is_multiple_of(8) {
         bits.push(false);
     }
@@ -487,7 +487,7 @@ fn draw_function_patterns(
     modules: &mut [bool],
     is_function: &mut [bool],
 ) {
-    // 定时线
+    // 定时线。
     for i in 0..size {
         set_fn(size, modules, is_function, 6, i, i % 2 == 0);
         set_fn(size, modules, is_function, i, 6, i % 2 == 0);
@@ -497,7 +497,7 @@ fn draw_function_patterns(
     draw_finder(size, modules, is_function, (size - 4).cast_signed(), 3);
     draw_finder(size, modules, is_function, 3, (size - 4).cast_signed());
 
-    // 对齐图形
+    // 对齐图形。
     let coords = alignment_positions(version, size);
     let last = coords.len().saturating_sub(1);
     for (iy, &cy) in coords.iter().enumerate() {
@@ -509,11 +509,11 @@ fn draw_function_patterns(
         }
     }
 
-    // 格式信息占位 + 固定深色模块
+    // 格式信息占位 + 固定深色模块。
     draw_format_bits_placeholder(size, modules, is_function);
     set_fn(size, modules, is_function, 8, size - 8, true);
 
-    // Version >= 7 的 18 位版本信息
+    // Version >= 7 的 18 位版本信息。
     if version >= 7 {
         draw_version_bits(version, size, modules, is_function);
     }
@@ -538,7 +538,7 @@ fn draw_format_bits_placeholder(size: usize, modules: &mut [bool], is_function: 
 }
 
 fn draw_format_bits(mask: u8, size: usize, modules: &mut [bool]) {
-    // ECC Level M 格式位前缀为 0b00
+    // ECC Level M 格式位前缀为 0b00。
     let data = u32::from(mask & 0b111);
     let mut rem = data;
     for _ in 0..10 {
@@ -645,7 +645,7 @@ fn penalty_score(size: usize, modules: &[bool]) -> u32 {
     ];
     let mut penalty = 0u32;
 
-    // 规则 1 针对同行或同列连续 5 个及以上同色模块
+    // 规则 1 针对同行或同列连续 5 个及以上同色模块。
     for y in 0..size {
         let mut run_color = modules[y * size];
         let mut run_len = 1u32;
@@ -741,14 +741,14 @@ mod tests {
         let short = encode(b"https://music.example.com/qr?key=abc123").expect("短链接");
         assert!(short.version <= 4);
         assert_eq!(short.size, 17 + 4 * short.version as usize);
-        // 左上角 7x7 定位框中心 3x3 必须全深色，外框全深色
+        // 左上角 7x7 定位框中心 3x3 必须全深色，外框全深色。
         assert!(short.get(0, 0));
         assert!(short.get(3, 3));
         assert!(!short.get(1, 1));
         assert!(!short.get(7, 0));
         // 固定深色模块 (8, size - 8)
         assert!(short.get(8, short.size - 8));
-        // 定时线交替
+        // 定时线交替。
         assert!(short.get(8, 6));
         assert!(!short.get(9, 6));
 

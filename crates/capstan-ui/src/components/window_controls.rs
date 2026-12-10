@@ -52,7 +52,7 @@ pub fn window_controls(window: &Window) -> impl IntoElement {
         return div().id("window-controls").flex_none();
     }
 
-    // 没有 compositor 的 X11 会话下 minimize / maximize 都可能不被支持，硬画会给出点不动的按钮。
+    // 没有 compositor 的 X11 会话下 minimize 与 maximize 都可能不被支持，硬画会给出点不动的按钮。
     let supported = window.window_controls();
     let maximized = window.is_maximized();
 

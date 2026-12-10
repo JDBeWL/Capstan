@@ -11,7 +11,7 @@ use std::time::Duration;
 use crate::error::{CoreError, Result};
 use crate::tag_lite::{LiteTag, id3v2_len};
 
-/// 固定头长度：`TTA1`(4) + format(2) + channels(2) + bps(2) + rate(4) + samples(4) + crc(4)。
+/// 固定头长度，`TTA1`(4) + format(2) + channels(2) + bps(2) + rate(4) + samples(4) + crc(4)。
 pub const HEADER_LEN: usize = 22;
 
 /// TTA1 流头。

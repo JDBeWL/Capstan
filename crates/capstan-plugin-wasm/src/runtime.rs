@@ -50,7 +50,7 @@ pub(super) const MAX_BROWSE_ITEMS: usize = 10_000;
 pub(super) const MAX_RETURNED_ITEMS: usize = 2_000;
 /// 单次 `ui_render` 返回的块数上限。
 pub(super) const MAX_RENDER_BLOCKS: usize = 512;
-/// 单次 `ui_render` 所有图片块的累计原始字节上限，避免一页塞进大量图片撑爆宿主。
+/// 单次 `ui_render` 所有图片块的累计原始字节上限，避免单页图片总量撑爆宿主。
 pub(super) const MAX_RENDER_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 /// 单次 `lyrics_fetch` 返回的歌词行数上限。
 pub(super) const MAX_LYRIC_LINES: usize = 2_000;

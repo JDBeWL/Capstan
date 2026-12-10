@@ -136,7 +136,7 @@ impl Collections {
     }
 
     /// 名字只 trim 不查重。重名是允许的（按 id 定位，重名不会造成歧义），
-    /// 但空名会让侧栏出现一个没法点的条目，所以拒掉。
+    /// 但空名会让侧栏出现一个无法点击的条目，所以拒掉。
     pub fn create(&mut self, name: &str) -> Option<Collection> {
         let name = name.trim();
         if name.is_empty() {

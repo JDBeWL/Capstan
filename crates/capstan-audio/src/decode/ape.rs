@@ -151,7 +151,7 @@ impl Iterator for ApeSource {
 }
 
 /// 把 APE 解出的原始字节按容器规格转成 f32。位宽与是否浮点必须取自文件头，猜错就是直流偏移或削顶。
-/// APE 有 8 / 16 / 24 / 32 位整数和 32 位浮点，8 位还分有符号与无符号。
+/// APE 有 8、16、24、32 位整数和 32 位浮点，8 位还分有符号与无符号。
 fn to_f32(pcm: &[u8], info: &ape_decoder::ApeInfo) -> Vec<f32> {
     let bytes = usize::from(info.bytes_per_sample);
     if bytes == 0 || bytes > 4 {

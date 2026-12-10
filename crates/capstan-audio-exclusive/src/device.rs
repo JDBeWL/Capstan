@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn accepts_24_in_32_containers_and_writes_them_as_32_bit_int() {
-        // 容器 32 位 / 24 位有效是 MSB 对齐，满度与 32-bit 相同，按 I32 写满即可。
+        // 容器的 32 位与 24 位有效数据都是 MSB 对齐，满度与 32-bit 相同，按 I32 写满即可。
         let accepted = wave_format(32, 24, SampleType::Int, 48_000, 2);
         let format = interpret(&accepted).expect("24-in-32 必须被接受");
         assert_eq!(format.samples, PcmFormat::I32);

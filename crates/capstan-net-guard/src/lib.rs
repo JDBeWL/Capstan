@@ -544,7 +544,7 @@ fn native_proxy_values() -> Vec<String> {
     Vec::new()
 }
 
-/// 解析 macOS `scutil --proxy` 输出，仅收集已启用的 HTTP / HTTPS / SOCKS 代理主机。
+/// 解析 macOS `scutil --proxy` 输出，仅收集已启用的 HTTP、HTTPS 与 SOCKS 代理主机。
 #[cfg(any(target_os = "macos", test))]
 fn parse_macos_scutil_proxy(output: &str) -> Vec<String> {
     let mut web_enabled = false;
@@ -732,7 +732,7 @@ mod tests {
     #[test]
     fn special_purpose_ipv6_prefixes_are_not_public() {
         for raw in [
-            // RFC 8215 本地 NAT64
+            // RFC 8215 本地 NAT64。
             "64:ff9b:1::1",
             // IPv4-translated
             "::ffff:0:0:0",

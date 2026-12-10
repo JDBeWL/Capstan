@@ -180,7 +180,7 @@ impl Semaphore {
     fn acquire(&self, control: &RequestControl) -> Result<SemaphorePermit<'_>, LyricsError> {
         loop {
             // 取消检查与等待都不能在持锁时做。持着 `permits` 互斥锁
-            // `thread::sleep(20ms)` 时，归还许可的线程也会被同一把锁堵住。
+            // `thread::sleep(20ms)` 时，归还许可的线程也会被同一个锁阻塞。
             control.check()?;
             let mut permits = self
                 .permits
@@ -190,7 +190,7 @@ impl Semaphore {
                 *permits -= 1;
                 return Ok(SemaphorePermit { semaphore: self });
             }
-            // 与归还方共用同一把锁等待，醒来后**重新检查**许可数。只等通知而不复核，
+            // 与归还方共用同一个锁等待，醒来后**重新检查**许可数。只等通知而不复核，
             // 并发归还时通知会丢，调用方得白等满一个 20ms 周期。
             let (guard, _timeout) = self
                 .available

@@ -321,7 +321,7 @@ fn cue_external_cover_loads_directly_without_reading_audio_container() {
         std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let index = super::CoverIndex::default();
 
-    // 音频镜像不需要存在或可读：has_embedded=false 必须直接加载外置封面。
+    // 音频镜像不需要存在或可读，has_embedded=false 必须直接加载外置封面。
     let missing_audio = dir.path().join("CDImage.tta");
     let external = dir.path().join("cover.png");
     let mut png = Vec::new();

@@ -64,7 +64,7 @@ pub fn parse_sha256sums(text: &str) -> BTreeMap<String, String> {
     out
 }
 
-/// 目录包的确定性摘要，按相对路径排序，把路径、长度与内容依次喂给 SHA-256。
+/// 目录包的确定性摘要，按相对路径排序，把路径、长度与内容依次写入 SHA-256。
 /// 跳过 `source.json`，重复安装同一目录时摘要保持稳定。
 pub fn sha256_tree(root: &Path) -> Result<String, PkgError> {
     let mut files = Vec::new();

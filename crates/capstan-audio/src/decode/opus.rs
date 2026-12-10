@@ -24,7 +24,7 @@ const PREROLL_FRAMES: u64 = 3_840;
 const PAGE_HEADER: usize = 27;
 
 /// Vorbis 声道顺序 → 引擎假定的 WAV 顺序，`table[dst] = src`，两边只有 1 与 2 声道一致。
-/// 多声道差在 LFE，Vorbis 排末路、WAV 排第四路；3 / 4 / 5 / 7 声道两边对不上，原样返回。
+/// 多声道差在 LFE，Vorbis 排末路、WAV 排第四路；3、4、5、7 声道两边对不上，原样返回。
 const WAV_ORDER: [(usize, &[usize]); 2] = [
     // 5.1 时 Vorbis 的 FL FC FR RL RR LFE 映射到 WAV 的 FL FR FC LFE BL BR。
     (6, &[0, 2, 1, 5, 3, 4]),

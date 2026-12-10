@@ -173,7 +173,7 @@ impl StorageHost for HostState {
         if value.len() > MAX_STORAGE_VALUE_BYTES {
             return Err(format!("单个存储值超过 {MAX_STORAGE_VALUE_BYTES} 字节上限"));
         }
-        // 配额检查与写入必须在同一把存储锁内完成；控制面与 `#stream` 实例
+        // 配额检查与写入必须在同一个存储锁内完成；控制面与 `#stream` 实例
         // 并发写同一插件目录时，分开检查会一起越过键数与总字节上限。
         self.storage
             .write_checked(

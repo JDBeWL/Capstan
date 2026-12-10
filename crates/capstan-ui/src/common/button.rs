@@ -171,7 +171,7 @@ impl IconButton {
                 // 按下就下沉一像素。100ms 级的回应，不做过渡。
                 .active(|style| style.top(px(1.)).opacity(0.92))
                 // 进入 Tab 序列。gpui 不提供默认的 Tab 绑定，需由 `capstan-app::keymap` 自行绑定；
-                // 但聚焦后按 Enter / Space 触发 `on_click` 属内建行为，无需自行接管。
+                // 但聚焦后按 Enter 或 Space 触发 `on_click` 属内建行为，无需自行接管。
                 .tab_index(TAB_STOP)
                 .focus_visible(theme::focus_ring)
                 .role(Role::Button);
@@ -418,7 +418,7 @@ fn shittim_button_shell(
     } else if border != theme::transparent() {
         shell = shell.border_1().border_color(border).border_b(px(2.0));
     } else {
-        // Ghost 也保留一圈透明描边。来源标签会在 Ghost / Secondary 之间切换，
+        // Ghost 也保留一圈透明描边。来源标签会在 Ghost 与 Secondary 之间切换，
         // 少了这 1px，选中的瞬间标签会变宽 2px，后面几个跟着整体重排。
         shell = shell.border_1().border_color(theme::transparent());
     }
