@@ -93,7 +93,11 @@ pub fn extract_zip(
         let mut entry = archive
             .by_index(index)
             .map_err(|error| PkgError::Zip(error.to_string()))?;
-        let raw_name = entry.name().to_owned();
+        // 条目名按 UTF-8 或 CP437 解码，解码失败须直接报错而不是猜一个名字。
+        let raw_name = entry
+            .name()
+            .map_err(|error| PkgError::Zip(error.to_string()))?
+            .into_owned();
         let relative = normalize_entry_name(&raw_name, limits.max_depth)?;
         // Windows 文件系统不区分大小写，`Foo.txt` 与 `foo.txt` 会互相覆盖。
         if !seen.insert(relative.to_ascii_lowercase()) {

@@ -90,14 +90,15 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.99.1"
+          # 该 action 以 minimal profile 安装工具链，不声明组件就没有 clippy，
+          # `cargo clippy` 会直接报 cargo-clippy.exe 不存在。
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Check workspace
         run: cargo check --workspace
 
-      # 三个平台都要过 clippy：大量 `cfg(windows)` / `cfg(unix)` 分支只在单平台跑
-      # clippy 等于从未检查过另一半。
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 

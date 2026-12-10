@@ -17,7 +17,7 @@ thiserror = { workspace = true }
 toml = { workspace = true }
 url = { workspace = true }
 sha2 = "0.10"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 # 仅用 `spawn_blocking` 把阻塞 DNS 解析移出 reqwest::blocking 的单线程运行时。
 tokio = { version = "1", features = ["rt"] }
 reqwest = { version = "0.12", default-features = false, features = [
