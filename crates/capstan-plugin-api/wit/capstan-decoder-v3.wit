@@ -1,0 +1,70 @@
+//! 解码插件契约 v3（`capstan:decoder@0.3.0`）。
+//!
+//! 这是**独立包**，与 `capstan:plugin` 的 `0.2.0` 接口并存：
+//! 既有的音乐来源插件（如 `capstan-plugin-netease`）继续按 `0.2.0` 链接，零重编即可运行；
+//! 需要宿主媒体字节访问能力的解码插件（如 `capstan-plugin-tak`）改用本包。
+//!
+//! ## 为什么是「每会话绑定单文件 + 无句柄 read-at」
+//!
+//! 1. 插件拿不到路径，也无法枚举目录，只能读宿主显式绑定的那一个文件，安全边界最小；
+//! 2. 播放线程、预载线程与分析线程各自实例化轻量会话，互不抢锁；
+//! 3. 每个 `open` / `decode` / `seek` 独立计 epoch 预算，60 分钟整轨不会超时，
+//!    坏文件死循环也能在 2 秒内被打断。
+//!
+//! 宿主实现要点（见 `capstan-plugin-host`）：
+//! * `read-at` 单次上限 1 MiB，越界或超限返回错误；
+//! * `total-frames` 让时长精确到样本，`seek` 返回实际落点帧号；
+//! * 只读绑定，任何写操作在宿主侧不存在。
+
+package capstan:decoder@0.3.0;
+
+/// 宿主为单次解码会话绑定的只读文件视图。
+interface host-media-io {
+  /// 从指定字节偏移读取至多 `max-bytes`（宿主侧上限 1 MiB）；空列表表示 EOF。
+  read-at: func(offset: u64, max-bytes: u32) -> result<list<u8>, string>;
+  /// 当前绑定媒体文件的总字节数。
+  byte-len: func() -> option<u64>;
+}
+
+interface audio-decoder {
+  record stream-info {
+    /// 面向日志的格式名，如 `"tak"`。
+    format: string,
+    sample-rate: u32,
+    channels: u16,
+    bit-depth: option<u8>,
+    /// 每声道总样本帧数，用于精确时长与 seek 边界校验。
+    total-frames: option<u64>,
+  }
+
+  record decoded-chunk {
+    /// 本次输出的每声道帧数；`interleaved-f32.len() == frames * channels`。
+    frames: u32,
+    interleaved-f32: list<f32>,
+    is-eof: bool,
+  }
+
+  /// 打开宿主当前绑定在 `host-media-io` 上的媒体文件并返回流规格。
+  open: func(file-name: string) -> result<stream-info, string>;
+  /// 解码至多 `max-frames` 帧交错 f32 PCM。
+  decode: func(max-frames: u32) -> result<decoded-chunk, string>;
+  /// 精准跳转到目标样本帧（每声道帧号），返回实际落点帧号。
+  seek: func(target-frame: u64) -> result<u64, string>;
+  /// 释放内部状态。
+  close: func();
+}
+
+world audio-decoder-plugin {
+  import host-media-io;
+  import capstan:plugin/host-log@0.2.0;
+
+  export audio-decoder;
+}
+
+package capstan:plugin@0.2.0 {
+  /// 宿主日志。与 `capstan-plugin.wit` 中的 `host-log` 完全一致，
+  /// 内联声明使本文件对 `bindgen!` 与 `wit-bindgen` 均可独立解析。
+  interface host-log {
+    log: func(level: string, message: string);
+  }
+}

@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use capstan_core::{
-    FileStamp, Playlist, ScanContext, Track, TrackId, artist_key, collect_audio_paths_with,
-    scan_into_tracks_with, sibling_index,
+    CachedStamp, Playlist, ScanContext, Track, TrackId, TrackSource, artist_key, plan_scan,
+    scan_plan_into_tracks_with, sibling_index,
 };
 
 use crate::platform::*;
@@ -136,11 +136,17 @@ impl LibraryEntity {
         if self.catalog_state.loading.get() {
             return;
         }
+        // CUE 子轨要刷新的是它所属的 `.cue`，而不是共用的音频文件：
+        // 把音频路径传下去会被当成「整轨一首」，在子轨旁边多出一份整轨。
+        let mut seen = HashSet::new();
         let paths: Vec<PathBuf> = self
             .playlist
             .tracks()
             .iter()
-            .map(|track| track.path.clone())
+            .filter_map(|track| {
+                let target = track.cue_path().unwrap_or(&track.path).to_path_buf();
+                seen.insert(target.clone()).then_some(target)
+            })
             .collect();
         if paths.is_empty() {
             return;
@@ -221,12 +227,21 @@ impl LibraryEntity {
         self.emit_catalog(cx);
 
         // 已在库的曲目连同文件指纹一并取走。补扫据此判定「无需读取」，整目录重导据此判定
-        // 「文件未变更则不再读取标签」。指纹与 id 同出一源，一次遍历即可完成。
-        let cached: HashMap<TrackId, FileStamp> = self
+        // 「文件未变更则不再读取标签」。CUE 子轨还要额外记住 `.cue` 的指纹：
+        // 只改歌本而音频没动时也必须刷新。
+        let cached: HashMap<TrackId, CachedStamp> = self
             .playlist
             .tracks()
             .iter()
-            .map(|track| (track.id, track.stamp))
+            .map(|track| {
+                (
+                    track.id,
+                    CachedStamp {
+                        audio: track.stamp,
+                        cue: track.source.cue_stamp(),
+                    },
+                )
+            })
             .collect();
         // 补扫要知道「哪些已经在库里」。这份快照在后台线程里用，所以带走一份 id 集合。
         let known: HashSet<TrackId> = if request.fresh_only {
@@ -235,11 +250,13 @@ impl LibraryEntity {
             HashSet::new()
         };
         // 同一批路径也带下去，目录走完后直接按「找到的文件」核对幽灵行。
+        // 只收整轨本地曲目：CUE 子轨多条共用一个音频路径，按路径建表会互相覆盖。
         let known_paths: HashMap<PathBuf, TrackId> = if request.fresh_only {
             let roots = self.catalog_state.roots.borrow();
             self.playlist
                 .tracks()
                 .iter()
+                .filter(|track| matches!(track.source, TrackSource::Local))
                 // 只核对确实在这些根之下的曲目。单独导入的文件不在这趟目录遍历里，
                 // 由 `verify_files_outside_roots` 单独核对。
                 .filter(|track| {
@@ -250,6 +267,19 @@ impl LibraryEntity {
                 })
                 .map(|track| (track.path.clone(), track.id))
                 .collect()
+        } else {
+            HashMap::new()
+        };
+        // 每个 `.cue` 名下已入库的子轨。歌本被删掉时要整组剔除，
+        // 只按音频路径核对会把这些子轨变成永远删不掉的幽灵行。
+        let known_cues: HashMap<PathBuf, Vec<TrackId>> = if request.fresh_only {
+            let mut map: HashMap<PathBuf, Vec<TrackId>> = HashMap::new();
+            for track in self.playlist.tracks() {
+                if let Some(cue) = track.cue_path() {
+                    map.entry(cue.to_path_buf()).or_default().push(track.id);
+                }
+            }
+            map
         } else {
             HashMap::new()
         };
@@ -284,6 +314,7 @@ impl LibraryEntity {
                     recursive,
                     known,
                     known_paths,
+                    known_cues,
                     artists,
                     cached,
                     cancel,
@@ -484,33 +515,51 @@ impl LibraryEntity {
 
 /// 后台线程。展开目录 → 挑出库里没有的 → 逐首读标签，一批一批发回去。
 /// 参数按值传入。这是线程入口，所有参数都由 `start_scan` 提供。
-#[allow(clippy::needless_pass_by_value)]
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 fn run_scan(
     inputs: Vec<PathBuf>,
     recursive: bool,
     known: HashSet<TrackId>,
     known_paths: HashMap<PathBuf, TrackId>,
+    known_cues: HashMap<PathBuf, Vec<TrackId>>,
     artists: HashSet<String>,
-    cached: Option<HashMap<TrackId, FileStamp>>,
+    cached: Option<HashMap<TrackId, CachedStamp>>,
     cancel: Arc<AtomicBool>,
     tx: async_channel::Sender<ScanTick>,
 ) {
-    let files = collect_audio_paths_with(&inputs, recursive);
-    let vanished = vanished_paths(&files, &known_paths);
+    // 目录级清单：先认领歌本，再把剩余音频当单首。
+    let plan = plan_scan(&inputs, recursive);
+    let mut vanished = vanished_paths(&plan.audio, &plan.claimed, &known_paths);
+    // 歌本被删掉或改名时，它名下的子轨要整组剔除。
+    let found_cues: HashSet<&Path> = plan.cues.iter().map(PathBuf::as_path).collect();
+    for (cue, ids) in &known_cues {
+        if !found_cues.contains(cue.as_path()) {
+            vanished.extend(ids.iter().copied());
+        }
+    }
+    // 音频被歌本认领后，原先那一条整轨要么已被剔除，要么还没入库；
+    // 库里若仍有它的整轨行，这里一并去掉，避免出现「整轨 + 分轨」两份。
+    for path in &plan.claimed {
+        if let Some(id) = known_paths.get(path) {
+            vanished.push(*id);
+        }
+    }
     if !vanished.is_empty() && tx.send_blocking(ScanTick::Vanished(vanished)).is_err() {
         return;
     }
     // 总数先报。界面据此知道这次扫到了多少，也才知道「一首新的都没有」是正常结果。
-    if tx.send_blocking(ScanTick::Found(files.len())).is_err() {
+    let found_total = plan.audio.len() + plan.cues.len();
+    if tx.send_blocking(ScanTick::Found(found_total)).is_err() {
         return;
     }
 
-    // 重复段统计对全部发现的文件算一次，含已知曲目，因此预切片与补扫只传新增文件
+    // 重复段统计对全部发现的音频算一次，含已知曲目，因此预切片与补扫只传新增文件
     // 都不会割裂同目录信号。纯字符串统计，不碰磁盘。
-    let siblings = sibling_index(&files);
-    let fresh = fresh_paths(files, &known);
+    let siblings = sibling_index(&plan.audio);
+    let fresh = fresh_plan(plan, &known, &known_cues);
     // 进度分母。用真正要读的份数，磁盘上找到多少首由 `Found` 报给结果汇总，两者不是一回事。
-    if tx.send_blocking(ScanTick::ToRead(fresh.len())).is_err() {
+    let to_read = fresh.audio.len() + fresh.cues.len();
+    if tx.send_blocking(ScanTick::ToRead(to_read)).is_err() {
         return;
     }
     let context = ScanContext {
@@ -520,14 +569,47 @@ fn run_scan(
     };
 
     // 分片读，每片之间检查停止标志；换扫描目标时，剩余的标签不必再读完。
-    for slice in fresh.chunks(SCAN_CHUNK) {
+    let slices: Vec<capstan_core::ScanPlan> = chunk_plan(fresh, SCAN_CHUNK);
+    for slice in slices {
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        scan_into_tracks_with(slice.to_vec(), SCAN_CHUNK, context, |chunk| {
+        scan_plan_into_tracks_with(&slice, SCAN_CHUNK, context, |chunk| {
             let _ = tx.send_blocking(ScanTick::Tracks(chunk));
         });
     }
+}
+
+/// 把清单按 `size` 切成若干片。歌本与音频分开计数，切出来的每一片都不超过 `size`。
+fn chunk_plan(plan: capstan_core::ScanPlan, size: usize) -> Vec<capstan_core::ScanPlan> {
+    let size = size.max(1);
+    let mut out = Vec::new();
+    let mut cues = plan.cues.into_iter().peekable();
+    let mut audio = plan.audio.into_iter();
+    loop {
+        let mut slice = capstan_core::ScanPlan {
+            audio: Vec::new(),
+            cues: Vec::new(),
+            claimed: HashSet::new(),
+        };
+        for _ in 0..size {
+            match cues.next() {
+                Some(cue) => slice.cues.push(cue),
+                None => break,
+            }
+        }
+        while slice.audio.len() + slice.cues.len() < size {
+            match audio.next() {
+                Some(path) => slice.audio.push(path),
+                None => break,
+            }
+        }
+        if slice.cues.is_empty() && slice.audio.is_empty() {
+            break;
+        }
+        out.push(slice);
+    }
+    out
 }
 
 /// 库里出现过的艺术家名，折成可比较的形式。多人的字段按分隔符拆开。
@@ -544,11 +626,20 @@ fn known_artists(tracks: &[Track]) -> HashSet<String> {
 
 /// 目录里已经找不到的曲目 id。`known_paths` 为空表示这次不核对（整目录导入只处理输入路径，
 /// 不能拿局部目录的结果去判整库）。
-fn vanished_paths(files: &[PathBuf], known_paths: &HashMap<PathBuf, TrackId>) -> Vec<TrackId> {
+fn vanished_paths(
+    audio: &[PathBuf],
+    claimed: &HashSet<PathBuf>,
+    known_paths: &HashMap<PathBuf, TrackId>,
+) -> Vec<TrackId> {
     if known_paths.is_empty() {
         return Vec::new();
     }
-    let found: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
+    // 被歌本认领的音频同样是「还在磁盘上」，不能算消失；它的整轨行由调用方单独剔除。
+    let found: HashSet<&Path> = audio
+        .iter()
+        .chain(claimed.iter())
+        .map(PathBuf::as_path)
+        .collect();
     let vanished: Vec<TrackId> = known_paths
         .iter()
         .filter(|(path, _)| !found.contains(path.as_path()))
@@ -561,7 +652,33 @@ fn vanished_paths(files: &[PathBuf], known_paths: &HashMap<PathBuf, TrackId>) ->
     vanished
 }
 
+/// 挑出库里还没有的音频文件。`known` 为空表示这次不筛（整目录导入要刷新已有曲目的标签）。
+///
+/// 歌本一律保留：要知道它有没有变化，必须先解析；解析之后由 `CachedStamp` 逐轨判定是否跳过，
+/// 未变的子轨不会产出、也不会计入「已刷新」。
+fn fresh_plan(
+    plan: capstan_core::ScanPlan,
+    known: &HashSet<TrackId>,
+    _known_cues: &HashMap<PathBuf, Vec<TrackId>>,
+) -> capstan_core::ScanPlan {
+    if known.is_empty() {
+        return plan;
+    }
+    let audio = plan
+        .audio
+        .into_iter()
+        .filter(|path| !known.contains(&TrackId::from_path(path)))
+        .collect();
+    capstan_core::ScanPlan {
+        audio,
+        cues: plan.cues,
+        claimed: plan.claimed,
+    }
+}
+
 /// 挑出库里还没有的文件。`known` 为空表示这次不筛（整目录导入要刷新已有曲目的标签）。
+/// 生产路径已改走 [`fresh_plan`]（歌本要保留整套再按指纹判定），这里只服务于单测。
+#[cfg(test)]
 fn fresh_paths(files: Vec<PathBuf>, known: &HashSet<TrackId>) -> Vec<PathBuf> {
     if known.is_empty() {
         return files;

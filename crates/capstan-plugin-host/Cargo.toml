@@ -1,12 +1,13 @@
 [package]
 name = "capstan-plugin-host"
-version = "0.3.2"
+version = "0.3.3"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Capstan plugin host: manifest gate, HTTP proxy, storage, secrets, serial event dispatch and watchdog."
 
 [dependencies]
+capstan-core = { workspace = true }
 capstan-net-guard = { workspace = true }
 capstan-plugin-api = { workspace = true }
 capstan-pkg = { workspace = true }

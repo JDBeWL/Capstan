@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 
-use capstan_core::{Advance, OrderMode, RepeatMode, Track, TrackId, album_key, artist_keys};
+use capstan_core::{
+    Advance, OrderMode, RepeatMode, Track, TrackId, album_scope_matches, artist_keys,
+};
 
 use crate::platform::*;
 
@@ -88,7 +90,7 @@ impl LibraryEntity {
         };
         match scope {
             Scope::All => true,
-            Scope::Album(title) => album_key(track) == title,
+            Scope::Album(scope) => album_scope_matches(track, scope),
             Scope::Artist(name) => artist_keys(track).iter().any(|key| *key == name),
             Scope::Collection(id) => self
                 .user
@@ -131,10 +133,15 @@ impl LibraryEntity {
             return None;
         }
         self.queue_state.fm_active.set(false);
-        let queue = self
-            .albums()
+        let albums = self.albums();
+        let queue = albums
             .iter()
-            .find(|group| group.title == title)
+            .find(|group| group.scope_key() == title)
+            .or_else(|| albums.iter().find(|group| group.tracks.contains(&id)))
+            .or_else(|| {
+                let (plain, _) = capstan_core::split_album_scope(title);
+                albums.iter().find(|group| group.title == plain)
+            })
             .map(|group| group.tracks.clone());
         self.playlist.set_queue(queue, self.queue_state.seed.get());
         self.persist_queue();

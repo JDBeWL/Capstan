@@ -22,8 +22,8 @@ pub(crate) fn write_track_delta(
         // 冲突行仍在同一批里稍后写回，因此互换也能一次成功。
         let mut insert = conn.prepare(
             "INSERT OR REPLACE INTO tracks
-                 (id, path, import_seq, payload, title, artist, album, duration_ms, stamp_mtime, stamp_size, bpm_tag, source_kind, source_url, is_live)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 (id, path, import_seq, payload, title, artist, album, duration_ms, stamp_mtime, stamp_size, bpm_tag, source_kind, source_url, is_live, album_artist, disc_no, year)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         )?;
         for (track, seq) in upserts {
             let payload = serde_json::to_string(track)?;
@@ -42,7 +42,10 @@ pub(crate) fn write_track_delta(
                 cols.bpm_tag,
                 cols.source_kind,
                 cols.source_url,
-                cols.is_live
+                cols.is_live,
+                cols.album_artist,
+                cols.disc_no,
+                cols.year
             ])?;
             bytes += payload.len();
         }
@@ -76,6 +79,9 @@ pub(crate) fn ensure_track_columns(conn: &Connection) -> Result<(), StoreError> 
             ("source_kind", "source_kind TEXT NOT NULL DEFAULT 'local'"),
             ("source_url", "source_url TEXT"),
             ("is_live", "is_live INTEGER NOT NULL DEFAULT 0"),
+            ("album_artist", "album_artist TEXT"),
+            ("disc_no", "disc_no INTEGER"),
+            ("year", "year INTEGER"),
         ];
         let mut added_any = false;
         for (name, ddl) in columns {
@@ -89,7 +95,8 @@ pub(crate) fn ensure_track_columns(conn: &Connection) -> Result<(), StoreError> 
         if !added_any {
             conn.execute_batch(
                 "CREATE INDEX IF NOT EXISTS tracks_artist_idx ON tracks(artist);
-                 CREATE INDEX IF NOT EXISTS tracks_album_idx ON tracks(album);",
+                 CREATE INDEX IF NOT EXISTS tracks_album_idx ON tracks(album);
+                 CREATE INDEX IF NOT EXISTS tracks_album_artist_idx ON tracks(album_artist);",
             )?;
             return Ok(());
         }
@@ -108,8 +115,9 @@ pub(crate) fn ensure_track_columns(conn: &Connection) -> Result<(), StoreError> 
             let mut update = conn.prepare(
                 "UPDATE tracks SET title = ?1, artist = ?2, album = ?3, duration_ms = ?4,
                      stamp_mtime = ?5, stamp_size = ?6, bpm_tag = ?7,
-                     source_kind = ?8, source_url = ?9, is_live = ?10
-                 WHERE id = ?11",
+                     source_kind = ?8, source_url = ?9, is_live = ?10,
+                     album_artist = ?11, disc_no = ?12, year = ?13
+                 WHERE id = ?14",
             )?;
             for (raw_id, payload) in rows {
                 let Ok(track) = serde_json::from_str::<Track>(&payload) else {
@@ -127,13 +135,17 @@ pub(crate) fn ensure_track_columns(conn: &Connection) -> Result<(), StoreError> 
                     cols.source_kind,
                     cols.source_url,
                     cols.is_live,
+                    cols.album_artist,
+                    cols.disc_no,
+                    cols.year,
                     raw_id
                 ])?;
             }
         }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS tracks_artist_idx ON tracks(artist);
-             CREATE INDEX IF NOT EXISTS tracks_album_idx ON tracks(album);",
+             CREATE INDEX IF NOT EXISTS tracks_album_idx ON tracks(album);
+             CREATE INDEX IF NOT EXISTS tracks_album_artist_idx ON tracks(album_artist);",
         )?;
         Ok(())
     })();

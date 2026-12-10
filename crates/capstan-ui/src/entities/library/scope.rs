@@ -90,7 +90,9 @@ impl LibraryEntity {
     pub fn label_for(&self, scope: &Scope) -> Option<String> {
         match scope {
             Scope::All => None,
-            Scope::Album(title) | Scope::Artist(title) => Some(title.clone()),
+            // 专辑作用域可能带社团名（`标题\u{1f}社团`），面包屑只显示标题本身。
+            Scope::Album(scope) => Some(capstan_core::split_album_scope(scope).0.to_owned()),
+            Scope::Artist(title) => Some(title.clone()),
             Scope::Collection(id) => self.user.collections.get(*id).map(|list| list.name.clone()),
             Scope::Favorites => Some(FAVORITES_NAME.to_owned()),
             Scope::DailyMix => Some(DAILY_NAME.to_owned()),

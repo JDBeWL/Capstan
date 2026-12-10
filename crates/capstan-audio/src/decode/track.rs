@@ -1,5 +1,6 @@
 //! 按实际内容而非扩展名挑解码器，如 `MAC ` → `ape-decoder`、`wvpk` → `oxideav-wavpack`、
-//! `OggS` + `OpusHead` → `opus-pure`，ASF（WMA）拒绝，其余交给 symphonia。
+//! `OggS` + `OpusHead` → `opus-pure`、`TTA1` → `oxideav-tta`，ASF（WMA）拒绝，
+//! `tBaK` 交给插件解码器，其余交给 symphonia。
 //! 判扩展名不够。改了名的 APE 会被 symphonia 的 MPEG 探测当成 MP3 帧同步，放出满刻度噪声。
 
 use std::fs::File;
@@ -7,13 +8,16 @@ use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
-use capstan_core::{SIGNATURE_PROBE_LEN, Signature, signature_of};
+use capstan_core::{Signature, probe_file_signature};
 
 use crate::error::{AudioError, Result};
 
 use super::ape::ApeSource;
 use super::decoder::SymphoniaDecoder;
+use super::external::{self, ExternalAudioSource};
 use super::opus::OpusSource;
+use super::slice::{SliceDecoder, TrackRange};
+use super::tta::TtaSource;
 use super::wavpack::WavPackSource;
 
 /// 各解码器的大小差一个数量级（Opus 带解码状态缓冲）；每首只建一次，生命周期内只移动一次。
@@ -23,21 +27,62 @@ pub enum TrackDecoder {
     Ape(ApeSource),
     Opus(OpusSource),
     WavPack(WavPackSource),
+    Tta(TtaSource),
+    /// 插件提供的解码器（如 `.tak`）。宿主侧零 `unsafe`，解码在 Wasmtime 沙箱里。
+    External(Box<dyn ExternalAudioSource>),
+    /// 子轨区间截断。包在任一解码器外，见 [`SliceDecoder`]。
+    Sliced(Box<SliceDecoder>),
 }
 
 impl TrackDecoder {
     pub fn open(path: &Path) -> Result<Self> {
-        let head = probe_head(path)?;
-        match signature_of(&head) {
+        // 跳过 ID3v2 再读魔数：TLMC 的 `.tta` 常在 `TTA1` 前挂一整块封面标签。
+        let signature =
+            probe_file_signature(path).map_err(|err| AudioError::ReadPacket(err.to_string()))?;
+        match signature {
             Some(Signature::Ape) => Ok(Self::Ape(ApeSource::new(path)?)),
             Some(Signature::WavPack) => Ok(Self::WavPack(WavPackSource::new(path)?)),
             Some(Signature::Opus) => Ok(Self::Opus(OpusSource::new(path)?)),
+            Some(Signature::Tta) => Ok(Self::Tta(TtaSource::new(path)?)),
             Some(Signature::Wma) => Err(AudioError::Unsupported("WMA / ASF".to_owned())),
-            None => Ok(Self::Symphonia(SymphoniaDecoder::new(path)?)),
+            Some(Signature::Tak) => Self::open_external(path, Some(Signature::Tak)),
+            None => {
+                // Symphonia 探测失败的扩展格式（如插件新支持的格式）也给它一次机会。
+                if let Some(result) = external::open(path, None) {
+                    return result.map(Self::External);
+                }
+                Ok(Self::Symphonia(SymphoniaDecoder::new(path)?))
+            }
         }
     }
 
-    /// 从统一媒体入口打开。APE/WavPack/Opus 专用解码器仍只支持本地文件；
+    /// 打开带区间截断的子轨。整轨区间直接返回原解码器，不额外套层。
+    pub fn open_slice(path: &Path, range: TrackRange) -> Result<Self> {
+        let decoder = Self::open(path)?;
+        Self::wrap_slice(decoder, range)
+    }
+
+    /// 给已有解码器套上区间。`range.is_whole()` 时原样返回。
+    pub fn wrap_slice(decoder: Self, range: TrackRange) -> Result<Self> {
+        if range.is_whole() {
+            return Ok(decoder);
+        }
+        let sliced = SliceDecoder::new(Box::new(decoder), range)?;
+        Ok(Self::Sliced(Box::new(sliced)))
+    }
+
+    /// 交给插件解码器。未装配工厂时按「格式不支持」报错，文案点名需要什么插件。
+    fn open_external(path: &Path, signature: Option<Signature>) -> Result<Self> {
+        match external::open(path, signature) {
+            Some(result) => result.map(Self::External),
+            None => Err(AudioError::Unsupported(signature.map_or_else(
+                || "外部解码器".to_owned(),
+                |signature| format!("{}（需要安装对应解码插件）", signature.label()),
+            ))),
+        }
+    }
+
+    /// 从统一媒体入口打开。APE/WavPack/Opus/TTA 专用解码器仍只支持本地文件；
     /// HTTP/HLS 交给 Symphonia，网络内容不猜容器。
     pub fn open_input(input: &crate::net::MediaInput) -> Result<Self> {
         Self::open_input_cancel(input, None)
@@ -72,8 +117,17 @@ impl TrackDecoder {
         Option<std::sync::Arc<crate::progressive::ProgressiveDownload>>,
         Option<crate::progressive::ProgressiveAbort>,
     )> {
-        if let crate::net::MediaInput::Local(path) = input {
-            return Ok((Self::open(path)?, None, None));
+        match input {
+            crate::net::MediaInput::Local(path) => return Ok((Self::open(path)?, None, None)),
+            crate::net::MediaInput::LocalSlice {
+                path, start, end, ..
+            } => {
+                let range = TrackRange::new(*start, *end);
+                return Ok((Self::open_slice(path, range)?, None, None));
+            }
+            crate::net::MediaInput::Http { .. }
+            | crate::net::MediaInput::Hls { .. }
+            | crate::net::MediaInput::Custom { .. } => {}
         }
         let opened = input.open_progressive_hooks(cancel, on_progress, prepare_token)?;
         let decoder = match SymphoniaDecoder::new_with_opened_source(input, opened.source) {
@@ -98,12 +152,15 @@ impl TrackDecoder {
     }
 
     /// 解码器名，只用于日志。
-    pub const fn kind(&self) -> &'static str {
+    pub fn kind(&self) -> &'static str {
         match self {
             Self::Symphonia(_) => "symphonia",
             Self::Ape(_) => "ape",
             Self::Opus(_) => "opus",
             Self::WavPack(_) => "wavpack",
+            Self::Tta(_) => "tta",
+            Self::External(source) => source.kind(),
+            Self::Sliced(_) => "slice",
         }
     }
 
@@ -113,6 +170,9 @@ impl TrackDecoder {
             Self::Ape(d) => d.sample_rate(),
             Self::Opus(d) => d.sample_rate(),
             Self::WavPack(d) => d.sample_rate(),
+            Self::Tta(d) => d.sample_rate(),
+            Self::External(d) => d.sample_rate(),
+            Self::Sliced(d) => d.sample_rate(),
         }
     }
 
@@ -123,6 +183,9 @@ impl TrackDecoder {
             Self::Ape(d) => d.channels(),
             Self::Opus(d) => d.channels(),
             Self::WavPack(d) => d.channels(),
+            Self::Tta(d) => d.channels(),
+            Self::External(d) => d.channels(),
+            Self::Sliced(d) => d.channels(),
         }
     }
 
@@ -132,6 +195,9 @@ impl TrackDecoder {
             Self::Ape(d) => d.source_channels(),
             Self::Opus(d) => d.source_channels(),
             Self::WavPack(d) => d.source_channels(),
+            Self::Tta(d) => d.source_channels(),
+            Self::External(d) => d.source_channels(),
+            Self::Sliced(d) => d.source_channels(),
         }
     }
 
@@ -141,6 +207,9 @@ impl TrackDecoder {
             Self::Ape(d) => d.total_duration(),
             Self::Opus(d) => d.total_duration(),
             Self::WavPack(d) => d.total_duration(),
+            Self::Tta(d) => d.total_duration(),
+            Self::External(d) => d.total_duration(),
+            Self::Sliced(d) => d.total_duration(),
         }
     }
 
@@ -150,6 +219,9 @@ impl TrackDecoder {
             Self::Ape(d) => d.seek(time),
             Self::Opus(d) => d.seek(time),
             Self::WavPack(d) => d.seek(time),
+            Self::Tta(d) => d.seek(time),
+            Self::External(d) => d.seek(time),
+            Self::Sliced(d) => d.seek(time),
         }
     }
 
@@ -161,6 +233,9 @@ impl TrackDecoder {
             Self::Ape(d) => d.prefill(),
             Self::Opus(d) => d.prefill(),
             Self::WavPack(d) => d.prefill(),
+            Self::Tta(d) => d.prefill(),
+            Self::External(d) => d.prefill(),
+            Self::Sliced(d) => d.prefill(),
         }
     }
 }
@@ -175,14 +250,18 @@ impl Iterator for TrackDecoder {
             Self::Ape(d) => d.next(),
             Self::Opus(d) => d.next(),
             Self::WavPack(d) => d.next(),
+            Self::Tta(d) => d.next(),
+            Self::External(d) => d.next(),
+            Self::Sliced(d) => d.next(),
         }
     }
 }
 
-/// 读文件头的魔数。文件比探测长度短也能判（更长的签名不会匹配）。
+/// 读文件头的魔数，跳过可能的 `ID3v2` 前缀。文件比探测长度短也能判。
+#[allow(dead_code)]
 fn probe_head(path: &Path) -> Result<Vec<u8>> {
     let mut file = File::open(path).map_err(AudioError::FileOpen)?;
-    let mut head = vec![0u8; SIGNATURE_PROBE_LEN];
+    let mut head = vec![0u8; capstan_core::SIGNATURE_PROBE_LEN];
     let read = file
         .read(&mut head)
         .map_err(|err| AudioError::ReadPacket(err.to_string()))?;

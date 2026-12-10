@@ -924,6 +924,8 @@ impl SettingsPanel {
             let result = executor
                 .spawn(async move {
                     let outcome = host.set_enabled(&parsed_id, enabled);
+                    // 启停会改变可用解码格式（`.tak` 等），必须同步给曲库的可播性判定。
+                    host.sync_decoder_formats();
                     (host, parsed_id, outcome)
                 })
                 .await;
@@ -974,6 +976,7 @@ impl SettingsPanel {
             let result = executor
                 .spawn(async move {
                     let outcome = host.uninstall(&parsed_id, true);
+                    host.sync_decoder_formats();
                     (host, parsed_id, outcome)
                 })
                 .await;

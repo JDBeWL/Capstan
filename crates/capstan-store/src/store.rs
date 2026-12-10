@@ -15,8 +15,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use crate::persist;
 
 pub const DB_FILE: &str = "capstan.db";
-/// 尚未发布，当前结构即首版。以后真正发版时再从这里开始递增。
-const SCHEMA_VERSION: i64 = 2;
+/// 库结构版本。v3 增加 `album_artist` / `disc_no` / `year` 三列，
+/// 用于社团隔离与多碟排序；旧库在 `Store::open` 里原地补列并回填。
+const SCHEMA_VERSION: i64 = 3;
 /// 等锁上限。必须小于 [`crate::persist`] 的刷盘超时，否则退出前一次等锁就会
 /// 耗尽刷盘预算，让明明能落盘的写入被放弃。
 pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -36,7 +37,10 @@ CREATE TABLE IF NOT EXISTS tracks (
     duration_ms INTEGER,
     stamp_mtime INTEGER,
     stamp_size  INTEGER,
-    bpm_tag     REAL
+    bpm_tag     REAL,
+    album_artist TEXT,
+    disc_no     INTEGER,
+    year        INTEGER
 );
 CREATE TABLE IF NOT EXISTS analysis_summary (
     track_id     INTEGER PRIMARY KEY NOT NULL,
@@ -78,6 +82,7 @@ const INDEXES: &str = r"
 CREATE INDEX IF NOT EXISTS tracks_import_seq_idx ON tracks(import_seq);
 CREATE INDEX IF NOT EXISTS tracks_artist_idx ON tracks(artist);
 CREATE INDEX IF NOT EXISTS tracks_album_idx ON tracks(album);
+CREATE INDEX IF NOT EXISTS tracks_album_artist_idx ON tracks(album_artist);
 CREATE INDEX IF NOT EXISTS recents_position_idx ON recents(position);
 ";
 
@@ -510,6 +515,9 @@ struct TrackColumns {
     source_kind: String,
     source_url: Option<String>,
     is_live: i64,
+    album_artist: Option<String>,
+    disc_no: Option<i64>,
+    year: Option<i64>,
 }
 
 fn track_columns(track: &Track) -> TrackColumns {
@@ -529,6 +537,9 @@ fn track_columns(track: &Track) -> TrackColumns {
         source_kind: if track.is_remote() { "remote" } else { "local" }.to_owned(),
         source_url: track.stream_url().map(str::to_owned),
         is_live: i64::from(track.is_live()),
+        album_artist: track.album_artist.clone(),
+        disc_no: track.disc_no.map(i64::from),
+        year: track.year.map(i64::from),
     }
 }
 

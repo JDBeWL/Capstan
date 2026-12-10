@@ -24,6 +24,36 @@ pub struct OpenedCustomStream {
     pub reader: Box<dyn CustomByteStreamReader>,
 }
 
+/// 插件解码器返回的基础音频规格，与 `capstan:decoder@0.3.0` 的 `stream-info` 对齐。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginAudioStreamInfo {
+    pub format: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bit_depth: Option<u8>,
+    pub total_frames: Option<u64>,
+}
+
+/// 插件单次 `decode` 返回的交错 `f32` PCM 块。
+#[derive(Clone, Debug)]
+pub struct PluginDecodedChunk {
+    pub frames: u32,
+    pub interleaved_f32: Vec<f32>,
+    pub is_eof: bool,
+}
+
+/// 单个本地音频文件的隔离解码会话（`capstan:decoder@0.3.0`）。
+/// 每个会话持有独立 `Store` 与只读文件视图，播放、预载与分析线程各自持有，互不抢锁。
+pub trait PluginAudioDecoder: Send {
+    fn info(&self) -> &PluginAudioStreamInfo;
+
+    fn decode(&mut self, max_frames: u32) -> Result<PluginDecodedChunk, CallError>;
+
+    fn seek(&mut self, target_frame: u64) -> Result<u64, CallError>;
+
+    fn close(&mut self);
+}
+
 /// 解析并校验权限后的可播放媒体流。
 pub enum OpenedStream {
     Http(HttpStream),

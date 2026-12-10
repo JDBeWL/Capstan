@@ -1,5 +1,6 @@
 //! 按专辑与艺术家聚合成分组视图，纯函数 `&[Track] -> Vec<AlbumGroup>`。
-//! 专辑只按专辑名分组，不按 `(专辑名, 艺术家)`，真实曲库里 feat. 会把一张专辑拆成十几张。
+//! 专辑按 `(专辑名, 专辑艺术家)` 分组：存在 `album_artist` 时用它隔离同名的不同社团碟，
+//! 缺失时退回纯专辑名——`feat.` 把一张专辑拆成十几张的老问题不会复现。
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -12,10 +13,42 @@ pub const UNKNOWN_ALBUM: &str = "未知专辑";
 pub const UNKNOWN_ARTIST: &str = "未知艺术家";
 pub const VARIOUS_ARTISTS: &str = "群星";
 
+/// 专辑分组的键。`album_artist` 只在存在时参与，缺失时保持纯标题聚合，
+/// 与既有库和单测口径一致。
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AlbumKey {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_artist: Option<String>,
+}
+
+impl AlbumKey {
+    /// 从曲目取键。空白的 `album_artist` 视为缺失。
+    #[must_use]
+    pub fn of(track: &Track) -> Self {
+        Self {
+            title: album_key(track).to_owned(),
+            album_artist: non_empty(track.album_artist.as_deref()).map(ToOwned::to_owned),
+        }
+    }
+
+    /// UI 侧仅持有字段时的等价构造。
+    #[must_use]
+    pub fn from_parts(album: Option<&str>, album_artist: Option<&str>) -> Self {
+        Self {
+            title: album_key_str(album).to_owned(),
+            album_artist: non_empty(album_artist).map(ToOwned::to_owned),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AlbumGroup {
     /// 专辑名，永远非空。无标签曲目归入 [`UNKNOWN_ALBUM`]。
     pub title: String,
+    /// 分组用的专辑艺术家 / 社团名。存在时是同名专辑的隔离键。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_artist: Option<String>,
     /// 组内出现过的艺术家，去重后按首次出现顺序排列。
     pub artists: Vec<String>,
     /// 组内曲目 id。音轨号完整且互不重复时按序号升序，否则与输入一致。
@@ -43,13 +76,48 @@ pub struct ArtistGroup {
 }
 
 impl AlbumGroup {
-    /// 艺术家显示口径。0 位 → 空串，1 位 → 原名，多位 → [`VARIOUS_ARTISTS`]。
+    /// 艺术家显示口径。存在 `album_artist` 时优先完整社团名（不按 `,` / `/` 拆，
+    /// 因为 `Alstroemeria Records, Masayoshi Minoshima` 这类写法里社团本身带逗号）。
+    /// 否则：0 位 → 空串，1 位 → 原名，多位 → [`VARIOUS_ARTISTS`]。
     pub fn display_artist(&self) -> String {
+        if let Some(album_artist) = self.album_artist.as_deref()
+            && !album_artist.trim().is_empty()
+        {
+            return album_artist.to_owned();
+        }
         match self.artists.as_slice() {
             [] => String::new(),
             [only] => only.clone(),
             _ => VARIOUS_ARTISTS.to_string(),
         }
+    }
+
+    /// 分组键。UI 需要给分组做稳定标识或与其它列表对齐时用它。
+    #[must_use]
+    pub fn key(&self) -> AlbumKey {
+        AlbumKey {
+            title: self.title.clone(),
+            album_artist: self.album_artist.clone(),
+        }
+    }
+
+    /// 作用域标识。同名不同社团的专辑必须能各自进入，因此把社团编进同一个字符串：
+    /// 无社团时就是专辑名本身，与旧导航历史完全同形。
+    #[must_use]
+    pub fn scope_key(&self) -> String {
+        album_scope_key(&self.title, self.album_artist.as_deref())
+    }
+
+    /// 组内碟数，供专辑详情标注 `Disc 1/2`。没有 `disc_no` 时记 1 碟。
+    #[must_use]
+    pub fn disc_count(&self, tracks: &[Track]) -> u32 {
+        let ids: HashSet<TrackId> = self.tracks.iter().copied().collect();
+        tracks
+            .iter()
+            .filter(|track| ids.contains(&track.id))
+            .filter_map(|track| track.disc_no)
+            .max()
+            .unwrap_or(1)
     }
 
     pub fn track_count(&self) -> usize {
@@ -116,10 +184,11 @@ trait Accumulate {
             None => *all_durations_known = false,
         }
 
-        // 组内第一首带封面的曲目胜过不带封面的；一首都不带时退回第一首。
-        if tracks.is_empty() || (track.has_cover && !*rep_has_cover) {
+        // 组内第一首带封面（内嵌或外置）的曲目胜过不带封面的；一首都不带时退回第一首。
+        let has_cover = track.has_any_cover();
+        if tracks.is_empty() || (has_cover && !*rep_has_cover) {
             *representative = track.id;
-            *rep_has_cover = track.has_cover;
+            *rep_has_cover = has_cover;
         }
 
         tracks.push(track.id);
@@ -150,20 +219,24 @@ impl Accumulate for ArtistGroup {
     }
 }
 
-/// 按专辑名聚合。结果按专辑名升序，[`UNKNOWN_ALBUM`] 永远在最后。
+/// 按专辑聚合。结果按专辑名升序，[`UNKNOWN_ALBUM`] 永远在最后。
+///
+/// 分组键是 `(专辑名, 专辑艺术家)`：有 `album_artist` 时同名专辑按社团隔离，
+/// 没有时退回纯专辑名，与既有库口径一致。
 pub fn group_by_album(tracks: &[Track]) -> Vec<AlbumGroup> {
-    let mut order: Vec<String> = Vec::new();
-    let mut groups: HashMap<String, AlbumGroup> = HashMap::new();
+    let mut order: Vec<AlbumKey> = Vec::new();
+    let mut groups: HashMap<AlbumKey, AlbumGroup> = HashMap::new();
     // 只在组内名字超过阈值后才建。合辑里艺术家一多，线性去重就退化成平方。
     // 键与名字都借自 `tracks`，不额外复制；值里的 `String` 只在大组才存在。
-    let mut wide_artists: HashMap<&str, HashSet<String>> = HashMap::new();
+    let mut wide_artists: HashMap<AlbumKey, HashSet<String>> = HashMap::new();
 
     for track in tracks {
-        let title = album_key(track);
-        let group = groups.entry(title.to_string()).or_insert_with(|| {
-            order.push(title.to_string());
+        let key = AlbumKey::of(track);
+        let group = groups.entry(key.clone()).or_insert_with(|| {
+            order.push(key.clone());
             AlbumGroup {
-                title: title.to_string(),
+                title: key.title.clone(),
+                album_artist: key.album_artist.clone(),
                 artists: Vec::new(),
                 tracks: Vec::new(),
                 representative: track.id,
@@ -176,7 +249,7 @@ pub fn group_by_album(tracks: &[Track]) -> Vec<AlbumGroup> {
         if let Some(artist) = non_empty(track.artist.as_deref()) {
             if group.artists.len() >= LINEAR_DEDUP_LIMIT {
                 let seen = wide_artists
-                    .entry(title)
+                    .entry(key.clone())
                     .or_insert_with(|| group.artists.iter().cloned().collect());
                 let name = artist.to_string();
                 if seen.insert(name.clone()) {
@@ -194,22 +267,26 @@ pub fn group_by_album(tracks: &[Track]) -> Vec<AlbumGroup> {
     // 因此不需要「取不到就 panic」的兜底。
     let mut result: Vec<AlbumGroup> = order
         .into_iter()
-        .filter_map(|title| groups.remove(&title))
+        .filter_map(|key| groups.remove(&key))
         .collect();
     sort_albums_by_track_no(&mut result, tracks);
     sort_unknown_last(&mut result, |g| g.title.as_str(), UNKNOWN_ALBUM);
     result
 }
 
-/// 专辑内按音轨号排序。只有全组都有编号且互不重复时才重排，因为多碟专辑
-/// 每碟都从 1 开始，没有碟号字段时重排会把两张碟交错，保持输入顺序更安全。
+/// 专辑内按 `(碟号, 音轨号)` 排序。只有全组两列都齐、且 `(碟号, 音轨号)` 组合唯一时才重排；
+/// 否则保持输入顺序——多碟专辑缺碟号时重排会把两张碟交错。
 fn sort_albums_by_track_no(groups: &mut [AlbumGroup], tracks: &[Track]) {
     if !tracks.iter().any(|track| track.track_no.is_some()) {
         return;
     }
-    let numbers: HashMap<TrackId, u32> = tracks
+    let numbers: HashMap<TrackId, (u32, u32)> = tracks
         .iter()
-        .filter_map(|track| track.track_no.map(|no| (track.id, no)))
+        .filter_map(|track| {
+            track
+                .track_no
+                .map(|no| (track.id, (track.disc_no.unwrap_or(1), no)))
+        })
         .collect();
 
     for group in groups {
@@ -286,6 +363,51 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 /// 这首曲目属于哪张专辑，永远非空。UI 筛组内曲目必须与 [`group_by_album`] 用同一套判定。
 pub fn album_key(track: &Track) -> &str {
     album_key_str(track.album.as_deref())
+}
+
+/// 曲目是否属于给定分组键。UI 从分组筛曲目时用它，避免只比标题而把
+/// 不同社团的同名专辑混在一起。
+#[must_use]
+pub fn album_matches(track: &Track, key: &AlbumKey) -> bool {
+    AlbumKey::of(track) == *key
+}
+
+/// 作用域字符串里分隔「专辑名」与「社团名」的控制字符（单元分隔符）。
+/// 标题里不可能出现，因此不必转义。
+pub const ALBUM_SCOPE_SEPARATOR: char = '\u{1f}';
+
+/// 把专辑名与社团名编成一个作用域字符串。无社团时就是专辑名本身，
+/// 与旧导航历史、插件来源的纯标题作用域完全兼容。
+#[must_use]
+pub fn album_scope_key(title: &str, album_artist: Option<&str>) -> String {
+    match non_empty(album_artist) {
+        Some(artist) => format!("{title}{ALBUM_SCOPE_SEPARATOR}{artist}"),
+        None => title.to_owned(),
+    }
+}
+
+/// 拆开作用域字符串。返回 `(专辑名, 可能的社团名)`。
+#[must_use]
+pub fn split_album_scope(scope: &str) -> (&str, Option<&str>) {
+    match scope.split_once(ALBUM_SCOPE_SEPARATOR) {
+        Some((title, artist)) => (title, non_empty(Some(artist))),
+        None => (scope, None),
+    }
+}
+
+/// 曲目是否落在某个专辑作用域里。作用域没带社团时只比标题，
+/// 这样插件来源与旧历史里的纯标题落点仍然能用。
+#[must_use]
+pub fn album_scope_matches(track: &Track, scope: &str) -> bool {
+    let (title, artist) = split_album_scope(scope);
+    if album_key(track) != title {
+        return false;
+    }
+    match artist {
+        Some(artist) => non_empty(track.album_artist.as_deref())
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(artist)),
+        None => true,
+    }
 }
 
 /// 单个专辑名字段的分组键，判定与 [`album_key`] 一致；供 UI 仅持有字段而非整首曲目时使用。

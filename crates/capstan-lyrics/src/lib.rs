@@ -58,4 +58,7 @@ pub use provider::{
     SearchQuery, SourceFormat,
 };
 pub use service::{DynamicSearchResults, LyricProviderRegistry, LyricsService, SearchResults};
-pub use sidecar::{ReplaceMode, write_sidecar, write_sidecar_with};
+pub use sidecar::{
+    ReplaceMode, write_sidecar, write_sidecar_for_track, write_sidecar_for_track_with,
+    write_sidecar_with,
+};

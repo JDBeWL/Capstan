@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
@@ -10,12 +12,19 @@ use crate::track::{FileStamp, Track, TrackId};
 /// 扫得到的音频扩展名。进这一份只代表「这是个音频文件」，能不能播见 [`UNSUPPORTED_EXTENSIONS`]。
 pub const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "wav", "wave", "ogg", "oga", "opus", "m4a", "m4b", "aac", "mp4", "aiff", "aif",
-    "alac", "wma", "mka", "ape", "wv",
+    "alac", "wma", "mka", "ape", "wv", "tta", "tak",
 ];
 
+/// 扫得到的歌本扩展名。
+pub const CUE_EXTENSION: &str = "cue";
+
 /// 引擎解不出声的扩展名。标签、时长、采样率都读得到，但没有解码器，入库后点播放只会报错。
-/// 只剩 wma；APE / `WavPack` / Opus 已有专门解码器（`capstan-audio` 的 `decode` 模块）。
-pub const UNSUPPORTED_EXTENSIONS: &[&str] = &["wma"];
+/// WMA 没有任何路线；`tak` 需要用户安装 `capstan-plugin-tak` 解码插件，
+/// 未安装时置灰并给出引导文案，见 [`needs_decoder_plugin`]。
+pub const UNSUPPORTED_EXTENSIONS: &[&str] = &["wma", "tak"];
+
+/// 只有装上外部解码插件才可播的扩展名，以及引导文案里点名的解码器。
+const PLUGIN_DECODABLE: [(&str, &str); 1] = [("tak", "TAK")];
 
 /// 判定魔数需读取的字节数。最长签名为 Ogg 偏移 28 处的 `OpusHead`，需容纳至此，故 ≥ 36；
 /// 32 会将其截断为 4 字节前缀，永远无法匹配。
@@ -39,6 +48,10 @@ pub enum Signature {
     Opus,
     /// ASF 容器，WMA 各版本都在里面。
     Wma,
+    /// True Audio（`TTA1`），内置纯 Rust 解码器。
+    Tta,
+    /// TAK（`tBaK`），需要 `capstan-plugin-tak` 外部解码插件。
+    Tak,
 }
 
 impl Signature {
@@ -49,6 +62,8 @@ impl Signature {
             Self::WavPack => "WavPack",
             Self::Opus => "Opus",
             Self::Wma => "WMA / ASF",
+            Self::Tta => "TTA",
+            Self::Tak => "TAK",
         }
     }
 }
@@ -59,6 +74,12 @@ pub fn signature_of(head: &[u8]) -> Option<Signature> {
     }
     if head.starts_with(b"wvpk") {
         return Some(Signature::WavPack);
+    }
+    if head.starts_with(b"TTA1") {
+        return Some(Signature::Tta);
+    }
+    if head.starts_with(b"tBaK") {
+        return Some(Signature::Tak);
     }
     if head.starts_with(&ASF_HEADER_GUID) {
         return Some(Signature::Wma);
@@ -71,6 +92,43 @@ pub fn signature_of(head: &[u8]) -> Option<Signature> {
         return Some(Signature::Opus);
     }
     None
+}
+
+/// `ID3v2` 头长度（含 10 字节头，不含可选 footer）。
+/// `10 + syncsafe(size) [+ 10 footer]`。头不完整或长度字段非法时返回 `None`。
+fn id3v2_len(head: &[u8]) -> Option<u64> {
+    if head.len() < 10 || !head.starts_with(b"ID3") {
+        return None;
+    }
+    let flags = head[5];
+    // syncsafe：每字节只用低 7 位。
+    let size = head
+        .get(6..10)?
+        .iter()
+        .fold(0u64, |acc, byte| (acc << 7) | u64::from(byte & 0x7f));
+    let footer = u64::from(flags & 0x10 != 0) * 10;
+    Some(10 + size + footer)
+}
+
+/// 读文件头识别格式；前 3 字节是 `ID3` 时按 `ID3v2` 头跳过标签再读魔数。
+///
+/// TLMC 的 `.tta` 常在 `TTA1` 之前挂一整块 ID3v2（含封面）。不跳过的话，
+/// 签名探测拿到的永远是 `ID3`，文件会被丢给通用引擎并按 MP3 帧同步放出噪声。
+pub fn probe_file_signature(path: &Path) -> std::io::Result<Option<Signature>> {
+    let mut file = File::open(path)?;
+    let mut prefix = [0u8; 10];
+    let read = file.read(&mut prefix)?;
+    let head = &prefix[..read];
+    let skip = id3v2_len(head).unwrap_or(0);
+    if skip > 0 {
+        file.seek(SeekFrom::Start(skip))?;
+    } else {
+        file.seek(SeekFrom::Start(0))?;
+    }
+    let mut head = vec![0u8; SIGNATURE_PROBE_LEN];
+    let read = file.read(&mut head)?;
+    head.truncate(read);
+    Ok(signature_of(&head))
 }
 
 fn has_extension(ext: &str, list: &[&str]) -> bool {
@@ -86,6 +144,69 @@ pub fn is_audio_extension(ext: &str) -> bool {
 /// 能进曲库的都已经被 [`AUDIO_EXTENSIONS`] 筛过一遍，这里只负责挑出已知解不了的那几个。
 pub fn is_decodable_extension(ext: &str) -> bool {
     !has_extension(ext, UNSUPPORTED_EXTENSIONS)
+}
+
+/// 扩展名是否只有装上外部解码插件才可播（当前只有 `tak`）。
+pub fn needs_decoder_plugin(ext: &str) -> bool {
+    PLUGIN_DECODABLE
+        .iter()
+        .any(|(known, _)| known.eq_ignore_ascii_case(ext))
+}
+
+/// 进程级的「插件能解的格式」集合。
+///
+/// 可播性判定散落在列表行、队列、首页、分析入口等十几处，逐处传参会让调用链全部改签名。
+/// 插件启停本来就是进程级状态，放在这里比穿参更诚实；读路径只是一次 `RwLock` 读。
+fn plugin_decodable_slot() -> &'static std::sync::RwLock<HashSet<String>> {
+    static SLOT: std::sync::OnceLock<std::sync::RwLock<HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::RwLock::new(HashSet::new()))
+}
+
+/// 由装配层在插件启用/停用后刷新。空集合表示没有任何解码插件可用。
+pub fn install_plugin_decodable(formats: impl IntoIterator<Item = String>) {
+    if let Ok(mut slot) = plugin_decodable_slot().write() {
+        *slot = formats
+            .into_iter()
+            .map(|format| format.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|format| !format.is_empty())
+            .collect();
+    }
+}
+
+/// 扩展名是否由已启用的解码插件覆盖。
+#[must_use]
+pub fn is_plugin_decodable(ext: &str) -> bool {
+    plugin_decodable_slot()
+        .read()
+        .is_ok_and(|slot| slot.contains(&ext.to_ascii_lowercase()))
+}
+
+/// 当前已启用的插件解码格式快照，供测试与日志使用。
+#[must_use]
+pub fn plugin_decodable_snapshot() -> HashSet<String> {
+    plugin_decodable_slot()
+        .read()
+        .map(|slot| slot.clone())
+        .unwrap_or_default()
+}
+
+/// 引导文案里点名的解码器名。未收录的扩展名回退为常见写法的大写形式。
+pub fn decoder_plugin_label(ext: &str) -> String {
+    PLUGIN_DECODABLE
+        .iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(ext))
+        .map_or_else(
+            || ext.to_ascii_uppercase(),
+            |(_, label)| (*label).to_owned(),
+        )
+}
+
+/// 扩展名是不是歌本文件。
+pub fn is_cue_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(CUE_EXTENSION))
 }
 
 pub fn is_audio_file(path: &Path) -> bool {
@@ -143,16 +264,120 @@ where
     scan_into_tracks_with(paths, chunk, ScanContext::default(), on_chunk)
 }
 
+/// 一次扫描的输入清单：未被 `.cue` 认领的音频文件、歌本文件，以及被认领的音频路径。
+///
+/// 认领必须在扫描前算清楚：一份 `.cue` 与其镜像音频是两个文件，但只应产出 N 条子轨，
+/// 不能再额外产出「整轨」那一首。
+#[derive(Clone, Debug, Default)]
+pub struct ScanPlan {
+    pub audio: Vec<PathBuf>,
+    pub cues: Vec<PathBuf>,
+    /// 已被有效 `.cue` 认领的音频文件（绝对路径）。
+    pub claimed: HashSet<PathBuf>,
+}
+
+/// 目录级扫描清单。单次 `WalkDir` 同时收集音频与 `.cue`，按文件父目录分组后解析歌本。
+///
+/// `.cue` 与音频的配对用同一套四级容错匹配（见 [`crate::cue::resolve_audio`]），
+/// 认领成功的音频从 [`ScanPlan::audio`] 里剔除。孤儿 `.cue`（解压了歌本却没音频）
+/// 只记日志，不进曲库。
+#[must_use]
+pub fn plan_scan(inputs: &[PathBuf], recursive: bool) -> ScanPlan {
+    let mut audio: Vec<PathBuf> = Vec::new();
+    let mut cues: Vec<PathBuf> = Vec::new();
+    let depth = if recursive { usize::MAX } else { 1 };
+
+    for input in inputs {
+        let input = &absolute(input);
+        if input.is_dir() {
+            for entry in WalkDir::new(input)
+                .follow_links(false)
+                .max_depth(depth)
+                .into_iter()
+                .filter_map(Result::ok)
+            {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let path = entry.into_path();
+                if is_audio_file(&path) {
+                    audio.push(path);
+                } else if is_cue_file(&path) {
+                    cues.push(path);
+                }
+            }
+        } else if input.is_file() {
+            if is_audio_file(input) {
+                audio.push(input.clone());
+            } else if is_cue_file(input) {
+                cues.push(input.clone());
+            }
+        }
+    }
+
+    audio.sort();
+    audio.dedup();
+    cues.sort();
+    cues.dedup();
+
+    let mut claimed: HashSet<PathBuf> = HashSet::new();
+    for cue in &cues {
+        let Ok(sheet) = crate::cue::read(cue) else {
+            continue;
+        };
+        // 只有能展开出子轨的歌本才算认领。坏歌本不得把音频从曲库里藏起来。
+        let entries = crate::cue::expand(cue, &sheet);
+        if entries.is_empty() {
+            log::debug!("跳过无法展开的歌本：{}", cue.display());
+            continue;
+        }
+        for entry in entries {
+            claimed.insert(entry.audio);
+        }
+    }
+
+    audio.retain(|path| !claimed.contains(path));
+    ScanPlan {
+        audio,
+        cues,
+        claimed,
+    }
+}
+
 /// 扫描时用得上的三份外部信息。
 #[derive(Clone, Copy, Default)]
 pub struct ScanContext<'a> {
     /// 库内已有的艺术家名单，名字对得上时文件名推断的方向会稳得多。
     pub known_artists: Option<&'a HashSet<String>>,
-    /// 已在库的曲目及其文件指纹。指纹没变的整段跳过，不再解析标签。
-    pub cached: Option<&'a HashMap<TrackId, FileStamp>>,
+    /// 已在库的曲目及其指纹。指纹没变的整段跳过，不再解析标签。
+    pub cached: Option<&'a HashMap<TrackId, CachedStamp>>,
     /// 全目录重复段统计，见 [`sibling_index`]。调用方预切路径分批调用时注入，
     /// 不注入则按本次调用的 paths 自算，预切片或只传新增文件都会割裂同目录信号。
     pub siblings: Option<&'a HashMap<PathBuf, Siblings>>,
+}
+
+/// 一条已入库曲目的指纹组合。CUE 子轨要同时比对音频与 `.cue`：
+/// 只改歌本、音频一个字节没动，也必须刷新。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CachedStamp {
+    pub audio: FileStamp,
+    /// 子轨所属 `.cue` 的指纹；非 CUE 曲目为 `None`。
+    pub cue: Option<FileStamp>,
+}
+
+impl CachedStamp {
+    /// 与磁盘现值比对。任一侧指纹缺失都视为「变了」，宁可多读一遍。
+    #[must_use]
+    pub fn matches(&self, audio: &FileStamp, cue: Option<&FileStamp>) -> bool {
+        if !self.audio.matches(audio) {
+            return false;
+        }
+        match (self.cue.as_ref(), cue) {
+            (None, None) => true,
+            (Some(cached), Some(current)) => cached.matches(current),
+            _ => false,
+        }
+    }
 }
 
 /// 见 [`scan_into_tracks`]。返回实际读取的曲目数，与扫描到的文件数不是一回事。
@@ -185,7 +410,7 @@ where
         let untouched = scan
             .cached
             .and_then(|cached| cached.get(&TrackId::from_path(&path)))
-            .is_some_and(|stamp| stamp.matches(&FileStamp::of(&path)));
+            .is_some_and(|cached| cached.matches(&FileStamp::of(&path), None));
         if untouched {
             continue;
         }
@@ -208,6 +433,88 @@ where
         on_chunk(buffer);
     }
 
+    total
+}
+
+/// 按 [`ScanPlan`] 扫描：先展开歌本，再收剩余音频。
+///
+/// * 外置 `.cue` 认领的音频不再产出整轨那一首；
+/// * 未被认领的音频先尝试内嵌 `CUESHEET`，没有才按单文件读；
+/// * 每首产出前比对 `(音频指纹, cue 指纹)`，都没变就跳过。
+///
+/// 返回实际读出的曲目数。
+#[allow(clippy::implicit_hasher)]
+pub fn scan_plan_into_tracks_with<F>(
+    plan: &ScanPlan,
+    chunk: usize,
+    scan: ScanContext<'_>,
+    mut on_chunk: F,
+) -> usize
+where
+    F: FnMut(Vec<Track>),
+{
+    let chunk = chunk.max(1);
+    let mut buffer = Vec::with_capacity(chunk);
+    let mut total = 0usize;
+
+    let mut sink = |tracks: Vec<Track>, buffer: &mut Vec<Track>, total: &mut usize| {
+        for track in tracks {
+            if let Some(cached) = scan.cached.and_then(|cached| cached.get(&track.id)) {
+                let cue_stamp = track.source.cue_stamp();
+                if cached.matches(&track.stamp, cue_stamp.as_ref()) {
+                    continue;
+                }
+            }
+            buffer.push(track);
+            *total += 1;
+            if buffer.len() >= chunk {
+                on_chunk(std::mem::take(buffer));
+                buffer.reserve(chunk);
+            }
+        }
+    };
+
+    // 歌本先扫：同一目录的 `.cue` 有时比音频还多，先让它们占好位置。
+    for cue in &plan.cues {
+        let folder = FolderContext {
+            known_artists: scan.known_artists,
+            siblings: scan.siblings.and_then(|index| index.get(parent_of(cue))),
+        };
+        let tracks = crate::metadata::read_cue_tracks(cue, &folder);
+        if tracks.is_empty() {
+            // 孤儿或畸形歌本：音频回退为普通单文件，不在这里报错。
+            log::debug!("歌本未能展开出子轨：{}", cue.display());
+            continue;
+        }
+        sink(tracks, &mut buffer, &mut total);
+    }
+
+    for path in &plan.audio {
+        // 已缓存且未变动的单轨文件无需再扫内嵌 `CUESHEET`，避免重扫时重复打开大量普通 FLAC。
+        let untouched = scan
+            .cached
+            .and_then(|cached| cached.get(&TrackId::from_path(path)))
+            .is_some_and(|cached| cached.matches(&FileStamp::of(path), None));
+        if untouched {
+            continue;
+        }
+        let folder = FolderContext {
+            known_artists: scan.known_artists,
+            siblings: scan.siblings.and_then(|index| index.get(parent_of(path))),
+        };
+        // 内嵌 `CUESHEET` 优先于「整轨一首」，但低于外置 `.cue`（已被 `plan.claimed` 剔除）。
+        let embedded = crate::metadata::read_embedded_cue_tracks(path, &folder);
+        if !embedded.is_empty() {
+            sink(embedded, &mut buffer, &mut total);
+            continue;
+        }
+        let track = read_track_in(path, &folder).unwrap_or_else(|_| infer(path, &folder));
+        sink(vec![track], &mut buffer, &mut total);
+    }
+
+    if !buffer.is_empty() {
+        on_chunk(buffer);
+    }
     total
 }
 
@@ -271,7 +578,7 @@ mod tests {
     fn the_unsupported_set_matches_what_the_engine_lacks() {
         assert_eq!(
             UNSUPPORTED_EXTENSIONS,
-            &["wma"],
+            &["wma", "tak"],
             "改这张表之前先确认解码链路（见 UNSUPPORTED_EXTENSIONS 的文档）。\
              新增解码器后要同时把它从这里去掉"
         );
@@ -405,9 +712,17 @@ mod tests {
         for path in &paths {
             std::fs::write(path, wav_bytes()).expect("写复现 WAV");
         }
-        let cached: HashMap<TrackId, FileStamp> = paths[..2]
+        let cached: HashMap<TrackId, CachedStamp> = paths[..2]
             .iter()
-            .map(|path| (TrackId::from_path(path), FileStamp::of(path)))
+            .map(|path| {
+                (
+                    TrackId::from_path(path),
+                    CachedStamp {
+                        audio: FileStamp::of(path),
+                        cue: None,
+                    },
+                )
+            })
             .collect();
 
         let mut whole = Vec::new();
@@ -573,10 +888,20 @@ mod tests {
         scan_into_tracks(vec![file.clone()], 8, |chunk| first.extend(chunk));
         assert_eq!(first.len(), 1);
 
-        let cached: HashMap<TrackId, FileStamp> =
-            first.iter().map(|track| (track.id, track.stamp)).collect();
+        let cached: HashMap<TrackId, CachedStamp> = first
+            .iter()
+            .map(|track| {
+                (
+                    track.id,
+                    CachedStamp {
+                        audio: track.stamp,
+                        cue: None,
+                    },
+                )
+            })
+            .collect();
         assert!(
-            cached.values().any(|stamp| stamp.modified.is_some()),
+            cached.values().any(|stamp| stamp.audio.modified.is_some()),
             "文件在就应当记下时间戳"
         );
 

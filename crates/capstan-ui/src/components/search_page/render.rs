@@ -265,7 +265,8 @@ impl SearchPage {
 
     /// 浏览列表的一行，依次为编号、名称与数量。
     fn browse_row(&self, index: usize, group: &AlbumGroup) -> AnyElement {
-        let title = group.title.clone();
+        // 作用域带上社团名，同名不同社团的专辑才能各自进入。
+        let album_scope = group.scope_key();
         let id = group.representative;
         let library = self.library.clone();
         let shell = self.shell.clone();
@@ -289,12 +290,12 @@ impl SearchPage {
             .hover(|style| style.bg(theme::hover()))
             .tooltip(crate::common::tooltip::builder(group.title.clone()))
             .on_click({
-                let title = title.clone();
+                let album_scope = album_scope.clone();
                 let library = library.clone();
                 let shell = shell.clone();
                 move |_, _, cx| {
                     crate::shell::enter_scope_from_here(
-                        Scope::Album(title.clone()),
+                        Scope::Album(album_scope.clone()),
                         &shell,
                         &library,
                         cx,
@@ -332,10 +333,10 @@ impl SearchPage {
                 self.library.clone(),
                 crate::common::menu::GroupKind::Album,
                 id,
-                title.clone(),
+                album_scope.clone(),
                 Rc::new(move |cx: &mut App| {
                     crate::shell::enter_scope_from_here(
-                        Scope::Album(title.clone()),
+                        Scope::Album(album_scope.clone()),
                         &shell,
                         &library,
                         cx,
@@ -841,7 +842,7 @@ impl SearchPage {
         );
         let library = self.library.clone();
         let shell = self.shell.clone();
-        let name = row.name.clone();
+        let scope_key = row.scope_key.clone();
         let group_id = row.id;
         let tip = if row.meta.is_empty() {
             row.name.clone()
@@ -865,12 +866,12 @@ impl SearchPage {
             .on_click({
                 let library = library.clone();
                 let shell = shell.clone();
-                let name = name.clone();
+                let scope_key = scope_key.clone();
                 move |_, _, cx| {
                     let scope = if is_artist {
-                        Scope::Artist(name.clone())
+                        Scope::Artist(scope_key.clone())
                     } else {
-                        Scope::Album(name.clone())
+                        Scope::Album(scope_key.clone())
                     };
                     crate::shell::enter_scope_from_here(scope, &shell, &library, cx);
                 }
@@ -909,12 +910,12 @@ impl SearchPage {
                     crate::common::menu::GroupKind::Album
                 },
                 group_id,
-                name.clone(),
+                scope_key.clone(),
                 Rc::new(move |cx: &mut App| {
                     let scope = if is_artist {
-                        Scope::Artist(name.clone())
+                        Scope::Artist(scope_key.clone())
                     } else {
-                        Scope::Album(name.clone())
+                        Scope::Album(scope_key.clone())
                     };
                     crate::shell::enter_scope_from_here(scope, &shell, &library, cx);
                 }),
@@ -926,6 +927,7 @@ impl SearchPage {
 struct MiniRow {
     id: TrackId,
     name: String,
+    scope_key: String,
     meta: String,
     is_artist: bool,
 }
@@ -935,6 +937,7 @@ impl MiniRow {
         Self {
             id: group.representative,
             name: group.name.clone(),
+            scope_key: group.name.clone(),
             meta: format!("{} 张专辑", group.album_count()),
             is_artist: true,
         }
@@ -950,6 +953,7 @@ impl MiniRow {
         Self {
             id: group.representative,
             name: group.title.clone(),
+            scope_key: group.scope_key(),
             meta,
             is_artist: false,
         }

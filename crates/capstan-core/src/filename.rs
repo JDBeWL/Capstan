@@ -737,6 +737,12 @@ fn is_generic_dir(name: &str) -> bool {
 /// 「第几张碟」这类中间层。`Disc 1`、`CD2`、`Vol.1`。它们既不是专辑也不是艺术家，
 /// 推断目录提示时要跨过去。
 fn is_part_dir(name: &str) -> bool {
+    part_number(name).is_some()
+}
+
+/// 从 `Disc 1` / `CD2` / `Vol.1` / `Part 2` 里取碟号。
+#[must_use]
+pub fn part_number(name: &str) -> Option<u32> {
     let folded: String = name
         .chars()
         .filter(|ch| !ch.is_whitespace() && *ch != '.' && *ch != '_' && *ch != '-')
@@ -745,11 +751,153 @@ fn is_part_dir(name: &str) -> bool {
 
     ["disc", "disk", "cd", "vol", "volume", "part"]
         .iter()
-        .any(|prefix| {
-            folded
-                .strip_prefix(prefix)
-                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit()))
+        .find_map(|prefix| {
+            folded.strip_prefix(prefix).and_then(|rest| {
+                (!rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit()))
+                    .then(|| rest.parse::<u32>().ok())
+                    .flatten()
+                    .filter(|number| *number > 0)
+            })
         })
+}
+
+/// TLMC 目录命名给出的额外线索，与 [`DirHints`] 分开。
+///
+/// 东方同人碟的目录通常是 `[社团] 专辑 (YYYY.MM.DD)(tta+cue)`，
+/// 社团名与发行年份都在目录名里而不在标签里。把它们取出来，才能：
+/// * 用社团隔离不同社团的同名专辑（`BEST` / `SELECTION` 满天飞）；
+/// * 按发行年份排序；
+/// * 在多碟目录里按 `Disc 1` / `CD2` 拿到碟号。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TlmcHints {
+    /// 目录名剥掉 `[...]` 后的专辑名；不是 TLMC 命名时为 `None`，调用方保留原值。
+    pub album: Option<String>,
+    /// 方括号里的社团名。
+    pub album_artist: Option<String>,
+    pub disc_no: Option<u32>,
+    pub year: Option<u16>,
+}
+
+/// 从路径推断 TLMC 线索。只认「括号里带日期」或「以方括号开头」这两种典型写法，
+/// 普通中文/西文曲库目录不会被改动。
+#[must_use]
+pub fn tlmc_hints(path: &Path) -> TlmcHints {
+    let mut hints = TlmcHints::default();
+    let mut album_dir: Option<&str> = None;
+    let mut cursor = path.parent();
+    while let Some(dir) = cursor {
+        let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+            cursor = dir.parent();
+            continue;
+        };
+        if is_generic_dir(name) {
+            break;
+        }
+        if let Some(number) = part_number(name) {
+            if hints.disc_no.is_none() {
+                hints.disc_no = Some(number);
+            }
+            cursor = dir.parent();
+            continue;
+        }
+        if album_dir.is_none() {
+            album_dir = Some(name);
+        } else if hints.album_artist.is_none() {
+            hints.album_artist = circle_of(name);
+        }
+        if hints.year.is_none() {
+            hints.year = year_of(name);
+        }
+        cursor = dir.parent();
+    }
+
+    if let Some(name) = album_dir {
+        if hints.year.is_none() {
+            hints.year = year_of(name);
+        }
+        if hints.album_artist.is_none() {
+            hints.album_artist = circle_of(name);
+        }
+        if is_tlmc_shaped(name) {
+            let cleaned = strip_tlmc_noise(name);
+            if !cleaned.is_empty() && cleaned != name {
+                hints.album = Some(cleaned);
+            }
+        }
+    }
+    hints
+}
+
+/// 像不像 TLMC 命名：以方括号开头，或括号里带四位年份。
+fn is_tlmc_shaped(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.starts_with('[') || year_of(trimmed).is_some()
+}
+
+/// 方括号里的社团名。`[Alstroemeria Records] EXSERENS` → `Alstroemeria Records`。
+fn circle_of(name: &str) -> Option<String> {
+    let trimmed = name.trim_start();
+    let rest = trimmed.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let circle = rest.get(..end)?.trim();
+    (!circle.is_empty() && !circle.chars().all(|ch| ch.is_ascii_digit())).then(|| circle.to_owned())
+}
+
+/// 目录名里的四位年份。`(2007.08.17)` / `[2007]` / `2007` 都认。
+fn year_of(name: &str) -> Option<u16> {
+    let chars: Vec<char> = name.chars().collect();
+    for index in 0..chars.len().saturating_sub(3) {
+        let window: String = chars[index..index + 4].iter().collect();
+        if !window.chars().all(|ch| ch.is_ascii_digit()) {
+            continue;
+        }
+        if !window.starts_with('1') && !window.starts_with('2') {
+            continue;
+        }
+        // 前面紧跟数字说明是更长的编号的一部分。
+        if index > 0 && chars[index - 1].is_ascii_digit() {
+            continue;
+        }
+        if let Ok(year) = window.parse::<u16>()
+            && (1970..=2100).contains(&year)
+        {
+            return Some(year);
+        }
+    }
+    None
+}
+
+/// 剥掉 `[社团]` 前缀与 `(2007.08.17)(tta+cue)` 这类元信息后缀。
+fn strip_tlmc_noise(name: &str) -> String {
+    let mut rest = name.trim();
+    while let Some(stripped) = rest.strip_prefix('[') {
+        let Some(end) = stripped.find(']') else {
+            break;
+        };
+        rest = stripped.get(end + 1..).unwrap_or("").trim();
+    }
+    // 反复剥尾部括号组，直到不再变化；组内含字母/数字/点/加号都视为元信息，
+    // 只有像标题的括号（中文/日文正文）才保留。
+    loop {
+        let trimmed = rest.trim_end();
+        let Some(open) = trimmed.rfind('(') else {
+            break;
+        };
+        let Some(inner) = trimmed
+            .get(open + 1..)
+            .and_then(|tail| tail.strip_suffix(')'))
+        else {
+            break;
+        };
+        let noise = inner
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '+' | '-' | '_' | ' '));
+        if !noise || inner.trim().is_empty() {
+            break;
+        }
+        rest = trimmed.get(..open).unwrap_or("").trim_end();
+    }
+    rest.to_owned()
 }
 
 #[cfg(test)]

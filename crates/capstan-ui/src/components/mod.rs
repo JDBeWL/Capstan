@@ -90,6 +90,11 @@ pub(crate) fn card_play_button(
     kind: NavSection,
 ) -> AnyElement {
     let play_name = title.to_owned();
+    let display_title = if kind == NavSection::Albums {
+        capstan_core::split_album_scope(title).0
+    } else {
+        title
+    };
     let library = library.clone();
     let interactive = play_badge_visual(38.)
         .id(el_id)
@@ -109,8 +114,8 @@ pub(crate) fn card_play_button(
                 _ => library.activate_artist(&play_name, track_id, cx),
             });
         })
-        .tooltip(tooltip::builder(format!("播放《{title}》")))
-        .aria_label(format!("播放《{title}》"));
+        .tooltip(tooltip::builder(format!("播放《{display_title}》")))
+        .aria_label(format!("播放《{display_title}》"));
 
     // 默认风格的卡片播放键一直是盖在封面正中，其余主题放在右下角。
     if theme::is_plain() {

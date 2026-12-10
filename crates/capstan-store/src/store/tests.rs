@@ -139,7 +139,7 @@ fn schema_v2_migrates_a_v1_tracks_table() {
         .connection()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -437,6 +437,10 @@ fn track(path: &str) -> Track {
         sources: FieldSources::default(),
         stamp: FileStamp::default(),
         bpm_tag: None,
+        album_artist: None,
+        disc_no: None,
+        year: None,
+        external_cover: None,
     }
 }
 

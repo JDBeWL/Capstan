@@ -23,7 +23,10 @@ mod thread;
 
 pub use backend::{AudioBackend, BackendNotice};
 pub use command::PlayerCommand;
-pub use decode::{LockFreeSource, RubatoResampleSource, SymphoniaDecoder, TrackDecoder, WhenEmpty};
+pub use decode::{
+    ExternalAudioSource, ExternalDecoderFactory, LockFreeSource, RubatoResampleSource,
+    SymphoniaDecoder, TrackDecoder, TrackRange, WhenEmpty,
+};
 pub use device::AudioDeviceInfo;
 pub use error::{AudioError, Result};
 pub use event::{

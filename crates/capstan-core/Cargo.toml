@@ -1,6 +1,6 @@
 [package]
 name = "capstan-core"
-version = "0.7.7"
+version = "0.8.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -10,9 +10,13 @@ description = "Domain model for Capstan: tracks, playlists and directory scannin
 serde = { workspace = true }
 thiserror = { workspace = true }
 walkdir = { workspace = true }
+log = { workspace = true }
 lofty = "0.25"
 # 只服务于 `.lrc`：中文发行里 GBK/GB18030 编码的歌词文件仍常见
 encoding_rs = "0.8"
+# `.cue` 歌本的编码检测。日文 EAC 抓轨几乎全是 Shift-JIS，GB18030 / BIG5 也常见。
+# 与 encoding_rs 同作者，MIT OR Apache-2.0，零 unsafe。
+chardetng = "1"
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }

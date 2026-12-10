@@ -2,6 +2,7 @@
 // 防止 Windows 下的 panic 弹窗阻断日志收集，并在 release 下关闭命令行窗口。
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
+mod external_decoder;
 mod keymap;
 mod single_instance;
 
@@ -122,9 +123,17 @@ fn main() {
             safe_mode,
             wasm_backend,
         ) {
-            Ok(manager) => Some(Arc::new(manager)),
+            Ok(manager) => {
+                // 把解码插件支持的格式同步给曲库，并向音频引擎注入外部解码器工厂：
+                // `.tak` 等格式借此无缝走完 CUE 切分、精准跳转与离线分析。
+                manager.sync_decoder_formats();
+                let manager = Arc::new(manager);
+                external_decoder::install(Arc::clone(&manager));
+                Some(manager)
+            }
             Err(err) => {
                 log::error!("初始化插件宿主失败（降级为仅本地模式）：{err}");
+                capstan_audio::decode::external::uninstall();
                 None
             }
         };

@@ -428,7 +428,15 @@ impl AudioThread {
                         PlaybackState::Paused
                     },
                 );
-                let _ = self.events.send(PlayerEvent::Loaded { path, duration });
+                let track_id = self
+                    .current
+                    .as_ref()
+                    .and_then(crate::net::MediaInput::track_id);
+                let _ = self.events.send(PlayerEvent::Loaded {
+                    path,
+                    track_id,
+                    duration,
+                });
                 self.poll_active_download();
                 self.emit_state();
                 self.announce_output();
@@ -517,6 +525,10 @@ impl AudioThread {
                         );
                         let _ = self.events.send(PlayerEvent::Loaded {
                             path: path.clone(),
+                            track_id: self
+                                .current
+                                .as_ref()
+                                .and_then(crate::net::MediaInput::track_id),
                             duration,
                         });
                         // 若后台仍在渐进下载，立即推送当前已缓冲比例供进度条渲染底轨。
@@ -649,6 +661,7 @@ impl AudioThread {
                     }
                 };
                 let from_start = from.start;
+                let from_track_id = from.track_id;
                 let outcome = self
                     .backend()
                     .map(|backend| backend.preview_mix_prepared(from, to, &plan));
@@ -665,6 +678,7 @@ impl AudioThread {
                             .begin_track(from_start, duration, PlaybackState::Playing);
                         let _ = self.events.send(PlayerEvent::Loaded {
                             path: from_path,
+                            track_id: from_track_id,
                             duration,
                         });
                         self.emit_state();
@@ -1305,6 +1319,7 @@ impl AudioThread {
                             .begin_track(from_start, duration, PlaybackState::Playing);
                         let _ = self.events.send(PlayerEvent::Loaded {
                             path: from,
+                            track_id: None,
                             duration,
                         });
                         self.emit_state();
@@ -1608,6 +1623,7 @@ impl AudioThread {
                 }
                 BackendNotice::Advanced {
                     path,
+                    track_id,
                     duration,
                     start,
                     download,
@@ -1648,6 +1664,7 @@ impl AudioThread {
                     self.snapshot.begin_track(start, duration, state);
                     let _ = self.events.send(PlayerEvent::TrackStarted {
                         path,
+                        track_id,
                         duration,
                         start,
                     });

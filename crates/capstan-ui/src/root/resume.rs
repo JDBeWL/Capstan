@@ -40,7 +40,7 @@ pub(super) fn save_resume(
     if track.is_remote() || track.path.as_os_str().is_empty() {
         return;
     }
-    crate::resume::Resume::new(track.path.clone(), position_ms).save();
+    crate::resume::Resume::for_track(track, position_ms).save();
 }
 
 /// 启动时把上次退出前的插件播放队列装回内存（不混入本地曲库、不覆盖本地 `queue.json`）。
@@ -137,12 +137,18 @@ pub(super) fn restore_resume(
         return;
     }
 
-    let track = library
-        .read(cx)
-        .tracks()
-        .iter()
-        .find(|track| track.path == resume.path)
-        .cloned();
+    // 优先按 `storage_key` 定位：同一镜像的十几条 CUE 子轨共用一个路径，只比路径会永远
+    // 恢复到第一轨。旧存档没有该字段时才退回按路径匹配。
+    let track = {
+        let library = library.read(cx);
+        let tracks = library.tracks();
+        resume
+            .storage_key
+            .as_deref()
+            .and_then(|key| tracks.iter().find(|track| track.storage_key() == key))
+            .or_else(|| tracks.iter().find(|track| track.path == resume.path))
+            .cloned()
+    };
     let Some(track) = track else {
         // 文件被移走或改名，这条记录留着也没用了。
         crate::resume::Resume::clear();

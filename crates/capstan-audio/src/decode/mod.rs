@@ -6,23 +6,29 @@ mod clip;
 mod convert;
 mod decoder;
 mod dsp;
+pub mod external;
 mod fade;
 mod gapless;
 mod opus;
 mod resample;
+mod slice;
 mod source;
 mod track;
+mod tta;
 mod wavpack;
 
 pub use clip::SoftClip;
 pub use convert::ChannelConvertSource;
 pub use decoder::SymphoniaDecoder;
 pub use dsp::LfeConfig;
+pub use external::{ExternalAudioSource, ExternalDecoderFactory};
 pub use fade::{GainControl, GainRamp};
 pub use gapless::{
     GaplessSource, GaplessSource as MixSource, GaplessState, NextSlot, Segment, SegmentBoundary,
     new_slot,
 };
 pub use resample::RubatoResampleSource;
+pub use slice::{SliceDecoder, TrackRange, samples_in};
 pub use source::{LockFreeSource, WhenEmpty};
 pub use track::TrackDecoder;
+pub use tta::TtaSource;

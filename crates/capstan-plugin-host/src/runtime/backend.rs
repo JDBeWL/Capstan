@@ -8,7 +8,7 @@ use crate::config::PluginConfig;
 use crate::http::HttpLimits;
 use crate::plugin::LoadedPlugin;
 
-use super::media::OpenedStream;
+use super::media::{OpenedStream, PluginAudioDecoder};
 use super::model::{PluginLyricDocument, SecretChangeHook, StreamFailureHook};
 
 /// 一次插件调用的宿主侧上下文。后端据此打开隔离 Store、挂载权限门控与配置。
@@ -222,5 +222,15 @@ pub trait PluginRuntimeBackend: Send + Sync {
         _payload_json: &str,
     ) -> Result<(), CallError> {
         Ok(())
+    }
+
+    /// 打开一份本地音频文件的插件解码会话（`capstan:decoder@0.3.0`）。
+    /// 宿主只把单个文件以只读 `host-media-io` 绑定进会话，插件拿不到路径也无法枚举目录。
+    fn open_audio_decoder(
+        &self,
+        _call: &PluginCall<'_>,
+        _path: &Path,
+    ) -> Result<Box<dyn PluginAudioDecoder>, CallError> {
+        Err(CallError::unsupported("当前运行时后端不支持插件音频解码器"))
     }
 }

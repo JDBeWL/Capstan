@@ -38,6 +38,8 @@ pub struct Card {
     /// 用来取封面的曲目，不一定是第一首，见 `capstan_core::group` 的规则④。
     id: TrackId,
     title: String,
+    /// 作用域键：专辑带社团名（`标题\u{1f}社团`），艺术家即自身名字。
+    scope_key: String,
     /// 副标题。艺术家卡留空，否则恒等于其标题。
     subtitle: String,
     /// 专辑页逐位可点的艺术家；艺术家卡为空。
@@ -66,6 +68,7 @@ impl Card {
         Self {
             id: group.representative,
             title: group.title.clone(),
+            scope_key: group.scope_key(),
             subtitle: group.display_artist(),
             artists,
             meta,
@@ -88,6 +91,7 @@ impl Card {
         Self {
             id: group.representative,
             title: group.name.clone(),
+            scope_key: group.name.clone(),
             subtitle: String::new(),
             artists: Vec::new(),
             meta,
@@ -406,18 +410,18 @@ fn card_item(
     cover_h: f32,
     cx: &mut App,
 ) -> impl IntoElement {
-    let title = card.title.clone();
+    let scope_key = card.scope_key.clone();
     let grid = grid.clone();
     let event = match card.kind {
-        NavSection::Albums => GridEvent::OpenAlbum(title.clone()),
+        NavSection::Albums => GridEvent::OpenAlbum(scope_key.clone()),
         // `Tracks` 分支不可达，这里只提供明确的兜底。
-        _ => GridEvent::OpenArtist(title.clone()),
+        _ => GridEvent::OpenArtist(scope_key.clone()),
     };
 
     let cover = cover_cell(covers, library, card, cover_h, cx);
-    // group 也用标题，重复的 group 会让同名分组的两张卡一起点亮悬停态。
-    let group = SharedString::from(format!("card-{}", card.title));
-    let title_for_play = card.title.clone();
+    // 用 `scope_key` 区分同名不同社团的专辑卡，避免两张卡撞 id 或悬停态联动。
+    let group = SharedString::from(format!("card-{}", card.scope_key));
+    let scope_for_play = card.scope_key.clone();
     let track_id = card.id;
     let tip = if card.artists.is_empty() {
         if card.subtitle.is_empty() {
@@ -432,9 +436,8 @@ fn card_item(
     let artist_round = card.kind == NavSection::Artists && !theme::is_industrial();
 
     div()
-        // id 用标题而不是 `representative`。一首歌挂在多个艺术家下时，每个分组都选中同一首代表，
-        // 同一行就会冒出两个相同 id。debug 构建直接 panic。
-        .id(SharedString::from(format!("album-card-{}", card.title)))
+        // id 用作用域键而不是 `representative` 或裸标题，避免跨社团同名专辑撞 id。
+        .id(SharedString::from(format!("album-card-{}", card.scope_key)))
         .group(group.clone())
         .flex_1()
         .min_w_0()
@@ -463,7 +466,7 @@ fn card_item(
                     group.clone(),
                     track_id,
                     library,
-                    &title_for_play,
+                    &scope_for_play,
                     card.kind,
                 )),
         )
@@ -493,7 +496,7 @@ fn card_item(
             library.clone(),
             group_kind(card.kind),
             track_id,
-            card.title.clone(),
+            card.scope_key.clone(),
             Rc::new({
                 let grid = grid.clone();
                 let event = event.clone();

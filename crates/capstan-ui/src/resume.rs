@@ -39,12 +39,16 @@ pub fn sanitize_plugin_track(mut track: Track) -> Option<Track> {
 }
 
 /// 存路径而不是 `TrackId`。`TrackId` 由路径算出，重新导入会变，路径才是跨启动稳定的键。
+/// CUE 子轨共用一个音频路径，额外存 `storage_key`（`cue:<歌本>#<轨号>`）才能真正定位到第 k 首。
 /// 插件曲目没有本地路径，改存去除了短链 URL 的展示快照，靠 `(plugin_id, item_id)` 稳定恢复。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Resume {
     #[serde(default)]
     pub path: PathBuf,
     pub position_ms: u64,
+    /// 曲目在库里的唯一键。旧存档没有该字段，恢复时退回按 `path` 匹配。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_track: Option<Track>,
 }
@@ -54,6 +58,19 @@ impl Resume {
         Self {
             path: path.into(),
             position_ms,
+            storage_key: None,
+            plugin_track: None,
+        }
+    }
+
+    /// 为本地曲目构造续播记录。CUE 子轨写入 `storage_key`，重启后才能恢复到同一轨。
+    #[must_use]
+    pub fn for_track(track: &Track, position_ms: u64) -> Self {
+        let key = track.storage_key().into_owned();
+        Self {
+            path: track.path.clone(),
+            position_ms,
+            storage_key: Some(key),
             plugin_track: None,
         }
     }
@@ -66,6 +83,7 @@ impl Resume {
         Some(Self {
             path: PathBuf::new(),
             position_ms,
+            storage_key: None,
             plugin_track: Some(track),
         })
     }

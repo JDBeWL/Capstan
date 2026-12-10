@@ -32,13 +32,63 @@ pub fn write_sidecar_with(
     let stem = audio
         .file_stem()
         .ok_or_else(|| write_error("audio file has no stem"))?
-        .to_os_string();
+        .to_string_lossy()
+        .into_owned();
+    let existing = existing_sidecars(audio)?;
+    write_at(audio, &stem, document, &existing, mode)
+}
+
+/// 为曲目写侧文件。CUE 子轨写成 `<歌本 stem>.<NN>.ass/.lrc`，
+/// 避免同一镜像的十几轨共用 `Album.lrc` 而互相覆盖。
+pub fn write_sidecar_for_track(
+    track: &capstan_core::Track,
+    document: &LyricDocument,
+) -> Result<PathBuf, LyricsError> {
+    write_sidecar_for_track_with(track, document, ReplaceMode::Backup)
+}
+
+/// 同 [`write_sidecar_for_track`]，可指定旧侧文件处理方式。
+pub fn write_sidecar_for_track_with(
+    track: &capstan_core::Track,
+    document: &LyricDocument,
+    mode: ReplaceMode,
+) -> Result<PathBuf, LyricsError> {
+    if !track.path.is_file() {
+        return Err(write_error("audio file does not exist"));
+    }
+    let base = match (track.is_cue(), track.track_no) {
+        (true, Some(no)) => {
+            let anchor = track.cue_path().unwrap_or(&track.path);
+            let stem = anchor
+                .file_stem()
+                .ok_or_else(|| write_error("cue file has no stem"))?
+                .to_string_lossy()
+                .into_owned();
+            format!("{stem}.{no:02}")
+        }
+        _ => track
+            .path
+            .file_stem()
+            .ok_or_else(|| write_error("audio file has no stem"))?
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let existing = existing_sidecars_of(capstan_core::lyrics::sidecar_candidates_for_track(track))?;
+    write_at(&track.path, &base, document, &existing, mode)
+}
+
+/// 公共写入流程：按 `base` 决定目标名，`existing` 是要被顶掉的旧侧文件。
+fn write_at(
+    audio: &Path,
+    base: &str,
+    document: &LyricDocument,
+    existing: &[PathBuf],
+    mode: ReplaceMode,
+) -> Result<PathBuf, LyricsError> {
     let directory = audio.parent().unwrap_or_else(|| Path::new("."));
     let use_ass = document.has_word_timing || document.has_translation || document.has_romaji;
     let extension = if use_ass { "ass" } else { "lrc" };
-    let mut target_name = stem.clone();
-    target_name.push(format!(".{extension}"));
-    let target = directory.join(target_name);
+    let target = directory.join(format!("{base}.{extension}"));
     let body = if use_ass {
         &document.ass_preview
     } else {
@@ -46,9 +96,8 @@ pub fn write_sidecar_with(
     };
     validate_body(body)?;
 
-    let existing = existing_sidecars(audio)?;
     let temporary = create_temporary(directory, body)?;
-    replace_sidecars(&temporary, &target, &existing, mode, &|old| {
+    replace_sidecars(&temporary, &target, existing, mode, &|old| {
         allocate_backup(old)
     })?;
     Ok(target)
@@ -212,17 +261,28 @@ fn validate_body(body: &str) -> Result<(), LyricsError> {
 }
 
 fn existing_sidecars(audio: &Path) -> Result<Vec<PathBuf>, LyricsError> {
+    existing_sidecars_of(capstan_core::lyrics::sidecar_candidates(audio))
+}
+
+/// 按候选清单收集真实存在的旧侧文件。
+///
+/// 必须按规范化后的真实路径去重：`song.lrc` 与 `song.LRC` 在 Windows 上指向同一个文件，
+/// 不去重会在备份阶段对同一份文件改名两次，第二次报「找不到文件」。
+fn existing_sidecars_of(
+    candidates: impl IntoIterator<Item = PathBuf>,
+) -> Result<Vec<PathBuf>, LyricsError> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for candidate in capstan_core::lyrics::sidecar_candidates(audio) {
+    for candidate in candidates {
         if !candidate.is_file() {
             continue;
         }
         let identity = std::fs::canonicalize(&candidate).map_err(|error| {
             write_error(format!("cannot inspect {}: {error}", candidate.display()))
         })?;
-        if seen.insert(identity) {
-            out.push(candidate);
+        if seen.insert(identity.clone()) {
+            // 用规范化路径：大小写与实际文件名一致，后续 rename 才不会失败。
+            out.push(identity);
         }
     }
     Ok(out)

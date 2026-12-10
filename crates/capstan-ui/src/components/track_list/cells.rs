@@ -240,6 +240,7 @@ fn subtitle_line(
 pub(super) fn album_cell(
     index: usize,
     album: Option<&str>,
+    album_artist: Option<&str>,
     width: f32,
     library: Entity<LibraryEntity>,
     list: WeakEntity<TrackList>,
@@ -258,7 +259,8 @@ pub(super) fn album_cell(
         .text_color(theme::text_muted());
 
     if known {
-        let target = text.clone();
+        let target =
+            capstan_core::album_scope_key(capstan_core::album_key_str(album), album_artist);
         cell = cell.child(
             div()
                 .id(("album-link", index))

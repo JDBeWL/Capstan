@@ -32,6 +32,10 @@ fn synthetic_library(albums: usize, per_album: usize) -> Vec<Track> {
                 sources: FieldSources::default(),
                 stamp: FileStamp::default(),
                 bpm_tag: None,
+                album_artist: None,
+                disc_no: None,
+                year: None,
+                external_cover: None,
             });
         }
     }
@@ -72,6 +76,10 @@ fn wide_album(tracks: usize) -> Vec<Track> {
             sources: FieldSources::default(),
             stamp: FileStamp::default(),
             bpm_tag: None,
+            album_artist: None,
+            disc_no: None,
+            year: None,
+            external_cover: None,
         })
         .collect()
 }
@@ -94,6 +102,10 @@ fn many_albums_by_one_artist(albums: usize) -> Vec<Track> {
             sources: FieldSources::default(),
             stamp: FileStamp::default(),
             bpm_tag: None,
+            album_artist: None,
+            disc_no: None,
+            year: None,
+            external_cover: None,
         })
         .collect()
 }

@@ -235,7 +235,7 @@ impl ExclusiveBackend {
         start: Duration,
         autoplay: bool,
     ) -> Result<Duration> {
-        self.rebuild_with_next(decoder, prefilled, path, start, autoplay, None)
+        self.rebuild_with_next(decoder, prefilled, path, start, autoplay, None, None)
     }
 
     fn rebuild_with_next(
@@ -246,6 +246,7 @@ impl ExclusiveBackend {
         start: Duration,
         autoplay: bool,
         preinstalled: Option<(Segment, LoadedTrack)>,
+        track_id: Option<capstan_core::TrackId>,
     ) -> Result<Duration> {
         let format = self.output_format()?;
         let shared = self.shared.clone();
@@ -256,6 +257,7 @@ impl ExclusiveBackend {
             decoder,
             prefilled,
             path,
+            track_id,
             start,
             autoplay,
             preinstalled,
@@ -488,7 +490,7 @@ impl AudioBackend for ExclusiveBackend {
         let format = self.output_format().map_err(AudioError::from)?;
         let to_decoder = TrackDecoder::open(to)?;
         let preinstalled =
-            MixPipeline::build_preview_next(format, from_start, to, to_decoder, false, plan)?;
+            MixPipeline::build_preview_next(format, from_start, to, to_decoder, false, plan, None)?;
         self.rebuild_with_next(
             from_decoder,
             false,
@@ -496,6 +498,7 @@ impl AudioBackend for ExclusiveBackend {
             from_start,
             true,
             Some(preinstalled),
+            None,
         )
         .map_err(AudioError::from)
     }
@@ -511,8 +514,15 @@ impl AudioBackend for ExclusiveBackend {
         self.ensure_format(preferred).map_err(AudioError::from)?;
 
         let format = self.output_format().map_err(AudioError::from)?;
-        let preinstalled =
-            MixPipeline::build_preview_next(format, from.start, &to.path, to.decoder, true, plan)?;
+        let preinstalled = MixPipeline::build_preview_next(
+            format,
+            from.start,
+            &to.path,
+            to.decoder,
+            true,
+            plan,
+            to.track_id,
+        )?;
         self.rebuild_with_next(
             from.decoder,
             true,
@@ -520,6 +530,7 @@ impl AudioBackend for ExclusiveBackend {
             from.start,
             true,
             Some(preinstalled),
+            from.track_id,
         )
         .map_err(AudioError::from)
     }

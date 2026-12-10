@@ -1,8 +1,7 @@
-//! 播放队列落盘到 `queue.json`。存路径而不是 `TrackId`。id 由路径算出，换一轮导入可能变，
-//! 路径才是跨启动稳定的键。`None` 表示队列跟着曲库走（没有显式队列），文件里写 `null`。
+//! 播放队列落盘到 `queue.json`。存 `Track::storage_key()`：整轨本地曲目就是路径本身
+//! （与旧文件完全同形），CUE 子轨是 `cue:<歌本>#<轨号>`，远程曲目是 `remote:` / `plugin:`
+//! 前缀。`None` 表示队列跟着曲库走（没有显式队列），文件里写 `null`。
 //! `queue-order.json` 只存智能混排产出的顺序，`queue.json` 始终保留混排前的原队列。
-
-use std::path::PathBuf;
 
 use capstan_core::{Track, TrackId};
 use serde::{Deserialize, Serialize};
@@ -19,8 +18,8 @@ const PLUGIN_QUEUE_FILE: &str = "plugin-queue.json";
 
 #[derive(Serialize, Deserialize)]
 struct Stored {
-    /// `None` = 队列跟着曲库走。
-    paths: Option<Vec<PathBuf>>,
+    /// `None` = 队列跟着曲库走。字符串是 `storage_key`，旧文件里就是纯路径。
+    paths: Option<Vec<String>>,
 }
 
 /// 持久化的插件播放队列，保存去除了时效短链的曲目展示快照、播放顺序与当前光标。
@@ -34,23 +33,23 @@ pub struct StoredPluginQueue {
 }
 
 /// 读上次的显式队列。文件不存在、损坏、或本来就跟着曲库走，都返回 `None`。
-pub fn load() -> Option<Vec<PathBuf>> {
+pub fn load() -> Option<Vec<String>> {
     persist::load_or_none::<Stored>(FILE).and_then(|stored| stored.paths)
 }
 
 /// 写回显式队列；`None` 写成 `null`，下次启动继续跟着曲库走。
-pub fn save(paths: Option<Vec<PathBuf>>) {
-    persist::save_lossy(FILE, Stored { paths });
+pub fn save(keys: Option<Vec<String>>) {
+    persist::save_lossy(FILE, Stored { paths: keys });
 }
 
 /// 读上次混排产出的顺序。未排过或已关闭混排时返回 `None`。
-pub fn load_arranged() -> Option<Vec<PathBuf>> {
+pub fn load_arranged() -> Option<Vec<String>> {
     persist::load_or_none::<Stored>(ORDER_FILE).and_then(|stored| stored.paths)
 }
 
 /// 写入混排后的顺序；`None` 写成 `null`。关掉混排时清除，否则下次打开混排会先被这一版覆盖。
-pub fn save_arranged(paths: Option<Vec<PathBuf>>) {
-    persist::save_lossy(ORDER_FILE, Stored { paths });
+pub fn save_arranged(keys: Option<Vec<String>>) {
+    persist::save_lossy(ORDER_FILE, Stored { paths: keys });
 }
 
 /// 读取上次退出前的插件播放队列快照；无效条目会被过滤，全部无效或不存在时返回 `None`。

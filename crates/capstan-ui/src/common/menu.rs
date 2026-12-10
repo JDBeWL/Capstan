@@ -211,11 +211,12 @@ pub fn track_context_menu(
         let mut menu = menu;
 
         // 专辑与艺术家名拖到「菜单真的被打开」这一刻才取，避免每行每次重绘都克隆两个 String。
-        let (album, artist) = {
+        let (album, album_artist, artist) = {
             let read = library.read(cx);
             let track = read.playlist().by_id(track_id);
             (
                 track.and_then(|track| track.album.clone()),
+                track.and_then(|track| track.album_artist.clone()),
                 track.and_then(|track| track.artist.clone()),
             )
         };
@@ -266,17 +267,20 @@ pub fn track_context_menu(
         if let Some(title) = album.clone()
             && has_album
         {
+            let album_scope = capstan_core::album_scope_key(&title, album_artist.as_deref());
             let library = library.clone();
             let hooks = hooks.clone();
             menu = menu.item(long_item(format!("查看专辑《{title}》")).on_click(
                 move |_, _, cx| {
                     if let Some(open) = &hooks.open_album {
-                        open(title.clone(), cx);
+                        open(album_scope.clone(), cx);
                         return;
                     }
                     // 先报落点再收窄作用域，顺序反了会记成「进入之后」。
                     hooks.leaving(cx);
-                    library.update(cx, |library, cx| library.enter_album(title.clone(), cx));
+                    library.update(cx, |library, cx| {
+                        library.enter_album(album_scope.clone(), cx);
+                    });
                 },
             ));
         }
@@ -388,9 +392,13 @@ pub fn group_context_menu(
 
         {
             let on_open = Rc::clone(&on_open);
+            let display = match kind {
+                GroupKind::Album => capstan_core::split_album_scope(&title).0,
+                GroupKind::Artist => title.as_str(),
+            };
             let label = match kind {
-                GroupKind::Album => format!("打开专辑《{title}》"),
-                GroupKind::Artist => format!("打开艺术家 {title}"),
+                GroupKind::Album => format!("打开专辑《{display}》"),
+                GroupKind::Artist => format!("打开艺术家 {display}"),
             };
             menu = menu.item(long_item(label).on_click(move |_, _, cx| on_open(cx)));
         }

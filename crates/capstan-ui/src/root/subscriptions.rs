@@ -117,10 +117,18 @@ impl RootView {
                 }
                 // 音频已无缝或混音接入下一首。先提交曲库光标与高亮，再由播放实体接管元信息；
                 // 这条路径不得走 `load`，否则会重新装载并破坏接缝。
-                PlaybackEvent::TrackStarted { path, duration, .. } => {
+                PlaybackEvent::TrackStarted {
+                    path,
+                    track_id,
+                    duration,
+                    ..
+                } => {
                     // 远程曲线目没有本地路径，插件自定义流用 `plugin://` 稳定键，HTTP/HLS
                     // 用队列中同 URL 的曲目回查。直接 `from_path` 会让高亮与元信息全部失配。
-                    let matched = {
+                    //
+                    // CUE 子轨共用同一个音频路径，只能靠 `track_id` 落到具体那一轨；
+                    // 缺了它就会永远高亮整张镜像的第一首。
+                    let matched = track_id.or_else(|| {
                         let library = this.library.read(cx);
                         let playlist = library.playlist();
                         playlist
@@ -132,7 +140,7 @@ impl RootView {
                                     || track.source.url() == Some(path.to_string_lossy().as_ref())
                             })
                             .map(|track| track.id)
-                    };
+                    });
                     let id = matched.unwrap_or_else(|| {
                         let text = path.to_string_lossy();
                         if text.starts_with("plugin://") {

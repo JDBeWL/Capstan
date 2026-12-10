@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use capstan_analysis::{Cancel, TrackAnalysis, analyze_file};
+use capstan_analysis::{Cancel, TrackAnalysis, analyze_file_slice};
 use capstan_core::{FileStamp, Track, TrackId};
 
 use crate::persist::PersistenceHandle;
@@ -33,6 +33,8 @@ pub enum AnalysisEvent {
 struct Job {
     id: TrackId,
     path: PathBuf,
+    /// CUE 子轨的区间。缺少它会把整张镜像当成一首，BPM 与响度全部失真。
+    range: Option<capstan_audio::TrackRange>,
     stamp: FileStamp,
     bpm_tag: Option<f32>,
     priority: AnalysisPriority,
@@ -277,6 +279,9 @@ impl AnalysisEntity {
         self.queue.enqueue(Job {
             id: track.id,
             path: track.path.clone(),
+            range: track
+                .cue_range()
+                .map(|(start, end)| capstan_audio::TrackRange::new(start, end)),
             stamp: track.stamp,
             bpm_tag: track.bpm_tag,
             priority,
@@ -337,7 +342,7 @@ fn run_worker(
             continue;
         }
 
-        match analyze_file(&job.path, job.bpm_tag, &queue.cancel_current) {
+        match analyze_file_slice(&job.path, job.range, job.bpm_tag, &queue.cancel_current) {
             Ok(analysis) => {
                 let analysis = Arc::new(analysis);
                 persistence.save_analysis(job.id, Arc::clone(&analysis));

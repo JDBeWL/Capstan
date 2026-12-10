@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -33,6 +34,23 @@ impl TrackId {
     pub fn from_path(path: &Path) -> Self {
         // 本地曲目保持原有 FNV-1a 口径，确保既有数据库中的收藏、歌单与分析缓存零迁移失效。
         Self::hash("", &normalize_path_key(path))
+    }
+
+    /// 外置 `.cue` 子轨的身份。同一份 `.cue` 的第 N 轨永远落在同一个 id 上，
+    /// 与音频文件路径无关：重新抓轨换掉 `Album.flac` 时收藏与歌单仍然指得回来。
+    pub fn from_cue(cue_path: &Path, track_index: u16) -> Self {
+        Self::hash(
+            "cue:",
+            &format!("{}\0{track_index}", normalize_path_key(cue_path)),
+        )
+    }
+
+    /// 音频容器内嵌 `CUESHEET` 的子轨身份。没有 `.cue` 文件，只有音频路径可作锚。
+    pub fn from_embedded_cue(audio_path: &Path, track_index: u16) -> Self {
+        Self::hash(
+            "embedcue:",
+            &format!("{}\0{track_index}", normalize_path_key(audio_path)),
+        )
     }
 
     /// 远程曲目使用独立命名空间，避免同一字符串在本地路径与 URL 之间碰撞。
@@ -82,7 +100,9 @@ pub enum Quality {
 
 /// 无损编码集合。判据是容器与编码而不是采样规格：
 /// 16bit/44.1kHz 的 FLAC 仍是无损，24bit 的 mp3 仍是有损。
-const LOSSLESS_FORMATS: [&str; 8] = ["flac", "wav", "wave", "ape", "alac", "aiff", "aif", "wv"];
+const LOSSLESS_FORMATS: [&str; 10] = [
+    "flac", "wav", "wave", "ape", "alac", "aiff", "aif", "wv", "tta", "tak",
+];
 
 /// 高于 CD 的门槛。≥ 24bit 且 ≥ 96kHz，两个条件都要。只抬采样率而仍是 16bit，量化噪声没变。
 const HIRES_BITS: u8 = 24;
@@ -157,6 +177,25 @@ impl FileStamp {
 pub enum TrackSource {
     #[default]
     Local,
+    /// CUE 子轨。`Track::path` 仍是真实音频文件，这里是它在这份镜像里的区间。
+    Cue {
+        /// 外置 `.cue` 文件路径；`None` 表示音频容器内嵌 `CUESHEET`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cue_path: Option<PathBuf>,
+        /// CUE 内的 1-based 音轨编号（`TRACK 01 AUDIO` -> 1）。
+        track_index: u16,
+        /// 播放起点（`INDEX 01`）。75fps CD 帧换算成纳秒精度，见 [`cd_frame_duration`]。
+        start: Duration,
+        /// 播放终点（同文件下一轨 `INDEX 01`）；`None` 表示播至音频文件尾。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<Duration>,
+        /// 可选 `INDEX 00` 起始位置，留作展示与未来间隙策略扩展。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pregap_start: Option<Duration>,
+        /// 外置 `.cue` 的文件指纹；只改 `.cue` 文本、音频未变时也要触发刷新。
+        #[serde(default)]
+        cue_stamp: FileStamp,
+    },
     Remote {
         url: String,
         #[serde(default)]
@@ -185,10 +224,16 @@ impl TrackSource {
         matches!(self, Self::Remote { live: true, .. })
     }
 
+    /// 是否为 CUE 子轨（外置或内嵌）。
+    #[must_use]
+    pub const fn is_cue(&self) -> bool {
+        matches!(self, Self::Cue { .. })
+    }
+
     #[must_use]
     pub fn url(&self) -> Option<&str> {
         match self {
-            Self::Local => None,
+            Self::Local | Self::Cue { .. } => None,
             Self::Remote { url, .. } => Some(url),
         }
     }
@@ -196,7 +241,7 @@ impl TrackSource {
     #[must_use]
     pub fn cover_url(&self) -> Option<&str> {
         match self {
-            Self::Local => None,
+            Self::Local | Self::Cue { .. } => None,
             Self::Remote { cover_url, .. } => cover_url.as_deref(),
         }
     }
@@ -209,7 +254,7 @@ impl TrackSource {
                 item_id: Some(item_id),
                 ..
             } => Some((plugin_id.as_str(), item_id.as_str())),
-            Self::Local | Self::Remote { .. } => None,
+            Self::Local | Self::Cue { .. } | Self::Remote { .. } => None,
         }
     }
 
@@ -217,7 +262,7 @@ impl TrackSource {
     pub fn plugin_album_id(&self) -> Option<&str> {
         match self {
             Self::Remote { album_id, .. } => album_id.as_deref().filter(|s| !s.trim().is_empty()),
-            Self::Local => None,
+            Self::Local | Self::Cue { .. } => None,
         }
     }
 
@@ -225,9 +270,43 @@ impl TrackSource {
     pub fn plugin_artist_links(&self) -> &[(String, String)] {
         match self {
             Self::Remote { artist_links, .. } => artist_links.as_slice(),
-            Self::Local => &[],
+            Self::Local | Self::Cue { .. } => &[],
         }
     }
+
+    /// 子轨在镜像里的播放区间。非 CUE 曲目返回 `None`。
+    #[must_use]
+    pub const fn cue_range(&self) -> Option<(Duration, Option<Duration>)> {
+        match self {
+            Self::Cue { start, end, .. } => Some((*start, *end)),
+            Self::Local | Self::Remote { .. } => None,
+        }
+    }
+
+    /// 子轨所属的 `.cue` 路径（内嵌 `CUESHEET` 为 `None`）。
+    #[must_use]
+    pub fn cue_path(&self) -> Option<&Path> {
+        match self {
+            Self::Cue { cue_path, .. } => cue_path.as_deref(),
+            Self::Local | Self::Remote { .. } => None,
+        }
+    }
+
+    /// `.cue` 指纹。非 CUE 曲目为全 `None`。
+    #[must_use]
+    pub const fn cue_stamp(&self) -> Option<FileStamp> {
+        match self {
+            Self::Cue { cue_stamp, .. } => Some(*cue_stamp),
+            Self::Local | Self::Remote { .. } => None,
+        }
+    }
+}
+
+/// 一 CD 帧（1/75 秒，588 采样 @ 44.1kHz）对应的精确时长。
+/// 整数公式 `nanos = frames * 1_000_000_000 / 75`，避免浮点累计误差。
+#[must_use]
+pub fn cd_frame_duration(frames: u64) -> Duration {
+    Duration::from_nanos(frames.saturating_mul(1_000_000_000) / 75)
 }
 
 /// 一首曲目的元信息。封面字节不在里面，只记 `has_cover`，按需走 [`crate::metadata::read_cover`]。
@@ -259,6 +338,19 @@ pub struct Track {
     /// 标签里写明的 BPM，供节奏分析作先验参考。缺失或超出合理区间时留空。
     #[serde(default)]
     pub bpm_tag: Option<f32>,
+    /// 专辑艺术家 / 东方同人社团（标签 `ALBUMARTIST`、CUE 顶层 `PERFORMER` 或社团目录）。
+    /// 与 `artist` 分开：一张合辑里每轨艺术家不同，但社团是同一个，分组靠它。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_artist: Option<String>,
+    /// 碟号（标签 `DISCNUMBER`、CUE `REM DISCNUMBER` 或 `Disc 1` / `CD2` 目录）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disc_no: Option<u32>,
+    /// 发行年份（标签 `YEAR`/`DATE`、CUE `REM DATE` 或 `[YYYY.MM.DD]` 目录前缀）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u16>,
+    /// 同目录或 `Scans/` 下发现的外置封面；内嵌封面缺失时的后备。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_cover: Option<PathBuf>,
 }
 
 impl Track {
@@ -290,6 +382,10 @@ impl Track {
             },
             stamp: FileStamp::of(path),
             bpm_tag: None,
+            album_artist: None,
+            disc_no: None,
+            year: None,
+            external_cover: None,
         }
     }
 
@@ -323,6 +419,10 @@ impl Track {
             },
             stamp: FileStamp::default(),
             bpm_tag: None,
+            album_artist: None,
+            disc_no: None,
+            year: None,
+            external_cover: None,
         }
     }
 
@@ -355,6 +455,71 @@ impl Track {
     #[must_use]
     pub fn plugin_origin(&self) -> Option<(&str, &str)> {
         self.source.plugin_origin()
+    }
+
+    /// 构造一条 CUE 子轨。`path` 是真实音频文件，身份由 `.cue` 路径（或内嵌时的音频路径）
+    /// 加音轨号决定，见 [`TrackId::from_cue`]。其余字段由调用方随后填充。
+    #[must_use]
+    pub fn cue(
+        audio_path: &Path,
+        cue_path: Option<&Path>,
+        track_index: u16,
+        start: Duration,
+        end: Option<Duration>,
+        cue_stamp: FileStamp,
+    ) -> Self {
+        let id = match cue_path {
+            Some(cue) => TrackId::from_cue(cue, track_index),
+            None => TrackId::from_embedded_cue(audio_path, track_index),
+        };
+        Self {
+            id,
+            path: audio_path.to_path_buf(),
+            source: TrackSource::Cue {
+                cue_path: cue_path.map(Path::to_path_buf),
+                track_index,
+                start,
+                end,
+                pregap_start: None,
+                cue_stamp,
+            },
+            temporary: false,
+            title: String::new(),
+            artist: None,
+            album: None,
+            track_no: Some(u32::from(track_index)),
+            duration: end.map(|end| end.saturating_sub(start)),
+            has_cover: false,
+            audio: AudioInfo::default(),
+            sources: FieldSources {
+                title: FieldSource::Tag,
+                artist: FieldSource::Tag,
+                album: FieldSource::Tag,
+            },
+            stamp: FileStamp::of(audio_path),
+            bpm_tag: None,
+            album_artist: None,
+            disc_no: None,
+            year: None,
+            external_cover: None,
+        }
+    }
+
+    /// 子轨的播放区间。非 CUE 曲目为 `None`。
+    #[must_use]
+    pub const fn cue_range(&self) -> Option<(Duration, Option<Duration>)> {
+        self.source.cue_range()
+    }
+
+    #[must_use]
+    pub const fn is_cue(&self) -> bool {
+        self.source.is_cue()
+    }
+
+    /// 这一轨所属的 `.cue` 文件（内嵌 `CUESHEET` 时为 `None`）。
+    #[must_use]
+    pub fn cue_path(&self) -> Option<&Path> {
+        self.source.cue_path()
     }
 
     #[must_use]
@@ -444,6 +609,12 @@ impl Track {
         self.source.cover_url()
     }
 
+    /// 曲目是否有可用封面（内嵌封面、远程封面或同目录/图包外置封面）。
+    #[must_use]
+    pub const fn has_any_cover(&self) -> bool {
+        self.has_cover || self.external_cover.is_some()
+    }
+
     #[must_use]
     pub const fn is_temporary(&self) -> bool {
         self.temporary
@@ -456,6 +627,19 @@ impl Track {
     pub fn storage_key(&self) -> Cow<'_, str> {
         match &self.source {
             TrackSource::Local => self.path.to_string_lossy(),
+            // 子轨共用同一个音频文件，路径不能当唯一键；按 `.cue` + 音轨号区分，
+            // 与 `TrackId` 的命名空间严格对应。
+            TrackSource::Cue {
+                cue_path,
+                track_index,
+                ..
+            } => match cue_path {
+                Some(cue) => Cow::Owned(format!("cue:{}#{track_index}", normalize_path_key(cue))),
+                None => Cow::Owned(format!(
+                    "embedcue:{}#{track_index}",
+                    normalize_path_key(&self.path)
+                )),
+            },
             TrackSource::Remote {
                 url,
                 plugin_id,
@@ -538,8 +722,21 @@ impl Track {
         if self.is_remote() {
             return true;
         }
-        self.format()
-            .is_none_or(|ext| crate::scanner::is_decodable_extension(&ext))
+        self.format().is_none_or(|ext| {
+            crate::scanner::is_decodable_extension(&ext)
+                || crate::scanner::is_plugin_decodable(&ext)
+        })
+    }
+
+    /// 同 [`Self::is_playable`]，但把已安装解码插件的格式也算进来。
+    /// 未装 TAK 插件时 `.tak` 置灰，装完立刻可播，见 `capstan-plugin-host` 的 `active_decoder_formats`。
+    pub fn is_playable_with(&self, extra_decodable: &HashSet<String>) -> bool {
+        if self.is_remote() {
+            return true;
+        }
+        self.format().is_none_or(|ext| {
+            crate::scanner::is_decodable_extension(&ext) || extra_decodable.contains(ext.as_str())
+        })
     }
 
     /// 播不了的原因，一句话直接给用户看；能播时是 `None`。列表提示与底部通知共用这一句。
@@ -547,10 +744,33 @@ impl Track {
         if self.is_playable() {
             return None;
         }
-        Some(match self.format() {
+        Some(self.unplayable_reason_text())
+    }
+
+    /// 同 [`Self::unplayable_reason`]，可携带已安装解码插件支持的格式。
+    /// 插件缺失时给出的是引导文案，而不是「格式不支持」。
+    pub fn unplayable_reason_with(&self, extra_decodable: &HashSet<String>) -> Option<String> {
+        if self.is_playable_with(extra_decodable) {
+            return None;
+        }
+        Some(self.unplayable_reason_text())
+    }
+
+    fn unplayable_reason_text(&self) -> String {
+        let ext = self.format();
+        if let Some(ext) = ext.as_deref()
+            && crate::scanner::needs_decoder_plugin(ext)
+        {
+            return format!(
+                "《{}》需要安装并启用 {} 解码插件（前往「设置 → 插件」）",
+                self.title,
+                crate::scanner::decoder_plugin_label(ext)
+            );
+        }
+        match ext {
             Some(ext) => format!("《{}》格式不支持（{}）", self.title, ext),
             None => format!("《{}》格式不支持", self.title),
-        })
+        }
     }
 
     /// 底栏徽章该写哪一档。读不到位深或采样率时最多只报 [`Quality::Lossless`]，不许猜 Hi-Res。
@@ -613,6 +833,18 @@ pub fn same_album_consecutive(a: &Track, b: &Track) -> bool {
         return false;
     };
     if album_a.trim().is_empty() || !album_a.eq_ignore_ascii_case(album_b) {
+        return false;
+    }
+    // 同名专辑可能属于不同社团；碟号不同更不该连播成一轨。
+    if let (Some(artist_a), Some(artist_b)) = (a.album_artist.as_deref(), b.album_artist.as_deref())
+        && !artist_a.trim().is_empty()
+        && !artist_a.eq_ignore_ascii_case(artist_b)
+    {
+        return false;
+    }
+    if let (Some(disc_a), Some(disc_b)) = (a.disc_no, b.disc_no)
+        && disc_a != disc_b
+    {
         return false;
     }
     match (a.track_no, b.track_no) {

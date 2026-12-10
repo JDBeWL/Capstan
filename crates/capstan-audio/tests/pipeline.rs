@@ -143,7 +143,7 @@ fn load_reports_duration_and_starts_playing() {
     let event =
         wait_for(&rx, |e| matches!(e, PlayerEvent::Loaded { .. })).expect("应当收到 Loaded");
     match event {
-        PlayerEvent::Loaded { path, duration } => {
+        PlayerEvent::Loaded { path, duration, .. } => {
             assert!(path.ends_with("RABBIT.flac"));
             assert_eq!(duration, Duration::from_secs(180));
         }

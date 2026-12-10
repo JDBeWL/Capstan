@@ -698,6 +698,82 @@ pub fn sidecar_path(audio: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// 歌曲的侧文件候选，CUE 子轨优先按 `.<轨号>` 命名。
+///
+/// 同一份镜像的十几轨共用一个音频文件，若都退回 `Album.lrc`，每首歌会互相覆盖、
+/// 显示同一份歌词。因此子轨先找：
+/// 1. `<歌本 stem>.<NN>.*`（内嵌歌本为 `<音频 stem>.<NN>.*`）
+/// 2. `<NN> - <标题>.*`
+/// 3. `<NN>. <标题>.*`
+/// 4. `<标题>.*`
+///
+/// 最后才退回 [`sidecar_candidates`] 的整轨命名，保证老库里的 `Album.lrc` 仍能被读到。
+#[must_use]
+pub fn sidecar_candidates_for_track(track: &crate::track::Track) -> Vec<PathBuf> {
+    let Some(track_no) = track.track_no else {
+        return sidecar_candidates(&track.path);
+    };
+    let directory = track.path.parent().unwrap_or(Path::new("."));
+    let anchor = track.cue_path().unwrap_or(&track.path);
+    let Some(stem) = anchor
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+    else {
+        return sidecar_candidates(&track.path);
+    };
+
+    let mut bases: Vec<String> = Vec::with_capacity(6);
+    bases.push(format!("{stem}.{track_no:02}"));
+    if !track.title.trim().is_empty() {
+        let safe = sanitize_stem(&track.title);
+        if !safe.is_empty() {
+            bases.push(format!("{track_no:02} - {safe}"));
+            bases.push(format!("{track_no:02}. {safe}"));
+            bases.push(safe);
+        }
+    }
+
+    let mut out: Vec<PathBuf> = Vec::with_capacity(bases.len() * SIDECAR_SUFFIXES.len() + 12);
+    for base in bases {
+        for suffix in SIDECAR_SUFFIXES {
+            out.push(directory.join(format!("{base}{suffix}")));
+        }
+    }
+    // 去重后再接整轨命名，避免同一路径出现两次。
+    for candidate in sidecar_candidates(&track.path) {
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+/// 子轨侧文件的实际路径。
+#[must_use]
+pub fn sidecar_path_for_track(track: &crate::track::Track) -> Option<PathBuf> {
+    sidecar_candidates_for_track(track)
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+/// 标题里不能出现在文件名中的字符换成下划线，并压掉首尾空白与结尾的点。
+fn sanitize_stem(title: &str) -> String {
+    const ILLEGAL: &[char] = &['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
+    title
+        .chars()
+        .map(|ch| {
+            if ILLEGAL.contains(&ch) || ch.is_control() {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .trim_end_matches('.')
+        .to_owned()
+}
+
 /// 侧文件及其真实路径。来源标签与替换确认需要路径，不能从网络元数据反推。
 #[derive(Clone, Debug)]
 pub struct LoadedSidecar {
@@ -716,14 +792,25 @@ const MAX_SIDECAR_BYTES: u64 = 8 * 1024 * 1024;
 
 /// 与 [`load_for_audio`] 相同，但保留实际读取的侧文件路径。
 pub fn load_for_audio_with_path(audio: &Path) -> Option<LoadedSidecar> {
-    let path = sidecar_path(audio)?;
-    let meta = std::fs::metadata(&path).ok()?;
+    load_sidecar_at(&sidecar_path(audio)?)
+}
+
+/// 读某首曲目的侧文件。CUE 子轨按 `.<轨号>` 命名查找，见 [`sidecar_candidates_for_track`]。
+pub fn load_for_track(track: &crate::track::Track) -> Option<LoadedSidecar> {
+    load_sidecar_at(&sidecar_path_for_track(track)?)
+}
+
+fn load_sidecar_at(path: &Path) -> Option<LoadedSidecar> {
+    let meta = std::fs::metadata(path).ok()?;
     if meta.len() > MAX_SIDECAR_BYTES {
         return None;
     }
-    let text = decode_text(&std::fs::read(&path).ok()?);
+    let text = decode_text(&std::fs::read(path).ok()?);
     let lyrics = parse_document(&text);
-    (!lyrics.is_empty()).then_some(LoadedSidecar { path, lyrics })
+    (!lyrics.is_empty()).then(|| LoadedSidecar {
+        path: path.to_path_buf(),
+        lyrics,
+    })
 }
 
 /// 侧文件没有强制编码，中文发行里 GBK 与 GB18030 仍常见。UTF-8 解码失败时

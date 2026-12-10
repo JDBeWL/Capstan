@@ -23,10 +23,11 @@ pub use http::{HostRequest, HostResponse, HttpLimits, HttpProxy};
 pub use plugin::LoadedPlugin;
 pub use registry::PluginRegistry;
 pub use runtime::{
-    CallError, CallErrorKind, CustomByteStreamReader, OpenedCustomStream, OpenedStream, PluginCall,
-    PluginHostManager, PluginLyricDocument, PluginLyricLine, PluginLyricWord, PluginPageEntry,
-    PluginRuntimeBackend, PluginRuntimeState, PluginSearchGroup, PluginSourceEntry,
-    PluginStatusOverview, PluginSummary, SecretChangeHook, StreamFailureHook,
+    CallError, CallErrorKind, CustomByteStreamReader, OpenedCustomStream, OpenedStream,
+    PluginAudioDecoder, PluginAudioStreamInfo, PluginCall, PluginDecodedChunk, PluginHostManager,
+    PluginLyricDocument, PluginLyricLine, PluginLyricWord, PluginPageEntry, PluginRuntimeBackend,
+    PluginRuntimeState, PluginSearchGroup, PluginSourceEntry, PluginStatusOverview, PluginSummary,
+    SecretChangeHook, StreamFailureHook,
 };
 pub use safe_mode::{SafeMode, StartupCrashGuard};
 pub use secrets::{

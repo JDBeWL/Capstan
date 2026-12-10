@@ -126,11 +126,20 @@ impl HeroInfo {
 pub fn hero_for(library: &mut LibraryEntity, scope: &Scope, cx: &App) -> Option<HeroInfo> {
     match scope {
         Scope::All => None,
-        Scope::Album(title) => library
-            .albums()
-            .iter()
-            .find(|group| &group.title == title)
-            .map(HeroInfo::from_album),
+        Scope::Album(scope) => {
+            let albums = library.albums();
+            albums
+                .iter()
+                .find(|group| group.scope_key() == *scope)
+                .or_else(|| {
+                    capstan_core::split_album_scope(scope)
+                        .1
+                        .is_none()
+                        .then(|| albums.iter().find(|group| group.title == *scope))
+                        .flatten()
+                })
+                .map(HeroInfo::from_album)
+        }
         Scope::Artist(name) => library
             .artists()
             .iter()
@@ -168,7 +177,7 @@ fn daily_hero(library: &LibraryEntity, cx: &App) -> HeroInfo {
             Some(duration) => total += duration,
             None => complete = false,
         }
-        if cover.is_none() && track.has_cover {
+        if cover.is_none() && track.has_any_cover() {
             cover = Some(*id);
         }
     }
@@ -219,7 +228,7 @@ fn list_hero(
             Some(duration) => total += duration,
             None => complete = false,
         }
-        if cover.is_none() && track.has_cover {
+        if cover.is_none() && track.has_any_cover() {
             cover = Some(id);
         }
     }

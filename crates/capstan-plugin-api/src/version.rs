@@ -5,8 +5,16 @@ use semver::Version;
 
 use crate::error::PluginError;
 
-/// 宿主实现的扩展 API 版本，必须与 `wit/capstan-plugin.wit` 的包版本一致。
-pub const API_VERSION: &str = "0.2.0";
+/// 宿主实现的最高扩展 API 版本（对应 `capstan:decoder@0.3.0`，同时向后兼容
+/// `capstan:plugin@0.2.0` 与 `0.1.0` 插件）。
+pub const API_VERSION: &str = "0.3.0";
+
+/// 常规插件 WIT 包（`wit/capstan-plugin.wit`）的二进制接口版本；
+/// 保持 `0.2.0` 不变，保证既有来源插件零重编即可运行。
+pub const PLUGIN_WIT_VERSION: &str = "0.2.0";
+
+/// 独立解码器 WIT 包（`wit/capstan-decoder-v3.wit`）的接口版本。
+pub const DECODER_WIT_VERSION: &str = "0.3.0";
 
 /// 插件 API 必须与宿主同主版本，且次版本不高于宿主：
 /// 插件可能用到宿主没有的新接口，反向则永远安全。

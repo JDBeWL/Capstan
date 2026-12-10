@@ -7,6 +7,7 @@ fn row_of(n: usize) -> Vec<super::Card> {
     (0..n)
         .map(|i| super::Card {
             id: capstan_core::TrackId(i as u64),
+            scope_key: format!("t{i}"),
             title: format!("t{i}"),
             subtitle: String::new(),
             artists: Vec::new(),

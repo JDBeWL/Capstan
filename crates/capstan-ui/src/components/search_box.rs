@@ -261,7 +261,7 @@ impl SearchBox {
                     artist: true,
                 }));
                 rows.extend(albums.iter().map(|group| Candidate::Group {
-                    scope: Scope::Album(group.title.clone()),
+                    scope: Scope::Album(group.scope_key()),
                     name: group.title.clone(),
                     artist: false,
                 }));

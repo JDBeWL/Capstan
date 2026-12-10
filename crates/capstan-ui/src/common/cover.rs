@@ -66,16 +66,20 @@ pub enum Cover {
     Pending,
 }
 
-/// 封面来源。无内嵌封面的本地曲目直接落在 `None`，由调用方画占位图。
+/// 封面来源。既无内嵌封面也无外置封面的本地曲目直接落在 `None`，由调用方画占位图。
 enum CoverSource {
-    Local(std::path::PathBuf),
+    Local {
+        path: std::path::PathBuf,
+        has_embedded: bool,
+        external: Option<std::path::PathBuf>,
+    },
     Remote {
         url: String,
         plugin_id: Option<String>,
     },
 }
 
-/// 判断一首曲目该从哪里取封面。`has_cover == false` 的本地曲目不再进解析路径，
+/// 判断一首曲目该从哪里取封面。既无内嵌封面也无外置封面的本地曲目不再进解析路径，
 /// 避免滚动浏览无封面曲库时反复打开音频文件做 `lofty` 解析。
 fn cover_source(track: &capstan_core::Track) -> Option<CoverSource> {
     if let Some(url) = track.cover_url() {
@@ -85,8 +89,14 @@ fn cover_source(track: &capstan_core::Track) -> Option<CoverSource> {
                 .plugin_origin()
                 .map(|(plugin_id, _)| plugin_id.to_owned()),
         })
-    } else if track.has_cover && !track.path.as_os_str().is_empty() {
-        Some(CoverSource::Local(track.path.clone()))
+    } else if track.has_any_cover()
+        && (!track.path.as_os_str().is_empty() || track.external_cover.is_some())
+    {
+        Some(CoverSource::Local {
+            path: track.path.clone(),
+            has_embedded: track.has_cover,
+            external: track.external_cover.clone(),
+        })
     } else {
         None
     }
@@ -120,8 +130,14 @@ pub fn cover_state(
         cover_source(track)
     });
     match source {
-        Some(CoverSource::Local(path)) => {
-            covers.update(cx, |covers, cx| covers.request(id, path, size, cx));
+        Some(CoverSource::Local {
+            path,
+            has_embedded,
+            external,
+        }) => {
+            covers.update(cx, |covers, cx| {
+                covers.request_local(id, path, has_embedded, external, size, cx);
+            });
             match covers.read(cx).fallback_ready(id, size) {
                 Some(image) => Cover::Ready(image),
                 None => Cover::Pending,
@@ -157,29 +173,32 @@ pub fn cover_state_for_track(
             None => Cover::Missing,
         };
     }
-    if let Some(url) = track.cover_url() {
-        let url = url.to_owned();
-        let id = track.id;
-        let plugin_id = track
-            .plugin_origin()
-            .map(|(plugin_id, _)| plugin_id.to_owned());
-        covers.update(cx, |covers, cx| {
-            covers.request_track_remote(plugin_id.as_deref(), id, url, size, cx);
-        });
-        match covers.read(cx).fallback_ready(id, size) {
-            Some(image) => Cover::Ready(image),
-            None => Cover::Pending,
+    match cover_source(track) {
+        Some(CoverSource::Remote { url, plugin_id }) => {
+            let id = track.id;
+            covers.update(cx, |covers, cx| {
+                covers.request_track_remote(plugin_id.as_deref(), id, url, size, cx);
+            });
+            match covers.read(cx).fallback_ready(id, size) {
+                Some(image) => Cover::Ready(image),
+                None => Cover::Pending,
+            }
         }
-    } else if track.has_cover && !track.path.as_os_str().is_empty() {
-        let id = track.id;
-        let path = track.path.clone();
-        covers.update(cx, |covers, cx| covers.request(id, path, size, cx));
-        match covers.read(cx).fallback_ready(id, size) {
-            Some(image) => Cover::Ready(image),
-            None => Cover::Pending,
+        Some(CoverSource::Local {
+            path,
+            has_embedded,
+            external,
+        }) => {
+            let id = track.id;
+            covers.update(cx, |covers, cx| {
+                covers.request_local(id, path, has_embedded, external, size, cx);
+            });
+            match covers.read(cx).fallback_ready(id, size) {
+                Some(image) => Cover::Ready(image),
+                None => Cover::Pending,
+            }
         }
-    } else {
-        Cover::Missing
+        None => Cover::Missing,
     }
 }
 
@@ -379,19 +398,38 @@ mod tests {
             sources: capstan_core::FieldSources::default(),
             stamp: capstan_core::FileStamp::default(),
             bpm_tag: None,
+            album_artist: None,
+            disc_no: None,
+            year: None,
+            external_cover: None,
         }
     }
 
-    /// 没有内嵌封面的本地曲目必须直接判缺失，不能进入 `lofty` 解析路径。
+    /// 没有内嵌封面也没有外置封面的本地曲目必须直接判缺失，不能进入 `lofty` 解析路径；
+    /// 仅有外置封面（如 CUE/TLMC 的 `cover.jpg`）时应产生 `has_embedded = false` 的本地来源。
     #[test]
     fn a_local_track_without_an_embedded_cover_skips_the_parse_path() {
         assert!(
             cover_source(&local_track(false)).is_none(),
-            "has_cover=false 时不应产生本地封面来源"
+            "无内嵌且无外置封面时不应产生本地封面来源"
         );
         assert!(matches!(
             cover_source(&local_track(true)),
-            Some(CoverSource::Local(_))
+            Some(CoverSource::Local {
+                has_embedded: true,
+                external: None,
+                ..
+            })
+        ));
+        let mut cue_external = local_track(false);
+        cue_external.external_cover = Some(std::path::PathBuf::from("/album/cover.jpg"));
+        assert!(matches!(
+            cover_source(&cue_external),
+            Some(CoverSource::Local {
+                has_embedded: false,
+                external: Some(_),
+                ..
+            })
         ));
     }
 

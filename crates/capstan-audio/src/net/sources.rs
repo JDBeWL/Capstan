@@ -5,6 +5,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use capstan_core::TrackId;
 use reqwest::StatusCode;
 use reqwest::blocking::Response;
 use symphonia::core::io::MediaSource;
@@ -161,6 +162,13 @@ impl Eq for CustomSourceFactory {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MediaInput {
     Local(PathBuf),
+    /// CUE 子轨：同一个音频文件里的一段。`track_id` 让上层事件能区分同一镜像的各条子轨。
+    LocalSlice {
+        path: PathBuf,
+        start: std::time::Duration,
+        end: Option<std::time::Duration>,
+        track_id: Option<TrackId>,
+    },
     Http {
         url: String,
         cache_dir: PathBuf,
@@ -192,6 +200,39 @@ impl MediaInput {
     #[must_use]
     pub fn local(path: impl Into<PathBuf>) -> Self {
         Self::Local(path.into())
+    }
+
+    /// 子轨入口。`start` / `end` 是相对音频文件的区间，`end == None` 表示播到文件尾。
+    #[must_use]
+    pub fn local_slice(
+        path: impl Into<PathBuf>,
+        start: std::time::Duration,
+        end: Option<std::time::Duration>,
+    ) -> Self {
+        Self::LocalSlice {
+            path: path.into(),
+            start,
+            end,
+            track_id: None,
+        }
+    }
+
+    /// 给子轨挂上曲目身份，供播放事件与界面高亮对齐。
+    #[must_use]
+    pub fn with_track_id(mut self, id: Option<TrackId>) -> Self {
+        if let Self::LocalSlice { track_id, .. } = &mut self {
+            *track_id = id;
+        }
+        self
+    }
+
+    /// 入口的显式曲目身份。整轨本地/远程入口为 `None`，由调用方按路径判定。
+    #[must_use]
+    pub const fn track_id(&self) -> Option<TrackId> {
+        match self {
+            Self::LocalSlice { track_id, .. } => *track_id,
+            Self::Local(_) | Self::Http { .. } | Self::Hls { .. } | Self::Custom { .. } => None,
+        }
     }
 
     #[must_use]
@@ -244,7 +285,7 @@ impl MediaInput {
         let value = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         match &mut self {
             Self::Http { cache_key, .. } | Self::Hls { cache_key, .. } => *cache_key = value,
-            Self::Local(_) | Self::Custom { .. } => {}
+            Self::Local(_) | Self::LocalSlice { .. } | Self::Custom { .. } => {}
         }
         self
     }
@@ -253,7 +294,7 @@ impl MediaInput {
     #[must_use]
     pub fn with_headers(mut self, extra: Vec<(String, String)>) -> Self {
         match &mut self {
-            Self::Local(_) | Self::Custom { .. } => {}
+            Self::Local(_) | Self::LocalSlice { .. } | Self::Custom { .. } => {}
             Self::Http { headers, .. } | Self::Hls { headers, .. } => *headers = extra,
         }
         self
@@ -263,7 +304,7 @@ impl MediaInput {
     #[must_use]
     pub fn with_format_hint(mut self, hint: Option<String>) -> Self {
         match &mut self {
-            Self::Local(_) => {}
+            Self::Local(_) | Self::LocalSlice { .. } => {}
             Self::Http { format_hint, .. }
             | Self::Hls { format_hint, .. }
             | Self::Custom { format_hint, .. } => *format_hint = hint,
@@ -273,9 +314,9 @@ impl MediaInput {
 
     /// 标记为直播流（不可 seek、边下边播）。
     #[must_use]
-    pub const fn with_live(mut self, is_live: bool) -> Self {
+    pub fn with_live(mut self, is_live: bool) -> Self {
         match &mut self {
-            Self::Local(_) => {}
+            Self::Local(_) | Self::LocalSlice { .. } => {}
             Self::Http { live, .. } | Self::Hls { live, .. } | Self::Custom { live, .. } => {
                 *live = is_live;
             }
@@ -299,20 +340,20 @@ impl MediaInput {
             Self::Http { guard: slot, .. } | Self::Hls { guard: slot, .. } => {
                 *slot = Some(guard);
             }
-            Self::Local(_) | Self::Custom { .. } => {}
+            Self::Local(_) | Self::LocalSlice { .. } | Self::Custom { .. } => {}
         }
         self
     }
 
     #[must_use]
     pub const fn is_remote(&self) -> bool {
-        !matches!(self, Self::Local(_))
+        !matches!(self, Self::Local(_) | Self::LocalSlice { .. })
     }
 
     #[must_use]
     pub const fn is_live(&self) -> bool {
         match self {
-            Self::Local(_) => false,
+            Self::Local(_) | Self::LocalSlice { .. } => false,
             Self::Http { live, .. } | Self::Hls { live, .. } | Self::Custom { live, .. } => *live,
         }
     }
@@ -339,6 +380,7 @@ impl MediaInput {
                 Some(cache_file(cache_dir, &format!("hls:{raw}")))
             }
             Self::Local(_)
+            | Self::LocalSlice { .. }
             | Self::Custom { .. }
             | Self::Http { live: true, .. }
             | Self::Hls { live: true, .. } => None,
@@ -361,7 +403,7 @@ impl MediaInput {
     #[must_use]
     pub fn display_path(&self) -> PathBuf {
         match self {
-            Self::Local(path) => path.clone(),
+            Self::Local(path) | Self::LocalSlice { path, .. } => path.clone(),
             Self::Http { url, .. } | Self::Hls { url, .. } => PathBuf::from(url),
             Self::Custom { label, .. } => PathBuf::from(label),
         }
@@ -370,7 +412,9 @@ impl MediaInput {
     #[must_use]
     pub fn extension(&self) -> Option<&str> {
         let (raw, explicit) = match self {
-            Self::Local(path) => return path.extension().and_then(|ext| ext.to_str()),
+            Self::Local(path) | Self::LocalSlice { path, .. } => {
+                return path.extension().and_then(|ext| ext.to_str());
+            }
             Self::Http {
                 url, format_hint, ..
             }
@@ -437,7 +481,7 @@ impl MediaInput {
         prepare_token: Option<crate::progressive::PrepareToken>,
     ) -> Result<OpenedMedia> {
         match self {
-            Self::Local(path) => File::open(path)
+            Self::Local(path) | Self::LocalSlice { path, .. } => File::open(path)
                 .map(|file| OpenedMedia {
                     source: Box::new(file) as Box<dyn MediaSource>,
                     download: None,

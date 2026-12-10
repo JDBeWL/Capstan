@@ -8,13 +8,13 @@ use crate::components::SettingsEntity;
 use crate::entities::{PlaybackEntity, PlaybackEvent};
 use crate::platform::*;
 use crate::settings::Settings;
-use capstan_core::lyrics::{LyricLine, LyricWord, Lyrics, load_for_audio_with_path};
-use capstan_core::{Track, TrackId, artist_keys_str, sidecar_path};
+use capstan_core::lyrics::{LyricLine, LyricWord, Lyrics};
+use capstan_core::{Track, TrackId, artist_keys_str, sidecar_path_for_track};
 use capstan_lyrics::{
     DocumentMetadata, DynamicLyricCandidate, ExternalLyricProvider, LyricCandidate, LyricDocument,
     LyricProvider, LyricProviderId, LyricsError, LyricsService, ReplaceMode, RequestControl,
-    SearchQuery, SearchResults, SourceFormat, auto_candidates, auto_eligible, write_sidecar,
-    write_sidecar_with,
+    SearchQuery, SearchResults, SourceFormat, auto_candidates, auto_eligible,
+    write_sidecar_for_track, write_sidecar_for_track_with,
 };
 use capstan_plugin_host::{PluginHostManager, PluginLyricDocument};
 
@@ -402,7 +402,7 @@ fn validated_search_query(mut query: SearchQuery) -> Result<SearchQuery, LyricsE
 fn replacement_path(track: &Track, replace: Option<ReplaceMode>) -> Option<PathBuf> {
     replace
         .is_none()
-        .then(|| sidecar_path(&track.path))
+        .then(|| sidecar_path_for_track(track))
         .flatten()
 }
 
@@ -431,7 +431,7 @@ fn manual_write_under_lock(
     if let Some(path) = replacement_path(track, replace) {
         return Ok(ManualWriteOutcome::ConfirmReplace(path));
     }
-    write_sidecar_with(&track.path, document, replace.unwrap_or_default())
+    write_sidecar_for_track_with(track, document, replace.unwrap_or_default())
         .map(ManualWriteOutcome::Written)
 }
 
@@ -465,7 +465,7 @@ fn local_document(
 
 /// 返回 `Ok(None)` 表示本地缺失；存在但坏文件返回错误并禁止自动覆盖。
 fn load_local(track: &Track) -> Result<Option<(Arc<LyricDocument>, PathBuf)>, LyricsError> {
-    load_local_with(track, |track| load_for_audio_with_path(&track.path))
+    load_local_with(track, capstan_core::lyrics::load_for_track)
 }
 
 fn load_local_with(
@@ -473,7 +473,7 @@ fn load_local_with(
     load: impl FnOnce(&Track) -> Option<capstan_core::lyrics::LoadedSidecar>,
 ) -> Result<Option<(Arc<LyricDocument>, PathBuf)>, LyricsError> {
     let sidecar = load(track);
-    match classify_local(sidecar_path(&track.path).is_some(), sidecar.is_some()) {
+    match classify_local(sidecar_path_for_track(track).is_some(), sidecar.is_some()) {
         LocalOutcome::Missing => Ok(None),
         LocalOutcome::Corrupt => Err(invalid_local()),
         LocalOutcome::Ready => {
@@ -571,7 +571,7 @@ fn run_auto_network(
             }));
         }
         write_started.store(true, Ordering::Release);
-        let path = write_sidecar(&track.path, &document)?;
+        let path = write_sidecar_for_track(track, &document)?;
         return Ok(Some(ResolvedLyrics {
             track_id: track.id,
             document,

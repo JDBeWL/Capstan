@@ -115,3 +115,13 @@ pub(super) mod events_bindings {
         },
     });
 }
+
+/// 解码插件 v3 契约（`capstan:decoder@0.3.0`）。独立于 `0.2.0` 的 `Plugin` 绑定，
+/// 仅向 guest 暴露单文件只读 `host-media-io` 与 `host-log`。
+#[allow(unsafe_code, clippy::all, clippy::pedantic, unused_variables)]
+pub(super) mod decoder_v3_bindings {
+    wasmtime::component::bindgen!({
+        path: "../capstan-plugin-api/wit/capstan-decoder-v3.wit",
+        world: "audio-decoder-plugin",
+    });
+}

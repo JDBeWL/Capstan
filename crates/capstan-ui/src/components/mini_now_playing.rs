@@ -225,7 +225,7 @@ impl MiniNowPlaying {
             return;
         }
         if fresh.is_none()
-            && (track.has_cover || track.cover_url().is_some())
+            && (track.has_any_cover() || track.cover_url().is_some())
             && !self.covers.read(cx).is_missing(track.id, self.cover_px)
         {
             // 已被淘汰或首次拉取远程封面。重新发一次请求，等解码完成后的 notify 更新图像。
@@ -242,7 +242,7 @@ impl MiniNowPlaying {
     fn sync(&mut self, cx: &mut Context<Self>) {
         let track = self.playback.read(cx).current().cloned();
         if let Some(track) = &track
-            && (track.has_cover || track.cover_url().is_some())
+            && (track.has_any_cover() || track.cover_url().is_some())
         {
             let covers = self.covers.clone();
             covers.update(cx, |cache, cx| {
@@ -291,7 +291,9 @@ impl Render for MiniNowPlaying {
             .as_ref()
             .map_or(AudioInfo::default(), |track| track.audio);
         let format = display.as_ref().and_then(Track::format);
-        let has_cover = display.as_ref().is_some_and(|track| track.has_cover);
+        let has_cover = display
+            .as_ref()
+            .is_some_and(|track| track.has_any_cover() || track.cover_url().is_some());
 
         let cur_bpm = current
             .as_ref()
@@ -402,6 +404,14 @@ impl Render for MiniNowPlaying {
         }
 
         let MiniMeta { artists, album } = mini_meta(display.as_ref());
+        let album_scope = album.as_deref().map(|title| {
+            capstan_core::album_scope_key(
+                title,
+                display
+                    .as_ref()
+                    .and_then(|track| track.album_artist.as_deref()),
+            )
+        });
         let mini_view = cx.weak_entity();
         let mut subtitle_line = div()
             .flex()
@@ -414,7 +424,7 @@ impl Render for MiniNowPlaying {
             subtitle_line = match album {
                 Some(album) => {
                     let album_view = mini_view.clone();
-                    let album_target = album.clone();
+                    let album_target = album_scope.clone().unwrap_or_else(|| album.clone());
                     subtitle_line.child(
                         div()
                             .id("mini-album")
@@ -453,7 +463,7 @@ impl Render for MiniNowPlaying {
             ));
             if let Some(album) = album {
                 let album_view = mini_view.clone();
-                let album_target = album.clone();
+                let album_target = album_scope.unwrap_or_else(|| album.clone());
                 subtitle_line = subtitle_line.child(" · ").child(
                     div()
                         .id("mini-album")

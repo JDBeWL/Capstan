@@ -32,12 +32,17 @@ pub struct StreamSummary {
 }
 
 /// 打开音频文件并流式送出 22.05 kHz 单声道样本块，同时计算原始采样率下的 BS.1770 响度。
+/// `range` 非空时只分析该子轨区间（CUE 子轨必须带，否则会把整张镜像当成一首）。
 pub fn stream_file(
     path: &Path,
+    range: Option<capstan_audio::TrackRange>,
     cancel: &Cancel,
     on_mono_22k: impl FnMut(&[f32]),
 ) -> Result<StreamSummary> {
-    let mut decoder = TrackDecoder::open(path)?;
+    let mut decoder = match range {
+        Some(range) => TrackDecoder::open_slice(path, range)?,
+        None => TrackDecoder::open(path)?,
+    };
     decoder.prefill()?;
     let sample_rate = decoder.sample_rate();
     let channels = decoder.channels().max(1);

@@ -28,12 +28,22 @@ pub use structure::WAVEFORM_BIN_SECS;
 
 /// 离线分析一首音频文件。`bpm_tag` 作为速度先验，无标签传 `None`。
 pub fn analyze_file(path: &Path, bpm_tag: Option<f32>, cancel: &Cancel) -> Result<TrackAnalysis> {
+    analyze_file_slice(path, None, bpm_tag, cancel)
+}
+
+/// 同 [`analyze_file`]，可只分析文件中的一段（CUE 子轨）。
+pub fn analyze_file_slice(
+    path: &Path,
+    range: Option<capstan_audio::TrackRange>,
+    bpm_tag: Option<f32>,
+    cancel: &Cancel,
+) -> Result<TrackAnalysis> {
     let stamp = FileStamp::of(path);
     let mut stft_proc = stft::StreamingStft::new();
     let mut onset_col = onset::OnsetCollector::new();
     let mut chroma_col = key::ChromaCollector::new();
 
-    let summary = pcm::stream_file(path, cancel, |chunk| {
+    let summary = pcm::stream_file(path, range, cancel, |chunk| {
         stft_proc.push(chunk, |magnitudes, rms| {
             onset_col.push_frame(magnitudes, rms);
             chroma_col.push_frame(magnitudes);

@@ -378,6 +378,7 @@ struct SwapPayload {
     decoder: TrackDecoder,
     prefilled: bool,
     path: std::path::PathBuf,
+    track_id: Option<capstan_core::TrackId>,
     start: Duration,
     autoplay: bool,
     preinstalled: Option<(Segment, LoadedTrack)>,
@@ -506,6 +507,7 @@ impl SharedBackend {
                     decoder,
                     prefilled,
                     path,
+                    track_id,
                     start,
                     autoplay,
                     preinstalled,
@@ -516,6 +518,7 @@ impl SharedBackend {
                     decoder,
                     prefilled,
                     &path,
+                    track_id,
                     start,
                     autoplay,
                     preinstalled,
@@ -641,11 +644,14 @@ impl SharedBackend {
 
         if let Some((decoder, path, start, playing)) = reopen {
             let sink = Arc::clone(&self.sink);
+            // 换设备不是换曲：沿用当前曲目身份，否则子轨高亮会掉回整轨。
+            let track_id = self.pipeline.current().and_then(|current| current.track_id);
             self.pipeline.rebuild_with_next(
                 self.format,
                 decoder,
                 false,
                 &path,
+                track_id,
                 start,
                 playing,
                 None,
@@ -663,6 +669,7 @@ impl SharedBackend {
         prefilled: bool,
         start: Duration,
         autoplay: bool,
+        track_id: Option<capstan_core::TrackId>,
     ) -> Result<Duration> {
         self.sweep();
         self.pipeline.clear_next();
@@ -673,6 +680,7 @@ impl SharedBackend {
             decoder,
             prefilled,
             path: path.to_path_buf(),
+            track_id,
             start,
             autoplay,
             preinstalled: None,
@@ -688,7 +696,7 @@ impl AudioBackend for SharedBackend {
 
     fn load(&mut self, path: &Path, autoplay: bool) -> Result<Duration> {
         let decoder = TrackDecoder::open(path)?;
-        self.start_load(path, decoder, false, Duration::ZERO, autoplay)
+        self.start_load(path, decoder, false, Duration::ZERO, autoplay, None)
     }
 
     fn load_prepared(&mut self, prepared: PreparedTrack, autoplay: bool) -> Result<Duration> {
@@ -698,6 +706,7 @@ impl AudioBackend for SharedBackend {
             true,
             prepared.start,
             autoplay,
+            prepared.track_id,
         )
     }
 
@@ -784,13 +793,21 @@ impl AudioBackend for SharedBackend {
         let from_decoder = TrackDecoder::open(from)?;
         let duration = from_decoder.total_duration().unwrap_or(Duration::ZERO);
         let to_decoder = TrackDecoder::open(to)?;
-        let preinstalled =
-            MixPipeline::build_preview_next(self.format, from_start, to, to_decoder, false, plan)?;
+        let preinstalled = MixPipeline::build_preview_next(
+            self.format,
+            from_start,
+            to,
+            to_decoder,
+            false,
+            plan,
+            None,
+        )?;
 
         self.hand_off(Handoff::Swap(Box::new(SwapPayload {
             decoder: from_decoder,
             prefilled: false,
             path: from.to_path_buf(),
+            track_id: None,
             start: from_start,
             autoplay: true,
             preinstalled: Some(preinstalled),
@@ -816,12 +833,14 @@ impl AudioBackend for SharedBackend {
             to.decoder,
             true,
             plan,
+            to.track_id,
         )?;
 
         self.hand_off(Handoff::Swap(Box::new(SwapPayload {
             decoder: from.decoder,
             prefilled: true,
             path: from.path,
+            track_id: from.track_id,
             start: from.start,
             autoplay: true,
             preinstalled: Some(preinstalled),
@@ -882,6 +901,7 @@ impl AudioBackend for SharedBackend {
                 return Ok(());
             };
             let (path, start) = (current.path.clone(), current.base);
+            let track_id = current.track_id;
             let decoder = TrackDecoder::open(&path)?;
             let sink = Arc::clone(&self.sink);
             self.pipeline.rebuild_with_next(
@@ -889,6 +909,7 @@ impl AudioBackend for SharedBackend {
                 decoder,
                 false,
                 &path,
+                track_id,
                 start,
                 true,
                 None,
@@ -935,13 +956,14 @@ impl AudioBackend for SharedBackend {
         };
         let (path, duration, was_playing) =
             (current.path.clone(), current.duration, current.playing);
+        let track_id = current.track_id;
         let target = if duration > Duration::ZERO {
             position.min(duration)
         } else {
             position
         };
         let decoder = TrackDecoder::open(&path)?;
-        self.start_load(&path, decoder, false, target, was_playing)?;
+        self.start_load(&path, decoder, false, target, was_playing, track_id)?;
         Ok(())
     }
 
@@ -962,6 +984,7 @@ impl AudioBackend for SharedBackend {
             true,
             prepared.start,
             was_playing,
+            prepared.track_id,
         )?;
         Ok(())
     }

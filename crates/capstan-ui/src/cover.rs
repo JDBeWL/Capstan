@@ -381,8 +381,18 @@ impl CoverCache {
                 bucket,
                 cx,
             );
-        } else if track.has_cover && !track.path.as_os_str().is_empty() {
-            self.request_local_bucket(track.id, track.path.clone(), bucket, cx);
+        } else if track.has_any_cover()
+            && (!track.path.as_os_str().is_empty() || track.external_cover.is_some())
+        {
+            // 内嵌封面缺失时用目录里的外置图兜底；两者都没有才落到占位图。
+            self.request_local_bucket(
+                track.id,
+                track.path.clone(),
+                track.has_cover,
+                track.external_cover.clone(),
+                bucket,
+                cx,
+            );
         }
     }
 
@@ -564,19 +574,37 @@ impl CoverCache {
         self.is_missing_key(CoverKey::Track(id, self.bucket(size)))
     }
 
-    /// 按需加载。已缓存或已在加载中时直接返回，可反复调用。
+    /// 按需加载本地曲目的内嵌封面。已缓存或已在加载中时直接返回，可反复调用。
     pub fn request(&mut self, id: TrackId, path: PathBuf, size: f32, cx: &mut Context<Self>) {
-        self.request_local_bucket(id, path, self.bucket(size), cx);
+        self.request_local_bucket(id, path, true, None, self.bucket(size), cx);
+    }
+
+    /// 按需加载本地曲目的封面（支持内嵌封面以及 CUE/TLMC 目录外置封面回退）。
+    pub fn request_local(
+        &mut self,
+        id: TrackId,
+        path: PathBuf,
+        has_embedded: bool,
+        external: Option<PathBuf>,
+        size: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_local_bucket(id, path, has_embedded, external, self.bucket(size), cx);
     }
 
     fn request_local_bucket(
         &mut self,
         id: TrackId,
         path: PathBuf,
+        has_embedded: bool,
+        external: Option<PathBuf>,
         bucket: u32,
         cx: &mut Context<Self>,
     ) {
-        if path.as_os_str().is_empty() {
+        if !has_embedded && external.is_none() {
+            return;
+        }
+        if has_embedded && path.as_os_str().is_empty() && external.is_none() {
             return;
         }
         let key = CoverKey::Track(id, bucket);
@@ -596,8 +624,16 @@ impl CoverCache {
             index,
             cache_dir,
             move |registry, index, dir| {
-                load(&path, bucket, registry, index, dir)
-                    .map_or(LoadResult::Missing, LoadResult::Ready)
+                load(
+                    &path,
+                    has_embedded,
+                    external.as_deref(),
+                    bucket,
+                    registry,
+                    index,
+                    dir,
+                )
+                .map_or(LoadResult::Missing, LoadResult::Ready)
             },
             cx,
         );

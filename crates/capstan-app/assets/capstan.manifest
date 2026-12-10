@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+  TLMC 的专辑目录常常形如
+    [Circle] Album (2007.08.17)(tta+cue)/Disc 2/01. とても長いタイトル.tta
+  叠加中文用户名与 OneDrive 重定向之后，整条路径轻易超过 260 字符。
+  `longPathAware` 让 Win32 文件 API 不再按 MAX_PATH 截断，配合 Rust 侧的
+  `normalize_path_key` 一起解决深层路径读写失败的问题。
+
+  这里只声明 longPathAware，不声明 dpiAware / supportedOS：
+  GPUI 在运行期自行设置 DPI 感知，清单再写一遍会与之冲突。
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="Capstan.Player" version="1.0.0.0" processorArchitecture="*"/>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings xmlns:ws2="http://schemas.microsoft.com/SMI/2016/WindowsSettings">
+      <ws2:longPathAware>true</ws2:longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>

@@ -450,6 +450,7 @@ fn an_advanced_notice_moves_metadata_without_ending_playback() {
         .expect("notices lock")
         .push_back(BackendNotice::Advanced {
             path: std::path::PathBuf::from("/music/b.flac"),
+            track_id: None,
             duration: Duration::from_secs(42),
             start: Duration::from_secs(4),
             download: None,

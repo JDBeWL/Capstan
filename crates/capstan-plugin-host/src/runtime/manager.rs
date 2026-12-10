@@ -245,6 +245,49 @@ impl PluginHostManager {
                 .is_none_or(|slot| slot.watchdog.allows(now))
     }
 
+    /// 汇总所有「已启用 + 声明 `audio.decoder` 权限 + 未熔断」插件支持的解码格式。
+    ///
+    /// 未安装解码插件（或处于安全模式）时返回空集合，`.tak` 因此在列表里置灰；
+    /// 装上插件后立刻出现在这里，曲库刷新即变为可播。
+    #[must_use]
+    pub fn active_decoder_formats(&self) -> std::collections::HashSet<String> {
+        if self.safe_mode.enabled || self.backend.is_none() {
+            return std::collections::HashSet::new();
+        }
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        let mut formats = std::collections::HashSet::new();
+        for plugin in guard.registry.list() {
+            let id = &plugin.manifest.id;
+            if !guard.registry.is_enabled(id) {
+                continue;
+            }
+            if guard
+                .watchdogs
+                .get(id)
+                .is_some_and(|slot| !slot.watchdog.allows(now))
+            {
+                continue;
+            }
+            if !plugin
+                .permissions
+                .contains(capstan_plugin_api::permission::Permission::AudioDecoder)
+            {
+                continue;
+            }
+            for format in &plugin.manifest.contributions.decoder_formats {
+                formats.insert(format.to_ascii_lowercase());
+            }
+        }
+        formats
+    }
+
+    /// 把当前可用的插件解码格式同步到 `capstan-core` 的进程级可播性判定。
+    /// 插件启停、安装、安全模式切换后都要调用一次。
+    pub fn sync_decoder_formats(&self) {
+        capstan_core::scanner::install_plugin_decodable(self.active_decoder_formats());
+    }
+
     /// 不触碰 WASM 运行时，直接从内存注册表构造已启用音乐来源的基础元数据，
     /// 供 UI 启动首帧零闪烁播种侧栏与上次页面；真实页面列表与账号状态仍由后台 [`Self::refresh_ui_pages`] 补齐。
     #[must_use]
@@ -910,6 +953,7 @@ impl PluginHostManager {
             if !enabled && let Some(backend) = &self.backend {
                 backend.evict(id.as_str());
             }
+            self.sync_decoder_formats();
             let _ = self.refresh_ui_pages();
         }
         result
@@ -926,10 +970,11 @@ impl PluginHostManager {
             }
             outcome
         };
-        if result.is_ok()
-            && let Some(backend) = &self.backend
-        {
-            backend.evict(id.as_str());
+        if result.is_ok() {
+            if let Some(backend) = &self.backend {
+                backend.evict(id.as_str());
+            }
+            self.sync_decoder_formats();
         }
         result
     }
@@ -960,6 +1005,7 @@ impl PluginHostManager {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => log::warn!("删除插件日志 {} 失败：{error}", log_path.display()),
             }
+            self.sync_decoder_formats();
         }
         let _ = self.refresh_ui_pages();
         result
@@ -968,7 +1014,11 @@ impl PluginHostManager {
     /// 记录一次运行期失败；达到阈值时打开熔断冷却并返回 `true`。
     /// 这里只打开熔断器，不改写用户在注册表里的启停意图，冷却结束后即可半开探测自动恢复。
     pub fn record_failure(&self, id: &PluginId, reason: &str) -> bool {
-        record_failure_in(self.state.as_ref(), id, reason)
+        let tripped = record_failure_in(self.state.as_ref(), id, reason);
+        if tripped {
+            self.sync_decoder_formats();
+        }
+        tripped
     }
 
     pub fn record_success(&self, id: &PluginId) {

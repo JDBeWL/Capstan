@@ -296,6 +296,21 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
             on_stream_failure: None,
             on_secret_changed: None,
         };
+        let is_decoder_v3 = !plugin.manifest.contributions.decoder_formats.is_empty();
+        if is_decoder_v3 {
+            let component = self
+                .load_component(&plugin.entrypoint)
+                .map_err(call_error)?;
+            let plugin_id = plugin.id().as_str();
+            let log_path = logs_root.join(format!("{plugin_id}.log"));
+            if self
+                .runtime
+                .probe_decoder_v3(&component, plugin_id, Some(log_path))
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
         self.with_instance(&call, "probe", |_instance| Ok(()))
     }
 
@@ -606,6 +621,29 @@ impl PluginRuntimeBackend for WasmRuntimeBackend {
                 })
                 .map_err(call_error)
         })
+    }
+
+    fn open_audio_decoder(
+        &self,
+        call: &PluginCall<'_>,
+        path: &Path,
+    ) -> Result<Box<dyn PluginAudioDecoder>, CallError> {
+        let component = self
+            .load_component(&call.plugin.entrypoint)
+            .map_err(call_error)?;
+        let plugin_id = call.plugin.id().as_str();
+        let log_path = call.logs_root.join(format!("{plugin_id}.log"));
+        let session = self
+            .runtime
+            .open_decoder_v3(
+                &component,
+                plugin_id,
+                Some(log_path),
+                path,
+                call.on_stream_failure.clone(),
+            )
+            .map_err(call_error)?;
+        Ok(Box::new(session))
     }
 }
 

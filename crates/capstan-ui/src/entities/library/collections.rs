@@ -307,7 +307,7 @@ impl LibraryEntity {
                 continue;
             };
             summary.count += 1;
-            if summary.cover_id.is_none() && track.has_cover {
+            if summary.cover_id.is_none() && track.has_any_cover() {
                 summary.cover_id = Some(*member);
             }
         }

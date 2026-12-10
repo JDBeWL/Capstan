@@ -206,6 +206,7 @@ fn prepare_input_with_token(
     Ok(PreparedLoad {
         track: PreparedTrack {
             path: input.display_path(),
+            track_id: input.track_id(),
             decoder,
             duration,
             start: target,

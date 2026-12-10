@@ -226,19 +226,27 @@ impl LibraryEntity {
         let scope = self.browse_state.scope.borrow().clone();
         match scope {
             Scope::All => None,
-            Scope::Album(title) => {
+            Scope::Album(scope) => {
                 let groups = self.albums();
-                let rows = groups
-                    .iter()
-                    .find(|group| group.title == title)
-                    .map(|group| {
+                let rows =
+                    if let Some(group) = groups.iter().find(|group| group.scope_key() == scope) {
                         group
                             .tracks
                             .iter()
                             .filter_map(|id| self.playlist.index_of(*id))
                             .collect()
-                    })
-                    .unwrap_or_default();
+                    } else if capstan_core::split_album_scope(&scope).1.is_none() {
+                        // 兼容仅传纯专辑名的入口（旧导航历史、无社团上下文的卡片等），
+                        // 与 `album_scope_matches` 口径保持一致，避免点进带社团名的专辑看到空列表。
+                        groups
+                            .iter()
+                            .filter(|group| group.title == scope)
+                            .flat_map(|group| group.tracks.iter())
+                            .filter_map(|id| self.playlist.index_of(*id))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                 Some(rows)
             }
             Scope::Artist(name) => Some(
@@ -397,5 +405,62 @@ mod tests {
     fn whitespace_around_a_real_query_still_counts() {
         assert!(searching(" 夜航 "));
         assert!(searching("\tNeon\n"));
+    }
+
+    #[ui_test]
+    fn album_scope_matches_circle_scoped_and_plain_title_entries(cx: &mut TestAppContext) {
+        let mut t1 = Track::fallback(&PathBuf::from("/tlmc/a/01.flac"));
+        t1.title = "Track A1".to_owned();
+        t1.album = Some("東方紅魔郷".to_owned());
+        t1.album_artist = Some("Circle Alpha".to_owned());
+        t1.track_no = Some(1);
+
+        let mut t2 = Track::fallback(&PathBuf::from("/tlmc/b/01.flac"));
+        t2.title = "Track B1".to_owned();
+        t2.album = Some("東方紅魔郷".to_owned());
+        t2.album_artist = Some("Circle Beta".to_owned());
+        t2.track_no = Some(1);
+
+        let id1 = t1.id;
+        let id2 = t2.id;
+        let library = cx.update(|cx| cx.new(|_| LibraryEntity::for_test(vec![t1, t2])));
+
+        let scope_a = capstan_core::album_scope_key("東方紅魔郷", Some("Circle Alpha"));
+        let scope_b = capstan_core::album_scope_key("東方紅魔郷", Some("Circle Beta"));
+
+        // 1. 通过完整 scope_key 进入社团 A 的同名专辑：只看到 A 的曲目，头图副标题也是 A。
+        cx.update(|app| {
+            library.update(app, |library, cx| library.enter_album(scope_a.clone(), cx));
+        });
+        cx.update(|app| {
+            let visible = library.read(app).visible_ids(0..10);
+            assert_eq!(visible, vec![id1]);
+            let hero = library.update(app, |library, cx| {
+                let scope = library.scope();
+                crate::components::detail::hero_for(library, &scope, cx)
+            });
+            let hero = hero.expect("detail hero should resolve for scoped album");
+            assert_eq!(hero.title, "東方紅魔郷");
+            assert_eq!(hero.subtitle, "Circle Alpha");
+        });
+
+        // 2. 切到社团 B：只看到 B 的曲目，两者互不串台。
+        cx.update(|app| {
+            library.update(app, |library, cx| library.enter_album(scope_b.clone(), cx));
+        });
+        cx.update(|app| {
+            let visible = library.read(app).visible_ids(0..10);
+            assert_eq!(visible, vec![id2]);
+        });
+
+        // 3. 兼容只传纯专辑名的旧入口：仍能看到曲目而不是空页。
+        cx.update(|app| {
+            library.update(app, |library, cx| library.enter_album("東方紅魔郷", cx));
+        });
+        cx.update(|app| {
+            let visible = library.read(app).visible_ids(0..10);
+            assert_eq!(visible.len(), 2);
+            assert!(visible.contains(&id1) && visible.contains(&id2));
+        });
     }
 }

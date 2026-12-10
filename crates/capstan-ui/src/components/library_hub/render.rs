@@ -662,6 +662,8 @@ impl LibraryHub {
             .enumerate()
             .map(|(idx, group)| {
                 let title = group.title.clone();
+                // 作用域要带上社团名，否则两个社团的同名专辑会被当成同一张。
+                let album_scope = group.scope_key();
                 let id = group.representative;
                 let artist = group.display_artist();
                 let cover = square_cover(&self.covers, &self.library, id, cover_size, &title, cx);
@@ -680,7 +682,7 @@ impl LibraryHub {
                     .cursor_pointer()
                     .on_click(move |_, _, cx| {
                         crate::shell::enter_scope_from_here(
-                            Scope::Album(title.clone()),
+                            Scope::Album(album_scope.clone()),
                             &shell,
                             &library,
                             cx,
@@ -699,7 +701,7 @@ impl LibraryHub {
                                 group_name,
                                 id,
                                 &self.library,
-                                &group.title,
+                                &group.scope_key(),
                                 NavSection::Albums,
                             )),
                     )

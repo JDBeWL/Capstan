@@ -1,5 +1,7 @@
 //! 管理器的媒体、歌词与事件投递方法，统一经后端调用并做权限与脱敏处理。
 
+use std::path::Path;
+
 use capstan_plugin_api::{MediaItem, Permission, StreamSpec};
 
 use crate::error::HostError;
@@ -7,11 +9,59 @@ use crate::gate::PermissionGate;
 
 use super::backend::{CallError, PluginCall};
 use super::manager::{PluginHostManager, secret_change_hook, stream_failure_hook};
-use super::media::{OpenedStream, authorize_opened_stream, authorize_stream_spec};
+use super::media::{
+    OpenedStream, PluginAudioDecoder, authorize_opened_stream, authorize_stream_spec,
+};
 use super::model::{PluginLyricDocument, PluginSearchGroup};
 use super::sanitize::sanitize_item_cover;
 
 impl PluginHostManager {
+    /// 按扩展名查找已启用且拥有 `audio.decoder` 权限的插件，打开一份独立本地文件解码会话。
+    /// 无匹配插件或安全模式激活时返回 `Ok(None)`；有匹配插件但打开失败时返回 `Err(...)`，
+    /// 运行期 trap/超时/实例化失败计入熔断器。
+    pub fn open_audio_decoder(
+        &self,
+        path: &Path,
+        ext: &str,
+    ) -> Result<Option<Box<dyn PluginAudioDecoder>>, HostError> {
+        if self.safe_mode.enabled || self.backend.is_none() {
+            return Ok(None);
+        }
+        let ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        if ext.is_empty() {
+            return Ok(None);
+        }
+        let plugin_id = self
+            .enabled_plugins_matching(|plugin| {
+                plugin.permissions.contains(Permission::AudioDecoder)
+                    && plugin
+                        .manifest
+                        .contributions
+                        .decoder_formats
+                        .iter()
+                        .any(|fmt| fmt.eq_ignore_ascii_case(&ext))
+            })
+            .into_iter()
+            .next()
+            .map(|(plugin, _)| plugin.id().as_str().to_owned());
+        let Some(plugin_id) = plugin_id else {
+            return Ok(None);
+        };
+        let decoder = self.with_plugin_call(
+            &plugin_id,
+            "open_audio_decoder",
+            Permission::AudioDecoder,
+            |plugin| plugin.permissions.contains(Permission::AudioDecoder),
+            |call| {
+                self.backend
+                    .as_ref()
+                    .ok_or_else(|| CallError::unsupported("WASM 运行时未启用"))?
+                    .open_audio_decoder(call, path)
+            },
+        )?;
+        Ok(Some(decoder))
+    }
+
     /// 读取音乐来源插件的顶层目录（歌单、收藏夹等），供侧栏展示。
     pub fn list_roots(&self, plugin_id: &str) -> Result<Vec<MediaItem>, HostError> {
         self.with_plugin_call(

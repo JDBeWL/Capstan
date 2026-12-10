@@ -6,6 +6,7 @@ fn main() {
     // 产品版本或描述改了要重跑，否则 exe 与插件宿主读到的数字会停在旧值。
     println!("cargo:rerun-if-changed=../../Cargo.toml");
     println!("cargo:rerun-if-changed=assets/capstan.ico");
+    println!("cargo:rerun-if-changed=assets/capstan.manifest");
 
     let version = product_version();
     println!("cargo:rustc-env=CAPSTAN_PRODUCT_VERSION={version}");
@@ -30,6 +31,11 @@ fn embed_version_info(version: &str) {
     // 决定属性页「语言」一栏，与下面字符串的内容无关。
     res.set_language(0x0804);
     res.set_icon("assets/capstan.ico");
+    // 关于 `longPathAware`：`gpui-pre` 的静态库已经自带一份 RT_MANIFEST，
+    // 这里再嵌一份会触发 `CVT1100 资源重复`（两种写法都试过：`/MANIFESTINPUT` 与
+    // `WindowsResource::set_manifest_file`）。清单因此保留为 `assets/capstan.manifest`，
+    // 只在发布打包时作为外部清单 `capstan.exe.manifest` 随 exe 一起分发——
+    // Windows 在 exe 没有内嵌清单时会读取同名外部清单。
     // `FileDescription` 是任务管理器、开始菜单、文件对话框里显示的名字。
     res.set("FileDescription", "Capstan Player");
     res.set("ProductName", "Capstan");

@@ -285,15 +285,22 @@ pub(super) fn file_stamp(path: &Path) -> Option<(Option<u64>, Option<u64>)> {
     Some((modified, Some(metadata.len())))
 }
 
-/// 读内嵌封面、EXIF 转正、降采样、转成 BGRA；整段在后台线程上跑。
-/// 先按 `(TrackId, FileStamp)` 查索引，命中就直接读磁盘缩略图，完全跳过音频容器。
+/// 读内嵌封面或外置封面、EXIF 转正、降采样、转成 BGRA；整段在后台线程上跑。
+/// 当 `has_embedded` 为 `false` 时直接走外置图（`cover.jpg` / `Scans/bk01.jpg`），
+/// 避免打开几百 MB 的 CUE 整轨镜像去反复探空标签。
 pub(super) fn load(
     path: &Path,
+    has_embedded: bool,
+    external: Option<&Path>,
     bucket: u32,
     registry: &SharedImages,
     index: &CoverIndex,
     cache_dir: Option<&Path>,
 ) -> Option<Decoded> {
+    if !has_embedded {
+        return external.and_then(|file| load_file(file, bucket, registry, index, cache_dir));
+    }
+
     let id = TrackId::from_path(path);
     let stamp = file_stamp(path);
     if let (Some((modified, size)), Some(dir)) = (stamp, cache_dir)
@@ -303,7 +310,10 @@ pub(super) fn load(
         return Some(decoded);
     }
 
-    let cover = capstan_core::read_cover(path).ok().flatten()?;
+    // 内嵌封面读取失败时仍可回退到目录里的外置图。
+    let Some(cover) = capstan_core::read_cover(path).ok().flatten() else {
+        return external.and_then(|file| load_file(file, bucket, registry, index, cache_dir));
+    };
     let decoded = load_bytes(&cover.data, bucket, registry)?;
     if let (Some((modified, size)), Some(dir)) = (stamp, cache_dir) {
         let hash = fnv1a(&cover.data);

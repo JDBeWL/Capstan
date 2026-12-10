@@ -57,7 +57,7 @@ pub(super) const MAX_LYRIC_LINES: usize = 2_000;
 /// 单个图片块的原始字节上限（解码前的第一道门）。
 pub(super) const MAX_BLOCK_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
-fn instance_limits() -> wasmtime::StoreLimits {
+pub(super) fn instance_limits() -> wasmtime::StoreLimits {
     wasmtime::StoreLimitsBuilder::new()
         .memory_size(MAX_INSTANCE_MEMORY_BYTES)
         .table_elements(MAX_INSTANCE_TABLE_ELEMENTS)
@@ -89,6 +89,7 @@ impl Default for RuntimeConfig {
 pub struct PluginRuntime {
     engine: Engine,
     linker: Linker<HostState>,
+    decoder_v3_linker: Linker<DecoderHostState>,
     timeout: Duration,
     max_bytes: u64,
     /// 活跃调用门闩，ticker 只在有调用时推进 epoch。
@@ -131,6 +132,12 @@ impl PluginRuntime {
         let mut linker = Linker::new(&engine);
         PluginBindings::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
             .map_err(|error| RuntimeError::Instantiate(error.to_string()))?;
+        let mut decoder_v3_linker = Linker::new(&engine);
+        decoder_v3_bindings::AudioDecoderPlugin::add_to_linker::<_, HasSelf<_>>(
+            &mut decoder_v3_linker,
+            |state| state,
+        )
+        .map_err(|error| RuntimeError::Instantiate(error.to_string()))?;
         let epoch_gate = Arc::new(EpochGate::new());
         let epoch_ticks = Arc::new(AtomicU64::new(0));
         let ticker_gate = Arc::clone(&epoch_gate);
@@ -143,6 +150,7 @@ impl PluginRuntime {
         Ok(Self {
             engine,
             linker,
+            decoder_v3_linker,
             timeout: config.timeout,
             max_bytes: config.max_bytes,
             epoch_gate,
@@ -200,6 +208,40 @@ impl PluginRuntime {
     #[must_use]
     pub fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    pub(super) fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    pub(super) fn decoder_v3_linker(&self) -> &Linker<DecoderHostState> {
+        &self.decoder_v3_linker
+    }
+
+    pub(super) fn epoch_gate(&self) -> Arc<EpochGate> {
+        Arc::clone(&self.epoch_gate)
+    }
+
+    /// 打开一份 `capstan:decoder@0.3.0` 独立解码会话。
+    pub fn open_decoder_v3(
+        &self,
+        component: &Component,
+        plugin_id: &str,
+        log_path: Option<PathBuf>,
+        path: &Path,
+        on_failure: Option<StreamFailureHook>,
+    ) -> Result<WasmDecoderSession, RuntimeError> {
+        WasmDecoderSession::open(self, component, plugin_id, log_path, path, on_failure)
+    }
+
+    /// 校验一个 `capstan:decoder@0.3.0` 组件是否可链接并实例化。
+    pub fn probe_decoder_v3(
+        &self,
+        component: &Component,
+        plugin_id: &str,
+        log_path: Option<PathBuf>,
+    ) -> Result<(), RuntimeError> {
+        WasmDecoderSession::probe(self, component, plugin_id, log_path)
     }
 
     /// ticker 累计推进的 epoch 数，可用于诊断运行时空闲时是否仍在唤醒。

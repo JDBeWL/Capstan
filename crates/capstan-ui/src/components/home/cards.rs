@@ -138,6 +138,10 @@ mod tests {
             sources: capstan_core::FieldSources::default(),
             stamp: capstan_core::FileStamp::default(),
             bpm_tag: None,
+            album_artist: None,
+            disc_no: None,
+            year: None,
+            external_cover: None,
         }
     }
 

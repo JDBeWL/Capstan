@@ -30,10 +30,15 @@ pub use ui::{
     Block, Card, CardAction, CardGrid, CompositeBlocks, DetailHero, DetailView, NavPage, PageModel,
     PageRequest, SourceStatus, Tab, TrackTable,
 };
-pub use version::{API_VERSION, check_api_compat, check_host_version};
+pub use version::{
+    API_VERSION, DECODER_WIT_VERSION, PLUGIN_WIT_VERSION, check_api_compat, check_host_version,
+};
 
-/// 编译进宿主的 WIT 契约。发布 SDK 时按同一份文件生成各语言绑定。
+/// 编译进宿主的常规插件 WIT 契约（`capstan:plugin@0.2.0`）。
 pub const WIT_SOURCE: &str = include_str!("../wit/capstan-plugin.wit");
+
+/// 编译进宿主的解码插件 WIT 契约（`capstan:decoder@0.3.0`）。
+pub const DECODER_WIT_SOURCE: &str = include_str!("../wit/capstan-decoder-v3.wit");
 
 /// 契约自检要求 WIT 文件包含计划的六个扩展接口与宿主能力接口。
 ///
@@ -73,8 +78,26 @@ mod tests {
     #[test]
     fn wit_package_version_matches_the_rust_constant() {
         assert!(
-            super::WIT_SOURCE.contains(&format!("package capstan:plugin@{};", super::API_VERSION)),
-            "WIT 包版本必须与 API_VERSION 一致，否则生成绑定与宿主版本检查会错位"
+            super::WIT_SOURCE.contains(&format!(
+                "package capstan:plugin@{};",
+                super::PLUGIN_WIT_VERSION
+            )),
+            "常规 WIT 包版本必须与 PLUGIN_WIT_VERSION 一致"
+        );
+        assert!(
+            super::DECODER_WIT_SOURCE.contains(&format!(
+                "package capstan:decoder@{};",
+                super::DECODER_WIT_VERSION
+            )),
+            "解码 WIT 包版本必须与 DECODER_WIT_VERSION 一致"
+        );
+        assert!(
+            super::check_api_compat(
+                super::API_VERSION,
+                Some(&semver::Version::parse(super::PLUGIN_WIT_VERSION).expect("0.2.0"))
+            )
+            .is_ok(),
+            "宿主 API_VERSION 必须向后兼容 0.2.0 插件"
         );
     }
 }

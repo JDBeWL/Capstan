@@ -63,6 +63,8 @@ pub enum PlayerEvent {
     /// 曲目装载完成，附带解码出的时长。
     Loaded {
         path: PathBuf,
+        /// 曲目身份。CUE 子轨共用音频路径，只能靠它区分；整轨本地/远程入口为 `None`。
+        track_id: Option<capstan_core::TrackId>,
         duration: Duration,
     },
     State(PlaybackState),
@@ -71,6 +73,7 @@ pub enum PlayerEvent {
     /// 已无缝或混音接入预载的下一首。`start` 为新曲起始媒体位置。
     TrackStarted {
         path: PathBuf,
+        track_id: Option<capstan_core::TrackId>,
         duration: Duration,
         start: Duration,
     },

@@ -17,6 +17,8 @@ pub enum BackendNotice {
     /// 已无缝或混音接入预载的下一首。`start` 为新曲目的起始媒体位置（非零表示从入点切入）。
     Advanced {
         path: PathBuf,
+        /// 曲目身份。同一镜像的 CUE 子轨共用一个 `path`，上层据此推进高亮与歌词。
+        track_id: Option<capstan_core::TrackId>,
         duration: Duration,
         start: Duration,
         /// 预载阶段建立的渐进下载；接管后继续上报缓冲进度并在切歌与停止时取消。

@@ -589,16 +589,16 @@ impl HomeView {
                 .overflow_hidden()
                 .shadow(theme::card_shadow())
                 .child(cover);
-            if let Some(album) = fm_track
-                .as_ref()
-                .and_then(|track| track.album.clone())
-                .filter(|album| !album.trim().is_empty())
-            {
+            if let Some(album_scope) = fm_track.as_ref().and_then(|track| {
+                let album = track.album.as_deref()?.trim();
+                (!album.is_empty())
+                    .then(|| capstan_core::album_scope_key(album, track.album_artist.as_deref()))
+            }) {
                 let nav_lib = self.library.clone();
                 let nav_shell = self.shell.clone();
                 cover_box = cover_box.cursor_pointer().on_click(move |_, _, cx| {
                     crate::shell::enter_scope_from_here(
-                        Scope::Album(album.clone()),
+                        Scope::Album(album_scope.clone()),
                         &nav_shell,
                         &nav_lib,
                         cx,

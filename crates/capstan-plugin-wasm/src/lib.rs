@@ -14,9 +14,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use capstan_plugin_host::{
     CallError, CallErrorKind, CustomByteStreamReader, HttpLimits, HttpProxy, KeyringVault,
-    LoadedPlugin, OpenedCustomStream, OpenedStream, PermissionGate, PluginCall, PluginConfig,
-    PluginLyricDocument, PluginLyricLine, PluginLyricWord, PluginRuntimeBackend, PluginStorage,
-    SecretVault, StreamFailureHook,
+    LoadedPlugin, OpenedCustomStream, OpenedStream, PermissionGate, PluginAudioDecoder, PluginCall,
+    PluginConfig, PluginLyricDocument, PluginLyricLine, PluginLyricWord, PluginRuntimeBackend,
+    PluginStorage, SecretVault, StreamFailureHook,
 };
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Cache, CacheConfig, Config, Engine, Module, Store};
@@ -30,6 +30,7 @@ mod backend;
 mod bindings;
 mod cache;
 mod convert;
+mod decoder_v3;
 mod epoch;
 mod imports;
 mod instance;
@@ -37,6 +38,7 @@ mod runtime;
 mod stream;
 
 pub use backend::WasmRuntimeBackend;
+pub use decoder_v3::WasmDecoderSession;
 pub use imports::HostState;
 pub use instance::PluginInstance;
 pub use runtime::{PluginRuntime, RuntimeConfig, RuntimeError};
@@ -44,6 +46,7 @@ pub use runtime::{PluginRuntime, RuntimeConfig, RuntimeError};
 use backend::*;
 use cache::*;
 use convert::*;
+use decoder_v3::DecoderHostState;
 use epoch::*;
 use instance::*;
 use runtime::*;
@@ -66,8 +69,8 @@ use bindings::exports::capstan::plugin::ui_contribution::{
     SourceStatus as WitSourceStatus,
 };
 use bindings::{
-    decoder_bindings, dsp_bindings, events_bindings, lyrics_bindings, media_bindings,
-    metadata_bindings, ui_bindings,
+    decoder_bindings, decoder_v3_bindings, dsp_bindings, events_bindings, lyrics_bindings,
+    media_bindings, metadata_bindings, ui_bindings,
 };
 
 #[cfg(test)]
@@ -596,5 +599,357 @@ default = "lossless"
             .expect_err("超过条目上限必须拒绝");
         assert_eq!(error.kind, super::CallErrorKind::Plugin);
         assert!(error.message.contains("上限"), "{}", error.message);
+    }
+
+    #[test]
+    fn decoder_v3_host_media_io_enforces_bounds_and_one_mib_cap() {
+        use crate::bindings::decoder_v3_bindings::capstan::decoder::host_media_io::Host as MediaIoHost;
+        use crate::decoder_v3::{DecoderHostState, MAX_READ_AT_BYTES};
+
+        let temp = tempfile::tempdir().expect("临时目录");
+        let media_path = temp.path().join("sample.tak");
+        std::fs::write(&media_path, b"tBaK0123456789").expect("写媒体文件");
+        let file = std::fs::File::open(&media_path).expect("打开");
+        let len = file.metadata().expect("元数据").len();
+
+        let mut state = DecoderHostState::new_file("community.tak-decoder", file, len, None);
+        assert_eq!(MediaIoHost::byte_len(&mut state), Some(14));
+        assert_eq!(
+            MediaIoHost::read_at(&mut state, 0, 4).expect("读魔数"),
+            b"tBaK"
+        );
+        assert_eq!(
+            MediaIoHost::read_at(&mut state, 10, 64).expect("读尾部"),
+            b"6789"
+        );
+        assert!(
+            MediaIoHost::read_at(&mut state, 14, 16)
+                .expect("EOF 返回空")
+                .is_empty()
+        );
+        assert!(
+            MediaIoHost::read_at(&mut state, 0, MAX_READ_AT_BYTES + 1).is_err(),
+            "超过 1 MiB 单次读取上限必须拒绝"
+        );
+    }
+
+    #[test]
+    fn decoder_v3_component_passes_probe_and_routes_open_audio_decoder() {
+        let wit = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../capstan-plugin-api/wit/capstan-decoder-v3.wit");
+        let mut resolve = wit_parser::Resolve::default();
+        let (package, _) = resolve.push_path(&wit).expect("解析 decoder v3 WIT");
+        let world = resolve
+            .select_world(&[package], Some("audio-decoder-plugin"))
+            .expect("选择 audio-decoder-plugin world");
+        let mut module = wit_component::dummy_module(&resolve, world, ManglingAndAbi::Standard32);
+        wit_component::embed_component_metadata(
+            &mut module,
+            &resolve,
+            world,
+            wit_component::StringEncoding::UTF8,
+            true,
+        )
+        .expect("嵌入组件元数据");
+        let component_bytes = wit_component::ComponentEncoder::default()
+            .module(&module)
+            .expect("加载核心模块")
+            .validate(true)
+            .encode()
+            .expect("编码 decoder v3 Component");
+
+        let temp = tempfile::tempdir().expect("临时目录");
+        let plugin_dir = temp.path().join("plugins").join("community.tak-decoder");
+        std::fs::create_dir_all(&plugin_dir).expect("创建插件目录");
+        std::fs::write(
+            plugin_dir.join("manifest.toml"),
+            r#"
+schema_version = 1
+id = "community.tak-decoder"
+name = "TAK Test Decoder"
+version = "0.1.0"
+api_version = "0.3.0"
+kind = "extension"
+entrypoint = "plugin.wasm"
+
+[permissions.audio]
+decoder = true
+
+[contributions]
+decoder_formats = ["tak"]
+"#,
+        )
+        .expect("写清单");
+        std::fs::write(plugin_dir.join("plugin.wasm"), &component_bytes).expect("写组件");
+
+        let backend = Arc::new(
+            super::WasmRuntimeBackend::new(&RuntimeConfig {
+                timeout: Duration::from_millis(200),
+                max_bytes: 8 * 1024 * 1024,
+            })
+            .expect("WASM 后端"),
+        );
+        let manager = capstan_plugin_host::PluginHostManager::open(
+            temp.path(),
+            capstan_plugin_api::API_VERSION,
+            product_version(),
+            capstan_plugin_host::SafeMode::default(),
+            Some(backend),
+        )
+        .expect("打开宿主管理器");
+
+        let id = capstan_plugin_api::PluginId::parse("community.tak-decoder").expect("ID");
+        manager
+            .set_enabled(&id, true)
+            .expect("decoder v3 组件必须通过 validate_and_probe");
+        assert!(manager.active_decoder_formats().contains("tak"));
+
+        let audio_file = temp.path().join("album.tak");
+        std::fs::write(&audio_file, b"tBaK").expect("写测试文件");
+        // 未声明的格式直接返回 Ok(None)
+        assert!(
+            manager
+                .open_audio_decoder(&audio_file, "flac")
+                .expect("未匹配格式返回 Ok(None)")
+                .is_none()
+        );
+        // 匹配的 .tak 路由到 dummy 组件并安全隔离 trap
+        let err = manager
+            .open_audio_decoder(&audio_file, "tak")
+            .err()
+            .expect("dummy 组件 open() 应触发 trap 并被宿主捕获");
+        assert!(err.to_string().contains("WASM"), "{err}");
+    }
+
+    #[test]
+    fn loads_local_tak_decoder_component_and_decodes_real_bitstream_when_built() {
+        // 构造合法的 2 帧立体声 16bit/44.1kHz TAK 比特流（含 ID3v2 前导与 CRC-24）。
+        fn tak_crc24(bytes: &[u8]) -> [u8; 3] {
+            let mut table = [0u32; 256];
+            for i in 0..256u32 {
+                let mut c = i << 24;
+                for _ in 0..8 {
+                    let mask = if (c & 0x8000_0000) != 0 {
+                        0x864CFB00u32
+                    } else {
+                        0
+                    };
+                    c = (c << 1) ^ mask;
+                }
+                table[i as usize] = c.swap_bytes();
+            }
+            let mut crc = 0xCE04B7u32;
+            for &b in bytes {
+                crc = table[((crc as u8) ^ b) as usize] ^ (crc >> 8);
+            }
+            [
+                ((crc >> 16) & 0xff) as u8,
+                ((crc >> 8) & 0xff) as u8,
+                (crc & 0xff) as u8,
+            ]
+        }
+
+        struct Bw {
+            bytes: Vec<u8>,
+            bit: usize,
+        }
+        impl Bw {
+            fn new() -> Self {
+                Self {
+                    bytes: Vec::new(),
+                    bit: 0,
+                }
+            }
+            fn put(&mut self, val: u64, bits: u32) {
+                for i in 0..bits as usize {
+                    let bi = self.bit / 8;
+                    let bo = self.bit % 8;
+                    if bi >= self.bytes.len() {
+                        self.bytes.push(0);
+                    }
+                    if ((val >> i) & 1) != 0 {
+                        self.bytes[bi] |= 1 << bo;
+                    }
+                    self.bit += 1;
+                }
+            }
+            fn put_s(&mut self, val: i32, bits: u32) {
+                self.put((i64::from(val) as u64) & ((1u64 << bits) - 1), bits);
+            }
+            fn align(&mut self) {
+                let rem = self.bit % 8;
+                if rem != 0 {
+                    self.put(0, (8 - rem) as u32);
+                }
+            }
+        }
+
+        let unpacked = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/capstan-plugin-tak/dist/unpacked");
+        if !unpacked.join("plugin.wasm").is_file() {
+            return;
+        }
+
+        let total_samples = 512u64 + 4;
+        let mut si = Bw::new();
+        si.put(2, 6);
+        si.put(0, 4);
+        si.put(7, 4); // 512 samples/frame
+        si.put(total_samples, 35);
+        si.put(0, 3);
+        si.put(44_100 - 6000, 18);
+        si.put(16 - 8, 5);
+        si.put(2 - 1, 4);
+        si.put(0, 1);
+        si.align();
+        let streaminfo = si.bytes;
+
+        let build_meta = |kind: u8, payload: &[u8]| -> Vec<u8> {
+            if kind == 0 {
+                return vec![0, 0, 0, 0];
+            }
+            let crc = tak_crc24(payload);
+            let sz = (payload.len() + 3) as u32;
+            let mut out = vec![
+                kind,
+                (sz & 0xff) as u8,
+                ((sz >> 8) & 0xff) as u8,
+                ((sz >> 16) & 0xff) as u8,
+            ];
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&crc);
+            out
+        };
+
+        // Frame 0: 512 samples (first sample L=4096, R=-4096, zero residues)
+        let mut f0_hdr = Bw::new();
+        f0_hdr.put(0xA0FF, 16);
+        f0_hdr.put(0, 3);
+        f0_hdr.put(0, 21);
+        f0_hdr.align();
+        let mut f0_body = Bw::new();
+        for first in [4096i16, -4096i16] {
+            f0_body.put(0, 1);
+            f0_body.put_s(i32::from(first), 16);
+            f0_body.put(0, 2);
+            f0_body.put(0, 3);
+            f0_body.put(0, 1);
+            f0_body.put(0, 1);
+            f0_body.put(0, 6);
+        }
+        f0_body.put(0, 1);
+        f0_body.put(0, 3);
+        f0_body.align();
+        let mut f0 = Vec::new();
+        f0.extend_from_slice(&f0_hdr.bytes);
+        f0.extend_from_slice(&tak_crc24(&f0_hdr.bytes));
+        f0.extend_from_slice(&f0_body.bytes);
+        f0.extend_from_slice(&tak_crc24(&f0_body.bytes));
+
+        // Frame 1 (last): 4 raw stereo samples
+        let mut f1_hdr = Bw::new();
+        f1_hdr.put(0xA0FF, 16);
+        f1_hdr.put(0x3, 3); // IS_LAST | HAS_INFO
+        f1_hdr.put(1, 21);
+        f1_hdr.put(3, 14); // 4 - 1
+        f1_hdr.put(0, 2);
+        for &b in &streaminfo {
+            f1_hdr.put(u64::from(b), 8);
+        }
+        f1_hdr.put(0, 6);
+        f1_hdr.align();
+        let mut f1_body = Bw::new();
+        for &s in &[16384i16, -16384, 8192, -8192, -8192, 8192, 16384, -16384] {
+            f1_body.put_s(i32::from(s), 16);
+        }
+        f1_body.align();
+        let mut f1 = Vec::new();
+        f1.extend_from_slice(&f1_hdr.bytes);
+        f1.extend_from_slice(&tak_crc24(&f1_hdr.bytes));
+        f1.extend_from_slice(&f1_body.bytes);
+        f1.extend_from_slice(&tak_crc24(&f1_body.bytes));
+
+        let last_packed = (f0.len() as u64) | ((f1.len() as u64) << 40);
+        let mut tak_bytes = Vec::new();
+        tak_bytes.extend_from_slice(b"ID3\x03\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00");
+        tak_bytes.extend_from_slice(b"tBaK");
+        tak_bytes.extend_from_slice(&build_meta(1, &streaminfo));
+        tak_bytes.extend_from_slice(&build_meta(7, &last_packed.to_le_bytes()));
+        tak_bytes.extend_from_slice(&build_meta(0, &[]));
+        tak_bytes.extend_from_slice(&f0);
+        tak_bytes.extend_from_slice(&f1);
+
+        let temp = tempfile::tempdir().expect("临时目录");
+        let plugin_dir = temp.path().join("plugins").join("community.tak-decoder");
+        std::fs::create_dir_all(&plugin_dir).expect("创建插件目录");
+        std::fs::copy(
+            unpacked.join("manifest.toml"),
+            plugin_dir.join("manifest.toml"),
+        )
+        .expect("复制清单");
+        std::fs::copy(unpacked.join("plugin.wasm"), plugin_dir.join("plugin.wasm"))
+            .expect("复制组件");
+
+        let backend =
+            Arc::new(super::WasmRuntimeBackend::new(&RuntimeConfig::default()).expect("WASM 后端"));
+        let manager = capstan_plugin_host::PluginHostManager::open(
+            temp.path(),
+            capstan_plugin_api::API_VERSION,
+            product_version(),
+            capstan_plugin_host::SafeMode::default(),
+            Some(backend),
+        )
+        .expect("打开宿主管理器");
+
+        let id = capstan_plugin_api::PluginId::parse("community.tak-decoder").expect("ID");
+        manager
+            .set_enabled(&id, true)
+            .expect("真实编译的 TAK WASM 组件必须通过链接与实例化探针");
+        assert!(manager.active_decoder_formats().contains("tak"));
+
+        let tak_path = temp.path().join("tlmc-album.tak");
+        std::fs::write(&tak_path, &tak_bytes).expect("写测试 TAK");
+
+        let mut decoder = manager
+            .open_audio_decoder(&tak_path, "tak")
+            .expect("打开 TAK 失败")
+            .expect("应命中 community.tak-decoder");
+        assert_eq!(decoder.info().format, "tak");
+        assert_eq!(decoder.info().sample_rate, 44_100);
+        assert_eq!(decoder.info().channels, 2);
+        assert_eq!(decoder.info().bit_depth, Some(16));
+        assert_eq!(decoder.info().total_frames, Some(total_samples));
+
+        // 顺序解码全部 516 帧并校验样本。
+        let mut all = Vec::new();
+        loop {
+            let chunk = decoder.decode(256).expect("WASM 解码块");
+            assert_eq!(chunk.interleaved_f32.len(), chunk.frames as usize * 2);
+            all.extend_from_slice(&chunk.interleaved_f32);
+            if chunk.is_eof {
+                break;
+            }
+        }
+        assert_eq!(all.len(), total_samples as usize * 2);
+        assert!((all[0] - 0.125).abs() < 1e-6);
+        assert!((all[1] + 0.125).abs() < 1e-6);
+        assert!((all[512 * 2] - 0.5).abs() < 1e-6);
+        assert!((all[512 * 2 + 1] + 0.25).abs() < 1e-6);
+
+        // 采样级精准跳转到最后一帧内部第 2 个样本（frame 514）。
+        assert_eq!(decoder.seek(514).expect("精准 seek"), 514);
+        let tail = decoder.decode(16).expect("seek 后解码");
+        assert_eq!(tail.frames, 2);
+        assert!(tail.is_eof);
+        assert!((tail.interleaved_f32[0] - 0.25).abs() < 1e-6);
+        assert!((tail.interleaved_f32[1] - 0.5).abs() < 1e-6);
+
+        // 回跳到帧 0。
+        assert_eq!(decoder.seek(0).expect("跳回开头"), 0);
+        let head = decoder.decode(4).expect("重读开头");
+        assert_eq!(head.frames, 4);
+        assert!((head.interleaved_f32[0] - 0.125).abs() < 1e-6);
+        assert!((head.interleaved_f32[1] + 0.125).abs() < 1e-6);
+        decoder.close();
     }
 }

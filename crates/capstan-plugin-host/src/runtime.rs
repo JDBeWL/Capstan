@@ -11,7 +11,10 @@ mod sanitize;
 
 pub use backend::{CallError, CallErrorKind, PluginCall, PluginRuntimeBackend};
 pub use manager::PluginHostManager;
-pub use media::{CustomByteStreamReader, OpenedCustomStream, OpenedStream};
+pub use media::{
+    CustomByteStreamReader, OpenedCustomStream, OpenedStream, PluginAudioDecoder,
+    PluginAudioStreamInfo, PluginDecodedChunk,
+};
 pub use model::{
     PluginLyricDocument, PluginLyricLine, PluginLyricWord, PluginPageEntry, PluginRuntimeState,
     PluginSearchGroup, PluginSourceEntry, PluginStatusOverview, PluginSummary, SecretChangeHook,
@@ -791,6 +794,118 @@ entrypoint = "plugin.wasm"
         assert!(
             manager.lyrics_providers().is_empty(),
             "熔断插件不应继续出现在歌词提供者列表"
+        );
+    }
+
+    struct StubAudioDecoder {
+        info: super::PluginAudioStreamInfo,
+    }
+
+    impl super::PluginAudioDecoder for StubAudioDecoder {
+        fn info(&self) -> &super::PluginAudioStreamInfo {
+            &self.info
+        }
+
+        fn decode(&mut self, _max_frames: u32) -> Result<super::PluginDecodedChunk, CallError> {
+            Ok(super::PluginDecodedChunk {
+                frames: 2,
+                interleaved_f32: vec![0.1, -0.1, 0.2, -0.2],
+                is_eof: true,
+            })
+        }
+
+        fn seek(&mut self, target_frame: u64) -> Result<u64, CallError> {
+            Ok(target_frame)
+        }
+
+        fn close(&mut self) {}
+    }
+
+    struct DecoderBackend;
+
+    impl PluginRuntimeBackend for DecoderBackend {
+        fn validate_and_probe(
+            &self,
+            _plugin: &LoadedPlugin,
+            _data_root: &Path,
+            _logs_root: &Path,
+            _config: &PluginConfig,
+            _limits: &HttpLimits,
+        ) -> Result<(), CallError> {
+            Ok(())
+        }
+
+        fn open_audio_decoder(
+            &self,
+            _call: &PluginCall<'_>,
+            _path: &Path,
+        ) -> Result<Box<dyn super::PluginAudioDecoder>, CallError> {
+            Ok(Box::new(StubAudioDecoder {
+                info: super::PluginAudioStreamInfo {
+                    format: "tak".to_owned(),
+                    sample_rate: 44_100,
+                    channels: 2,
+                    bit_depth: Some(16),
+                    total_frames: Some(44_100),
+                },
+            }))
+        }
+    }
+
+    #[test]
+    fn open_audio_decoder_routes_by_format_and_respects_enable_toggle() {
+        let temp = tempfile::tempdir().expect("临时目录");
+        let dir = temp.path().join("plugins").join("community.tak");
+        fs::create_dir_all(&dir).expect("建插件目录");
+        fs::write(
+            dir.join("manifest.toml"),
+            r#"
+schema_version = 1
+id = "community.tak"
+name = "TAK Decoder"
+version = "0.1.0"
+api_version = "0.3.0"
+entrypoint = "plugin.wasm"
+
+[permissions.audio]
+decoder = true
+
+[contributions]
+decoder_formats = ["tak"]
+"#,
+        )
+        .expect("写清单");
+        fs::write(dir.join("plugin.wasm"), b"\0asm").expect("写占位 wasm");
+
+        let manager = PluginHostManager::open(
+            temp.path(),
+            "0.3.0",
+            "0.10.0",
+            SafeMode::default(),
+            Some(Arc::new(DecoderBackend)),
+        )
+        .expect("管理器");
+        let id = PluginId::parse("community.tak").expect("ID");
+        let media = temp.path().join("song.tak");
+        fs::write(&media, b"tBaK").expect("写媒体");
+
+        let mut decoder = manager
+            .open_audio_decoder(&media, "TAK")
+            .expect("打开成功")
+            .expect("应匹配到 TAK 插件");
+        assert_eq!(decoder.info().sample_rate, 44_100);
+        let chunk = decoder.decode(1024).expect("解码成功");
+        assert_eq!(chunk.frames, 2);
+        assert!(chunk.is_eof);
+        assert_eq!(decoder.seek(123).expect("跳转"), 123);
+
+        manager.set_enabled(&id, false).expect("停用插件");
+        assert!(
+            manager
+                .open_audio_decoder(&media, "tak")
+                .expect("停用后不报错")
+                .is_none(),
+            "停用后不应再命中解码插件"
         );
     }
 }

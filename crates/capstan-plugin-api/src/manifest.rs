@@ -354,6 +354,9 @@ pub struct Contributions {
     pub nav: Vec<NavContribution>,
     pub commands: Vec<CommandContribution>,
     pub status_badges: Vec<StatusBadge>,
+    /// 该插件提供解码支持的音频格式（小写 ASCII 扩展名，如 `["tak"]`）。
+    /// 只有声明了 `permissions.audio.decoder` 的插件才会被计入可播性判定。
+    pub decoder_formats: Vec<String>,
 }
 
 /// 插件在宿主里的角色分类。
@@ -512,6 +515,24 @@ impl PluginManifest {
                     command.id
                 )));
             }
+        }
+        // 声明了解码格式却没有 `audio.decoder` 权限属于越权：宿主不会把该格式算作可播。
+        for format in &self.contributions.decoder_formats {
+            let valid = !format.is_empty()
+                && format.len() <= 16
+                && format
+                    .chars()
+                    .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit());
+            if !valid {
+                return Err(PluginError::Manifest(format!(
+                    "解码格式 {format:?} 非法：只允许小写 ASCII 字母与数字"
+                )));
+            }
+        }
+        if !self.contributions.decoder_formats.is_empty() && !self.permissions.audio.decoder {
+            return Err(PluginError::Manifest(
+                "声明 decoder_formats 需要 permissions.audio.decoder = true".to_owned(),
+            ));
         }
 
         PermissionSet::from_spec(&self.permissions).map_err(Into::into)

@@ -188,6 +188,8 @@ impl MixPlan {
 #[derive(Clone, Debug, PartialEq)]
 pub struct NextTrack {
     pub path: PathBuf,
+    /// 曲目身份。CUE 子轨共用音频路径，预载去重与无缝接管上报都靠它区分。
+    pub track_id: Option<capstan_core::TrackId>,
     pub mix: Option<MixPlan>,
     pub input: Option<MediaInput>,
 }
@@ -196,6 +198,7 @@ impl NextTrack {
     pub fn gapless(path: PathBuf) -> Self {
         Self {
             path,
+            track_id: None,
             mix: None,
             input: None,
         }
@@ -204,9 +207,25 @@ impl NextTrack {
     pub fn mixed(path: PathBuf, mix: MixPlan) -> Self {
         Self {
             path,
+            track_id: None,
             mix: Some(mix),
             input: None,
         }
+    }
+
+    /// 挂上曲目身份。
+    #[must_use]
+    pub fn with_track_id(mut self, id: Option<capstan_core::TrackId>) -> Self {
+        self.track_id = id;
+        self
+    }
+
+    /// 换成完整媒体入口（子轨需要 `LocalSlice` 才能带上区间）。
+    #[must_use]
+    pub fn with_input(mut self, input: MediaInput) -> Self {
+        self.track_id = self.track_id.or(input.track_id());
+        self.input = Some(input);
+        self
     }
 }
 

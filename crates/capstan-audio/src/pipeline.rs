@@ -90,6 +90,8 @@ impl Default for ProducerSync {
 /// 已由异步加载器在后台线程打开、定位并预填的曲目。
 pub struct PreparedTrack {
     pub path: PathBuf,
+    /// 曲目身份。整轨本地/远程入口为 `None`，CUE 子轨带上它以便上层区分同一镜像的各轨。
+    pub track_id: Option<capstan_core::TrackId>,
     pub decoder: TrackDecoder,
     pub duration: Duration,
     pub start: Duration,
@@ -185,6 +187,8 @@ fn cancel_progressive(
 #[derive(Clone, Debug)]
 pub struct LoadedTrack {
     pub path: PathBuf,
+    /// 曲目身份。同一镜像的 CUE 子轨共用一个 `path`，只能靠它区分。
+    pub track_id: Option<capstan_core::TrackId>,
     pub duration: Duration,
     /// 当前段的起始媒体位置（加载为 0，seek 或入点混音为目标秒数）。
     pub base: Duration,
@@ -209,7 +213,8 @@ struct Chain {
 
 struct QueuedNext {
     loaded: LoadedTrack,
-    key: (PathBuf, Option<u64>),
+    /// `(曲目身份, 路径, 混音指纹)`。CUE 子轨的路径相同，必须靠身份去重。
+    key: (Option<capstan_core::TrackId>, PathBuf, Option<u64>),
 }
 
 /// 共享与独占共用的非实时音频混音推流控制器。
@@ -391,6 +396,7 @@ impl MixPipeline {
         decoder: TrackDecoder,
         prefilled: bool,
         path: &Path,
+        track_id: Option<capstan_core::TrackId>,
         start: Duration,
         autoplay: bool,
         preinstalled: Option<(Segment, LoadedTrack)>,
@@ -413,7 +419,7 @@ impl MixPipeline {
                 if let Ok(mut guard) = slot.lock() {
                     *guard = Some(seg);
                 }
-                let key = (next_loaded.path.clone(), None);
+                let key = (next_loaded.track_id, next_loaded.path.clone(), None);
                 Some(QueuedNext {
                     loaded: next_loaded,
                     key,
@@ -462,6 +468,7 @@ impl MixPipeline {
         self.active_mix_window = None;
         self.current = Some(LoadedTrack {
             path: path.to_path_buf(),
+            track_id,
             duration,
             base: start,
             playing: autoplay,
@@ -480,6 +487,7 @@ impl MixPipeline {
         to_decoder: TrackDecoder,
         to_prefilled: bool,
         plan: &MixPlan,
+        to_track_id: Option<capstan_core::TrackId>,
     ) -> Result<(Segment, LoadedTrack)> {
         let (to_source, to_duration) =
             Self::build_segment(format, to_decoder, plan.in_start, to_prefilled)?;
@@ -490,6 +498,7 @@ impl MixPipeline {
         };
         let next_loaded = LoadedTrack {
             path: to_path.to_path_buf(),
+            track_id: to_track_id,
             duration: to_duration,
             base: plan.in_start,
             playing: true,
@@ -535,6 +544,7 @@ impl MixPipeline {
         };
 
         let key = (
+            next_track.track_id,
             next_track.path.clone(),
             next_track.mix.as_ref().map(MixPlan::fingerprint),
         );
@@ -602,6 +612,7 @@ impl MixPipeline {
         let queued = QueuedNext {
             loaded: LoadedTrack {
                 path: next_track.path.clone(),
+                track_id: next_track.track_id,
                 duration,
                 base: in_start,
                 playing: true,
@@ -681,6 +692,7 @@ impl MixPipeline {
             };
             let LoadedTrack {
                 path,
+                track_id,
                 duration,
                 base,
                 download,
@@ -692,6 +704,7 @@ impl MixPipeline {
                 .then_some((boundary.start_sample, boundary.mix_end_sample));
             self.current = Some(LoadedTrack {
                 path: path.clone(),
+                track_id,
                 duration,
                 base,
                 playing: true,
@@ -700,6 +713,7 @@ impl MixPipeline {
             });
             notices.push_back(BackendNotice::Advanced {
                 path,
+                track_id,
                 duration,
                 start: base,
                 download,

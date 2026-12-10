@@ -448,6 +448,7 @@ pub(super) fn row(
         element = element.child(cells::album_cell(
             index,
             track.album.as_deref(),
+            track.album_artist.as_deref(),
             env.album_width,
             library.clone(),
             list.clone(),

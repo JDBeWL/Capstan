@@ -302,7 +302,7 @@ fn a_cold_start_hits_the_disk_thumbnail_without_opening_the_audio_container() {
         hash,
     );
 
-    let decoded = super::load(&path, 64, &registry, &index, Some(dir.path()))
+    let decoded = super::load(&path, true, None, 64, &registry, &index, Some(dir.path()))
         .expect("索引命中时应当直接读磁盘缩略图");
     let super::Decoded::Fresh { frame, .. } = decoded else {
         panic!("冷启动应当是磁盘产物");
@@ -312,6 +312,36 @@ fn a_cold_start_hits_the_disk_thumbnail_without_opening_the_audio_container() {
         (64, 64),
         "缩略图尺寸必须按文件头还原"
     );
+}
+
+#[test]
+fn cue_external_cover_loads_directly_without_reading_audio_container() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let registry: super::SharedImages =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let index = super::CoverIndex::default();
+
+    // 音频镜像不需要存在或可读：has_embedded=false 必须直接加载外置封面。
+    let missing_audio = dir.path().join("CDImage.tta");
+    let external = dir.path().join("cover.png");
+    let mut png = Vec::new();
+    let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([0x10, 0x80, 0xf0, 0xff]));
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("编码 PNG");
+    std::fs::write(&external, &png).expect("写外置封面");
+
+    let decoded = super::load(
+        &missing_audio,
+        false,
+        Some(&external),
+        64,
+        &registry,
+        &index,
+        Some(dir.path()),
+    )
+    .expect("仅有外置封面时应当直接加载外置图");
+    assert!(matches!(decoded, super::Decoded::Fresh { .. }));
 }
 
 /// 缩略图头部的宽高来自磁盘文件，损坏到 `u32::MAX` 时 `width * height * 4` 会乘法溢出

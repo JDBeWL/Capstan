@@ -1,6 +1,6 @@
 [package]
 name = "capstan-audio-exclusive"
-version = "0.5.1"
+version = "0.5.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -8,6 +8,7 @@ description = "WASAPI exclusive-mode output backend for Capstan, bit-perfect whe
 
 [dependencies]
 capstan-audio = { workspace = true }
+capstan-core = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
 crossbeam-channel = "0.5"

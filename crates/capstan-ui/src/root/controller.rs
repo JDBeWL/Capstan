@@ -251,6 +251,7 @@ impl AppController {
                 let input = self.playback.read(cx).media_input_for(next_track);
                 Some(NextTrack {
                     path: next_track.path.clone(),
+                    track_id: Some(next_track.id),
                     mix: plan,
                     input: Some(input),
                 })

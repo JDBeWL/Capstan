@@ -486,12 +486,16 @@ impl LibraryEntity {
             return;
         }
         crate::queue_store::save_plugin_queue(None);
-        let paths = self.playlist.queue().map(|ids| {
+        let keys = self.playlist.queue().map(|ids| {
             ids.iter()
-                .filter_map(|id| self.playlist.by_id(*id).map(|track| track.path.clone()))
+                .filter_map(|id| {
+                    self.playlist
+                        .by_id(*id)
+                        .map(|track| track.storage_key().into_owned())
+                })
                 .collect::<Vec<_>>()
         });
-        crate::queue_store::save(paths);
+        crate::queue_store::save(keys);
     }
 
     /// 把当前插件队列的展示快照、顺序与光标写入 `plugin-queue.json`。
@@ -548,13 +552,42 @@ impl LibraryEntity {
         {
             return;
         }
-        let paths = self
+        let keys = self
             .playlist
             .order()
             .iter()
-            .filter_map(|id| self.playlist.by_id(*id).map(|track| track.path.clone()))
+            .filter_map(|id| {
+                self.playlist
+                    .by_id(*id)
+                    .map(|track| track.storage_key().into_owned())
+            })
             .collect::<Vec<_>>();
-        crate::queue_store::save_arranged(Some(paths));
+        crate::queue_store::save_arranged(Some(keys));
+    }
+
+    /// 把落盘的 `storage_key` 解析成当前库里的曲目 id。
+    ///
+    /// 纯路径（旧文件与整轨本地曲目）直接算 id；`cue:` / `embedcue:` / `remote:` / `plugin:`
+    /// 前缀必须回查曲库——子轨 id 由歌本路径与轨号决定，无法从音频路径反推。
+    /// 查不到的条目会被 `set_queue` 当作失效项自然剔除。
+    fn resolve_storage_keys(&self, keys: &[String]) -> Vec<TrackId> {
+        let tracks = self.playlist.tracks();
+        keys.iter()
+            .filter_map(|key| {
+                let prefixed = key.starts_with("cue:")
+                    || key.starts_with("embedcue:")
+                    || key.starts_with("remote:")
+                    || key.starts_with("plugin:");
+                if prefixed {
+                    tracks
+                        .iter()
+                        .find(|track| track.storage_key().as_ref() == key.as_str())
+                        .map(|track| track.id)
+                } else {
+                    Some(TrackId::from_path(std::path::Path::new(key)))
+                }
+            })
+            .collect()
     }
 
     /// 队列里的这一项是否为没有本地路径的远程曲目。
@@ -565,16 +598,13 @@ impl LibraryEntity {
     /// 启动时把上次混排的顺序铺回 `order`。队列本身仍是 `queue.json` 里的原顺序，
     /// 因此关掉混排时 `rebuild_order` 会恢复到该顺序。
     fn restore_arranged_order(&mut self, cx: &mut Context<Self>) {
-        let Some(paths) = crate::queue_store::load_arranged() else {
+        let Some(keys) = crate::queue_store::load_arranged() else {
             return;
         };
-        if paths.is_empty() {
+        if keys.is_empty() {
             return;
         }
-        let ids: Vec<capstan_core::TrackId> = paths
-            .iter()
-            .map(|path| capstan_core::TrackId::from_path(path))
-            .collect();
+        let ids: Vec<capstan_core::TrackId> = self.resolve_storage_keys(&keys);
         self.playlist.apply_arranged_order(ids);
         self.emit_queue(cx);
     }
@@ -589,13 +619,10 @@ impl LibraryEntity {
     /// 接回上次的显式队列。一首都对不上（整库换过、路径改过）时退回「跟着曲库走」，
     /// 而不是留下一条空队列让界面看起来像坏了。
     fn restore_queue(&mut self) {
-        let Some(paths) = crate::queue_store::load() else {
+        let Some(keys) = crate::queue_store::load() else {
             return;
         };
-        let ids: Vec<capstan_core::TrackId> = paths
-            .iter()
-            .map(|path| capstan_core::TrackId::from_path(path))
-            .collect();
+        let ids: Vec<capstan_core::TrackId> = self.resolve_storage_keys(&keys);
         self.playlist
             .set_queue(Some(ids), self.queue_state.seed.get());
         if self

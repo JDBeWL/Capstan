@@ -1,6 +1,6 @@
 [package]
 name = "capstan-audio"
-version = "0.8.0"
+version = "0.8.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -16,6 +16,8 @@ symphonia = { version = "0.6", features = ["all"] }
 ape-decoder = "0.3"
 opus-pure = "0.2"
 oxideav-wavpack = "0.0"
+# TTA（True Audio）纯 Rust 解码，MIT、零 unsafe，与 oxideav-wavpack 同源。
+oxideav-tta = "0.0"
 crossbeam-channel = "0.5"
 async-channel = "2.5"
 rtrb = "0.4"
