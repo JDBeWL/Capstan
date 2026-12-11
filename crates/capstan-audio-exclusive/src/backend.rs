@@ -273,8 +273,7 @@ impl ExclusiveBackend {
         if autoplay {
             let _ = self.commands.send(RenderCommand::Start);
         } else {
-            // 非自动播放的新曲目只发 Flush 会把增益清零但 `playing` 仍为真，
-            // 渲染线程继续静音消费样本，进度条会自行走到结尾。必须显式暂停。
+            // 暂停会在旧音频淡完后停流，保留新曲目已预读的样本。
             let _ = self.commands.send(RenderCommand::Pause);
         }
         Ok(duration)
@@ -427,7 +426,7 @@ impl AudioBackend for ExclusiveBackend {
         let Ok(format) = self.output_format() else {
             return Ok(());
         };
-        let written = self.shared.written.load(Ordering::Acquire);
+        let written = self.shared.played_samples();
         let finished = self.shared.is_finished();
         self.pipeline.set_next(
             format,
@@ -448,7 +447,7 @@ impl AudioBackend for ExclusiveBackend {
         let Ok(format) = self.output_format() else {
             return Ok(());
         };
-        let written = self.shared.written.load(Ordering::Acquire);
+        let written = self.shared.played_samples();
         let finished = self.shared.is_finished();
         match prepared {
             Some(p) => {
@@ -564,13 +563,11 @@ impl AudioBackend for ExclusiveBackend {
     }
 
     fn is_mixing(&self) -> bool {
-        self.pipeline
-            .is_mixing(self.shared.written.load(Ordering::Acquire))
+        self.pipeline.is_mixing(self.shared.played_samples())
     }
 
     fn mix_progress(&self) -> f32 {
-        self.pipeline
-            .mix_progress(self.shared.written.load(Ordering::Acquire))
+        self.pipeline.mix_progress(self.shared.played_samples())
     }
 
     fn play(&mut self) -> std::result::Result<(), AudioError> {
@@ -657,8 +654,7 @@ impl AudioBackend for ExclusiveBackend {
         let format = self
             .format
             .map(|f| OutputFormat::new(f.sample_rate, f.channels));
-        self.pipeline
-            .position(format, self.shared.written.load(Ordering::Acquire))
+        self.pipeline.position(format, self.shared.played_samples())
     }
 
     fn is_finished(&self) -> bool {
@@ -671,7 +667,7 @@ impl AudioBackend for ExclusiveBackend {
 
     fn tick(&mut self) {
         self.drain_responses();
-        let written = self.shared.written.load(Ordering::Acquire);
+        let written = self.shared.played_samples();
         self.pipeline.advance_if_needed(written, &mut self.notices);
 
         if let Some(loss) = self.loss.as_mut()

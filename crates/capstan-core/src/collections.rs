@@ -127,6 +127,10 @@ pub struct Collections {
 }
 
 impl Collections {
+    pub fn persistence_parts(&self) -> (u64, &[Collection]) {
+        (self.next, &self.items)
+    }
+
     /// 把发号器推到已有 id 之上。文件里的 `next` 比最大 id 还小（手改过、或旧版本写的）时，
     /// `create` 会发出重复 id，那两个歌单会互相覆盖封面并导致误删。
     pub fn normalize_next(&mut self) {

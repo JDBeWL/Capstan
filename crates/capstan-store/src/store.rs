@@ -12,12 +12,8 @@ use capstan_analysis::{ANALYSIS_VERSION, TrackAnalysis};
 use capstan_core::{Collections, FileStamp, Track, TrackId};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use crate::persist;
-
 pub const DB_FILE: &str = "capstan.db";
-/// 库结构版本。v3 增加 `album_artist` / `disc_no` / `year` 三列，
-/// 用于社团隔离与多碟排序；旧库在 `Store::open` 里原地补列并回填。
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 5;
 /// 等锁上限。必须小于 [`crate::persist`] 的刷盘超时，否则退出前一次等锁就会
 /// 耗尽刷盘预算，让明明能落盘的写入被放弃。
 pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -102,22 +98,6 @@ pub enum StoreError {
     SchemaVersion { found: i64, expected: i64 },
 }
 
-/// 数据目录下的数据库路径。没有可用数据目录时返回 `None`。
-pub fn db_path() -> Option<PathBuf> {
-    persist::data_dir().map(|dir| dir.join(DB_FILE))
-}
-
-/// 启动时建库、建表并设置 WAL。失败只记日志，界面继续以内存状态运行。
-pub fn init() {
-    let Some(path) = db_path() else {
-        return;
-    };
-    match Store::open(&path) {
-        Ok(_) => {}
-        Err(err) => log::warn!("初始化 SQLite 曲库失败（本次运行不落盘）：{err}"),
-    }
-}
-
 /// 启动时一次读事务取回的整库状态。避免在 UI 线程连续开关多个连接。
 #[derive(Debug, Default)]
 pub struct Bootstrap {
@@ -130,7 +110,19 @@ pub struct Bootstrap {
 
 /// 写线程用的连接。建表、WAL 与 schema 版本检查都在这里完成。
 pub struct Store {
+    reader: ReadStore,
+}
+
+pub struct ReadStore {
     conn: Connection,
+}
+
+impl std::ops::Deref for Store {
+    type Target = ReadStore;
+
+    fn deref(&self) -> &ReadStore {
+        &self.reader
+    }
 }
 
 impl Store {
@@ -141,36 +133,84 @@ impl Store {
                 source,
             })?;
         }
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
-        // WAL 让后台写与只读连接并行；NORMAL 在掉电时最多丢最后一个事务，
-        // 对「重新导入即可恢复」的曲库缓存足够，比 FULL 少一次 fsync。
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        migrate(&mut conn)?;
+        let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        if mode != "wal" {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+        }
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        let found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        // 高版本库可能含当前代码不认识的约束或列，继续写会把新结构降级覆盖。
-        if found > SCHEMA_VERSION {
-            return Err(StoreError::SchemaVersion {
-                found,
-                expected: SCHEMA_VERSION,
-            });
-        }
-        conn.execute_batch(SCHEMA)?;
-
-        // 旧库可能缺少后加的结构化列；先补列，再建依赖这些列的索引。
-        // 只有真正补了列才会回填，重复 `open` 不再触发全表重写。
-        ensure_track_columns(&conn)?;
-        conn.execute_batch(INDEXES)?;
-        migrate_legacy_analysis(&conn)?;
-        if found < SCHEMA_VERSION {
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        }
-        Ok(Self { conn })
+        Ok(Self {
+            reader: ReadStore { conn },
+        })
     }
+}
 
+fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
+    loop {
+        let found = schema_version(conn)?;
+        if found == SCHEMA_VERSION {
+            return Ok(());
+        }
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // 另一个连接可能在等待写锁期间完成了迁移。
+        let found = schema_version(&tx)?;
+        let next = match found {
+            0..=2 => {
+                // 早期版本的列布局可能不同，兼容检查只留在这一步。
+                tx.execute_batch(SCHEMA)?;
+                ensure_track_columns(&tx)?;
+                tx.execute_batch(INDEXES)?;
+                migrate_legacy_analysis(&tx)?;
+                3
+            }
+            3 => {
+                // payload 是事实源，结构化索引随 schema 版本统一重建。
+                rebuild_track_columns(&tx)?;
+                4
+            }
+            4 => {
+                tx.execute_batch(
+                    "ALTER TABLE likes ADD COLUMN liked_at INTEGER;
+                     ALTER TABLE recents ADD COLUMN played_at INTEGER;
+                     CREATE TABLE collection_items (
+                         position INTEGER PRIMARY KEY,
+                         payload TEXT NOT NULL
+                     );",
+                )?;
+                let collections = read_legacy_collections(&tx)?;
+                write_collections(&tx, &collections)?;
+                5
+            }
+            SCHEMA_VERSION => return Ok(()),
+            _ => {
+                return Err(StoreError::SchemaVersion {
+                    found,
+                    expected: SCHEMA_VERSION,
+                });
+            }
+        };
+        tx.pragma_update(None, "user_version", next)?;
+        tx.commit()?;
+    }
+}
+
+fn schema_version(conn: &Connection) -> Result<i64, StoreError> {
+    let found = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if !(0..=SCHEMA_VERSION).contains(&found) {
+        return Err(StoreError::SchemaVersion {
+            found,
+            expected: SCHEMA_VERSION,
+        });
+    }
+    Ok(found)
+}
+
+impl ReadStore {
     /// 只读查询连接。用读写句柄打开后再设 `query_only`。WAL 库的读者需要能创建、映射
     /// `-shm`，严格只读句柄在最后一个写连接退出后可能读不到数据。
-    pub fn open_read(path: &Path) -> Result<Self, StoreError> {
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "query_only", true)?;
@@ -213,17 +253,23 @@ impl Store {
 
     /// 按 id 取一条分析结果，并校验算法版本与文件指纹。
     pub fn load_analysis(&self, id: TrackId, stamp: FileStamp) -> Option<TrackAnalysis> {
-        let payload: Option<String> = self
+        let payload: Option<String> = match self
             .conn
             .query_row(
                 "SELECT d.payload FROM analysis_summary s
                  JOIN analysis_detail d ON d.track_id = s.track_id
-                 WHERE s.track_id = ?1",
-                [id_to_sql(id)],
+                 WHERE s.track_id = ?1 AND s.version = ?2",
+                params![id_to_sql(id), ANALYSIS_VERSION],
                 |row| row.get(0),
             )
             .optional()
-            .ok()?;
+        {
+            Ok(payload) => payload,
+            Err(err) => {
+                log::warn!("读取曲目 {id:?} 的分析缓存失败：{err}");
+                return None;
+            }
+        };
         let analysis: TrackAnalysis = serde_json::from_str(&payload?).ok()?;
         if analysis.version != ANALYSIS_VERSION || !analysis.stamp.matches(&stamp) {
             return None;
@@ -231,71 +277,91 @@ impl Store {
         Some(analysis)
     }
 
-    /// 启动时一次取回所有仍匹配当前曲库的分析结果。不认识的曲目只读 payload 不解析。
+    /// 按 summary 先筛选，再读取匹配的分析 payload。
     pub fn load_analysis_batch(
         &self,
         tracks: &[(TrackId, FileStamp)],
     ) -> Result<Vec<(TrackId, Arc<TrackAnalysis>)>, StoreError> {
         let known: HashMap<TrackId, FileStamp> = tracks.iter().copied().collect();
+        let stamps: Vec<_> = known
+            .iter()
+            .filter_map(|(&id, stamp)| {
+                let modified = stamp.modified?;
+                Some((
+                    id_to_sql(id),
+                    i64::try_from(modified).ok(),
+                    stamp.size.and_then(|size| i64::try_from(size).ok()),
+                ))
+            })
+            .collect();
+        let wanted = serde_json::to_string(&stamps)?;
         let mut stmt = self.conn.prepare(
-            "SELECT s.track_id, d.payload FROM analysis_summary s
-             JOIN analysis_detail d ON d.track_id = s.track_id",
+            "SELECT s.track_id, d.payload FROM json_each(?1) AS wanted
+             JOIN analysis_summary s ON s.track_id = json_extract(wanted.value, '$[0]')
+             JOIN analysis_detail d ON d.track_id = s.track_id
+             WHERE s.version = ?2
+               AND s.stamp_mtime IS json_extract(wanted.value, '$[1]')
+               AND s.stamp_size IS json_extract(wanted.value, '$[2]')",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![wanted, ANALYSIS_VERSION], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?;
         let mut loaded = Vec::new();
         for row in rows {
             let (raw_id, payload) = row?;
             let id = id_from_sql(raw_id);
-            let Some(&stamp) = known.get(&id) else {
-                continue;
-            };
             let Ok(analysis) = serde_json::from_str::<TrackAnalysis>(&payload) else {
                 continue;
             };
-            if analysis.version == ANALYSIS_VERSION && analysis.stamp.matches(&stamp) {
+            // 旧 summary 将溢出的 u64 存为 NULL，最终仍以完整指纹为准。
+            if analysis.version == ANALYSIS_VERSION && analysis.stamp.matches(&known[&id]) {
                 loaded.push((id, Arc::new(analysis)));
             }
         }
         Ok(loaded)
     }
 
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+impl Store {
     /// 测试与小批量直接使用；写线程自行开启事务并调用 `write_*`。
     pub fn replace_tracks(
         &mut self,
         tracks: &[Track],
         import_seq: &[TrackId],
     ) -> Result<usize, StoreError> {
-        let tx = self.conn.transaction()?;
+        let tx = self.reader.conn.transaction()?;
         let bytes = write_tracks(&tx, tracks, import_seq)?;
         tx.commit()?;
         Ok(bytes)
     }
 
     pub fn replace_likes(&mut self, ids: &[TrackId]) -> Result<usize, StoreError> {
-        let tx = self.conn.transaction()?;
+        let tx = self.reader.conn.transaction()?;
         let bytes = write_likes(&tx, ids)?;
         tx.commit()?;
         Ok(bytes)
     }
 
     pub fn replace_follows(&mut self, names: &[String]) -> Result<usize, StoreError> {
-        let tx = self.conn.transaction()?;
+        let tx = self.reader.conn.transaction()?;
         let bytes = write_follows(&tx, names)?;
         tx.commit()?;
         Ok(bytes)
     }
 
     pub fn replace_recents(&mut self, ids: &[TrackId]) -> Result<usize, StoreError> {
-        let tx = self.conn.transaction()?;
+        let tx = self.reader.conn.transaction()?;
         let bytes = write_recents(&tx, ids)?;
         tx.commit()?;
         Ok(bytes)
     }
 
     pub fn replace_collections(&mut self, collections: &Collections) -> Result<usize, StoreError> {
-        let tx = self.conn.transaction()?;
+        let tx = self.reader.conn.transaction()?;
         let bytes = write_collections(&tx, collections)?;
         tx.commit()?;
         Ok(bytes)
@@ -306,7 +372,7 @@ impl Store {
         id: TrackId,
         analysis: &TrackAnalysis,
     ) -> Result<usize, StoreError> {
-        let tx = self.conn.transaction()?;
+        let tx = self.reader.conn.transaction()?;
         let bytes = write_analysis(&tx, id, analysis)?;
         tx.commit()?;
         Ok(bytes)
@@ -315,26 +381,7 @@ impl Store {
     /// 启动维护时删掉没有对应曲目的封面索引与分析行。曲库为空时只清理无主的
     /// `analysis_detail`，避免把整张表当成孤儿误删。
     pub fn prune_orphans(&self) -> Result<usize, StoreError> {
-        prune_orphan_rows(&self.conn)
-    }
-
-    pub(crate) fn connection(&self) -> &Connection {
-        &self.conn
-    }
-}
-
-/// 打开一个只读分析缓存连接，供分析 worker 在整条生命周期里复用。
-pub fn open_reader() -> Option<Store> {
-    let path = db_path()?;
-    if !path.is_file() {
-        return None;
-    }
-    match Store::open_read(&path) {
-        Ok(store) => Some(store),
-        Err(err) => {
-            log::warn!("打开 SQLite 只读连接失败：{err}");
-            None
-        }
+        prune_orphan_rows(self.connection())
     }
 }
 
@@ -353,7 +400,7 @@ fn read_tracks(conn: &Connection) -> Result<Vec<Track>, StoreError> {
 }
 
 fn read_likes(conn: &Connection) -> Result<Vec<TrackId>, StoreError> {
-    let mut stmt = conn.prepare("SELECT track_id FROM likes ORDER BY track_id")?;
+    let mut stmt = conn.prepare("SELECT track_id FROM likes ORDER BY liked_at DESC, track_id")?;
     let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
     let mut ids = Vec::new();
     for row in rows {
@@ -382,123 +429,50 @@ fn read_recents(conn: &Connection) -> Result<Vec<TrackId>, StoreError> {
     Ok(ids)
 }
 
-fn read_collections(conn: &Connection) -> Result<Collections, StoreError> {
-    let payload: Option<String> = conn
+fn collection_metadata(conn: &Connection) -> Result<Option<String>, StoreError> {
+    Ok(conn
         .query_row("SELECT payload FROM collections WHERE id = 1", [], |row| {
             row.get(0)
         })
-        .optional()?;
-    let Some(payload) = payload else {
+        .optional()?)
+}
+
+fn read_legacy_collections(conn: &Connection) -> Result<Collections, StoreError> {
+    Ok(
+        collection_metadata(conn)?.map_or_else(Collections::default, |payload| {
+            serde_json::from_str(&payload).unwrap_or_else(|err| {
+                log::warn!("跳过损坏的旧版歌单快照：{err}");
+                Collections::default()
+            })
+        }),
+    )
+}
+
+fn read_collections(conn: &Connection) -> Result<Collections, StoreError> {
+    let Some(metadata) = collection_metadata(conn)? else {
         return Ok(Collections::default());
     };
-    match serde_json::from_str(&payload) {
+    let Ok(mut snapshot) = serde_json::from_str::<serde_json::Value>(&metadata) else {
+        log::warn!("歌单元数据损坏，使用空歌单");
+        return Ok(Collections::default());
+    };
+    let mut stmt = conn.prepare("SELECT payload FROM collection_items ORDER BY position")?;
+    let mut items = Vec::new();
+    for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
+        match serde_json::from_str::<capstan_core::Collection>(&row?) {
+            Ok(item) => items.push(item),
+            Err(err) => log::warn!("跳过损坏的歌单：{err}"),
+        }
+    }
+    let Some(metadata) = snapshot.as_object_mut() else {
+        return Ok(Collections::default());
+    };
+    metadata.insert("items".to_owned(), serde_json::to_value(items)?);
+    match serde_json::from_value(snapshot) {
         Ok(collections) => Ok(collections),
         Err(err) => {
-            log::warn!("跳过损坏的歌单快照，回退为空歌单以保留其余曲库数据：{err}");
+            log::warn!("歌单元数据损坏，使用空歌单：{err}");
             Ok(Collections::default())
-        }
-    }
-}
-
-/// 启动时一次读事务加载曲库、收藏、关注、最近播放与歌单。
-pub fn load_bootstrap() -> Bootstrap {
-    let Some(path) = db_path() else {
-        return Bootstrap::default();
-    };
-    if !path.is_file() {
-        return Bootstrap::default();
-    }
-    match Store::open_read(&path).and_then(|store| store.load_bootstrap()) {
-        Ok(bootstrap) => bootstrap,
-        Err(err) => {
-            log::warn!("读取 SQLite 启动快照失败：{err}");
-            Bootstrap::default()
-        }
-    }
-}
-
-pub fn load_tracks() -> Vec<Track> {
-    read_store("曲库")
-        .and_then(|store| match store.load_tracks() {
-            Ok(tracks) => Some(tracks),
-            Err(err) => {
-                log::warn!("读取 SQLite 曲库失败：{err}");
-                None
-            }
-        })
-        .unwrap_or_default()
-}
-
-pub fn load_likes() -> Vec<TrackId> {
-    read_store("喜欢")
-        .and_then(|store| match store.load_likes() {
-            Ok(ids) => Some(ids),
-            Err(err) => {
-                log::warn!("读取 SQLite 喜欢失败：{err}");
-                None
-            }
-        })
-        .unwrap_or_default()
-}
-
-pub fn load_follows() -> Vec<String> {
-    read_store("关注")
-        .and_then(|store| match store.load_follows() {
-            Ok(names) => Some(names),
-            Err(err) => {
-                log::warn!("读取 SQLite 关注失败：{err}");
-                None
-            }
-        })
-        .unwrap_or_default()
-}
-
-pub fn load_recents() -> Vec<TrackId> {
-    read_store("最近播放")
-        .and_then(|store| match store.load_recents() {
-            Ok(ids) => Some(ids),
-            Err(err) => {
-                log::warn!("读取 SQLite 最近播放失败：{err}");
-                None
-            }
-        })
-        .unwrap_or_default()
-}
-
-pub fn load_collections() -> Collections {
-    read_store("歌单")
-        .and_then(|store| match store.load_collections() {
-            Ok(collections) => Some(collections),
-            Err(err) => {
-                log::warn!("读取 SQLite 歌单失败：{err}");
-                None
-            }
-        })
-        .unwrap_or_default()
-}
-
-pub fn load_analysis_batch(tracks: &[(TrackId, FileStamp)]) -> Vec<(TrackId, Arc<TrackAnalysis>)> {
-    read_store("分析缓存")
-        .and_then(|store| match store.load_analysis_batch(tracks) {
-            Ok(loaded) => Some(loaded),
-            Err(err) => {
-                log::warn!("读取 SQLite 分析缓存失败：{err}");
-                None
-            }
-        })
-        .unwrap_or_default()
-}
-
-fn read_store(what: &str) -> Option<Store> {
-    let path = db_path()?;
-    if !path.is_file() {
-        return None;
-    }
-    match Store::open_read(&path) {
-        Ok(store) => Some(store),
-        Err(err) => {
-            log::warn!("打开 SQLite（{what}）失败：{err}");
-            None
         }
     }
 }
@@ -554,37 +528,24 @@ fn migrate_legacy_analysis(conn: &Connection) -> Result<(), StoreError> {
     if exists == 0 {
         return Ok(());
     }
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    let result = (|| -> Result<(), StoreError> {
-        let mut rows: Vec<(i64, String)> = Vec::new();
-        {
-            let mut stmt = conn.prepare("SELECT track_id, payload FROM analysis")?;
-            let iter = stmt.query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in iter {
-                rows.push(row?);
-            }
-        }
-        for (raw_id, payload) in rows {
-            let Ok(analysis) = serde_json::from_str::<TrackAnalysis>(&payload) else {
-                continue;
-            };
-            write_analysis(conn, id_from_sql(raw_id), &analysis)?;
-        }
-        conn.execute("DROP TABLE analysis", [])?;
-        Ok(())
-    })();
-    match result {
-        Ok(()) => {
-            conn.execute_batch("COMMIT")?;
-            Ok(())
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(err)
+    let mut rows: Vec<(i64, String)> = Vec::new();
+    {
+        let mut stmt = conn.prepare("SELECT track_id, payload FROM analysis")?;
+        let iter = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in iter {
+            rows.push(row?);
         }
     }
+    for (raw_id, payload) in rows {
+        let Ok(analysis) = serde_json::from_str::<TrackAnalysis>(&payload) else {
+            continue;
+        };
+        write_analysis(conn, id_from_sql(raw_id), &analysis)?;
+    }
+    conn.execute("DROP TABLE analysis", [])?;
+    Ok(())
 }
 
 /// 只写入变化、新增的曲目行与删除行。调用方已开启事务。

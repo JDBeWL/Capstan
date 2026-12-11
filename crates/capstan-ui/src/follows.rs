@@ -10,13 +10,6 @@ pub struct Follows {
 }
 
 impl Follows {
-    /// 读不到（首次启动、文件损坏、目录不可读）就退回空集合。
-    pub fn load() -> Self {
-        Self {
-            names: crate::store::load_follows().into_iter().collect(),
-        }
-    }
-
     /// 从启动快照构造，避免二次开库。
     pub fn from_names(names: impl IntoIterator<Item = String>) -> Self {
         Self {

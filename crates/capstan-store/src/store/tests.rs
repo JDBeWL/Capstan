@@ -110,7 +110,7 @@ fn remote_tracks_round_trip_source_fields() {
 }
 
 #[test]
-fn schema_v2_migrates_a_v1_tracks_table() {
+fn migrates_an_unversioned_tracks_table() {
     let dir = temp_dir("schema-v1");
     let path = dir.join("test.db");
     let payload = serde_json::to_string(&track("/m/old.flac")).unwrap();
@@ -139,7 +139,136 @@ fn schema_v2_migrates_a_v1_tracks_table() {
         .connection()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, super::SCHEMA_VERSION);
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn version_three_repairs_metadata_and_full_writes_keep_it() {
+    let dir = temp_dir("schema-v3-metadata");
+    let path = dir.join("test.db");
+    let mut item = track("/m/metadata.flac");
+    item.album_artist = Some("社团".to_owned());
+    item.disc_no = Some(2);
+    item.year = Some(2024);
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(super::SCHEMA).unwrap();
+        db.pragma_update(None, "user_version", 3).unwrap();
+        db.execute(
+            "INSERT INTO tracks (id, path, import_seq, payload) VALUES (?1, ?2, 0, ?3)",
+            rusqlite::params![
+                id_to_sql(item.id),
+                "/m/metadata.flac",
+                serde_json::to_string(&item).unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    let mut store = Store::open(&path).unwrap();
+    let read = |store: &Store| {
+        store
+            .connection()
+            .query_row(
+                "SELECT album_artist, disc_no, year FROM tracks WHERE id = ?1",
+                [id_to_sql(item.id)],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    assert_eq!(read(&store), ("社团".to_owned(), 2, 2024));
+    item.year = Some(2025);
+    store
+        .replace_tracks(std::slice::from_ref(&item), &[item.id])
+        .unwrap();
+    assert_eq!(read(&store), ("社团".to_owned(), 2, 2025));
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn analysis_pruning_removes_both_tables_and_reports_deleted_rows() {
+    let dir = temp_dir("analysis-prune");
+    let mut store = Store::open(&dir.join("test.db")).unwrap();
+    let keep = TrackId(u64::MAX);
+    let stale = TrackId(42);
+    let stamp = FileStamp {
+        modified: Some(45),
+        size: None,
+    };
+    for id in [keep, stale] {
+        store.replace_analysis(id, &analysis(stamp)).unwrap();
+    }
+
+    assert_eq!(
+        super::prune_analysis(store.connection(), &std::collections::HashSet::from([keep]))
+            .unwrap(),
+        2
+    );
+    assert!(store.load_analysis(stale, stamp).is_none());
+    let batch = store
+        .load_analysis_batch(&[(keep, stamp), (stale, stamp)])
+        .unwrap();
+    assert_eq!(batch.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [keep]);
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn version_four_preserves_legacy_collections_and_keeps_unknown_timestamps() {
+    let dir = temp_dir("schema-v4-user-data");
+    let path = dir.join("test.db");
+    let mut collections = Collections::default();
+    collections.create("旧歌单").unwrap();
+    let liked = TrackId(42);
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(super::SCHEMA).unwrap();
+        db.pragma_update(None, "user_version", 4).unwrap();
+        db.execute(
+            "INSERT INTO collections VALUES (1, ?1)",
+            [serde_json::to_string(&collections).unwrap()],
+        )
+        .unwrap();
+        db.execute("INSERT INTO likes VALUES (?1)", [id_to_sql(liked)])
+            .unwrap();
+        db.execute("INSERT INTO recents VALUES (?1, 0)", [id_to_sql(liked)])
+            .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    let boot = store.load_bootstrap().unwrap();
+    assert_eq!(boot.collections, collections);
+    assert_eq!(boot.likes, [liked]);
+    assert_eq!(boot.recents, [liked]);
+
+    let conn = store.connection();
+    super::write_timed_likes(conn, &[(liked, None), (TrackId(43), Some(100))], 100).unwrap();
+    assert_eq!(store.load_likes().unwrap(), [TrackId(43), liked]);
+    let liked_at: Option<i64> = conn
+        .query_row(
+            "SELECT liked_at FROM likes WHERE track_id = ?1",
+            [id_to_sql(liked)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(liked_at, None);
+    super::write_timed_recents(conn, &[(liked, Some(200))]).unwrap();
+    super::write_timed_recents(conn, &[(liked, Some(300))]).unwrap();
+    let played_at: i64 = conn
+        .query_row(
+            "SELECT played_at FROM recents WHERE track_id = ?1",
+            [id_to_sql(liked)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(played_at, 300);
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
 }

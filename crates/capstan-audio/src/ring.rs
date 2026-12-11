@@ -130,7 +130,31 @@ impl RingReader {
     /// 本方法全程无锁、无堆分配，可直接在实时音频回调线程调用。
     pub fn read(&mut self, out: &mut [f32]) -> usize {
         self.discard_stale();
+        self.read_available(out)
+    }
 
+    /// 读取当前读端代次的样本，将作废的残留留给显式的淡出或丢弃。
+    pub fn read_current(&mut self, out: &mut [f32]) -> usize {
+        // 先取得可读量。如果此后发生作废，已取得的范围也不会包含新代次的数据。
+        let available = self.consumer.slots().min(out.len());
+        if self.ring.epoch() != self.epoch {
+            return 0;
+        }
+        self.read_available(&mut out[..available])
+    }
+
+    /// 暂取作废边界以前的残留，用于独占流的跳转淡出。
+    pub fn read_stale(&mut self, out: &mut [f32]) -> usize {
+        if self.ring.epoch() == self.epoch {
+            return 0;
+        }
+        let until = self.ring.discard_until.load(Ordering::Acquire);
+        let stale = usize::try_from(until.saturating_sub(self.total_read)).unwrap_or(usize::MAX);
+        let take = stale.min(out.len());
+        self.read_available(&mut out[..take])
+    }
+
+    fn read_available(&mut self, out: &mut [f32]) -> usize {
         let take = self.consumer.slots().min(out.len());
         if take == 0 {
             return 0;

@@ -1,23 +1,8 @@
 //! 曲库缓存，落盘到 SQLite 的 `tracks` 表。读不到退回空，写不进只记日志。
 //! 表里只有曲目与导入序号，不含排序键与播放模式。
 
+use capstan_core::TrackId;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-
-use capstan_core::{Track, TrackId};
-
-use crate::persist;
-
-/// 读缓存，只解析，不核对文件是否还在；核对走 [`gone`]，由调用方在首屏画出之后执行。
-/// 几千次 stat 是启动路径上最贵的一段（慢盘、网络盘、休眠中的移动硬盘都是秒级），而缓存本身可信，先显示后核对比反过来快得多。
-pub fn load() -> Vec<Track> {
-    crate::store::load_tracks()
-}
-
-/// 接收曲目快照与导入顺序，UI 线程只做 Arc 递增和 id 列表复制，按导入顺序重排在写线程完成。
-pub fn save(tracks: Arc<Vec<Track>>, import_seq: Vec<TrackId>) {
-    persist::save_library(tracks, import_seq);
-}
 
 /// 核对一批文件还在不在，返回已经消失的 id。
 ///

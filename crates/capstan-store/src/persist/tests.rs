@@ -266,6 +266,9 @@ fn sync_fallback_rolls_back_a_partial_write() {
         stats: Arc::new(Stats::default()),
         library_cache: Arc::new(Mutex::new(None)),
         worker: None,
+        sync_db: Mutex::new(None),
+        json_tx: None,
+        json_worker: None,
     };
     writer.enqueue_db(
         DbKey::Likes,
@@ -362,4 +365,36 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("mp-next-persist-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+#[test]
+fn json_flush_completes_while_a_database_job_is_blocked() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = temp_dir("separate-json-writer");
+    let writer = super::Writer::start(Some(dir.clone()));
+    let (started, wait) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    writer.enqueue_db(
+        super::DbKey::Likes,
+        Box::new(move |_| {
+            started.send(()).unwrap();
+            let _ = blocked.recv_timeout(Duration::from_secs(5));
+            Ok(0)
+        }),
+    );
+    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    writer.enqueue_save("settings.json", 42, super::render_compact);
+    let done =
+        super::send_flush(writer.json_tx.as_ref().unwrap(), super::JsonCommand::Flush).unwrap();
+    let result = done.recv_timeout(Duration::from_secs(2));
+    let _ = release.send(());
+    result.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.join("settings.json")).unwrap(),
+        "42"
+    );
+    drop(writer);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -7,32 +7,132 @@ pub(crate) fn write_track_delta(
     upserts: &[(Track, i64)],
     deletes: &[TrackId],
 ) -> Result<usize, StoreError> {
-    let mut bytes = 0usize;
-    // 先删后写，因为 `tracks.path` 有 UNIQUE 约束。同一路径换了 TrackId，即远程曲目身份
-    // 升级或文件改名后重新导入时，先 upsert 会与旧行的 path 冲突，导致整批写入失败。
-    if !deletes.is_empty() {
-        let mut delete = conn.prepare("DELETE FROM tracks WHERE id = ?1")?;
-        for id in deletes {
-            delete.execute([id_to_sql(*id)])?;
+    let mut delete = conn.prepare("DELETE FROM tracks WHERE id = ?1")?;
+    for id in deletes {
+        delete.execute([id_to_sql(*id)])?;
+    }
+    let rows = upserts
+        .iter()
+        .map(|(track, seq)| Ok((track, *seq, serde_json::to_string(track)?)))
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    upsert_tracks(conn, &rows)
+}
+
+fn upsert_tracks(conn: &Connection, rows: &[(&Track, i64, String)]) -> Result<usize, StoreError> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    // 临时 BLOB 与正常 TEXT 路径不会冲突，使用 id 保证批内唯一。
+    // 先腾出变化的路径，支持同一批里的路径交换或循环改名。
+    let mut stage = conn.prepare("UPDATE tracks SET path = ?1 WHERE id = ?2 AND path != ?3")?;
+    for (track, _, _) in rows {
+        let id = id_to_sql(track.id);
+        stage.execute(params![
+            id.to_le_bytes().as_slice(),
+            id,
+            track.storage_key().as_ref()
+        ])?;
+    }
+
+    let mut insert = conn.prepare(
+        "INSERT INTO tracks
+             (id, path, import_seq, payload, title, artist, album, duration_ms, stamp_mtime,
+              stamp_size, bpm_tag, source_kind, source_url, is_live, album_artist, disc_no, year)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+         ON CONFLICT(id) DO UPDATE SET
+             path = excluded.path, import_seq = excluded.import_seq, payload = excluded.payload,
+             title = excluded.title, artist = excluded.artist, album = excluded.album,
+             duration_ms = excluded.duration_ms, stamp_mtime = excluded.stamp_mtime,
+             stamp_size = excluded.stamp_size, bpm_tag = excluded.bpm_tag,
+             source_kind = excluded.source_kind, source_url = excluded.source_url,
+             is_live = excluded.is_live, album_artist = excluded.album_artist,
+             disc_no = excluded.disc_no, year = excluded.year",
+    )?;
+    let mut bytes = 0;
+    for (track, seq, payload) in rows {
+        let cols = track_columns(track);
+        insert.execute(params![
+            id_to_sql(track.id),
+            track.storage_key().as_ref(),
+            seq,
+            payload,
+            cols.title,
+            cols.artist,
+            cols.album,
+            cols.duration_ms,
+            cols.stamp_mtime,
+            cols.stamp_size,
+            cols.bpm_tag,
+            cols.source_kind,
+            cols.source_url,
+            cols.is_live,
+            cols.album_artist,
+            cols.disc_no,
+            cols.year
+        ])?;
+        bytes += payload.len();
+    }
+    Ok(bytes)
+}
+
+/// 补齐既有测试库缺失的结构化列，并从 JSON 回填。
+///
+/// 只在旧版数据库迁移时检查列。
+pub(super) fn ensure_track_columns(conn: &Connection) -> Result<(), StoreError> {
+    let mut names = HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(tracks)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for row in rows {
+            names.insert(row?);
         }
     }
-    if !upserts.is_empty() {
-        // `INSERT OR REPLACE`。同一批里两首曲目互换 `path` 时，按 id 的 UPDATE 会先与
-        // 对方仍占着的旧路径冲突，触发 UNIQUE 失败并丢弃整批保存。REPLACE 先删冲突行再插入，
-        // 冲突行仍在同一批里稍后写回，因此互换也能一次成功。
-        let mut insert = conn.prepare(
-            "INSERT OR REPLACE INTO tracks
-                 (id, path, import_seq, payload, title, artist, album, duration_ms, stamp_mtime, stamp_size, bpm_tag, source_kind, source_url, is_live, album_artist, disc_no, year)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-        )?;
-        for (track, seq) in upserts {
-            let payload = serde_json::to_string(track)?;
-            let cols = track_columns(track);
-            insert.execute(params![
-                id_to_sql(track.id),
-                track.storage_key().as_ref(),
-                seq,
-                payload,
+    let columns = [
+        ("title", "title TEXT NOT NULL DEFAULT ''"),
+        ("artist", "artist TEXT"),
+        ("album", "album TEXT"),
+        ("duration_ms", "duration_ms INTEGER"),
+        ("stamp_mtime", "stamp_mtime INTEGER"),
+        ("stamp_size", "stamp_size INTEGER"),
+        ("bpm_tag", "bpm_tag REAL"),
+        ("source_kind", "source_kind TEXT NOT NULL DEFAULT 'local'"),
+        ("source_url", "source_url TEXT"),
+        ("is_live", "is_live INTEGER NOT NULL DEFAULT 0"),
+        ("album_artist", "album_artist TEXT"),
+        ("disc_no", "disc_no INTEGER"),
+        ("year", "year INTEGER"),
+    ];
+    for (name, ddl) in columns {
+        if !names.contains(name) {
+            conn.execute(&format!("ALTER TABLE tracks ADD COLUMN {ddl}"), [])?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn rebuild_track_columns(conn: &Connection) -> Result<(), StoreError> {
+    let row = |row: &rusqlite::Row<'_>| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?));
+    let mut first = conn.prepare("SELECT id, payload FROM tracks ORDER BY id LIMIT 512")?;
+    let mut next =
+        conn.prepare("SELECT id, payload FROM tracks WHERE id > ?1 ORDER BY id LIMIT 512")?;
+    let mut rows = first.query_map([], row)?.collect::<Result<Vec<_>, _>>()?;
+    let mut update = conn.prepare(
+        "UPDATE tracks SET title = ?1, artist = ?2, album = ?3, duration_ms = ?4,
+                     stamp_mtime = ?5, stamp_size = ?6, bpm_tag = ?7,
+                     source_kind = ?8, source_url = ?9, is_live = ?10,
+                     album_artist = ?11, disc_no = ?12, year = ?13
+                 WHERE id = ?14 AND
+                     (title, artist, album, duration_ms, stamp_mtime, stamp_size, bpm_tag,
+                      source_kind, source_url, is_live, album_artist, disc_no, year)
+                     IS NOT (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+    )?;
+    while let Some(&(last, _)) = rows.last() {
+        for (raw_id, payload) in rows {
+            let Ok(track) = serde_json::from_str::<Track>(&payload) else {
+                continue;
+            };
+            let cols = track_columns(&track);
+            update.execute(params![
                 cols.title,
                 cols.artist,
                 cols.album,
@@ -45,121 +145,15 @@ pub(crate) fn write_track_delta(
                 cols.is_live,
                 cols.album_artist,
                 cols.disc_no,
-                cols.year
+                cols.year,
+                raw_id
             ])?;
-            bytes += payload.len();
         }
+        rows = next
+            .query_map([last], row)?
+            .collect::<Result<Vec<_>, _>>()?;
     }
-    Ok(bytes)
-}
-
-/// 补齐既有测试库缺失的结构化列，并从 JSON 回填。
-///
-/// 只有真正新增了列才回填，避免每次 `Store::open` 都无条件全表反序列化并逐行
-/// `UPDATE`，一次封面缓存落盘就重写整张曲库表。
-pub(crate) fn ensure_track_columns(conn: &Connection) -> Result<(), StoreError> {
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    let result = (|| {
-        let mut names = HashSet::new();
-        {
-            let mut stmt = conn.prepare("PRAGMA table_info(tracks)")?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
-            for row in rows {
-                names.insert(row?);
-            }
-        }
-        let columns = [
-            ("title", "title TEXT NOT NULL DEFAULT ''"),
-            ("artist", "artist TEXT"),
-            ("album", "album TEXT"),
-            ("duration_ms", "duration_ms INTEGER"),
-            ("stamp_mtime", "stamp_mtime INTEGER"),
-            ("stamp_size", "stamp_size INTEGER"),
-            ("bpm_tag", "bpm_tag REAL"),
-            ("source_kind", "source_kind TEXT NOT NULL DEFAULT 'local'"),
-            ("source_url", "source_url TEXT"),
-            ("is_live", "is_live INTEGER NOT NULL DEFAULT 0"),
-            ("album_artist", "album_artist TEXT"),
-            ("disc_no", "disc_no INTEGER"),
-            ("year", "year INTEGER"),
-        ];
-        let mut added_any = false;
-        for (name, ddl) in columns {
-            if !names.contains(name) {
-                conn.execute(&format!("ALTER TABLE tracks ADD COLUMN {ddl}"), [])?;
-                added_any = true;
-            }
-        }
-
-        // 新库建表时已带全部列，或旧库已补过列。不需要读取或回写任何曲目。
-        if !added_any {
-            conn.execute_batch(
-                "CREATE INDEX IF NOT EXISTS tracks_artist_idx ON tracks(artist);
-                 CREATE INDEX IF NOT EXISTS tracks_album_idx ON tracks(album);
-                 CREATE INDEX IF NOT EXISTS tracks_album_artist_idx ON tracks(album_artist);",
-            )?;
-            return Ok(());
-        }
-
-        let mut rows: Vec<(i64, String)> = Vec::new();
-        {
-            let mut stmt = conn.prepare("SELECT id, payload FROM tracks")?;
-            let iter = stmt.query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in iter {
-                rows.push(row?);
-            }
-        }
-        {
-            let mut update = conn.prepare(
-                "UPDATE tracks SET title = ?1, artist = ?2, album = ?3, duration_ms = ?4,
-                     stamp_mtime = ?5, stamp_size = ?6, bpm_tag = ?7,
-                     source_kind = ?8, source_url = ?9, is_live = ?10,
-                     album_artist = ?11, disc_no = ?12, year = ?13
-                 WHERE id = ?14",
-            )?;
-            for (raw_id, payload) in rows {
-                let Ok(track) = serde_json::from_str::<Track>(&payload) else {
-                    continue;
-                };
-                let cols = track_columns(&track);
-                update.execute(params![
-                    cols.title,
-                    cols.artist,
-                    cols.album,
-                    cols.duration_ms,
-                    cols.stamp_mtime,
-                    cols.stamp_size,
-                    cols.bpm_tag,
-                    cols.source_kind,
-                    cols.source_url,
-                    cols.is_live,
-                    cols.album_artist,
-                    cols.disc_no,
-                    cols.year,
-                    raw_id
-                ])?;
-            }
-        }
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS tracks_artist_idx ON tracks(artist);
-             CREATE INDEX IF NOT EXISTS tracks_album_idx ON tracks(album);
-             CREATE INDEX IF NOT EXISTS tracks_album_artist_idx ON tracks(album_artist);",
-        )?;
-        Ok(())
-    })();
-
-    match result {
-        Ok(()) => {
-            conn.execute_batch("COMMIT")?;
-            Ok(())
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(err)
-        }
-    }
+    Ok(())
 }
 
 pub(crate) fn write_tracks(
@@ -198,95 +192,126 @@ pub(crate) fn write_tracks(
         }
     }
 
-    let mut bytes = 0usize;
-    {
-        // 同批互换 `path` 同样依赖 REPLACE 先删冲突行，见 `write_track_delta`。
-        let mut insert = conn.prepare(
-            "INSERT OR REPLACE INTO tracks
-                 (id, path, import_seq, payload, title, artist, album, duration_ms, stamp_mtime, stamp_size, bpm_tag, source_kind, source_url, is_live)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-        )?;
-        for (seq, id) in import_seq.iter().enumerate() {
-            let Some(track) = by_id.get(id).copied() else {
-                continue;
-            };
-            let Ok(seq) = i64::try_from(seq) else {
-                continue;
-            };
-            let payload = serde_json::to_string(track)?;
-            if existing
-                .get(id)
-                .is_some_and(|(old_seq, old)| *old_seq == seq && old == &payload)
-            {
-                continue;
-            }
-            let cols = track_columns(track);
-            insert.execute(params![
-                id_to_sql(*id),
-                track.storage_key().as_ref(),
-                seq,
-                payload,
-                cols.title,
-                cols.artist,
-                cols.album,
-                cols.duration_ms,
-                cols.stamp_mtime,
-                cols.stamp_size,
-                cols.bpm_tag,
-                cols.source_kind,
-                cols.source_url,
-                cols.is_live
-            ])?;
-            bytes += payload.len();
+    let mut rows = Vec::new();
+    for (seq, id) in import_seq.iter().enumerate() {
+        let (Some(&track), Ok(seq)) = (by_id.get(id), i64::try_from(seq)) else {
+            continue;
+        };
+        let payload = serde_json::to_string(track)?;
+        if existing
+            .get(id)
+            .is_some_and(|(old_seq, old)| *old_seq == seq && old == &payload)
+        {
+            continue;
         }
+        rows.push((track, seq, payload));
     }
-
-    Ok(bytes)
+    upsert_tracks(conn, &rows)
 }
 
 pub(crate) fn write_likes(conn: &Connection, ids: &[TrackId]) -> Result<usize, StoreError> {
-    conn.execute("DELETE FROM likes", [])?;
-    // 内存侧可能因为重复点击带上重复 id；OR IGNORE 让整批继续，而不是主键冲突后整批入库失败。
-    let mut insert = conn.prepare("INSERT OR IGNORE INTO likes (track_id) VALUES (?1)")?;
-    for id in ids {
-        insert.execute([id_to_sql(*id)])?;
+    let now = crate::persist::event_time_ms();
+    let entries = ids.iter().map(|&id| (id, None)).collect::<Vec<_>>();
+    write_timed_likes(conn, &entries, now)
+}
+
+pub(crate) fn write_timed_likes(
+    conn: &Connection,
+    entries: &[(TrackId, Option<i64>)],
+    now: i64,
+) -> Result<usize, StoreError> {
+    let entries: Vec<_> = entries
+        .iter()
+        .map(|&(id, time)| (id_to_sql(id), time))
+        .collect();
+    let payload = serde_json::to_string(&entries)?;
+    conn.execute(
+        "DELETE FROM likes WHERE track_id NOT IN (
+             SELECT json_extract(value, '$[0]') FROM json_each(?1)
+         )",
+        [&payload],
+    )?;
+    let mut upsert = conn.prepare(
+        "INSERT INTO likes(track_id, liked_at) VALUES (?1, COALESCE(?2, ?3))
+         ON CONFLICT(track_id) DO UPDATE SET liked_at = ?2
+         WHERE ?2 IS NOT NULL AND liked_at IS NOT ?2",
+    )?;
+    for (id, time) in &entries {
+        upsert.execute(params![id, time, now])?;
     }
-    Ok(ids.len())
+    Ok(entries.len())
 }
 
 pub(crate) fn write_follows(conn: &Connection, names: &[String]) -> Result<usize, StoreError> {
-    conn.execute("DELETE FROM follows", [])?;
-    let mut insert = conn.prepare("INSERT OR IGNORE INTO follows (name) VALUES (?1)")?;
-    for name in names {
-        insert.execute([name])?;
-    }
+    let payload = serde_json::to_string(names)?;
+    conn.execute(
+        "DELETE FROM follows WHERE name NOT IN (SELECT value FROM json_each(?1))",
+        [&payload],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO follows (name) SELECT value FROM json_each(?1)",
+        [&payload],
+    )?;
     Ok(names.len())
 }
 
 pub(crate) fn write_recents(conn: &Connection, ids: &[TrackId]) -> Result<usize, StoreError> {
-    conn.execute("DELETE FROM recents", [])?;
-    let mut insert =
-        conn.prepare("INSERT OR IGNORE INTO recents (track_id, position) VALUES (?1, ?2)")?;
-    for (position, id) in ids.iter().enumerate() {
-        let Ok(position) = i64::try_from(position) else {
-            continue;
-        };
-        insert.execute(params![id_to_sql(*id), position])?;
+    let entries = ids.iter().map(|&id| (id, None)).collect::<Vec<_>>();
+    write_timed_recents(conn, &entries)
+}
+
+pub(crate) fn write_timed_recents(
+    conn: &Connection,
+    entries: &[(TrackId, Option<i64>)],
+) -> Result<usize, StoreError> {
+    let ids: Vec<_> = entries.iter().map(|&(id, _)| id_to_sql(id)).collect();
+    let ids = serde_json::to_string(&ids)?;
+    conn.execute(
+        "DELETE FROM recents WHERE track_id NOT IN (SELECT value FROM json_each(?1))",
+        [&ids],
+    )?;
+    let mut upsert = conn.prepare(
+        "INSERT INTO recents (track_id, position, played_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(track_id) DO UPDATE SET
+             position = excluded.position, played_at = COALESCE(excluded.played_at, played_at)
+         WHERE position IS NOT excluded.position
+             OR (excluded.played_at IS NOT NULL AND played_at IS NOT excluded.played_at)",
+    )?;
+    let mut seen = HashSet::new();
+    for (position, &(id, time)) in entries.iter().enumerate() {
+        if seen.insert(id) {
+            upsert.execute(params![id_to_sql(id), position as i64, time])?;
+        }
     }
-    Ok(ids.len())
+    Ok(entries.len())
 }
 
 pub(crate) fn write_collections(
     conn: &Connection,
     collections: &Collections,
 ) -> Result<usize, StoreError> {
-    let payload = serde_json::to_string(collections)?;
-    conn.execute(
+    let (next, items) = collections.persistence_parts();
+    let metadata = serde_json::json!({"next": next}).to_string();
+    let mut bytes = conn.execute(
         "INSERT INTO collections (id, payload) VALUES (1, ?1)
-         ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
-        [&payload],
+         ON CONFLICT(id) DO UPDATE SET payload = excluded.payload
+         WHERE payload IS NOT excluded.payload",
+        [&metadata],
+    )? * metadata.len();
+    conn.execute(
+        "DELETE FROM collection_items WHERE position >= ?1",
+        [items.len() as i64],
     )?;
-    Ok(payload.len())
+    let mut upsert = conn.prepare(
+        "INSERT INTO collection_items (position, payload) VALUES (?1, ?2)
+         ON CONFLICT(position) DO UPDATE SET payload = excluded.payload
+         WHERE payload IS NOT excluded.payload",
+    )?;
+    for (position, item) in items.iter().enumerate() {
+        let payload = serde_json::to_string(item)?;
+        bytes += upsert.execute(params![position as i64, &payload])? * payload.len();
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn write_analysis(
@@ -347,18 +372,16 @@ pub(crate) fn prune_analysis<S: std::hash::BuildHasher>(
     conn: &Connection,
     known: &HashSet<TrackId, S>,
 ) -> Result<usize, StoreError> {
-    let mut stmt = conn.prepare("SELECT track_id FROM analysis_summary")?;
-    let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
-    let stale: Vec<i64> = rows
-        .filter_map(Result::ok)
-        .filter(|raw| !known.contains(&id_from_sql(*raw)))
-        .collect();
-    drop(stmt);
-    for raw in stale {
-        conn.execute("DELETE FROM analysis_summary WHERE track_id = ?1", [raw])?;
-        conn.execute("DELETE FROM analysis_detail WHERE track_id = ?1", [raw])?;
+    let ids: Vec<i64> = known.iter().copied().map(id_to_sql).collect();
+    let ids = serde_json::to_string(&ids)?;
+    let mut removed = 0;
+    for table in ["analysis_detail", "analysis_summary"] {
+        removed += conn.execute(
+            &format!("DELETE FROM {table} WHERE track_id NOT IN (SELECT value FROM json_each(?1))"),
+            [&ids],
+        )?;
     }
-    Ok(0)
+    Ok(removed)
 }
 
 /// 删除没有对应曲目的封面索引与分析行。读取路径永远先查 `tracks`/`analysis_summary`，
@@ -382,39 +405,6 @@ pub(crate) fn prune_orphan_rows(conn: &Connection) -> Result<usize, StoreError> 
         removed += conn.execute(sql, [])?;
     }
     Ok(removed)
-}
-
-/// 封面缩略图索引按曲目指纹查内容哈希。冷启动命中时免开音频容器。
-#[allow(dead_code)]
-pub fn cover_index_lookup(
-    track_id: TrackId,
-    modified: Option<u64>,
-    size: Option<u64>,
-) -> Option<u64> {
-    let path = db_path()?;
-    if !path.is_file() {
-        return None;
-    }
-    let store = Store::open_read(&path).ok()?;
-    cover_index_lookup_in(store.connection(), track_id, modified, size).ok()?
-}
-
-/// 记录一次封面内容哈希。调用方已拿到封面字节，写失败只影响下次冷启动。
-#[allow(dead_code)]
-pub fn cover_index_record(track_id: TrackId, modified: Option<u64>, size: Option<u64>, hash: u64) {
-    let Some(path) = db_path() else {
-        return;
-    };
-    match Store::open(&path) {
-        Ok(store) => {
-            if let Err(err) =
-                cover_index_record_in(store.connection(), track_id, modified, size, hash)
-            {
-                log::warn!("写入封面索引失败：{err}");
-            }
-        }
-        Err(err) => log::warn!("打开数据库写入封面索引失败：{err}"),
-    }
 }
 
 pub(crate) fn cover_index_lookup_in(
@@ -486,9 +476,9 @@ pub(crate) fn clear_cover_index_in(conn: &Connection) -> Result<usize, StoreErro
 }
 
 pub(crate) fn id_to_sql(id: TrackId) -> i64 {
-    i64::from_ne_bytes(id.0.to_ne_bytes())
+    id.0 as i64
 }
 
 pub(crate) fn id_from_sql(raw: i64) -> TrackId {
-    TrackId(u64::from_ne_bytes(raw.to_ne_bytes()))
+    TrackId(raw as u64)
 }

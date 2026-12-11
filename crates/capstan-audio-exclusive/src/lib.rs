@@ -514,6 +514,14 @@ pub(crate) mod test_support {
             Ok(true)
         }
 
+        fn buffer_frames(&self) -> usize {
+            self.control.available_frames.load(Ordering::Relaxed)
+        }
+
+        fn probe(&self) -> Result<()> {
+            self.available_frames().map(|_| ())
+        }
+
         fn available_frames(&self) -> Result<usize> {
             if self.control.fail_space.load(Ordering::Relaxed) {
                 return Err(ExclusiveError::Write("fake space failure".to_owned()));

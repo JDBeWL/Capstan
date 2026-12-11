@@ -1,6 +1,8 @@
 //! 「最近播放」列表，落盘到 SQLite 的 `recents` 表。读不到退回空表，写不进只记日志。
 //! 与队列面板的「已播放」（`LibraryEntity::just_played`）是两回事，这一份跨重启留着给首页。
 
+use std::collections::HashMap;
+
 use capstan_core::TrackId;
 
 /// 留多少首。首页一次最多要 8 张快捷卡 + 12 张横排卡，60 条够翻，文件也只有几 KB。
@@ -10,30 +12,35 @@ pub const RECENT_CAP: usize = 60;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Recents {
     ids: Vec<TrackId>,
+    played_at: HashMap<TrackId, i64>,
 }
 
 impl Recents {
-    /// 读不到（首次启动、文件损坏、目录不可读）就退回空表。
-    pub fn load() -> Self {
+    /// 从启动快照构造，避免二次开库。
+    pub fn from_ids(ids: Vec<TrackId>) -> Self {
         Self {
-            ids: crate::store::load_recents(),
+            ids,
+            played_at: HashMap::new(),
         }
     }
 
-    /// 从启动快照构造，避免二次开库。
-    pub fn from_ids(ids: Vec<TrackId>) -> Self {
-        Self { ids }
-    }
-
     pub fn save(&self, persistence: &crate::persist::PersistenceHandle) {
-        persistence.save_recents(self.ids.clone());
+        persistence.save_timed_recents(
+            self.ids
+                .iter()
+                .map(|&id| (id, self.played_at.get(&id).copied()))
+                .collect(),
+        );
     }
 
     /// 记录一条。同一首反复播放只移到最前，不占两格。
     pub fn record(&mut self, id: TrackId) {
         self.ids.retain(|existing| *existing != id);
         self.ids.insert(0, id);
-        self.ids.truncate(RECENT_CAP);
+        for removed in self.ids.drain(RECENT_CAP.min(self.ids.len())..) {
+            self.played_at.remove(&removed);
+        }
+        self.played_at.insert(id, crate::persist::event_time_ms());
     }
 
     /// 最近在前的前 `limit` 个。

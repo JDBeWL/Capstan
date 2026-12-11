@@ -199,9 +199,6 @@ pub fn save_compact_lossy<T: Serialize + Send + 'static>(file: &'static str, val
 
 /// 曲库快照入 SQLite。写线程保留上一份快照，只对变化、新增与删除的曲目落库。
 /// 万首曲库改一个标签时，不再逐行 SELECT 与 JSON 序列化整库。
-pub fn save_library(tracks: Arc<Vec<Track>>, import_seq: Vec<TrackId>) {
-    writer().save_library(tracks, import_seq);
-}
 
 /// 对比两份曲库快照，返回需要 upsert 的 `(曲目, 导入序号)` 与需要删除的 id。
 fn track_delta(
@@ -241,50 +238,11 @@ fn track_delta(
     (upserts, deletes)
 }
 
-pub fn save_likes(ids: Vec<TrackId>) {
-    writer().enqueue_db(
-        DbKey::Likes,
-        Box::new(move |conn| store::write_likes(conn, &ids)),
-    );
-}
-
-pub fn save_follows(names: Vec<String>) {
-    writer().enqueue_db(
-        DbKey::Follows,
-        Box::new(move |conn| store::write_follows(conn, &names)),
-    );
-}
-
-pub fn save_recents(ids: Vec<TrackId>) {
-    writer().enqueue_db(
-        DbKey::Recents,
-        Box::new(move |conn| store::write_recents(conn, &ids)),
-    );
-}
-
-pub fn save_collections(collections: Collections) {
-    writer().enqueue_db(
-        DbKey::Collections,
-        Box::new(move |conn| store::write_collections(conn, &collections)),
-    );
-}
-
-pub fn save_analysis(id: TrackId, analysis: Arc<TrackAnalysis>) {
-    writer().enqueue_db(
-        DbKey::Analysis(id),
-        Box::new(move |conn| store::write_analysis(conn, id, &analysis)),
-    );
-}
-
-/// 清掉曲库里已经没有的分析行。曲库为空时不调用，避免把整表误删。
-pub fn prune_analysis<S: std::hash::BuildHasher + Send + 'static>(known: HashSet<TrackId, S>) {
-    if known.is_empty() {
-        return;
-    }
-    writer().enqueue_db(
-        DbKey::PruneAnalysis,
-        Box::new(move |conn| store::prune_analysis(conn, &known)),
-    );
+/// 用户操作时间，以 Unix 毫秒保存。
+pub fn event_time_ms() -> i64 {
+    std::time::UNIX_EPOCH
+        .elapsed()
+        .map_or(0, |elapsed| elapsed.as_millis() as i64)
 }
 
 /// 等后台线程把已入队的写入落盘。退出前调用；平时不阻塞 UI。
@@ -329,6 +287,9 @@ pub(crate) struct Writer {
     library_cache: Arc<Mutex<Option<LibrarySnapshot>>>,
     /// 后台写线程。`Drop` 时断开通道并等它把剩余队列排空，不能直接丢弃句柄。
     worker: Option<thread::JoinHandle<()>>,
+    sync_db: Mutex<Option<store::Store>>,
+    json_tx: Option<Sender<JsonCommand>>,
+    json_worker: Option<thread::JoinHandle<()>>,
 }
 
 /// 持久化句柄的数据目录与写线程都由装配层创建后注入，不再依赖进程级单例。
@@ -337,6 +298,7 @@ pub(crate) struct Writer {
 pub struct PersistenceHandle {
     root: Arc<PathBuf>,
     writer: Arc<Writer>,
+    reader: Arc<Mutex<Option<store::ReadStore>>>,
 }
 
 impl PersistenceHandle {
@@ -350,12 +312,11 @@ impl PersistenceHandle {
         Ok(Self {
             root: Arc::new(root),
             writer: Arc::new(writer),
+            reader: Arc::new(Mutex::new(None)),
         })
     }
 
-    /// 生产入口，把句柄的写线程安装为进程级共享写入器。设置、队列、简历等旧 JSON API
-    /// 仍通过自由函数写入，必须和曲库 SQLite 共用同一条 `capstan-persist` 线程，否则
-    /// 一次启动会留下两个写线程与两套队列；测试与隔离根目录的调用方改用 [`Self::open`]。
+    /// 生产入口，供仍使用自由函数的 JSON API 共享写入器。
     pub fn open_shared(root: PathBuf) -> Result<Self, PersistError> {
         let handle = Self::open(root)?;
         if WRITER.set(Arc::clone(&handle.writer)).is_err() {
@@ -387,6 +348,14 @@ impl PersistenceHandle {
         );
     }
 
+    pub fn save_timed_likes(&self, entries: Vec<(TrackId, Option<i64>)>) {
+        let now = event_time_ms();
+        self.writer.enqueue_db(
+            DbKey::Likes,
+            Box::new(move |conn| store::write_timed_likes(conn, &entries, now)),
+        );
+    }
+
     pub fn save_follows(&self, names: Vec<String>) {
         self.writer.enqueue_db(
             DbKey::Follows,
@@ -398,6 +367,13 @@ impl PersistenceHandle {
         self.writer.enqueue_db(
             DbKey::Recents,
             Box::new(move |conn| store::write_recents(conn, &ids)),
+        );
+    }
+
+    pub fn save_timed_recents(&self, entries: Vec<(TrackId, Option<i64>)>) {
+        self.writer.enqueue_db(
+            DbKey::Recents,
+            Box::new(move |conn| store::write_timed_recents(conn, &entries)),
         );
     }
 
@@ -430,15 +406,25 @@ impl PersistenceHandle {
 
     /// 启动时一次读事务加载所有 SQLite 状态。
     pub fn load_bootstrap(&self) -> store::Bootstrap {
-        let path = self.db_path();
-        if !path.is_file() {
-            return store::Bootstrap::default();
+        self.read("启动快照", store::ReadStore::load_bootstrap)
+            .unwrap_or_default()
+    }
+
+    fn read<T>(
+        &self,
+        what: &str,
+        query: impl FnOnce(&store::ReadStore) -> Result<T, StoreError>,
+    ) -> Option<T> {
+        let mut reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
+        if reader.is_none() {
+            *reader = self.open_reader();
         }
-        match store::Store::open_read(&path).and_then(|store| store.load_bootstrap()) {
-            Ok(bootstrap) => bootstrap,
+        match query(reader.as_ref()?) {
+            Ok(value) => Some(value),
             Err(err) => {
-                log::warn!("读取 SQLite 启动快照失败：{err}");
-                store::Bootstrap::default()
+                log::warn!("读取 SQLite {what}失败：{err}");
+                *reader = None;
+                None
             }
         }
     }
@@ -457,12 +443,12 @@ impl PersistenceHandle {
     }
 
     /// 分析 worker 复用的只读连接。
-    pub fn open_reader(&self) -> Option<store::Store> {
+    pub fn open_reader(&self) -> Option<store::ReadStore> {
         let path = self.db_path();
         if !path.is_file() {
             return None;
         }
-        match store::Store::open_read(&path) {
+        match store::ReadStore::open(&path) {
             Ok(store) => Some(store),
             Err(err) => {
                 log::warn!("打开 SQLite 只读连接失败：{err}");
@@ -476,30 +462,16 @@ impl PersistenceHandle {
         &self,
         tracks: &[(TrackId, FileStamp)],
     ) -> Vec<(TrackId, Arc<TrackAnalysis>)> {
-        let Some(store) = self.open_reader() else {
-            return Vec::new();
-        };
-        match store.load_analysis_batch(tracks) {
-            Ok(loaded) => loaded,
-            Err(err) => {
-                log::warn!("读取 SQLite 分析缓存失败：{err}");
-                Vec::new()
-            }
-        }
+        self.read("分析缓存", |store| store.load_analysis_batch(tracks))
+            .unwrap_or_default()
     }
 
-    /// 冷启动一次性把封面索引全部读进内存，避免每次 miss 都重新打开一次数据库。
+    /// 冷启动一次性把封面索引全部读进内存。
     pub fn cover_index_entries(&self) -> Vec<store::CoverIndexRow> {
-        let Some(store) = self.open_reader() else {
-            return Vec::new();
-        };
-        match store::cover_index_load_all_in(store.connection()) {
-            Ok(entries) => entries,
-            Err(err) => {
-                log::warn!("读取 SQLite 封面索引失败：{err}");
-                Vec::new()
-            }
-        }
+        self.read("封面索引", |store| {
+            store::cover_index_load_all_in(store.connection())
+        })
+        .unwrap_or_default()
     }
 
     pub fn cover_index_lookup(
@@ -508,12 +480,10 @@ impl PersistenceHandle {
         modified: Option<u64>,
         size: Option<u64>,
     ) -> Option<u64> {
-        let path = self.db_path();
-        if !path.is_file() {
-            return None;
-        }
-        let store = store::Store::open_read(&path).ok()?;
-        store::cover_index_lookup_in(store.connection(), id, modified, size).ok()?
+        self.read("封面索引", |store| {
+            store::cover_index_lookup_in(store.connection(), id, modified, size)
+        })
+        .flatten()
     }
 
     pub fn cover_index_record(
@@ -546,8 +516,12 @@ impl PersistenceHandle {
 }
 
 enum Command {
-    Save(SaveJob),
     Db(DbJob),
+    Flush(Sender<()>),
+}
+
+enum JsonCommand {
+    Save(SaveJob),
     Remove(&'static str),
     Flush(Sender<()>),
 }
@@ -606,31 +580,19 @@ fn is_transient_store_error(err: &StoreError) -> bool {
 
 impl Writer {
     fn start(root: Option<PathBuf>) -> Self {
-        let (tx, rx) = mpsc::channel();
         let stats = Arc::new(Stats::default());
-        let worker_stats = Arc::clone(&stats);
-        let worker_root = root.clone();
-        let spawned = thread::Builder::new()
-            .name("capstan-persist".to_owned())
-            .spawn(move || run_writer(&rx, worker_root.as_deref(), &worker_stats));
-        match spawned {
-            Ok(worker) => Self {
-                tx: Some(tx),
-                root,
-                stats,
-                library_cache: Arc::new(Mutex::new(None)),
-                worker: Some(worker),
-            },
-            Err(err) => {
-                log::error!("持久化线程启动失败，改用同步写入：{err}");
-                Self {
-                    tx: None,
-                    root,
-                    stats,
-                    library_cache: Arc::new(Mutex::new(None)),
-                    worker: None,
-                }
-            }
+        let (tx, worker) = spawn_writer("capstan-sqlite", root.clone(), &stats, run_writer);
+        let (json_tx, json_worker) =
+            spawn_writer("capstan-json", root.clone(), &stats, run_json_writer);
+        Self {
+            tx,
+            root,
+            stats,
+            library_cache: Arc::new(Mutex::new(None)),
+            worker,
+            sync_db: Mutex::new(None),
+            json_tx,
+            json_worker,
         }
     }
 
@@ -685,10 +647,10 @@ impl Writer {
                 Ok(text.len())
             }),
         };
-        match &self.tx {
+        match &self.json_tx {
             // 接收端已退出，即进程处于收尾阶段，此时只能放弃本次写入，不得卡住退出路径。
             Some(tx) => {
-                let _ = tx.send(Command::Save(job));
+                let _ = tx.send(JsonCommand::Save(job));
             }
             None => match (job.apply)(self.root.as_deref()) {
                 Ok(bytes) => {
@@ -723,52 +685,79 @@ impl Writer {
                 log::warn!("没有可用的数据目录，数据库写入被丢弃");
                 return;
             };
-            match store::Store::open(&path) {
-                Ok(store) => {
-                    let conn = store.connection();
-                    // 回退路径也必须整批成事务，`write_likes` 之类先清表再插入，
-                    // 中途失败不能把清空后的半截数据留在库里。
-                    let result = (|| -> Result<usize, store::StoreError> {
-                        conn.execute_batch("BEGIN IMMEDIATE")?;
-                        let bytes = (job.apply)(conn)?;
-                        conn.execute_batch("COMMIT")?;
-                        Ok(bytes)
-                    })();
-                    match result {
-                        Ok(bytes) => {
-                            self.stats.writes.fetch_add(1, Ordering::Relaxed);
-                            self.stats.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
-                            if let Some(on_commit) = job.on_commit.take() {
-                                on_commit();
-                            }
-                        }
-                        Err(err) => {
-                            let _ = conn.execute_batch("ROLLBACK");
-                            log::warn!("写入数据库失败：{err}");
-                        }
+            let mut db = self.sync_db.lock().unwrap_or_else(PoisonError::into_inner);
+            let result = (|| -> Result<usize, StoreError> {
+                if db.is_none() {
+                    *db = Some(store::Store::open(&path)?);
+                }
+                let tx = rusqlite::Transaction::new_unchecked(
+                    db.as_ref().unwrap().connection(),
+                    rusqlite::TransactionBehavior::Immediate,
+                )?;
+                let bytes = (job.apply)(&tx)?;
+                tx.commit()?;
+                Ok(bytes)
+            })();
+            match result {
+                Ok(bytes) => {
+                    self.stats.writes.fetch_add(1, Ordering::Relaxed);
+                    self.stats.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+                    if let Some(on_commit) = job.on_commit {
+                        on_commit();
                     }
                 }
-                Err(err) => log::warn!("打开数据库失败：{err}"),
+                Err(err) => log::warn!("写入数据库失败：{err}"),
             }
         }
     }
 
     fn remove(&self, file: &'static str) {
-        match &self.tx {
+        match &self.json_tx {
             Some(tx) => {
-                let _ = tx.send(Command::Remove(file));
+                let _ = tx.send(JsonCommand::Remove(file));
             }
             None => remove_at(self.root.as_deref(), file),
         }
     }
 
     fn flush(&self) {
-        let Some(tx) = &self.tx else {
-            return;
-        };
-        let (done, wait) = mpsc::channel();
-        if tx.send(Command::Flush(done)).is_ok() {
-            let _ = wait.recv_timeout(FLUSH_TIMEOUT);
+        let json = self
+            .json_tx
+            .as_ref()
+            .and_then(|tx| send_flush(tx, JsonCommand::Flush));
+        let db = self
+            .tx
+            .as_ref()
+            .and_then(|tx| send_flush(tx, Command::Flush));
+        let deadline = Instant::now() + FLUSH_TIMEOUT;
+        for wait in [json, db].into_iter().flatten() {
+            let _ = wait.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+    }
+}
+
+fn send_flush<T>(tx: &Sender<T>, command: impl FnOnce(Sender<()>) -> T) -> Option<Receiver<()>> {
+    let (done, wait) = mpsc::channel();
+    tx.send(command(done)).ok()?;
+    Some(wait)
+}
+
+fn spawn_writer<T: Send + 'static>(
+    name: &str,
+    root: Option<PathBuf>,
+    stats: &Arc<Stats>,
+    run: fn(&Receiver<T>, Option<&Path>, &Stats),
+) -> (Option<Sender<T>>, Option<thread::JoinHandle<()>>) {
+    let (tx, rx) = mpsc::channel();
+    let stats = Arc::clone(stats);
+    match thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || run(&rx, root.as_deref(), &stats))
+    {
+        Ok(worker) => (Some(tx), Some(worker)),
+        Err(err) => {
+            log::error!("持久化线程 {name} 启动失败，改用同步写入：{err}");
+            (None, None)
         }
     }
 }
@@ -779,15 +768,57 @@ impl Writer {
 impl Drop for Writer {
     fn drop(&mut self) {
         self.tx.take();
-        if let Some(worker) = self.worker.take() {
+        self.json_tx.take();
+        for worker in [self.worker.take(), self.json_worker.take()]
+            .into_iter()
+            .flatten()
+        {
             let _ = worker.join();
         }
     }
 }
 
-/// 后台单写线程。JSON 按文件、SQLite 按逻辑键合并，窗口结束统一落盘。
+/// JSON 文件独立写入，SQLite 等锁期间设置与队列仍能落盘。
+fn run_json_writer(rx: &Receiver<JsonCommand>, root: Option<&Path>, stats: &Stats) {
+    let mut pending = HashMap::new();
+    let mut deadline: Option<Instant> = None;
+    loop {
+        let result = match deadline {
+            Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match result {
+            Ok(JsonCommand::Save(job)) => {
+                pending.insert(job.file(), job);
+                deadline.get_or_insert_with(|| Instant::now() + COALESCE_WINDOW);
+            }
+            Ok(JsonCommand::Remove(file)) => {
+                pending.remove(file);
+                remove_at(root, file);
+            }
+            Ok(JsonCommand::Flush(done)) => {
+                apply_pending(&mut pending, root, stats);
+                deadline = None;
+                let _ = done.send(());
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                apply_pending(&mut pending, root, stats);
+                deadline = None;
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                apply_pending(&mut pending, root, stats);
+                return;
+            }
+        }
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            apply_pending(&mut pending, root, stats);
+            deadline = None;
+        }
+    }
+}
+
+/// SQLite 写线程按逻辑键合并，窗口结束统一落盘。
 fn run_writer(rx: &Receiver<Command>, root: Option<&Path>, stats: &Stats) {
-    let mut pending: HashMap<&'static str, SaveJob> = HashMap::new();
     let mut pending_db: HashMap<DbKey, DbJob> = HashMap::new();
     let mut db: Option<store::Store> = None;
     let mut retry_at: Option<Instant> = None;
@@ -810,37 +841,22 @@ fn run_writer(rx: &Receiver<Command>, root: Option<&Path>, stats: &Stats) {
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     // 通道已断开，不会再有新命令；把剩余任务退避重试到排空为止。
-                    apply_pending(&mut pending, root, stats);
                     flush_pending_db(&mut db, root, &mut pending_db, stats);
                     return;
                 }
             }
         } else {
             let Ok(command) = rx.recv() else {
-                apply_pending(&mut pending, root, stats);
                 flush_pending_db(&mut db, root, &mut pending_db, stats);
                 return;
             };
             command
         };
         match first {
-            Command::Save(job) => {
-                pending.insert(job.file(), job);
-            }
             Command::Db(job) => {
                 pending_db.insert(job.key, job);
             }
-            Command::Remove(file) => {
-                remove_at(root, file);
-                // 退避倒计时已被 `take()` 消费；若仍有待写任务必须重新挂上定时器，
-                // 否则会永久阻塞在 `rx.recv()` 上不再重试。
-                if !pending_db.is_empty() {
-                    retry_at = Some(Instant::now() + retry_backoff);
-                }
-                continue;
-            }
             Command::Flush(done) => {
-                apply_pending(&mut pending, root, stats);
                 flush_pending_db(&mut db, root, &mut pending_db, stats);
                 let _ = done.send(());
                 // 有界 flush 仍失败时同样要保留退避定时器，不能丢掉残留任务。
@@ -858,18 +874,10 @@ fn run_writer(rx: &Receiver<Command>, root: Option<&Path>, stats: &Stats) {
                 break;
             }
             match rx.recv_timeout(deadline - now) {
-                Ok(Command::Save(job)) => {
-                    pending.insert(job.file(), job);
-                }
                 Ok(Command::Db(job)) => {
                     pending_db.insert(job.key, job);
                 }
-                Ok(Command::Remove(file)) => {
-                    pending.remove(file);
-                    remove_at(root, file);
-                }
                 Ok(Command::Flush(done)) => {
-                    apply_pending(&mut pending, root, stats);
                     flush_pending_db(&mut db, root, &mut pending_db, stats);
                     let _ = done.send(());
                     if !pending_db.is_empty() {
@@ -879,13 +887,11 @@ fn run_writer(rx: &Receiver<Command>, root: Option<&Path>, stats: &Stats) {
                 }
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => {
-                    apply_pending(&mut pending, root, stats);
                     flush_pending_db(&mut db, root, &mut pending_db, stats);
                     return;
                 }
             }
         }
-        apply_pending(&mut pending, root, stats);
         if apply_pending_db(&mut db, root, &mut pending_db, stats) {
             retry_backoff = (retry_backoff * 2).min(DB_RETRY_BACKOFF_MAX);
             retry_at = Some(Instant::now() + retry_backoff);
@@ -1016,85 +1022,36 @@ fn apply_pending_db(
         let Some(job) = pending.get_mut(&key) else {
             continue;
         };
-        if let Err(err) = db
-            .connection()
-            .execute_batch(&format!("SAVEPOINT {savepoint}"))
-        {
-            if is_transient_sqlite_error(&err) {
-                job.attempts += 1;
-                if job.attempts >= DB_MAX_RETRIES {
-                    log::error!(
-                        "数据库保存点创建连续瞬态失败 {} 次，放弃写入 {key:?}：{err}",
-                        job.attempts
-                    );
-                    give_up.push(key);
-                } else {
-                    log::warn!("数据库保存点创建失败 {key:?}，稍后重试：{err}");
-                }
-            } else {
-                log::error!("数据库保存点创建失败且不可恢复 {key:?}，放弃该写入：{err}");
+        let conn = db.connection();
+        if let Err(err) = conn.execute_batch(&format!("SAVEPOINT {savepoint}")) {
+            if abandon_job(job, "创建保存点", &err.into()) {
                 give_up.push(key);
             }
             continue;
         }
-        match (job.apply)(db.connection()) {
+        let result = (job.apply)(conn).and_then(|size| {
+            conn.execute_batch(&format!("RELEASE {savepoint}"))?;
+            Ok(size)
+        });
+        match result {
             Ok(size) => {
-                // 释放保存点失败意味着该 job 无法确认落盘，不能推进内存快照。
-                if let Err(err) = db
-                    .connection()
-                    .execute_batch(&format!("RELEASE {savepoint}"))
-                {
-                    log::warn!("数据库保存点释放失败 {key:?}：{err}");
-                    let _ = db
-                        .connection()
-                        .execute_batch(&format!("ROLLBACK TO {savepoint}"));
-                    let _ = db
-                        .connection()
-                        .execute_batch(&format!("RELEASE {savepoint}"));
-                    if is_transient_sqlite_error(&err) {
-                        job.attempts += 1;
-                        if job.attempts >= DB_MAX_RETRIES {
-                            log::error!(
-                                "数据库保存点释放连续瞬态失败 {} 次，放弃写入 {key:?}：{err}",
-                                job.attempts
-                            );
-                            give_up.push(key);
-                        } else {
-                            log::warn!("数据库保存点释放失败 {key:?}，稍后重试：{err}");
-                        }
-                    } else {
-                        log::error!("数据库保存点释放失败且不可恢复 {key:?}，放弃该写入：{err}");
-                        give_up.push(key);
-                    }
-                    continue;
-                }
                 writes += 1;
                 bytes += size as u64;
                 applied.push(key);
             }
             Err(err) => {
-                // 局部失败只回滚该 job。`write_likes` 之类先 DELETE 再 INSERT 的写法
-                // 不会把清空后的半截数据提交进库。
-                log::warn!("写入数据库 {key:?} 失败，已回滚该任务：{err}");
-                let _ = db
-                    .connection()
-                    .execute_batch(&format!("ROLLBACK TO {savepoint}"));
-                let _ = db
-                    .connection()
-                    .execute_batch(&format!("RELEASE {savepoint}"));
-                if is_transient_store_error(&err) {
-                    job.attempts += 1;
-                    if job.attempts >= DB_MAX_RETRIES {
-                        log::error!(
-                            "写入数据库 {key:?} 连续瞬态失败 {} 次，放弃：{err}",
-                            job.attempts
-                        );
-                        give_up.push(key);
-                    }
-                } else {
-                    // 约束冲突、磁盘满、只读库、库损坏与 JSON 错误重试也不会成功。
-                    log::error!("写入数据库 {key:?} 遇到永久性错误，放弃重试：{err}");
+                let rollback =
+                    conn.execute_batch(&format!("ROLLBACK TO {savepoint}; RELEASE {savepoint}"));
+                if abandon_job(job, "执行任务", &err) {
                     give_up.push(key);
+                }
+                if let Err(rollback_err) = rollback {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    log::error!("数据库保存点回滚失败，已取消整批提交：{rollback_err}");
+                    for key in give_up {
+                        pending.remove(&key);
+                    }
+                    return count_transient_failure(pending, "恢复事务");
                 }
             }
         }
@@ -1134,6 +1091,18 @@ fn apply_pending_db(
     }
     // 还有没成功的任务就让调用方退避重试。
     !pending.is_empty()
+}
+
+fn abandon_job(job: &mut DbJob, stage: &str, err: &StoreError) -> bool {
+    if is_transient_store_error(err) {
+        job.attempts += 1;
+        if job.attempts < DB_MAX_RETRIES {
+            log::warn!("数据库{stage}失败，稍后重试 {:?}：{err}", job.key);
+            return false;
+        }
+    }
+    log::error!("数据库{stage}失败，放弃 {:?}：{err}", job.key);
+    true
 }
 
 /// 清表、裁剪类任务必须先于增量写入执行。
@@ -1179,7 +1148,7 @@ fn path_for(root: Option<&Path>, file: &str) -> Option<PathBuf> {
 fn db_path_for(root: Option<&Path>) -> Option<PathBuf> {
     match root {
         Some(root) => Some(root.join(store::DB_FILE)),
-        None => store::db_path(),
+        None => data_dir().map(|root| root.join(store::DB_FILE)),
     }
 }
 

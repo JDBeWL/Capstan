@@ -898,7 +898,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-audio"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "ape-decoder",
  "async-channel",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-audio-exclusive"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "capstan-audio",
  "capstan-audio-simd",
@@ -949,7 +949,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-core"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "chardetng",
  "criterion",
@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-store"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "capstan-analysis",
  "capstan-core",

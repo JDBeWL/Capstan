@@ -28,13 +28,20 @@ fn renderer(open: OpenStream) -> (Renderer, Receiver<RenderResponse>) {
         format: None,
         volume: 1.0,
         fade: Fade::idle(),
+        last_gain: 0.0,
+        last_frame: Vec::new(),
+        pending_samples: 0,
+        event_timeout_ms: EVENT_MARGIN_MS,
+        last_event: Instant::now(),
+        last_probe: Instant::now(),
+        flushing: false,
         playing: false,
         epoch,
         drain_deadline: None,
         release_deadline: None,
         shared,
-        samples: Vec::with_capacity(MAX_CHUNK_SAMPLES),
-        bytes: Vec::with_capacity(MAX_CHUNK_SAMPLES * 4),
+        samples: Vec::new(),
+        bytes: Vec::new(),
         underrun: Underrun::new(),
         open,
         responses,
@@ -98,7 +105,7 @@ fn missing_samples_before_producer_done_are_counted() {
     assert!(renderer.shared.starved.load(Ordering::Acquire) > 0);
 }
 
-/// 5ms 等不到设备事件是正常轮询，不能把流打断。
+/// 单次等不到设备事件是正常轮询，不能把流打断。
 #[test]
 fn a_wait_timeout_is_not_treated_as_a_device_failure() {
     let (mut renderer, responses, controls) = configured();
@@ -109,6 +116,97 @@ fn a_wait_timeout_is_not_treated_as_a_device_failure() {
     assert!(renderer.playing, "超时只是这一拍没空间，流还好着");
     assert!(renderer.stream.is_some());
     assert!(responses.try_recv().is_err(), "超时不该上报故障");
+}
+
+#[test]
+fn an_unplugged_device_is_probed_after_missing_events() {
+    let (mut renderer, responses, controls) = configured();
+    let control = control(&controls, 0);
+    control.timeout.store(true, Ordering::Relaxed);
+    control.fail_space.store(true, Ordering::Relaxed);
+    renderer.last_event = Instant::now() - DEVICE_PROBE_AFTER;
+    renderer.last_probe = renderer.last_event;
+
+    renderer.pump();
+
+    assert!(!renderer.playing);
+    assert!(matches!(
+        responses.try_recv(),
+        Ok(RenderResponse::DeviceLost { .. })
+    ));
+}
+
+#[test]
+fn a_full_large_packet_is_written_and_position_lags_one_packet() {
+    let controls = Arc::new(Mutex::new(Vec::new()));
+    let mut make_stream = opener(Arc::clone(&controls));
+    let setup_controls = Arc::clone(&controls);
+    let (mut renderer, _responses) = renderer(Box::new(move |device, preferred| {
+        let stream = make_stream(device, preferred)?;
+        control(&setup_controls, 0)
+            .available_frames
+            .store(10_000, Ordering::Relaxed);
+        Ok(stream)
+    }));
+    let (ring, writer, reader) = capstan_audio::SampleRing::new();
+    renderer.reader = reader;
+    renderer.handle(RenderCommand::Configure {
+        request_id: 1,
+        device: None,
+        preferred: None,
+    });
+    renderer.handle(RenderCommand::Start);
+    let packet = vec![1.0; 20_000];
+    assert_eq!(writer.write(&packet), packet.len());
+    renderer.pump();
+    assert_eq!(ring.backlog(), 0);
+    assert_eq!(control(&controls, 0).write_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(renderer.shared.played_samples(), 0);
+    renderer.pump();
+    assert_eq!(renderer.shared.played_samples(), packet.len() as u64);
+}
+
+#[test]
+fn a_playing_flush_fades_old_samples_without_consuming_new_samples() {
+    let (mut renderer, _, _) = configured();
+    let (ring, old, reader) = capstan_audio::SampleRing::new();
+    renderer.reader = reader;
+    renderer.last_gain = 0.75;
+    assert_eq!(old.write(&[1.0; 960]), 960);
+    ring.invalidate();
+    let new = capstan_audio::SampleRing::writer(&ring);
+    assert_eq!(new.write(&[0.5; 960]), 960);
+    let epoch = renderer.shared.begin_flush();
+    renderer.handle(RenderCommand::Flush { epoch });
+    renderer.handle(RenderCommand::Start);
+
+    renderer.pump();
+    assert_eq!(renderer.samples[0], 0.75);
+    assert_eq!(renderer.samples[460], 0.0);
+    assert_eq!(ring.backlog(), 960);
+    renderer.pump();
+    assert_eq!(renderer.samples[0], 0.0);
+    assert!(renderer.samples[959] > 0.0);
+    assert_eq!(ring.backlog(), 0);
+}
+
+#[test]
+fn volume_changes_start_at_the_previous_packets_last_gain() {
+    let (mut renderer, _, _) = configured();
+    let (_, writer, reader) = capstan_audio::SampleRing::new();
+    renderer.reader = reader;
+    let packet = [1.0; 960];
+    assert_eq!(writer.write(&packet), packet.len());
+    renderer.pump();
+    let previous = renderer.samples[959];
+    assert!(previous > 0.0);
+
+    renderer.handle(RenderCommand::SetVolume(0.0));
+    assert_eq!(writer.write(&packet), packet.len());
+    renderer.pump();
+    assert_eq!(renderer.samples[0], previous);
+    assert_eq!(renderer.samples[1], previous);
+    assert_eq!(renderer.samples[959], 0.0);
 }
 
 #[test]

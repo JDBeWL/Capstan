@@ -12,7 +12,7 @@ use capstan_core::{FileStamp, Track, TrackId};
 
 use crate::persist::PersistenceHandle;
 use crate::platform::*;
-use crate::store::Store;
+use crate::store::ReadStore;
 
 /// 任务优先级。数字越小越先执行，顺序为当前曲 > 接下来几首 > 后台整库扫描。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -330,7 +330,7 @@ impl Drop for AnalysisEntity {
 
 fn run_worker(
     queue: &SharedQueue,
-    cache: Option<&Store>,
+    cache: Option<&ReadStore>,
     tx: &async_channel::Sender<WorkerOutcome>,
     persistence: &PersistenceHandle,
 ) {

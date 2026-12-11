@@ -42,6 +42,8 @@ pub(crate) trait RenderStream {
     fn stop(&self) -> Result<()>;
     /// `Ok(true)` 是设备事件已触发，`Ok(false)` 是等到超时；后者是正常轮询，不是故障。
     fn wait_event(&self, timeout_ms: u32) -> Result<bool>;
+    fn buffer_frames(&self) -> usize;
+    fn probe(&self) -> Result<()>;
     fn available_frames(&self) -> Result<usize>;
     fn write(&self, frames: usize, payload: &[u8]) -> Result<()>;
 }

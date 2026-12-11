@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use capstan_audio_simd::PcmFormat;
 use wasapi::{
-    AudioClient, AudioRenderClient, Device, DeviceEnumerator, Direction, Handle, SampleType,
-    StreamMode, WasapiError, WaveFormat, initialize_mta, make_simple_channelmask,
+    AudioClient, AudioRenderClient, BufferFlags, Device, DeviceEnumerator, Direction, Handle,
+    SampleType, StreamMode, WasapiError, WaveFormat, initialize_mta, make_simple_channelmask,
 };
 
 use crate::error::{ExclusiveError, Result};
@@ -26,10 +26,12 @@ const FALLBACK_RATES: [u32; 11] = [
     384_000, 352_800, 192_000, 176_400, 96_000, 88_200, 48_000, 44_100, 32_000, 22_050, 16_000,
 ];
 
-/// 初始化失败时的重试次数。设备刚被其他程序释放、驱动仍在收尾时，重试可能成功。
+// AUDCLNT_E_DEVICE_IN_USE，保留 HRESULT 以便区分格式拒绝与设备占用。
+const DEVICE_IN_USE: i32 = 0x8889_000A_u32 as i32;
+/// 设备仍被占用时的初始化尝试次数。
 const INIT_RETRIES: usize = 3;
 
-/// 单次协商的总时限。候选格式有几十种、每种重试三次，不设上限会让用户长时间等待。
+/// 单次协商的总时限。
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 独占模式下设备要求的周期，按 128 字节对齐。Intel HDA 一类设备不对齐会直接拒绝初始化。
@@ -41,6 +43,8 @@ pub(crate) use crate::format::{ExclusiveFormat, RenderStream};
 /// 初始化好的独占输出。整套 COM 对象都归渲染线程所有，只在那条线程上使用。
 pub struct ExclusiveStream {
     pub client: AudioClient,
+    buffer_frames: usize,
+    silence: Vec<u8>,
     pub render: AudioRenderClient,
     pub event: Handle,
     pub format: ExclusiveFormat,
@@ -84,7 +88,7 @@ impl ExclusiveStream {
         let mix_rate = mix.get_samplespersec();
         let mix_channels = mix.get_nchannels();
 
-        let (_default_period, min_period) = client
+        let (default_period, min_period) = client
             .get_device_period()
             .map_err(|err| ExclusiveError::Initialize(format!("取设备周期失败：{err:?}")))?;
 
@@ -107,8 +111,11 @@ impl ExclusiveStream {
                     continue;
                 };
 
-                match initialize(&device, &accepted, min_period) {
+                match initialize(&device, &accepted, default_period.max(min_period)) {
                     Ok(client) => {
+                        let buffer_frames = client.get_buffer_size().map_err(|err| {
+                            ExclusiveError::Initialize(format!("取设备缓冲大小失败：{err:?}"))
+                        })? as usize;
                         let event = client.set_get_eventhandle().map_err(|err| {
                             ExclusiveError::Initialize(format!("取事件句柄失败：{err:?}"))
                         })?;
@@ -124,12 +131,19 @@ impl ExclusiveStream {
                         );
                         return Ok(Self {
                             client,
+                            buffer_frames,
+                            silence: vec![0; buffer_frames * usize::from(format.block_align)],
                             render,
                             event,
                             format,
                             device_name,
                             device_endpoint,
                         });
+                    }
+                    Err(error) if device_in_use(&error) => {
+                        return Err(ExclusiveError::Initialize(format!(
+                            "{device_name} 正被占用：{error}"
+                        )));
                     }
                     Err(error) => {
                         last_error = error.to_string();
@@ -162,6 +176,11 @@ impl RenderStream for ExclusiveStream {
     }
 
     fn start(&self) -> Result<()> {
+        let mut flags = BufferFlags::none();
+        flags.silent = true;
+        self.render
+            .write_to_device(self.buffer_frames, &self.silence, Some(flags))
+            .map_err(|err| ExclusiveError::Initialize(format!("预填独占缓冲失败：{err:?}")))?;
         self.client
             .start_stream()
             .map_err(|err| ExclusiveError::Initialize(format!("启动独占流失败：{err:?}")))
@@ -170,6 +189,7 @@ impl RenderStream for ExclusiveStream {
     fn stop(&self) -> Result<()> {
         self.client
             .stop_stream()
+            .and_then(|()| self.client.reset_stream())
             .map_err(|err| ExclusiveError::Initialize(format!("停止独占流失败：{err:?}")))
     }
 
@@ -181,11 +201,19 @@ impl RenderStream for ExclusiveStream {
         }
     }
 
+    fn buffer_frames(&self) -> usize {
+        self.buffer_frames
+    }
+
     fn available_frames(&self) -> Result<usize> {
+        Ok(self.buffer_frames)
+    }
+
+    fn probe(&self) -> Result<()> {
         self.client
-            .get_available_space_in_frames()
-            .map(|frames| frames as usize)
-            .map_err(|err| ExclusiveError::Write(format!("查询设备可用空间失败：{err:?}")))
+            .get_current_padding()
+            .map(|_| ())
+            .map_err(|err| ExclusiveError::Write(format!("探测独占设备失败：{err:?}")))
     }
 
     fn write(&self, frames: usize, payload: &[u8]) -> Result<()> {
@@ -336,45 +364,36 @@ fn interpret(accepted: &WaveFormat) -> Option<ExclusiveFormat> {
     })
 }
 
-/// 初始化客户端，失败就重建客户端重试。
-fn initialize(device: &Device, accepted: &WaveFormat, min_period: i64) -> Result<AudioClient> {
-    let period = device
-        .get_iaudioclient()
-        .ok()
-        .and_then(|client| {
-            client
-                .calculate_aligned_period_near(
-                    min_period.max(1),
-                    Some(PERIOD_ALIGN_BYTES),
-                    accepted,
-                )
-                .ok()
-        })
-        .unwrap_or(min_period.max(1));
+fn device_in_use(error: &WasapiError) -> bool {
+    matches!(error, WasapiError::Windows(error) if error.code().0 == DEVICE_IN_USE)
+}
+
+/// 格式错误立即回退。设备占用只在同一格式上短暂重试。
+fn initialize(
+    device: &Device,
+    accepted: &WaveFormat,
+    requested_period: i64,
+) -> std::result::Result<AudioClient, WasapiError> {
+    let mut client = device.get_iaudioclient()?;
+    let requested_period = requested_period.max(1);
+    let period = client
+        .calculate_aligned_period_near(requested_period, Some(PERIOD_ALIGN_BYTES), accepted)
+        .unwrap_or(requested_period);
     let mode = StreamMode::EventsExclusive { period_hns: period };
 
-    let mut last_error = String::new();
-    let mut client = device
-        .get_iaudioclient()
-        .map_err(|err| ExclusiveError::Initialize(format!("取音频客户端失败：{err:?}")))?;
-
-    for attempt in 1..=INIT_RETRIES {
+    for attempt in 1..INIT_RETRIES {
         match client.initialize_client(accepted, &Direction::Render, &mode) {
             Ok(()) => return Ok(client),
-            Err(err) => {
-                last_error = format!("{err:?}");
-                log::warn!("独占初始化第 {attempt} 次失败：{last_error}");
-                if attempt < INIT_RETRIES {
-                    std::thread::sleep(std::time::Duration::from_millis(100 * attempt as u64));
-                    client = device.get_iaudioclient().map_err(|err| {
-                        ExclusiveError::Initialize(format!("重取音频客户端失败：{err:?}"))
-                    })?;
-                }
+            Err(error) if device_in_use(&error) => {
+                std::thread::sleep(Duration::from_millis(100 * attempt as u64));
+                drop(client);
+                client = device.get_iaudioclient()?;
             }
+            Err(error) => return Err(error),
         }
     }
-
-    Err(ExclusiveError::Initialize(last_error))
+    client.initialize_client(accepted, &Direction::Render, &mode)?;
+    Ok(client)
 }
 
 #[cfg(test)]

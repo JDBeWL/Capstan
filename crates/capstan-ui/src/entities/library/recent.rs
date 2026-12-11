@@ -80,11 +80,11 @@ impl LibraryEntity {
         if self.local_track(id).is_none() {
             return;
         }
-        let before = self.user.recents.clone();
+        let order_changed = self.user.recents.all().first() != Some(&id);
         self.user.recents.record(id);
-        // 重播当前这首时列表没变，不该为此重写一遍盘。
-        if self.user.recents != before {
-            self.user.recents.save(&self.persistence);
+        // 重播也要更新 played_at，只有列表顺序变化时才刷新首页。
+        self.user.recents.save(&self.persistence);
+        if order_changed {
             self.touch_listening();
             self.emit_user_data(UserDataEvent::RecentsChanged, cx);
         }
