@@ -1,140 +1,120 @@
 use super::*;
 
-/// 绘制当前格的亮字。已唱段为实心，交界处以逐像素透明度形成渐变。
-pub(super) fn karaoke(text: SharedString, progress: f32, color: Hsla) -> AnyElement {
-    canvas(
-        move |bounds, window, _cx| {
-            let style = window.text_style();
-            let font = style.font();
-            let size = style.font_size.to_pixels(window.rem_size());
-            let width = f32::from(bounds.size.width);
-            // 柔化带仅数十条一像素色带，其绘制成本低于整格重排。
-            let band = (width * WIPE_FEATHER).max(1.0);
-            let steps = band.ceil() as usize;
-            let text_system = window.text_system();
-            let lines = (0..=steps)
-                .map(|k| {
-                    let alpha = 1.0 - k as f32 / steps as f32;
-                    text_system.shape_line(
-                        text.clone(),
-                        size,
-                        &[TextRun {
-                            len: text.len(),
-                            font: font.clone(),
-                            color: color.opacity(alpha),
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        }],
-                        None,
+/// 在已排好的词块上叠加亮色，扫光跨行时按视觉行顺序推进。
+fn karaoke(word: &Rc<LyricText>, progress: f32) -> AnyElement {
+    // 固定数量的色带共用同一份字形布局，避免字号越大、每帧塑形次数越多。
+    const FEATHER_STEPS: usize = 8;
+
+    if progress >= 1.0 {
+        return word.element(TextAlign::Left);
+    }
+    let advance: f32 = word.visual_widths().map(f32::from).sum();
+    let cut = advance * progress.clamp(0.0, 1.0);
+    let band = (f32::from(word.width) * WIPE_FEATHER).max(1.0);
+    let solid = (cut - band).max(0.0);
+    let step = band / FEATHER_STEPS as f32;
+    let layers = std::iter::once((0.0, solid, 1.0)).chain((0..FEATHER_STEPS).map(|index| {
+        let left = solid + index as f32 * step;
+        (
+            left,
+            (left + step).min(cut),
+            1.0 - index as f32 / FEATHER_STEPS as f32,
+        )
+    }));
+
+    div()
+        .flex_none()
+        .relative()
+        .child(
+            div()
+                .opacity(OPACITY_UNSUNG)
+                .child(word.element(TextAlign::Left)),
+        )
+        .children(
+            layers
+                .filter(|(left, right, _)| left < right)
+                .map(|(left, right, alpha)| {
+                    let word = Rc::clone(word);
+                    div().absolute().inset_0().opacity(alpha).child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, (), window, cx| {
+                                let mut advance = 0.0;
+                                let mut y = bounds.origin.y;
+                                for width in word.visual_widths().map(f32::from) {
+                                    let from = (left - advance).clamp(0.0, width);
+                                    let to = (right - advance).clamp(0.0, width);
+                                    if to > from {
+                                        let clip = Bounds {
+                                            origin: point(bounds.origin.x + px(from), y),
+                                            size: size(px(to - from), word.line_height),
+                                        };
+                                        window.with_content_mask(
+                                            Some(ContentMask { bounds: clip }),
+                                            |window| {
+                                                word.paint(bounds, TextAlign::Left, window, cx);
+                                            },
+                                        );
+                                    }
+                                    advance += width;
+                                    y += word.line_height;
+                                    if advance >= right {
+                                        break;
+                                    }
+                                }
+                            },
+                        )
+                        .size_full(),
                     )
-                })
-                .collect::<Vec<_>>();
-            (lines, band)
-        },
-        move |bounds, state, window, cx| {
-            let (lines, band) = state;
-            let origin = bounds.origin;
-            let height = bounds.size.height;
-            let width = f32::from(bounds.size.width);
-            let cut = width * progress.clamp(0.0, 1.0);
-            let solid = (cut - band).max(0.0);
-
-            if solid > 0.0 {
-                let clip = Bounds {
-                    origin,
-                    size: size(px(solid), height),
-                };
-                // `paint_layer` 不裁切内容，必须显式设置遮罩，否则各色带会画满整格。
-                window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-                    lines[0]
-                        .paint(origin, height, TextAlign::Left, None, window, cx)
-                        .ok();
-                });
-            }
-
-            let steps = lines.len().saturating_sub(1);
-            if steps == 0 {
-                return;
-            }
-            let step = band / steps as f32;
-            for k in 0..steps {
-                let from = solid + k as f32 * step;
-                let to = (from + step).min(cut);
-                if to <= from {
-                    break;
-                }
-                let clip = Bounds {
-                    origin: point(px(f32::from(origin.x) + from), origin.y),
-                    size: size(px(to - from), height),
-                };
-                window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-                    lines[k + 1]
-                        .paint(origin, height, TextAlign::Left, None, window, cx)
-                        .ok();
-                });
-            }
-        },
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .h_full()
-    .w_full()
-    .into_any_element()
+                }),
+        )
+        .into_any_element()
 }
 
-/// 已唱字符整格点亮，未唱字符压暗，当前字符从左向右渐变填充。
-pub(super) fn word_spans(
+/// 显式绘制已分好的视觉行，避免 Flex 在绘制时重新计算断行。
+pub(super) fn karaoke_rows(
+    layout: &KaraokeLayout,
     line: &LyricLine,
     word: Option<usize>,
     position: Duration,
-) -> Vec<AnyElement> {
+    split: bool,
+) -> AnyElement {
     let sung = word.unwrap_or(0);
-    line.words
-        .iter()
-        .enumerate()
-        .map(|(index, part)| {
-            if index < sung {
-                return div()
-                    .flex_none()
-                    .opacity(1.0)
-                    .child(part.text.clone())
-                    .into_any_element();
-            }
-            if index > sung {
-                return div()
-                    .flex_none()
-                    .opacity(OPACITY_UNSUNG)
-                    .child(part.text.clone())
-                    .into_any_element();
-            }
-            let width = part.end.saturating_sub(part.start);
-            // 起止倒置时按零时长处理；字时长为零时视为已唱完，避免除零。
-            // 暂停时保持当前填充比例。
-            let played = if width.is_zero() {
-                1.0
-            } else {
-                (position.saturating_sub(part.start).as_secs_f32() / width.as_secs_f32()).min(1.0)
-            };
-            // 压暗文本保留在正常流中以确定尺寸，亮字由 canvas 叠加。
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .when(split, Styled::items_start)
+        .when(!split, Styled::items_center)
+        .children(layout.rows.iter().map(|row| {
             div()
                 .flex_none()
-                .relative()
-                .child(
-                    div()
-                        .flex_none()
-                        .opacity(OPACITY_UNSUNG)
-                        .child(part.text.clone()),
-                )
-                .child(karaoke(
-                    part.text.clone().into(),
-                    played,
-                    theme::text().into(),
-                ))
-                .into_any_element()
-        })
-        .collect()
+                .flex()
+                .items_center()
+                .children(row.clone().map(|index| {
+                    let text = &layout.words[index];
+                    match index.cmp(&sung) {
+                        std::cmp::Ordering::Less => text.element(TextAlign::Left),
+                        std::cmp::Ordering::Greater => div()
+                            .flex_none()
+                            .opacity(OPACITY_UNSUNG)
+                            .child(text.element(TextAlign::Left))
+                            .into_any_element(),
+                        std::cmp::Ordering::Equal => {
+                            let part = &line.words[index];
+                            let length = part.end.saturating_sub(part.start);
+                            let progress = if length.is_zero() {
+                                1.0
+                            } else {
+                                position.saturating_sub(part.start).as_secs_f32()
+                                    / length.as_secs_f32()
+                            };
+                            karaoke(text, progress)
+                        }
+                    }
+                }))
+        }))
+        .into_any_element()
 }
 
 /// 为元素添加上方落入动画，与遮罩淡入并行而非串联。

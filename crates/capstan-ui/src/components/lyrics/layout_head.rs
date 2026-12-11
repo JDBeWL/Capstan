@@ -8,87 +8,6 @@ pub(super) fn seek_handler(
     move |_, _, cx| playback.update(cx, |playback, cx| playback.seek(start, cx))
 }
 
-/// 估算字符宽度。CJK、假名与全角标点按 1 em，ASCII 按 0.52 em，空格按 0.30 em。
-/// 粗体额外乘以 1.06；仅用于折行，略微高估可减少实际渲染溢出。
-pub(super) fn char_width(c: char, size: f32, bold: bool) -> f32 {
-    let em = match c {
-        ' ' => 0.30,
-        c if c < '\u{2E80}' => 0.52,
-        _ => 1.0,
-    };
-    em * size * if bold { 1.06 } else { 1.0 }
-}
-
-/// 一行在给定字号下的估计宽度。
-pub(super) fn text_width(text: &str, size: f32, bold: bool) -> f32 {
-    text.chars().map(|c| char_width(c, size, bold)).sum()
-}
-
-/// 判断字符后是否允许折行，使「越えたら」等短语不会被拆分到两行。
-pub(super) fn breaks_after(c: char) -> bool {
-    matches!(
-        c,
-        '、' | '，' | '。' | '！' | '？' | '；' | '：' | '…' | ' ' | '\u{3000}'
-    )
-}
-
-/// 标点断点的最小行宽占比，避免过早断行导致上一行过短。
-pub(super) const BREAK_MIN_RATIO: f32 = 0.45;
-
-/// 文本可容纳时原样返回，否则贪心折行并优先使用标点断点。
-pub(super) fn wrap_text(text: &str, size: f32, bold: bool, column: f32) -> String {
-    // 有词边界的语言交给文本系统断行，手工按字符切会拆开单词。
-    if text_width(text, size, bold) <= column || !text.chars().any(|c| c >= '\u{2E80}') {
-        return text.to_owned();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let mut rows: Vec<String> = Vec::new();
-    let mut start = 0;
-    let mut width = 0.0;
-    // 记录最近可用断点及其行宽。
-    let mut preferred: Option<(usize, f32)> = None;
-
-    for (index, ch) in chars.iter().enumerate() {
-        width += char_width(*ch, size, bold);
-        if width > column && index > start {
-            let cut = match preferred {
-                Some((cut, cut_width))
-                    if cut > start
-                        && cut_width <= column
-                        && cut_width >= column * BREAK_MIN_RATIO =>
-                {
-                    cut
-                }
-                _ => index,
-            };
-            rows.push(
-                chars[start..cut]
-                    .iter()
-                    .collect::<String>()
-                    .trim_end()
-                    .to_owned(),
-            );
-            start = cut;
-            width = chars[start..=index]
-                .iter()
-                .map(|c| char_width(*c, size, bold))
-                .sum();
-            preferred = None;
-        }
-        if breaks_after(*ch) {
-            preferred = Some((index + 1, width));
-        }
-    }
-    rows.push(
-        chars[start..]
-            .iter()
-            .collect::<String>()
-            .trim_end()
-            .to_owned(),
-    );
-    rows.join("\n")
-}
-
 /// 从歌词层宽度扣除单栏排版留白。
 pub(super) fn text_budget(available: f32) -> f32 {
     (available - 2.0 * (theme::GUTTER + theme::GAP_XL + theme::GAP_LG)).max(0.0)
@@ -99,12 +18,6 @@ pub(super) fn idle_size(base: f32) -> f32 {
     (base * IDLE_RATIO).round().max(IDLE_FLOOR)
 }
 
-pub(super) fn visual_rows(text: &str, size: f32, budget: f32, bold: bool) -> usize {
-    (text_width(text, size, bold) / budget.max(1.0))
-        .ceil()
-        .max(1.0) as usize
-}
-
 pub(super) fn translation_size(original: f32) -> f32 {
     original - TRANSLATION_STEP
 }
@@ -112,11 +25,6 @@ pub(super) fn translation_size(original: f32) -> f32 {
 /// 药丸内文字宽度，需扣除左右各一个 `GAP_LG` 的内边距。
 pub(super) fn text_column(budget: f32) -> f32 {
     (budget - 2.0 * theme::GAP_LG).max(1.0)
-}
-
-/// 药丸外层宽度上限。容器与药丸各扣一次内边距，结果才与折行宽度一致。
-pub(super) fn inner_max(budget: f32) -> f32 {
-    budget
 }
 
 /// 文字盒同时作为 `line_height` 与元素高度，使布局不依赖字体度量。
@@ -149,44 +57,6 @@ pub(super) fn has_romaji(lyrics: &Lyrics) -> bool {
             .as_deref()
             .is_some_and(|text| !text.trim().is_empty())
     })
-}
-
-fn wrapped_rows(text: &str, size: f32, bold: bool, column: f32) -> usize {
-    wrap_text(text, size, bold, column)
-        .lines()
-        .map(|row| visual_rows(row, size, column, bold))
-        .sum()
-}
-
-/// 计算原文、译文与可选罗马音的总高度。次级文字使用常规字重。
-pub(super) fn pill_height(
-    line: &LyricLine,
-    size: f32,
-    budget: f32,
-    bold: bool,
-    show_romaji: bool,
-) -> f32 {
-    let trans = translation_size(size);
-    let column = text_column(budget);
-    let original = wrapped_rows(&line.text, size, bold, column);
-    let secondary = translation_rows(line)
-        .into_iter()
-        .chain(romaji_rows(line, show_romaji))
-        .map(|row| wrapped_rows(row, trans, false, column) as f32 * line_box(trans))
-        .sum::<f32>();
-    original as f32 * line_box(size) + secondary
-}
-
-/// 按当前行或邻行对应的字号与字重计算药丸高度，并附加固定行间距。
-pub(super) fn row_height(
-    line: &LyricLine,
-    is_active: bool,
-    budget: f32,
-    base: f32,
-    show_romaji: bool,
-) -> f32 {
-    let size = if is_active { base } else { idle_size(base) };
-    pill_height(line, size, budget, is_active, show_romaji) + 2.0 * PILL_PAD_Y + ROW_GAP
 }
 
 /// 计算当前行中心到列顶部的距离，用于从中线锚点定位长歌词列。

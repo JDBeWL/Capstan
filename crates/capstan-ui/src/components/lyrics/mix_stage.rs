@@ -406,16 +406,13 @@ pub(super) fn manual_expired(since: Option<Instant>, now: Instant) -> bool {
 pub(super) fn lyric_row(
     index: usize,
     line: &LyricLine,
+    layout: &LyricRowLayout,
     is_active: bool,
     word: Option<usize>,
     position: Duration,
-    height: f32,
-    budget: f32,
-    base: f32,
     split: bool,
     anchor: usize,
     playback: &Entity<PlaybackEntity>,
-    show_romaji: bool,
 ) -> Stateful<Div> {
     let distance = if is_active {
         0
@@ -427,47 +424,23 @@ pub(super) fn lyric_row(
         1..=2 => OPACITY_NEAR,
         _ => OPACITY_FAR,
     };
-    let size = if is_active { base } else { idle_size(base) };
-    let original_box = line_box(size);
-
-    let text_w = text_column(budget);
-    let original = if is_active && !line.words.is_empty() {
-        div()
-            .flex_none()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .when(!split, Styled::justify_center)
-            .when(split, Styled::justify_start)
-            .max_w(px(text_w))
-            .min_w_0()
-            .line_height(px(original_box))
-            .text_size(px(size))
-            .font_weight(theme::WEIGHT_TITLE)
-            .text_color(theme::text())
-            .children(word_spans(line, word, position))
+    let align = if split {
+        TextAlign::Left
     } else {
-        div()
+        TextAlign::Center
+    };
+    let original = match &layout.original {
+        LyricOriginal::Text(text) => div()
             .flex_none()
-            .max_w(px(text_w))
-            .min_w_0()
-            .when(!split, Styled::text_center)
-            .when(split, Styled::text_left)
-            .line_height(px(original_box))
-            .text_size(px(size))
-            .font_weight(if is_active {
-                theme::WEIGHT_TITLE
-            } else {
-                theme::WEIGHT_TRACK
-            })
-            .text_color(theme::text())
             .opacity(opacity)
-            .child(wrap_text(&line.text, size, is_active, text_w))
+            .child(text.element(align))
+            .into_any_element(),
+        LyricOriginal::Karaoke(layout) => karaoke_rows(layout, line, word, position, split),
     };
 
     // 可悬停、可点击的区域就是这块药丸本身。整行铺满正文列，但短句右边的空白不
     // 属于热区；若把空白也算进去，整条横带都会被当成选中。
-    let mut pill = div()
+    let pill = div()
         .id(SharedString::from(format!("lyric-pill-{index}")))
         .flex_none()
         .flex()
@@ -479,45 +452,24 @@ pub(super) fn lyric_row(
         .rounded(px(theme::radius_lg()))
         .cursor_pointer()
         .hover(|style| style.bg(theme::hover()))
-        .on_click(seek_handler(playback, line.start));
-
-    // 罗马音紧邻原文上方，译文置于原文下方。
-    for part in romaji_rows(line, show_romaji) {
-        let trans_size = translation_size(size);
-        pill = pill.child(
-            div()
-                .flex_none()
-                .max_w(px(text_w))
-                .min_w_0()
-                .when(!split, Styled::text_center)
-                .when(split, Styled::text_left)
-                .line_height(px(line_box(trans_size)))
-                .opacity(opacity)
-                .text_size(px(trans_size))
-                .text_color(theme::text_faint())
-                .child(wrap_text(part, trans_size, false, text_w)),
-        );
-    }
-
-    pill = pill.child(original);
-
-    for part in translation_rows(line) {
-        let trans_size = translation_size(size);
-        let trans_box = line_box(trans_size);
-        pill = pill.child(
-            div()
-                .flex_none()
-                .max_w(px(text_w))
-                .min_w_0()
-                .when(!split, Styled::text_center)
-                .when(split, Styled::text_left)
-                .line_height(px(trans_box))
-                .opacity(opacity)
-                .text_size(px(trans_size))
-                .text_color(theme::text_muted())
-                .child(wrap_text(part, trans_size, false, text_w)),
-        );
-    }
+        .on_click(seek_handler(playback, line.start))
+        .when_some(layout.romaji.as_ref(), |pill, text| {
+            pill.child(
+                div()
+                    .flex_none()
+                    .opacity(opacity)
+                    .child(text.element(align)),
+            )
+        })
+        .child(original)
+        .when_some(layout.translation.as_ref(), |pill, text| {
+            pill.child(
+                div()
+                    .flex_none()
+                    .opacity(opacity)
+                    .child(text.element(align)),
+            )
+        });
 
     // 竖条只表示「唱到这一句」。若非当前行悬停也让它淡入，整条空白带随之变亮，
     // 无法与当前行区分。
@@ -536,8 +488,6 @@ pub(super) fn lyric_row(
         .flex_col()
         .when(!split, Styled::items_center)
         .when(split, Styled::items_start)
-        // 容器使用完整预算，仅药丸扣除内边距，避免重复扣减导致临界句多折一行。
-        .max_w(px(inner_max(budget)))
         .min_w_0()
         .child(pill)
         .when(!theme::is_plain(), |el| el.child(marker));
@@ -546,7 +496,7 @@ pub(super) fn lyric_row(
         .id(SharedString::from(format!("lyric-{index}")))
         .flex_none()
         .w_full()
-        .h(px(height))
+        .h(px(layout.height))
         .relative()
         .flex()
         .flex_col()
@@ -622,11 +572,10 @@ impl Render for ActiveRow {
         let (Some(lyrics), Some(index)) = (view.lyrics(), view.active) else {
             return div().into_any_element();
         };
-        let (Some(line), Some(_)) = (lyrics.lines.get(index), view.idle_heights.get(index)) else {
+        let (Some(line), Some(layout)) = (lyrics.lines.get(index), view.active_layout(index))
+        else {
             return div().into_any_element();
         };
-        // 按当前行字号与字重直接计算高度，不依赖可能尚未更新的高度表。
-        let height = row_height(line, true, view.budget, view.base, view.show_romaji);
         // 正文列的矩形由歌词屏在 prepaint 时写入。首帧尚未写入，不绘制。
         let (Some(origin), Some(body)) = (view.overlay_origin.get(), view.body_rect.get()) else {
             return div().into_any_element();
@@ -673,17 +622,14 @@ impl Render for ActiveRow {
                     .child(lyric_row(
                         index,
                         line,
+                        layout,
                         true,
                         // 使用平滑位置，避免 10 Hz 的 `view.word` 导致换字滞后。
                         line.word_index(position),
                         position,
-                        height,
-                        view.budget,
-                        view.base,
                         view.split,
                         index,
                         &view.playback,
-                        view.show_romaji,
                     )),
             )
             .into_any_element()

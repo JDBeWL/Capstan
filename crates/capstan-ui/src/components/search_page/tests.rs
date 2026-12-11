@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 
 use capstan_plugin_api::{MediaItem, MediaItemId, MediaKind};
 
-use super::{browse_columns, group_columns, partition_plugin_items, results_side_by_side};
+use super::{
+    SearchScopeTab, browse_columns, group_columns, partition_plugin_items, results_side_by_side,
+};
 use crate::entities::searching;
 
 fn fake_media(id: &str, kind: MediaKind, title: &str) -> MediaItem {
@@ -35,6 +37,26 @@ fn a_typed_query_puts_the_page_in_result_mode() {
 fn an_untouched_box_is_not_searching() {
     assert!(!searching(""));
     assert!(!searching("   "));
+}
+
+#[test]
+fn only_an_explicit_all_sources_scope_searches_every_plugin() {
+    let plugin = Some(("music.example", "示例音源"));
+
+    assert_eq!(
+        SearchScopeTab::ActiveSource.remote_target(None),
+        (false, None)
+    );
+    assert_eq!(
+        SearchScopeTab::ActiveSource.remote_target(plugin),
+        (false, plugin)
+    );
+    assert_eq!(SearchScopeTab::Local.remote_target(plugin), (false, None));
+    assert_eq!(SearchScopeTab::AllSources.remote_target(None), (true, None));
+    assert_eq!(
+        SearchScopeTab::AllSources.remote_target(plugin),
+        (true, None)
+    );
 }
 
 #[test]

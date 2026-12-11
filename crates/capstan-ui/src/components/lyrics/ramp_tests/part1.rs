@@ -97,16 +97,6 @@ fn lyrics_without_romaji_do_not_enable_toggle() {
     assert!(!has_romaji(&lyrics));
 }
 
-#[test]
-fn romaji_adds_its_own_wrapped_height_only_when_enabled() {
-    let mut row = line("字", Some("译文"), 0);
-    row.romaji = Some("ji".to_owned());
-    let off = row_height(&row, true, WIDE, BASE, false);
-    let on = row_height(&row, true, WIDE, BASE, true);
-    assert_eq!(on - off, line_box(translation_size(BASE)));
-    assert_eq!(row_height(&row, true, WIDE, BASE, false), off);
-}
-
 /// 字号仅由设置决定，不受预算与句子长度影响。
 #[test]
 fn 字号只由设置决定() {
@@ -131,167 +121,11 @@ fn 字号只由设置决定() {
     }
 }
 
-/// 窄预算通过增加折行容纳文本，不改变字号。
-#[test]
-fn 窄预算靠折行而不是缩字() {
-    let text = "最後の最後まで初心に麗らかでありますように";
-    let row = line(text, None, 0);
-    let wide = row_height(&row, true, WIDE, BASE, false);
-    let narrow = row_height(&row, true, NARROW, BASE, false);
-    assert_eq!(
-        visual_rows(text, BASE, WIDE, true),
-        1,
-        "宽窗口里这句该是一行"
-    );
-    assert!(
-        visual_rows(text, BASE, NARROW, true) > 3,
-        "窄窗口应当折成多行，实测 {} 行",
-        visual_rows(text, BASE, NARROW, true)
-    );
-    assert!(narrow > wide, "窄预算没靠折行腾出高度：{narrow} vs {wide}");
-    // 行盒高度由字号决定，与折行行数无关。
-    assert_eq!(line_box(BASE), (BASE * LINE_BOX_RATIO).round());
-}
-
-/// 槽位高度必须覆盖全部视觉行，否则后续行会被裁切。
-#[test]
-fn 长句按行数占位() {
-    let budget = 608.0;
-    let size = BASE;
-    assert_eq!(
-        visual_rows(&"字".repeat(30), size, budget, true),
-        2,
-        "30 em 在 {budget}px 里放不下两行都不止"
-    );
-    let short = line("短句", None, 0);
-    let long = line(&"字".repeat(30), None, 0);
-    assert!(
-        row_height(&long, true, budget, BASE, false)
-            >= 2.0 * line_box(size) + 2.0 * PILL_PAD_Y + ROW_GAP,
-        "两行的句子只留了一行高：{}",
-        row_height(&long, true, budget, BASE, false)
-    );
-    assert!(
-        row_height(&long, true, budget, BASE, false)
-            > row_height(&short, true, budget, BASE, false)
-    );
-}
-
-/// 长句优先在标点后折行，避免拆分短语。
-#[test]
-fn 长句折行时优先断在标点处() {
-    let size = 26.0;
-    let column = 600.0;
-    let text = "目前にして押し寄せてくる最後の痛みを、ああ越えたら";
-    let wrapped = wrap_text(text, size, true, column);
-    let rows: Vec<&str> = wrapped.lines().collect();
-    assert_eq!(rows.len(), 2, "断点不对：{wrapped}");
-    assert!(rows[0].ends_with('、'), "第一行没断在标点后：{wrapped}");
-    for row in &rows {
-        assert!(
-            text_width(row, size, true) <= column,
-            "折行后仍然超宽：{row}"
-        );
-    }
-    assert_eq!(
-        wrap_text("短句", size, true, column),
-        "短句",
-        "放得下就不该动它"
-    );
-}
-
-#[test]
-fn 日文长句在全角空格后折行() {
-    let text = "残酷な結末も　一瞬の輝きも　全部";
-    assert_eq!(
-        wrap_text(text, 34.0, true, 550.0),
-        "残酷な結末も　一瞬の輝きも\n全部"
-    );
-}
-
-/// 英文交由文本系统按词边界折行，避免拆开单词。
-#[test]
-fn 英文不手工折行() {
-    let text = "a very long english line that has no business being split mid-word";
-    assert_eq!(wrap_text(text, 26.0, true, 300.0), text);
-}
-
-/// 没有标点的长句照样要折行，只是断点由字符决定。
-#[test]
-fn 没有标点也能折行() {
-    let column = 600.0;
-    let wrapped = wrap_text(&"字".repeat(30), 26.0, true, column);
-    assert_eq!(wrapped.lines().count(), 2, "{wrapped}");
-    assert!(
-        wrapped
-            .lines()
-            .all(|row| text_width(row, 26.0, true) <= column)
-    );
-}
-
 /// 正文宽度需扣除药丸内边距，避免文字贴边。
 #[test]
 fn 正文列宽扣掉药丸内边距() {
     assert_eq!(text_column(500.0), 500.0 - 2.0 * theme::GAP_LG);
     assert_eq!(text_column(10.0), 1.0, "极窄窗口不能扣成 0 或负数");
-}
-
-/// 药丸的内边距只能扣一次，列上限扣掉左右内边距后，必须正好等于折行估算的列宽。
-/// 否则临界长度的句子会按估算放得下、实际却多折一行。
-#[test]
-fn 列上限扣掉药丸内边距正好等于折行列宽() {
-    for budget in [WIDE, 608.0, 355.0] {
-        assert_eq!(
-            inner_max(budget) - 2.0 * theme::GAP_LG,
-            text_column(budget),
-            "预算 {budget}：药丸内文字宽与折行估算不一致，临界句会多折一行"
-        );
-    }
-}
-
-/// 相邻行的视觉净间距不随文本长度或当前行状态变化。
-#[test]
-fn 邻行净间距不随句子长短变化() {
-    let budget = 608.0;
-    let short = line("日々", None, 0);
-    let long = line("最後の最後まで初心に麗らかでありますように", None, 0);
-    let slack = |row: &LyricLine| {
-        row_height(row, false, budget, BASE, false)
-            - (pill_height(row, idle_size(BASE), budget, false, false) + 2.0 * PILL_PAD_Y)
-    };
-    assert_eq!(
-        slack(&short),
-        slack(&long),
-        "长短句的留白不一致：{} vs {}",
-        slack(&short),
-        slack(&long)
-    );
-    assert_eq!(slack(&short), ROW_GAP, "邻行净间距应恒为 ROW_GAP");
-}
-
-/// 译文需按自身字号计算行数，不能仅依据原文预留高度。
-#[test]
-fn 译文行按自己的字号数行数() {
-    let budget = 608.0;
-    let size = BASE;
-    let trans = translation_size(size);
-    let plain = line("答えは もう", None, 0);
-    let bilingual = line("答えは もう", Some(&"我的回答是的".repeat(6)), 0);
-    assert!(
-        row_height(&bilingual, true, budget, BASE, false)
-            >= row_height(&plain, true, budget, BASE, false) + line_box(trans),
-        "长译文没多占行数：{} vs {}",
-        row_height(&bilingual, true, budget, BASE, false),
-        row_height(&plain, true, budget, BASE, false)
-    );
-}
-
-#[test]
-fn 宽度估算按全角半角分档() {
-    assert!(text_width("ああああ", 20.0, false) > text_width("aaaa", 20.0, false));
-    assert!(text_width("    ", 20.0, false) < text_width("aaaa", 20.0, false));
-    assert!(text_width("同一句", 20.0, true) > text_width("同一句", 20.0, false));
-    assert_eq!(text_width("", 32.0, true), 0.0, "空行不该占宽度");
 }
 
 /// 单栏只从歌词层的可用宽度扣除自身留白。

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use super::super::cover_motion::*;
 use super::super::layout_head::*;
 use super::super::state::{Loaded, MixRamp, map_lyrics_state, same_document};
-use super::super::{LINE_BOX_RATIO, PILL_PAD_Y, ROW_GAP, TRANSLATION_STEP, WIPE_FEATHER};
+use super::super::{LINE_BOX_RATIO, TRANSLATION_STEP, WIPE_FEATHER};
 use crate::entities::{LyricOrigin, LyricsState, ResolvedLyrics};
 use crate::settings::LyricSize;
 use crate::theme;
@@ -32,10 +32,6 @@ fn line(text: &str, translation: Option<&str>, words: usize) -> LyricLine {
     }
 }
 
-/// 覆盖最大字号档的宽预算。
-const WIDE: f32 = 1500.0;
-/// 最小窗口预算，对应 560 px 窗宽与图标侧栏。
-const NARROW: f32 = 150.0;
 /// 默认档的基准字号。
 const BASE: f32 = 30.0;
 

@@ -484,7 +484,7 @@ pub(super) fn meta_compact(track: Option<&Track>, duration: Duration) -> AnyElem
 }
 
 impl LyricsView {
-    /// 按 [`row_height`] 排布歌词正文，并通过滚动偏移将当前句置于容器中央。
+    /// 按缓存的行高排布歌词，并通过滚动偏移将当前句置于容器中央。
     /// 当前句由兄弟视图绘制，正文仅留等高槽位；`closing` 为真时当前句层已清空，
     /// 改由正文静态绘制，使整屏随遮罩一起淡出。
     pub(super) fn lyrics_body(
@@ -525,21 +525,18 @@ impl LyricsView {
         {
             // 为兄弟视图预留等高空位；退场时该视图已清空，改由正文静态绘制。
             if self.active == Some(index) {
-                let slot = if closing {
+                let slot = if let Some(layout) = self.active_layout(index).filter(|_| closing) {
                     // 退场期间冻结在最后一次记录的逐字进度。
                     lyric_row(
                         index,
                         line,
+                        layout,
                         true,
                         self.word.filter(|w| *w < line.words.len()),
                         Duration::ZERO,
-                        self.heights[index],
-                        self.budget,
-                        self.base,
                         self.split,
                         anchor,
                         &self.playback,
-                        self.show_romaji,
                     )
                     .into_any_element()
                 } else {
@@ -555,16 +552,13 @@ impl LyricsView {
             column = column.child(lyric_row(
                 index,
                 line,
+                &self.idle_layouts[index],
                 false,
                 None,
                 Duration::ZERO,
-                self.heights[index],
-                self.budget,
-                self.base,
                 self.split,
                 anchor,
                 &self.playback,
-                self.show_romaji,
             ));
         }
         column = column.child(div().flex_none().h(px(below)));

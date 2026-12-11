@@ -91,55 +91,6 @@ fn 当前行下方的行不影响它是否居中() {
 }
 
 #[test]
-fn 行高各自装得下自己的药丸() {
-    let plain = line("原文原文", None, 0);
-    let bilingual = line("原文原文", Some("译文译文"), 0);
-    let trans_box = line_box(translation_size(BASE));
-    assert!(
-        row_height(&bilingual, true, WIDE, BASE, false)
-            > row_height(&plain, true, WIDE, BASE, false),
-        "多一行译文就要多占一行"
-    );
-    assert_eq!(
-        row_height(&bilingual, true, WIDE, BASE, false)
-            - row_height(&plain, true, WIDE, BASE, false),
-        trans_box,
-        "译文行按自己的字号加高"
-    );
-
-    let three_languages = line("原文", Some("译文一\n译文二"), 0);
-    assert_eq!(translation_rows(&three_languages), ["译文一", "译文二"]);
-    assert_eq!(
-        translation_rows(&line("原文", Some("  \n \n"), 0)),
-        [] as [&str; 0]
-    );
-    assert_eq!(
-        row_height(&three_languages, true, WIDE, BASE, false)
-            - row_height(&line("原文", None, 0), true, WIDE, BASE, false),
-        2.0 * trans_box
-    );
-
-    // 当前行与邻行均按各自字号、字重验证槽位可完整容纳药丸。
-    for chars in [3usize, 14, 15, 24, 25, 60] {
-        let text = "字".repeat(chars);
-        for translation in [None, Some("译文译文"), Some(&"译".repeat(50) as &str)] {
-            let row = line(&text, translation, 0);
-            for budget in [WIDE, NARROW, 320.0, 608.0] {
-                for (is_active, size, bold) in [(true, BASE, true), (false, idle_size(BASE), false)]
-                {
-                    let pill = pill_height(&row, size, budget, bold, false) + 2.0 * PILL_PAD_Y;
-                    assert!(
-                        pill + ROW_GAP <= row_height(&row, is_active, budget, BASE, false) + 0.5,
-                        "{chars} 字 / 译文 {translation:?} / 预算 {budget} / 字号 {size} 顶出槽位：{pill} > {}",
-                        row_height(&row, is_active, budget, BASE, false) - ROW_GAP
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[test]
 fn 双语行的墨迹中心落在药丸中心() {
     // 各盒墨迹居中后，联合中心按墨迹高度加权。
     let ink_center = |boxes: &[f32], sizes: &[f32]| -> f32 {

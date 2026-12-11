@@ -653,7 +653,11 @@ mod tests {
 
     #[test]
     fn only_buttons_with_an_opaque_fill_get_a_cut_corner() {
-        assert_eq!(ButtonKind::Ghost.colors().0.a, 0.0, "Ghost 常态底色应当全透明");
+        assert_eq!(
+            ButtonKind::Ghost.colors().0.a,
+            0.0,
+            "Ghost 常态底色应当全透明"
+        );
         assert_eq!(
             ButtonKind::Outline.colors().0.a,
             0.0,

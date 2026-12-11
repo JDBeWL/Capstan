@@ -82,6 +82,7 @@ mod layout_tail;
 mod mix_stage;
 mod ramp;
 mod state;
+mod text_layout;
 
 use cover_motion::*;
 use layout_head::*;
@@ -89,3 +90,4 @@ pub(crate) use layout_tail::close_lyrics_or_picker;
 use mix_stage::*;
 use ramp::*;
 pub use state::*;
+use text_layout::*;

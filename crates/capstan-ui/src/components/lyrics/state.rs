@@ -101,6 +101,16 @@ impl Scroll {
     }
 }
 
+#[derive(PartialEq)]
+struct LyricsLayoutKey {
+    document: usize,
+    budget: f32,
+    base: f32,
+    show_romaji: bool,
+    theme: u64,
+    theme_fonts: u64,
+}
+
 pub struct LyricsView {
     pub(super) playback: Entity<PlaybackEntity>,
     pub(super) shell: Entity<ShellEntity>,
@@ -127,13 +137,14 @@ pub struct LyricsView {
     pub(super) sweep_clock: Option<Task<()>>,
     /// 节拍器任务是否仍在跑。任务退出时自行置假，下次需要时重新拉起。
     pub(super) sweep_live: bool,
-    /// 邻行高度表，按歌词、正文宽度、字号与罗马音开关缓存，见 [`Self::ensure_heights`]。
-    /// 缓存避免每帧对整首歌词重新折行。
+    /// 邻行的断行与高度，绘制正文时复用。
+    pub(super) idle_layouts: Vec<LyricRowLayout>,
+    /// 当前句的大字号布局，正文占位与逐字绘制共用。
+    active_layout: Option<(usize, LyricRowLayout)>,
     pub(super) idle_heights: Vec<f32>,
     /// 实际排布高度，在 `idle_heights` 副本中替换当前行的高度。
     pub(super) heights: Vec<f32>,
-    /// `idle_heights` 的缓存键，歌词以 `Rc` 地址标识，换曲后地址即改变。
-    pub(super) heights_key: Option<(usize, f32, u32, bool)>,
+    layout_key: Option<LyricsLayoutKey>,
     /// `heights` 尚未按当前 `active` 重建。换行、换歌词、改宽都会置位。
     pub(super) heights_stale: bool,
     /// 列的滚动位置。换行时缓动过去，暂停时仍会走完。
@@ -144,8 +155,6 @@ pub struct LyricsView {
     pub(super) overlay_origin: Rc<Cell<Option<Point<Pixels>>>>,
     /// 正文列矩形，以窗口坐标表示。
     pub(super) body_rect: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// 正文列宽预算。`render` 写一次，本视图与当前句读它定折行点。
-    pub(super) budget: f32,
     /// 当前句的基准字号。来自设置的歌词字号，整列共用；窄窗口靠折行，不降字号。
     pub(super) base: f32,
     /// 当前帧是否采用左右分栏排版，供 `ActiveRow` 同步对齐方式。
@@ -352,7 +361,7 @@ impl LyricsView {
             let base = settings.read(cx).lyric_size().base();
             if (base - this.base).abs() > f32::EPSILON {
                 this.base = base;
-                this.heights_key = None;
+                this.layout_key = None;
                 this.heights_stale = false;
                 this.scroll_snap = true;
                 cx.notify();
@@ -448,7 +457,9 @@ impl LyricsView {
             sweep_live: false,
             heights: Vec::new(),
             idle_heights: Vec::new(),
-            heights_key: None,
+            idle_layouts: Vec::new(),
+            active_layout: None,
+            layout_key: None,
             heights_stale: false,
             scroll: Scroll {
                 from: 0.0,
@@ -458,7 +469,6 @@ impl LyricsView {
             active_row,
             overlay_origin: Rc::new(Cell::new(None)),
             body_rect: Rc::new(Cell::new(None)),
-            budget: 0.0,
             base,
             split: false,
             shown_offset: 0.0,
@@ -620,36 +630,55 @@ impl LyricsView {
         }
     }
 
-    /// 歌词、宽度或字号变化时重建邻行高度表，换行时仅更新副本中的当前行。
+    /// 布局条件变化时重建邻行缓存，播放换句时只排版新的当前句。
     /// 返回 `true` 表示缓存已重建，调用方应直接吸附滚动位置。
-    pub(super) fn ensure_heights(&mut self, lyrics: &Rc<Lyrics>, budget: f32, base: f32) -> bool {
-        // 字号纳入缓存键，防止设置变更后继续使用旧行高。
-        let key = (
-            Rc::as_ptr(lyrics) as usize,
+    pub(super) fn ensure_heights(
+        &mut self,
+        lyrics: &Rc<Lyrics>,
+        budget: f32,
+        system: &WindowTextSystem,
+    ) -> bool {
+        let key = LyricsLayoutKey {
+            document: Rc::as_ptr(lyrics) as usize,
             budget,
-            base.to_bits(),
-            self.show_romaji,
-        );
-        let rebuilt = self.heights_key != Some(key);
+            base: self.base,
+            show_romaji: self.show_romaji,
+            theme: theme::runtime::generation(),
+            theme_fonts: theme_fonts_generation(),
+        };
+        let rebuilt = self.layout_key.as_ref() != Some(&key);
         if rebuilt {
-            self.idle_heights = lyrics
+            self.idle_layouts = lyrics
                 .lines
                 .iter()
-                .map(|line| row_height(line, false, budget, base, self.show_romaji))
+                .map(|line| {
+                    LyricRowLayout::new(line, false, budget, self.base, self.show_romaji, system)
+                })
                 .collect();
-            self.heights_key = Some(key);
+            self.idle_heights.clear();
+            self.idle_heights
+                .extend(self.idle_layouts.iter().map(|layout| layout.height));
+            self.layout_key = Some(key);
             self.heights_stale = true;
         }
         if self.heights_stale {
             self.heights.clear();
             self.heights.extend_from_slice(&self.idle_heights);
-            if let Some(index) = self.active.filter(|index| *index < self.heights.len()) {
-                self.heights[index] =
-                    row_height(&lyrics.lines[index], true, budget, base, self.show_romaji);
-            }
+            self.active_layout = self.active.and_then(|index| {
+                let line = lyrics.lines.get(index)?;
+                let layout =
+                    LyricRowLayout::new(line, true, budget, self.base, self.show_romaji, system);
+                self.heights[index] = layout.height;
+                Some((index, layout))
+            });
             self.heights_stale = false;
         }
         rebuilt
+    }
+
+    pub(super) fn active_layout(&self, index: usize) -> Option<&LyricRowLayout> {
+        let (cached_index, layout) = self.active_layout.as_ref()?;
+        (*cached_index == index).then_some(layout)
     }
 
     /// 作废与当前这份歌词绑定的派生数据。换曲与换歌词都必须调用，
@@ -659,7 +688,9 @@ impl LyricsView {
         self.word = None;
         self.idle_heights.clear();
         self.heights.clear();
-        self.heights_key = None;
+        self.idle_layouts.clear();
+        self.active_layout = None;
+        self.layout_key = None;
         self.heights_stale = false;
         // 丢弃旧曲目的滚动进度，新歌词出现时按自身高度表直接定位。
         self.scroll.jump_to(0.0);
@@ -719,7 +750,7 @@ impl LyricsView {
     }
 
     pub(super) fn invalidate_romaji_heights(&mut self, cx: &mut Context<Self>) {
-        self.heights_key = None;
+        self.layout_key = None;
         self.heights_stale = true;
         self.scroll_snap = true;
         self.refresh_active_row(cx);

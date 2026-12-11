@@ -47,7 +47,6 @@ impl SearchPage {
             return div().into_any_element();
         }
         let streaming_primary = target_plugin.is_some();
-        let embedded_in_local = self.prefers_local_track_list(cx);
         if self.remote_results.is_empty()
             && !self.remote_loading
             && self.remote_error.is_none()
@@ -113,10 +112,6 @@ impl SearchPage {
                 return div().into_any_element();
             };
             return self.remote_full_group(group, query, usable, false, cx);
-        }
-
-        if embedded_in_local {
-            return self.remote_embedded_extensions(&groups, query, cx);
         }
 
         let mut container = div()
@@ -779,169 +774,6 @@ impl SearchPage {
             },
             cx,
         )
-    }
-    /// 嵌在本地曲目列表上方的精简插件扩展区块，展示命中的艺术家、专辑、歌单入口与前 5 首曲目。
-    fn remote_embedded_extensions(
-        &self,
-        groups: &[PluginSearchGroup],
-        query: &str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut section = div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .w_full()
-            .px(px(theme::PAGE_PAD))
-            .pb(px(theme::GAP_LG))
-            .gap(px(theme::GAP_SM))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(theme::GAP_SM))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(theme::GAP_SM))
-                            .child(crate::common::section::eyebrow("Extensions"))
-                            .child(
-                                div()
-                                    .text_size(px(theme::FONT_TITLE))
-                                    .font_weight(theme::WEIGHT_TITLE)
-                                    .child("插件来源"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("search-extensions-expand-all")
-                            .px(px(10.))
-                            .py(px(4.))
-                            .rounded(px(theme::radius_sm()))
-                            .bg(theme::elevated())
-                            .text_size(px(theme::FONT_CAPTION))
-                            .text_color(theme::text_muted())
-                            .cursor_pointer()
-                            .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.scope_tab = SearchScopeTab::AllSources;
-                                this.remote_key = None;
-                                this.scroll.set_offset(point(px(0.), px(0.)));
-                                cx.notify();
-                            }))
-                            .child("查看全部来源"),
-                    ),
-            );
-
-        for group in groups {
-            let partitioned = partition_plugin_items(&group.items, query);
-            let mut block = div().flex().flex_col().gap(px(theme::GAP_XS)).child(
-                div()
-                    .text_size(px(theme::FONT_CAPTION))
-                    .text_color(theme::text_muted())
-                    .child(group.plugin_name.clone()),
-            );
-
-            let highlights: Vec<(RemoteGroupKind, &MediaItem)> = partitioned
-                .artists
-                .iter()
-                .take(2)
-                .map(|item| (RemoteGroupKind::Artist, item))
-                .chain(
-                    partitioned
-                        .albums
-                        .iter()
-                        .take(2)
-                        .map(|item| (RemoteGroupKind::Album, item)),
-                )
-                .chain(
-                    partitioned
-                        .playlists
-                        .iter()
-                        .take(1)
-                        .map(|item| (RemoteGroupKind::Playlist, item)),
-                )
-                .collect();
-
-            if !highlights.is_empty() {
-                let mut chips = div().flex().flex_wrap().gap(px(theme::GAP_SM));
-                for (index, (kind, item)) in highlights.into_iter().enumerate() {
-                    let (radius, glyph, badge) = match kind {
-                        RemoteGroupKind::Artist => (theme::radius_pill(), Glyph::Artist, "艺术家"),
-                        RemoteGroupKind::Album => (theme::radius_sm(), Glyph::Album, "专辑"),
-                        RemoteGroupKind::Playlist => (theme::radius_sm(), Glyph::List, "歌单"),
-                    };
-                    let cover = plugin_page::remote_cover_thumb(
-                        &self.covers,
-                        Some(group.plugin_id.as_str()),
-                        item.cover_url.as_deref(),
-                        26.0,
-                        radius,
-                        glyph,
-                        cx,
-                    );
-                    let pid = group.plugin_id.clone();
-                    let pname = group.plugin_name.clone();
-                    let target = item.clone();
-                    chips = chips.child(
-                        div()
-                            .id(ElementId::Name(SharedString::from(format!(
-                                "search-ext-chip-{}-{index}-{}",
-                                group.plugin_id, item.id
-                            ))))
-                            .flex()
-                            .items_center()
-                            .gap(px(theme::GAP_XS))
-                            .px(px(theme::GAP_SM))
-                            .py(px(4.))
-                            .rounded(px(theme::radius_md()))
-                            .bg(theme::elevated())
-                            .border_1()
-                            .border_color(theme::border())
-                            .cursor_pointer()
-                            .hover(|style| style.bg(theme::hover()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_remote_detail(&pid, &pname, &target, cx);
-                            }))
-                            .child(cover)
-                            .child(
-                                div()
-                                    .max_w(px(160.))
-                                    .truncate()
-                                    .text_size(px(theme::FONT_CAPTION))
-                                    .text_color(theme::text())
-                                    .child(item.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(theme::FONT_MICRO))
-                                    .text_color(theme::text_faint())
-                                    .child(badge),
-                            ),
-                    );
-                }
-                block = block.child(chips);
-            }
-
-            for (index, item) in partitioned.tracks.iter().take(5).enumerate() {
-                block = block.child(self.remote_track_row(
-                    index,
-                    &group.plugin_id,
-                    &group.plugin_name,
-                    item,
-                    self.library.read(cx).now_playing(),
-                    44.0,
-                    true,
-                    32.0,
-                    false,
-                    cx,
-                ));
-            }
-            section = section.child(block);
-        }
-        section.into_any_element()
     }
 }
 

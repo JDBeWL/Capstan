@@ -74,6 +74,19 @@ pub(super) enum SearchScopeTab {
     AllSources,
 }
 
+impl SearchScopeTab {
+    fn remote_target<'a>(
+        self,
+        active_plugin: Option<(&'a str, &'a str)>,
+    ) -> (bool, Option<(&'a str, &'a str)>) {
+        match self {
+            Self::ActiveSource => (false, active_plugin),
+            Self::Local => (false, None),
+            Self::AllSources => (true, None),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct RemoteSearchKey {
     query: String,
@@ -224,6 +237,7 @@ impl SearchPage {
                 this.last_source = next_source;
                 this.scope_tab = SearchScopeTab::ActiveSource;
                 this.remote_key = None;
+                this.remote_task = None;
                 this.remote_results.clear();
                 this.remote_error = None;
                 this.expanded_artists = false;
@@ -305,15 +319,16 @@ impl SearchPage {
     }
 
     pub(super) fn effective_remote_target(&self, cx: &App) -> (bool, Option<(String, String)>) {
-        let active_info = self.shell.read(cx).active_source_info().cloned();
-        match self.scope_tab {
-            SearchScopeTab::Local => (false, None),
-            SearchScopeTab::AllSources => (true, None),
-            SearchScopeTab::ActiveSource => match active_info {
-                Some(info) => (false, Some((info.plugin_id, info.name))),
-                None => (true, None),
-            },
-        }
+        let active_plugin = self
+            .shell
+            .read(cx)
+            .active_source_info()
+            .map(|info| (info.plugin_id.as_str(), info.name.as_str()));
+        let (all_sources, target_plugin) = self.scope_tab.remote_target(active_plugin);
+        (
+            all_sources,
+            target_plugin.map(|(id, name)| (id.to_owned(), name.to_owned())),
+        )
     }
 
     pub(super) fn shows_local_results(&self, cx: &App) -> bool {
@@ -526,6 +541,7 @@ impl SearchPage {
         if self.remote_key.as_ref() == Some(&key) {
             return;
         }
+        self.remote_task = None;
         self.remote_key = Some(key.clone());
         self.remote_results.clear();
         self.remote_cover_ids.clear();

@@ -1,5 +1,5 @@
 //! 本地音频基线，复用解码线程、推送线程和输出环，无需声卡。
-//! cargo run --release -p capstan-audio --example decode_baseline -- <文件> [输出采样率]
+//! `cargo run --release -p capstan-audio --example decode_baseline -- <文件> [输出采样率]`
 //! 选至少 30 秒长的素材。检查欠载补零时，请用没有静音段的素材。
 
 use std::error::Error;
@@ -122,7 +122,7 @@ fn measure_decode(path: &Path) -> BenchResult<(f64, usize)> {
     let mut decoder = TrackDecoder::open(path)?;
     let samples_per_second = decoder.sample_rate() as usize * usize::from(decoder.channels());
     decoder.prefill()?;
-    let mut buffer = [0.0; 16_384];
+    let mut buffer = vec![0.0; 16_384].into_boxed_slice();
     let mut read = 0;
     let mut padded_reads = 0;
     let target = samples_per_second * DECODE_SECONDS;

@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub use gpui::*;
@@ -106,6 +107,12 @@ pub fn apply_theme(
 /// 主题更新后同名文件内容会变，只按路径去重会把旧字体一直留在字体库里。
 type FontFingerprint = (PathBuf, u64, u128);
 static REGISTERED_THEME_FONTS: OnceLock<Mutex<HashSet<FontFingerprint>>> = OnceLock::new();
+static THEME_FONTS_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// 异步注册主题字体后，缓存的文本布局需要重新测量。
+pub(crate) fn theme_fonts_generation() -> u64 {
+    THEME_FONTS_GENERATION.load(Ordering::Relaxed)
+}
 
 fn font_fingerprint(path: &PathBuf) -> Option<FontFingerprint> {
     let metadata = fs::metadata(path).ok()?;
@@ -174,6 +181,7 @@ fn register_theme_fonts(cx: &mut App) {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(fingerprint);
+                    THEME_FONTS_GENERATION.fetch_add(1, Ordering::Relaxed);
                 }
             }
         });

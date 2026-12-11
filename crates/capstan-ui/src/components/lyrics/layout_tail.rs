@@ -170,17 +170,17 @@ impl Render for LyricsView {
         };
 
         self.split = split;
-        self.budget = budget;
         // 高度必须先建好再算偏移。首帧或改宽时，偏移若取旧高度表，滚动会先跳一下再回正。
         let ready = match &self.state {
             Loaded::Ready(lyrics) => Some(Rc::clone(lyrics)),
             _ => None,
         };
         if let Some(lyrics) = &ready
-            && self.ensure_heights(lyrics, budget, self.base)
+            && self.ensure_heights(lyrics, budget, window.text_system())
         {
             // 宽度或歌词变了，旧偏移对应的是另一套像素坐标，直接吸附不补间。
             self.scroll_snap = true;
+            self.refresh_active_row(cx);
         }
 
         let anchor = self.active.unwrap_or(0);
