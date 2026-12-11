@@ -133,6 +133,7 @@ pub struct MixEditor {
     pub(super) drag: Option<DragTarget>,
     pub(super) timeline_bounds: Option<Bounds<Pixels>>,
     pub(super) curve_bounds: Option<Bounds<Pixels>>,
+    playheads: Entity<MixPlayheads>,
     /// 记录最近一次在曲线空白处点击的时间与坐标，用于识别双击新增控制点。
     pub(super) last_curve_click: Option<(Instant, f32, f32)>,
     pub(super) _subs: Vec<Subscription>,
@@ -153,15 +154,17 @@ impl MixEditor {
             |this, _, event: &AnalysisEvent, cx| match event {
                 AnalysisEvent::Ready(id) => this.on_analysis_ready(*id, cx),
                 AnalysisEvent::Hydrated(_) => this.on_analysis_hydrated(cx),
-                AnalysisEvent::Failed(_) => {}
+                AnalysisEvent::Failed(_) | AnalysisEvent::Forgotten(_) => {}
             },
         );
         // 仅在弹窗打开时响应播放进度推进，驱动时间轴与曲线区的实时试听播放头。
         let on_playback = cx.observe(&playback, |this, _, cx| {
             if this.is_open() {
-                cx.notify();
+                this.playheads.update(cx, |_, cx| cx.notify());
             }
         });
+        let editor = cx.weak_entity();
+        let playheads = cx.new(|_| MixPlayheads { editor });
         Self {
             analysis,
             settings,
@@ -177,6 +180,7 @@ impl MixEditor {
             drag: None,
             timeline_bounds: None,
             curve_bounds: None,
+            playheads,
             last_curve_click: None,
             _subs: vec![on_analysis, on_playback],
         }
@@ -184,6 +188,10 @@ impl MixEditor {
 
     pub fn is_open(&self) -> bool {
         self.pair.is_some()
+    }
+
+    pub(crate) fn playhead_layer(&self) -> AnyElement {
+        self.playheads.clone().into_any_element()
     }
 
     /// 打开指定两首曲目的过渡编辑器，若尚未分析则立即投递高优先级分析任务。
@@ -200,6 +208,8 @@ impl MixEditor {
         self.analysis_a = an_a;
         self.analysis_b = an_b;
         self.drag = None;
+        self.timeline_bounds = None;
+        self.curve_bounds = None;
         self.rebuild_plan(cx);
         cx.notify();
     }
@@ -537,4 +547,8 @@ impl MixEditor {
             None
         }
     }
+}
+
+pub(super) struct MixPlayheads {
+    pub(super) editor: WeakEntity<MixEditor>,
 }

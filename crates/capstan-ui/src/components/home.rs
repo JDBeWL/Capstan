@@ -168,7 +168,7 @@ impl HomeView {
                             .is_some_and(|data| data.cover_ids.contains(&id))
                 }
                 // 淘汰很少发生；错过它会让被清掉的封面一直停在占位图。
-                CoverCacheEvent::Evicted => true,
+                CoverCacheEvent::Evicted(_) | CoverCacheEvent::Cleared => true,
             };
             if relevant {
                 cx.notify();

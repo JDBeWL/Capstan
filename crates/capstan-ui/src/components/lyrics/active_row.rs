@@ -494,15 +494,16 @@ impl LyricsView {
         preview: f32,
         wheel: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
-        let anchor = self.active.unwrap_or(0);
-        // 当前句附近这一段必须画，因为当前句由兄弟视图叠在上面，静态列要给它留出等高占位。
-        let (active_first, active_last) = visible_window(self.active, lyrics.lines.len());
-        // 手动浏览时视口可能已经离开当前句很远，把偏移对应的那一段也算进来。
-        let (view_first, view_last) = self.rows_in_view();
-        let first = active_first.min(view_first);
-        let last = active_last.max(view_last);
-        let above: f32 = self.heights[..first].iter().sum();
-        let below: f32 = self.heights[last + 1..].iter().sum();
+        let Some(last_row) = self.row_offsets.len().checked_sub(1) else {
+            return div().size_full().into_any_element();
+        };
+        let anchor = self.active.unwrap_or(0).min(last_row);
+        let (view_first, view_last) = self.rows_in_view().unwrap_or((anchor, anchor));
+        // 缓动和首帧布局各留几行余量，手动翻页时只排布视口附近。
+        let first = view_first.saturating_sub(VISIBLE_ROWS);
+        let last = (view_last + VISIBLE_ROWS).min(last_row);
+        let above = self.row_offsets.top(first);
+        let below = self.row_offsets.top(last_row + 1) - self.row_offsets.top(last + 1);
 
         let mut column = div()
             .relative()
@@ -516,13 +517,8 @@ impl LyricsView {
             .top(px(-self.shown_offset))
             .child(div().flex_none().h(px(above)));
 
-        for (index, line) in lyrics
-            .lines
-            .iter()
-            .enumerate()
-            .skip(first)
-            .take(last + 1 - first)
-        {
+        for (offset, line) in lyrics.lines[first..=last].iter().enumerate() {
+            let index = first + offset;
             // 为兄弟视图预留等高空位；退场时该视图已清空，改由正文静态绘制。
             if self.active == Some(index) {
                 let slot = if let Some(layout) = self.active_layout(index).filter(|_| closing) {
@@ -543,7 +539,9 @@ impl LyricsView {
                     div()
                         .flex_none()
                         .w_full()
-                        .h(px(self.heights[index]))
+                        .h(px(
+                            self.row_offsets.top(index + 1) - self.row_offsets.top(index)
+                        ))
                         .into_any_element()
                 };
                 column = column.child(slot);

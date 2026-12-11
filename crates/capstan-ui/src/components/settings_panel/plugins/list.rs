@@ -10,8 +10,8 @@ use capstan_pkg::PendingPluginInstall;
 use capstan_plugin_api::Permission;
 use capstan_plugin_host::{PluginHostManager, PluginRuntimeState};
 
-use super::{PluginRow, inspect_dir_for, runtime_state_badge, status_pill};
-use crate::common::button::{ButtonKind, TAB_STOP, button_shell, button_shell_on};
+use super::{PluginRow, card_button, inspect_dir_for, runtime_state_badge, status_pill};
+use crate::common::button::{ButtonKind, TAB_STOP, button_shell};
 use crate::components::settings_panel::appearance::{
     block_row, open_theme_dir, section, sub_title,
 };
@@ -268,14 +268,13 @@ fn render_plugin_row(
     if !is_load_error {
         actions = actions
             .child(
-                button_shell_on(
+                card_button(
                     format!("settings-plugin-toggle-{}", row.id),
                     if row.enabled {
                         ButtonKind::Ghost
                     } else {
                         ButtonKind::Secondary
                     },
-                    theme::sunken(),
                 )
                 .when(busy || is_safe_mode, |button| button.opacity(0.55))
                 .on_click(move |_, _, cx| {
@@ -289,10 +288,9 @@ fn render_plugin_row(
                 .child(if row.enabled { "停用" } else { "启用" }),
             )
             .child(
-                button_shell_on(
+                card_button(
                     format!("settings-plugin-config-{}", row.id),
                     ButtonKind::Secondary,
-                    theme::sunken(),
                 )
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();

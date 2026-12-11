@@ -17,7 +17,9 @@ use capstan_plugin_host::PluginHostManager;
 use crate::platform::*;
 
 mod disk;
+mod watch;
 use disk::*;
+pub(crate) use watch::CoverWatch;
 
 /// 缩放档位，即位图长边的像素数。相邻两档差 1.33～1.5 倍，任一档落到槽位后 GPU 最多再缩 1.5 倍。
 const BUCKETS: [u32; 9] = [64, 96, 128, 192, 256, 384, 512, 768, 1024];
@@ -114,14 +116,33 @@ impl CoverKey {
 }
 
 /// 封面缓存的事件。整页 observe 会在每张图解码完成后触发，首页与搜索页改为仅关注自身所需的那几张。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoverCacheEvent {
     Ready(CoverKey),
-    /// 有图被预算淘汰，依赖它的视图要重绘并重新请求。
-    Evicted,
+    Evicted(Vec<CoverKey>),
+    Cleared,
 }
 
 impl EventEmitter<CoverCacheEvent> for CoverCache {}
+
+#[derive(Default)]
+struct EvictedCovers {
+    images: Vec<Arc<RenderImage>>,
+    keys: Vec<CoverKey>,
+}
+
+impl EvictedCovers {
+    fn release(self, cx: &mut Context<CoverCache>) -> bool {
+        if self.images.is_empty() {
+            return false;
+        }
+        for image in self.images {
+            cx.drop_image(image, None);
+        }
+        cx.emit(CoverCacheEvent::Evicted(self.keys));
+        true
+    }
+}
 
 pub struct CoverCache {
     slots: HashMap<CoverKey, Slot>,
@@ -237,7 +258,7 @@ impl CoverCache {
         for image in dropped {
             cx.drop_image(image, None);
         }
-        cx.emit(CoverCacheEvent::Evicted);
+        cx.emit(CoverCacheEvent::Cleared);
         cx.notify();
     }
 
@@ -273,13 +294,7 @@ impl CoverCache {
     pub fn set_budget(&mut self, mem_bytes: usize, disk_bytes: u64, cx: &mut Context<Self>) {
         self.limit = mem_bytes.max(32 * 1024 * 1024);
         set_disk_budget(disk_bytes);
-        let evicted = self.evict();
-        let evicted_any = !evicted.is_empty();
-        for image in evicted {
-            cx.drop_image(image, None);
-        }
-        if evicted_any {
-            cx.emit(CoverCacheEvent::Evicted);
+        if self.evict().release(cx) {
             cx.notify();
         }
     }
@@ -675,18 +690,12 @@ impl CoverCache {
                     // 网络等暂时失败时，不写死成 Missing，冷却后再重试。
                     LoadResult::Transient => {
                         cache.note_transient(key);
-                        Vec::new()
+                        EvictedCovers::default()
                     }
                 };
-                let evicted_any = !evicted.is_empty();
-                for image in evicted {
-                    cx.drop_image(image, None);
-                }
                 cx.emit(CoverCacheEvent::Ready(key));
-                if evicted_any {
-                    cx.emit(CoverCacheEvent::Evicted);
-                }
-                // 仍保留整体通知；列表与侧栏等轻量视图继续 observe，重活由首页与搜索页过滤。
+                evicted.release(cx);
+                // 仍为读取加载状态的观察方保留整体通知。
                 cx.notify();
             })
             .ok();
@@ -702,10 +711,10 @@ impl CoverCache {
     }
 
     /// 存一张解码产物，返回被淘汰的位图供调用方归还显存。`App::drop_image` 要 `&mut App`。
-    fn store_key(&mut self, key: CoverKey, decoded: Option<Decoded>) -> Vec<Arc<RenderImage>> {
+    fn store_key(&mut self, key: CoverKey, decoded: Option<Decoded>) -> EvictedCovers {
         let Some(decoded) = decoded else {
             self.slots.insert(key, Slot::Missing);
-            return Vec::new();
+            return EvictedCovers::default();
         };
         let image = decoded.image();
 
@@ -755,8 +764,8 @@ impl CoverCache {
 
     /// 超预算就从最久没用的开始淘汰，返回被淘汰的位图供调用方归还显存。
     /// 至少留一张。全清空的话下一帧同一格又会重新请求，变成「解码与淘汰」的死循环。
-    fn evict(&mut self) -> Vec<Arc<RenderImage>> {
-        let mut evicted = Vec::new();
+    fn evict(&mut self) -> EvictedCovers {
+        let mut evicted = EvictedCovers::default();
         while self.bytes > self.limit && self.images.len() > 1 {
             let Some(oldest) = self
                 .images
@@ -766,25 +775,28 @@ impl CoverCache {
             else {
                 break;
             };
-            evicted.extend(self.drop_image(oldest));
+            self.drop_image(oldest, &mut evicted);
         }
         evicted
     }
 
     /// 丢一张位图，连带清掉指向它的槽位；否则留下「说是 Ready 却取不到图」的悬空引用。
-    fn drop_image(&mut self, image: ImageId) -> Option<Arc<RenderImage>> {
-        let cached = self.images.remove(&image)?;
+    fn drop_image(&mut self, image: ImageId, evicted: &mut EvictedCovers) {
+        let Some(cached) = self.images.remove(&image) else {
+            return;
+        };
         self.bytes -= cached.bytes;
         self.registry
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&image);
         if let Some(held) = self.holders.remove(&image) {
-            for key in held {
-                self.slots.remove(&key);
+            for key in &held {
+                self.slots.remove(key);
             }
+            evicted.keys.extend(held);
         }
-        Some(cached.image)
+        evicted.images.push(cached.image);
     }
 }
 

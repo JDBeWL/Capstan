@@ -184,11 +184,11 @@ impl Render for LyricsView {
         }
 
         let anchor = self.active.unwrap_or(0);
-        let offset = active_center_from_top(&self.heights, anchor);
+        let offset = self.row_offsets.center(anchor);
         if let Some(manual) = self.manual_offset {
             // 手动浏览期间不做补间，也不跟着换行跑；画面停在用户放下的位置。
             // 改字号、改宽之后高度表会换一套，旧偏移要重新夹一次，否则会停在内容外面。
-            let (min, max) = scroll_bounds(&self.heights);
+            let (min, max) = self.row_offsets.scroll_bounds();
             let manual = manual.clamp(min, max);
             self.manual_offset = Some(manual);
             self.scroll.jump_to(manual);
@@ -203,8 +203,7 @@ impl Render for LyricsView {
         // 滚动缓动由节拍器推进；本帧若刚起一段缓动，就在这里把任务拉起来。
         self.ensure_sweep_clock(cx);
 
-        let has_romaji = self.lyrics().is_some_and(has_romaji);
-        let tools = self.lyrics_tools(has_romaji, window, cx);
+        let tools = self.lyrics_tools(self.has_romaji, window, cx);
         let reduce = cx.reduce_motion();
         let closing = !self.shell.read(cx).shows_lyrics();
         // 滚轮浏览歌词，滚轮向上看更早的句子。手动滚过之后暂停跟随播放，
@@ -214,10 +213,10 @@ impl Render for LyricsView {
                 ScrollDelta::Pixels(delta) => f32::from(delta.y),
                 ScrollDelta::Lines(delta) => delta.y * WHEEL_LINE_HEIGHT,
             };
-            if delta == 0.0 || this.heights.is_empty() {
+            if delta == 0.0 || this.row_offsets.is_empty() {
                 return;
             }
-            let (min, max) = scroll_bounds(&this.heights);
+            let (min, max) = this.row_offsets.scroll_bounds();
             let from = this.manual_offset.unwrap_or(this.shown_offset);
             let next = (from - delta).clamp(min, max);
             if this.manual_offset != Some(next) {

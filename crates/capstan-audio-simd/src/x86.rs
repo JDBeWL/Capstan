@@ -1,188 +1,148 @@
-//! `x86` / `x86_64` 的 PCM 内核，整个 crate 只有这里出现 `unsafe`。
-//! 与标量基准的舍入差别是刻意的。`cvtps` 就近取偶，标量 `.round()` 就近取远，最多差一个最低位。
-//! NaN 必须显式置零。标量的 `as` 给出 0，而 SIMD `min`/`max` 折向另一侧操作数变成满刻度值；饱和值两条路径一致。
+//! The x86 conversions use the default MXCSR rounding mode (nearest, ties to even).
 
 #[cfg(target_arch = "x86")]
 use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-use std::sync::LazyLock;
+use super::{PcmFormat, blocks, write_simd};
 
-/// 向量宽度（样本数）。AVX2 八路，SSE2 四路。
-const AVX2_LANES: usize = 8;
-const SSE2_LANES: usize = 4;
-
-/// 能整块交给 SIMD 的前缀长度，剩下的尾巴由标量补齐。
-pub(super) const fn head_len(len: usize, lanes: usize) -> usize {
-    len / lanes * lanes
+pub(super) fn write(samples: &[f32], format: PcmFormat, out: &mut Vec<u8>) -> bool {
+    let len = samples.len();
+    if len >= 8 && is_x86_feature_detected!("avx2") {
+        let (width, padding, kernel): (_, _, super::Kernel) = match format {
+            PcmFormat::I32 => (8, 0, i32),
+            PcmFormat::I24 => (8, 8, i24),
+            PcmFormat::I16 if len >= 16 => (16, 0, i16),
+            _ => return write_sse2(samples, format, out),
+        };
+        // SAFETY: AVX2 is available and the width and padding match each kernel.
+        unsafe { write_simd(samples, format, out, width, padding, kernel) };
+        return true;
+    }
+    write_sse2(samples, format, out)
 }
 
-pub(super) const fn avx2_lanes() -> usize {
-    AVX2_LANES
+fn write_sse2(samples: &[f32], format: PcmFormat, out: &mut Vec<u8>) -> bool {
+    let (width, kernel): (_, super::Kernel) = match format {
+        PcmFormat::I32 => (4, i32_sse2),
+        PcmFormat::I16 => (8, i16_sse2),
+        _ => return false,
+    };
+    if samples.len() < width || !is_x86_feature_detected!("sse2") {
+        return false;
+    }
+    // SAFETY: SSE2 is available and each kernel writes exactly its block width.
+    unsafe { write_simd(samples, format, out, width, 0, kernel) };
+    true
 }
 
-pub(super) const fn sse2_lanes() -> usize {
-    SSE2_LANES
-}
-
-pub(super) fn avx2_available() -> bool {
-    static AVAILABLE: LazyLock<bool> = LazyLock::new(|| is_x86_feature_detected!("avx2"));
-    *AVAILABLE
-}
-
-pub(super) fn sse2_available() -> bool {
-    static AVAILABLE: LazyLock<bool> = LazyLock::new(|| is_x86_feature_detected!("sse2"));
-    *AVAILABLE
-}
-
-/// 将样本量化为 32 位整数并追加到 `out`。
-/// # Safety
-/// `samples.len()` 必须为 [`AVX2_LANES`] 的整数倍；调用方须确认 CPU 支持 AVX2。
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn i32(samples: &[f32], out: &mut Vec<u8>) {
-    debug_assert_eq!(samples.len() % AVX2_LANES, 0);
+unsafe fn scaled_avx2(src: *const f32, scale: __m256) -> __m256 {
+    let raw = unsafe { _mm256_loadu_ps(src) };
+    let clean = _mm256_andnot_ps(_mm256_cmp_ps::<{ _CMP_UNORD_Q }>(raw, raw), raw);
+    let clamped = _mm256_min_ps(
+        _mm256_max_ps(clean, _mm256_set1_ps(-1.0)),
+        _mm256_set1_ps(1.0),
+    );
+    _mm256_mul_ps(clamped, scale)
+}
 
-    let base = out.len();
-    out.resize(base + samples.len() * 4, 0);
-
-    let negative = _mm256_set1_ps(-1.0);
-    let positive = _mm256_set1_ps(1.0);
-    let scale = _mm256_set1_ps(2_147_483_648.0);
-    let ceiling = _mm256_set1_epi32(i32::MAX);
-
-    // SAFETY: 调用方已确认 CPU 支持 AVX2；`base` 之后是刚 resize 出来的
-    // `samples.len() * 4` 字节，按 8 个采样一轮正好写满，不会越界。
-    unsafe {
-        let dst = out.as_mut_ptr().add(base);
-
-        let mut index = 0;
-        while index < samples.len() {
-            let raw = _mm256_loadu_ps(samples.as_ptr().add(index));
-            // min/max 遇 NaN 会折成满刻度，先置零。
-            let raw = _mm256_andnot_ps(_mm256_cmp_ps::<{ _CMP_UNORD_Q }>(raw, raw), raw);
-            let clamped = _mm256_min_ps(_mm256_max_ps(raw, negative), positive);
-            let scaled = _mm256_mul_ps(clamped, scale);
-            // +1.0 正好算到 2^31，越界时 cvtps 给的是 INT_MIN，必须补成 INT_MAX。
-            let overflow = _mm256_cmp_ps::<{ _CMP_GE_OQ }>(scaled, scale);
+#[target_feature(enable = "avx2")]
+unsafe fn i32(samples: &[f32], dst: *mut u8) {
+    let scale = _mm256_set1_ps(PcmFormat::I32.full_scale());
+    for index in blocks(samples.len(), 8) {
+        unsafe {
+            let scaled = scaled_avx2(samples.as_ptr().add(index), scale);
             let converted = _mm256_cvtps_epi32(scaled);
-            let fixed = _mm256_blendv_epi8(converted, ceiling, _mm256_castps_si256(overflow));
-
-            _mm256_storeu_si256(dst.add(index * 4).cast::<__m256i>(), fixed);
-            index += AVX2_LANES;
+            // +1.0 converts to the overflow sentinel INT_MIN. Flip all bits to get INT_MAX.
+            let overflow = _mm256_cmp_ps::<{ _CMP_GE_OQ }>(scaled, scale);
+            let fixed = _mm256_xor_si256(converted, _mm256_castps_si256(overflow));
+            _mm256_storeu_si256(dst.add(index * 4).cast(), fixed);
         }
     }
 }
 
-/// 将样本量化为 16 位整数并追加到 `out`。
-/// # Safety
-/// `samples.len()` 必须为 [`AVX2_LANES`] 的整数倍；调用方须确认 CPU 支持 AVX2。
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn i16(samples: &[f32], out: &mut Vec<u8>) {
-    debug_assert_eq!(samples.len() % AVX2_LANES, 0);
-
-    let base = out.len();
-    out.resize(base + samples.len() * 2, 0);
-
-    let negative = _mm256_set1_ps(-1.0);
-    let positive = _mm256_set1_ps(1.0);
-    let scale = _mm256_set1_ps(32_768.0);
-
-    // SAFETY: 同 `i32`，每轮写 8 个采样 = 16 字节。
-    unsafe {
-        let dst = out.as_mut_ptr().add(base);
-
-        let mut index = 0;
-        while index < samples.len() {
-            let raw = _mm256_loadu_ps(samples.as_ptr().add(index));
-            // min/max 遇 NaN 会折成满刻度，先置零。
-            let raw = _mm256_andnot_ps(_mm256_cmp_ps::<{ _CMP_UNORD_Q }>(raw, raw), raw);
-            let clamped = _mm256_min_ps(_mm256_max_ps(raw, negative), positive);
-            let converted = _mm256_cvtps_epi32(_mm256_mul_ps(clamped, scale));
-
-            // `packs` 自带饱和，+1.0 算出来的 32768 会落回 32767，与标量的饱和转换一致。
-            // 结果按 128 位通道交错，把两个通道的低 64 位前后拼起来才是有序的 8 个 i16。
-            let packed = _mm256_packs_epi32(converted, converted);
-            let ordered = _mm256_permute4x64_epi64::<0b0000_1000>(packed);
-            _mm_storeu_si128(
-                dst.add(index * 2).cast::<__m128i>(),
-                _mm256_castsi256_si128(ordered),
-            );
-            index += AVX2_LANES;
+unsafe fn i24(samples: &[f32], dst: *mut u8) {
+    let scale = _mm256_set1_ps(PcmFormat::I24.full_scale());
+    let ceiling = _mm256_set1_epi32(8_388_607);
+    // Drop each i32's high byte, leaving 12 bytes in each 128-bit lane.
+    let shuffle = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1,
+    ));
+    let order = _mm256_setr_epi32(0, 1, 2, 4, 5, 6, 3, 7);
+    for index in blocks(samples.len(), 8) {
+        unsafe {
+            let scaled = scaled_avx2(samples.as_ptr().add(index), scale);
+            let converted = _mm256_min_epi32(_mm256_cvtps_epi32(scaled), ceiling);
+            let packed = _mm256_shuffle_epi8(converted, shuffle);
+            let ordered = _mm256_permutevar8x32_epi32(packed, order);
+            // The next block overwrites the extra bytes, or they stay in spare capacity.
+            _mm256_storeu_si256(dst.add(index * 3).cast(), ordered);
         }
     }
 }
 
-/// 将样本量化为 32 位整数并追加到 `out`，作为 AVX2 不可用时的退路。
-/// # Safety
-/// `samples.len()` 必须为 [`SSE2_LANES`] 的整数倍；调用方须确认 CPU 支持 SSE2。
+#[target_feature(enable = "avx2")]
+unsafe fn i16(samples: &[f32], dst: *mut u8) {
+    let scale = _mm256_set1_ps(PcmFormat::I16.full_scale());
+    for index in blocks(samples.len(), 16) {
+        unsafe {
+            let src = samples.as_ptr().add(index);
+            let a = _mm256_cvtps_epi32(scaled_avx2(src, scale));
+            let b = _mm256_cvtps_epi32(scaled_avx2(src.add(8), scale));
+            let packed = _mm256_packs_epi32(a, b);
+            let ordered = _mm256_permute4x64_epi64::<0b11_01_10_00>(packed);
+            _mm256_storeu_si256(dst.add(index * 2).cast(), ordered);
+        }
+    }
+}
+
 #[target_feature(enable = "sse2")]
-pub(super) unsafe fn i32_sse2(samples: &[f32], out: &mut Vec<u8>) {
-    debug_assert_eq!(samples.len() % SSE2_LANES, 0);
+unsafe fn scaled_sse2(src: *const f32, scale: __m128) -> __m128 {
+    let raw = unsafe { _mm_loadu_ps(src) };
+    let clean = _mm_andnot_ps(_mm_cmpunord_ps(raw, raw), raw);
+    let clamped = _mm_min_ps(_mm_max_ps(clean, _mm_set1_ps(-1.0)), _mm_set1_ps(1.0));
+    _mm_mul_ps(clamped, scale)
+}
 
-    let base = out.len();
-    out.resize(base + samples.len() * 4, 0);
-
-    let negative = _mm_set1_ps(-1.0);
-    let positive = _mm_set1_ps(1.0);
-    let scale = _mm_set1_ps(2_147_483_648.0);
-    let ceiling = _mm_set1_epi32(i32::MAX);
-
-    // SAFETY: 调用方已确认 CPU 支持 SSE2；写入区间同 `i32`，每轮 4 个采样 = 16 字节。
-    unsafe {
-        let dst = out.as_mut_ptr().add(base);
-
-        let mut index = 0;
-        while index < samples.len() {
-            let raw = _mm_loadu_ps(samples.as_ptr().add(index));
-            // min/max 遇 NaN 会折成满刻度，先置零。
-            let raw = _mm_andnot_ps(_mm_cmpunord_ps(raw, raw), raw);
-            let clamped = _mm_min_ps(_mm_max_ps(raw, negative), positive);
-            let scaled = _mm_mul_ps(clamped, scale);
+#[target_feature(enable = "sse2")]
+unsafe fn i32_sse2(samples: &[f32], dst: *mut u8) {
+    let scale = _mm_set1_ps(PcmFormat::I32.full_scale());
+    for index in blocks(samples.len(), 4) {
+        unsafe {
+            let scaled = scaled_sse2(samples.as_ptr().add(index), scale);
             let converted = _mm_cvtps_epi32(scaled);
-            // SSE2 没有 blendv，用掩码位运算做选择。
             let overflow = _mm_castps_si128(_mm_cmpge_ps(scaled, scale));
-            let fixed = _mm_or_si128(
-                _mm_and_si128(overflow, ceiling),
-                _mm_andnot_si128(overflow, converted),
-            );
-
-            _mm_storeu_si128(dst.add(index * 4).cast::<__m128i>(), fixed);
-            index += SSE2_LANES;
+            let fixed = _mm_xor_si128(converted, overflow);
+            _mm_storeu_si128(dst.add(index * 4).cast(), fixed);
         }
     }
 }
 
-/// 将样本量化为 16 位整数并追加到 `out`，作为 AVX2 不可用时的退路。
-/// # Safety
-/// `samples.len()` 必须为 [`SSE2_LANES`] 的整数倍；调用方须确认 CPU 支持 SSE2。
 #[target_feature(enable = "sse2")]
-pub(super) unsafe fn i16_sse2(samples: &[f32], out: &mut Vec<u8>) {
-    debug_assert_eq!(samples.len() % SSE2_LANES, 0);
-
-    let base = out.len();
-    out.resize(base + samples.len() * 2, 0);
-
-    let negative = _mm_set1_ps(-1.0);
-    let positive = _mm_set1_ps(1.0);
-    let scale = _mm_set1_ps(32_768.0);
-
-    // SAFETY: 调用方已确认 CPU 支持 SSE2；每轮写 4 个采样 = 8 字节。
-    unsafe {
-        let dst = out.as_mut_ptr().add(base);
-
-        let mut index = 0;
-        while index < samples.len() {
-            let raw = _mm_loadu_ps(samples.as_ptr().add(index));
-            // min/max 遇 NaN 会折成满刻度，先置零。
-            let raw = _mm_andnot_ps(_mm_cmpunord_ps(raw, raw), raw);
-            let clamped = _mm_min_ps(_mm_max_ps(raw, negative), positive);
-            let converted = _mm_cvtps_epi32(_mm_mul_ps(clamped, scale));
-
-            // packs 自带饱和。8 个 i16 里前 4 个就是结果，低 64 位直接存。
-            let packed = _mm_packs_epi32(converted, converted);
-            _mm_storel_epi64(dst.add(index * 2).cast::<__m128i>(), packed);
-            index += SSE2_LANES;
+unsafe fn i16_sse2(samples: &[f32], dst: *mut u8) {
+    let scale = _mm_set1_ps(PcmFormat::I16.full_scale());
+    for index in blocks(samples.len(), 8) {
+        unsafe {
+            let src = samples.as_ptr().add(index);
+            let a = _mm_cvtps_epi32(scaled_sse2(src, scale));
+            let b = _mm_cvtps_epi32(scaled_sse2(src.add(4), scale));
+            _mm_storeu_si128(dst.add(index * 2).cast(), _mm_packs_epi32(a, b));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse2_matches_scalar_even_when_avx2_is_available() {
+        if !is_x86_feature_detected!("sse2") {
+            return;
+        }
+        super::super::tests::check_integer_kernels(write_sse2, &[PcmFormat::I16, PcmFormat::I32]);
     }
 }

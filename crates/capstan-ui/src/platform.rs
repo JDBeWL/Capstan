@@ -54,6 +54,12 @@ pub fn application() -> Application {
     gpui_platform::application()
 }
 
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) fn native_test_text_system() -> WindowTextSystem {
+    let platform = gpui_platform::current_platform(false);
+    WindowTextSystem::new(std::sync::Arc::new(TextSystem::new(platform.text_system())))
+}
+
 /// 内嵌的 Saira 静态切字。100%、112% 与 125% 三种宽度，各带常用字重。
 /// gpui 没有 `font-stretch`，宽度只能在字体文件里切好，再用不同族名选用。
 const UI_FONTS: [&[u8]; 8] = [

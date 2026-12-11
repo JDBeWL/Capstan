@@ -130,6 +130,7 @@ pub struct LyricsView {
     pub(super) playback_id: Option<capstan_core::TrackId>,
     pub(super) origin: Option<LyricOrigin>,
     pub(super) show_romaji: bool,
+    pub(super) has_romaji: bool,
     /// 当前行与当前字。只在它们变化时 `notify`，把跟随进度的重绘压到每句每字一次。
     pub(super) active: Option<usize>,
     pub(super) word: Option<usize>,
@@ -141,11 +142,9 @@ pub struct LyricsView {
     pub(super) idle_layouts: Vec<LyricRowLayout>,
     /// 当前句的大字号布局，正文占位与逐字绘制共用。
     active_layout: Option<(usize, LyricRowLayout)>,
-    pub(super) idle_heights: Vec<f32>,
-    /// 实际排布高度，在 `idle_heights` 副本中替换当前行的高度。
-    pub(super) heights: Vec<f32>,
+    pub(super) row_offsets: RowOffsets,
     layout_key: Option<LyricsLayoutKey>,
-    /// `heights` 尚未按当前 `active` 重建。换行、换歌词、改宽都会置位。
+    /// 当前句的大字号布局尚未更新。
     pub(super) heights_stale: bool,
     /// 列的滚动位置。换行时缓动过去，暂停时仍会走完。
     pub(super) scroll: Scroll,
@@ -451,12 +450,12 @@ impl LyricsView {
             playback_id: None,
             origin,
             show_romaji,
+            has_romaji: false,
             active: None,
             word: None,
             sweep_clock: None,
             sweep_live: false,
-            heights: Vec::new(),
-            idle_heights: Vec::new(),
+            row_offsets: RowOffsets::default(),
             idle_layouts: Vec::new(),
             active_layout: None,
             layout_key: None,
@@ -579,20 +578,14 @@ impl LyricsView {
     }
 
     /// 当前偏移下真正落在正文框里的行范围，供手动浏览时扩大绘制窗口。
-    /// 首帧还没有正文矩形，返回空范围（`first > last`），由当前句附近那一段兜底。
-    pub(super) fn rows_in_view(&self) -> (usize, usize) {
-        let Some(body) = self.body_rect.get() else {
-            return (usize::MAX, 0);
-        };
-        if self.heights.is_empty() {
-            return (usize::MAX, 0);
-        }
+    /// 首帧还没有正文矩形，由当前句附近的行兜底。
+    pub(super) fn rows_in_view(&self) -> Option<(usize, usize)> {
+        let body = self.body_rect.get()?;
         // 列顶 = 正文框中线 - 偏移，所以内容坐标 [偏移 - 半高, 偏移 + 半高] 就是可见带。
         let half = f32::from(body.size.height) / 2.0;
-        rows_in_band(
-            &self.heights,
-            self.shown_offset - half,
-            self.shown_offset + half,
+        Some(
+            self.row_offsets
+                .rows_in_band(self.shown_offset - half, self.shown_offset + half),
         )
     }
 
@@ -648,6 +641,7 @@ impl LyricsView {
         };
         let rebuilt = self.layout_key.as_ref() != Some(&key);
         if rebuilt {
+            self.has_romaji = has_romaji(lyrics);
             self.idle_layouts = lyrics
                 .lines
                 .iter()
@@ -655,22 +649,23 @@ impl LyricsView {
                     LyricRowLayout::new(line, false, budget, self.base, self.show_romaji, system)
                 })
                 .collect();
-            self.idle_heights.clear();
-            self.idle_heights
-                .extend(self.idle_layouts.iter().map(|layout| layout.height));
+            self.row_offsets
+                .rebuild(self.idle_layouts.iter().map(|layout| layout.height));
             self.layout_key = Some(key);
             self.heights_stale = true;
         }
         if self.heights_stale {
-            self.heights.clear();
-            self.heights.extend_from_slice(&self.idle_heights);
             self.active_layout = self.active.and_then(|index| {
                 let line = lyrics.lines.get(index)?;
                 let layout =
                     LyricRowLayout::new(line, true, budget, self.base, self.show_romaji, system);
-                self.heights[index] = layout.height;
                 Some((index, layout))
             });
+            self.row_offsets.set_active(
+                self.active_layout
+                    .as_ref()
+                    .map(|(index, layout)| (*index, layout.height)),
+            );
             self.heights_stale = false;
         }
         rebuilt
@@ -686,8 +681,8 @@ impl LyricsView {
     pub(super) fn forget_lyrics(&mut self, cx: &mut Context<Self>) {
         self.active = None;
         self.word = None;
-        self.idle_heights.clear();
-        self.heights.clear();
+        self.has_romaji = false;
+        self.row_offsets.rebuild([]);
         self.idle_layouts.clear();
         self.active_layout = None;
         self.layout_key = None;

@@ -7,7 +7,7 @@ use capstan_core::{AlbumGroup, ArtistGroup, TrackId, format_duration};
 
 use crate::common::thousands;
 use crate::components::{artist_links::artist_links, library_tabs::library_tabs};
-use crate::cover::CoverCache;
+use crate::cover::{CoverCache, CoverWatch};
 use crate::entities::LibraryEntity;
 use crate::platform::*;
 use crate::shell::{CARD_MAX_W, NavSection, ShellEntity};
@@ -27,6 +27,7 @@ const CARD_BODY_H: f32 = 90.0;
 struct RowCtx<'a> {
     library: &'a Entity<LibraryEntity>,
     covers: &'a Entity<CoverCache>,
+    cover_watch: &'a CoverWatch,
     grid: &'a WeakEntity<AlbumGrid>,
     /// 由 `ShellEntity::grid_card_width()` 推出，全网格共用一个值。
     cover_h: f32,
@@ -112,6 +113,7 @@ pub struct AlbumGrid {
     library: Entity<LibraryEntity>,
     shell: Entity<ShellEntity>,
     covers: Entity<CoverCache>,
+    cover_watch: CoverWatch,
     /// 网格行的派生缓存。失效键只需分区、列数、分组代次三个。卡片内容只由分组结果决定。
     rows_cache: Option<RowsCache>,
     /// 滚动偏移。句柄不挂时 `uniform_list` 每次从头算，进专辑再返回会跳回开头。
@@ -136,13 +138,15 @@ impl AlbumGrid {
         cx: &mut Context<Self>,
     ) -> Self {
         let observe_shell = cx.observe(&shell, |_, _, cx| cx.notify());
-        let observe_covers = cx.observe(&covers, |_, _, cx| cx.notify());
+        let cover_watch = CoverWatch::default();
+        let observe_covers = cover_watch.subscribe(&covers, cx);
         let change_subs = LibraryEntity::change_subscriptions(&library, cx);
 
         Self {
             library,
             shell,
             covers,
+            cover_watch,
             rows_cache: None,
             scroll: UniformListScrollHandle::default(),
             _subs: {
@@ -199,7 +203,8 @@ impl AlbumGrid {
 }
 
 impl Render for AlbumGrid {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.cover_watch.begin(window);
         let section = self.shell.read(cx).nav_section();
         let rows = self.rows(cx);
         let row_count = rows.len();
@@ -237,6 +242,7 @@ impl Render for AlbumGrid {
 
         let library = self.library.clone();
         let covers = self.covers.clone();
+        let cover_watch = self.cover_watch.clone();
         let grid = cx.weak_entity();
 
         let list = uniform_list("album-grid", row_count, move |range, _window, cx| {
@@ -251,6 +257,7 @@ impl Render for AlbumGrid {
                         RowCtx {
                             library: &library,
                             covers: &covers,
+                            cover_watch: &cover_watch,
                             grid: &grid,
                             cover_h,
                             cx,
@@ -360,6 +367,7 @@ fn grid_row(index: usize, cards: &[Card], columns: usize, ctx: RowCtx<'_>) -> An
     let RowCtx {
         library,
         covers,
+        cover_watch,
         grid,
         cover_h,
         cx,
@@ -377,7 +385,15 @@ fn grid_row(index: usize, cards: &[Card], columns: usize, ctx: RowCtx<'_>) -> An
 
     let filled = cards.len();
     for card in cards {
-        row = row.child(card_item(card, library, covers, grid, cover_h, cx));
+        row = row.child(card_item(
+            card,
+            library,
+            covers,
+            cover_watch,
+            grid,
+            cover_h,
+            cx,
+        ));
     }
 
     // 末行不满时补占位，否则剩下的 `flex_1` 会被拉宽成一行巨幅封面。
@@ -406,6 +422,7 @@ fn card_item(
     card: &Card,
     library: &Entity<LibraryEntity>,
     covers: &Entity<CoverCache>,
+    cover_watch: &CoverWatch,
     grid: &WeakEntity<AlbumGrid>,
     cover_h: f32,
     cx: &mut App,
@@ -460,6 +477,7 @@ fn card_item(
                 .flex()
                 .justify_center()
                 .child(cover)
+                .child(cover_watch.track(track_id))
                 .child(crate::common::ornament::cut_tl(12., theme::bg()))
                 .child(super::card_play_button(
                     ("card-play", track_id.0),

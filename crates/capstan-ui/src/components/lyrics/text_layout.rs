@@ -224,19 +224,17 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_lyric_layout_reuses_wrapped_text_and_timed_geometry() {
-        use std::sync::Arc;
         use std::time::Duration;
 
         use capstan_core::{LyricLine, LyricWord};
 
         use super::{LyricOriginal, LyricRowLayout};
         use crate::components::lyrics::{PILL_PAD_Y, ROW_GAP};
-        use crate::platform::{TextSystem, WindowTextSystem};
+        use crate::platform::native_test_text_system;
         use crate::settings::LyricSize;
         use crate::theme::GAP_LG;
 
-        let platform = gpui_platform::current_platform(false);
-        let system = WindowTextSystem::new(Arc::new(TextSystem::new(platform.text_system())));
+        let system = native_test_text_system();
         let line = LyricLine {
             start: Duration::ZERO,
             end: Duration::from_secs(4),

@@ -17,7 +17,7 @@ pub struct IconButton {
     enabled: bool,
     label: Option<&'static str>,
     /// 悬停擦入进度；`None` 表示该按钮不参与动效，即调用方未提供 window。
-    hover: Option<f32>,
+    hover: Option<(f32, EntityId)>,
     on_click: Option<ClickHandler>,
 }
 
@@ -72,7 +72,10 @@ impl IconButton {
 
     /// 采样悬停进度，按主题的 `hover_effect` 擦入或淡入。必须在渲染期调用。
     pub fn hover_progress(mut self, window: &mut Window, cx: &mut App) -> Self {
-        self.hover = Some(crate::common::hover::progress(self.id.clone(), window, cx));
+        self.hover = Some((
+            crate::common::hover::progress(self.id.clone(), window, cx),
+            window.current_view(),
+        ));
         self
     }
 
@@ -123,7 +126,6 @@ impl IconButton {
         let hover_id = id.clone();
         let shittim = theme::is_textured();
         let instant = theme::hover_is_instant();
-        let has_hover = hover.is_some();
 
         let mut element = div()
             .id(id)
@@ -135,7 +137,7 @@ impl IconButton {
             .justify_center()
             .text_color(effective_color);
 
-        if let Some(progress) = hover
+        if let Some((progress, _)) = hover
             && !instant
         {
             let radius = if theme::is_industrial() {
@@ -160,8 +162,10 @@ impl IconButton {
 
         if enabled {
             element = element.cursor_pointer();
-            if has_hover && !instant {
-                element = element.on_hover(crate::common::hover::bind(hover_id));
+            if let Some((_, owner)) = hover
+                && !instant
+            {
+                element = element.on_hover(crate::common::hover::bind(hover_id, owner));
             }
             element = element
                 .hover(move |style| {
@@ -298,13 +302,13 @@ pub fn button_shell_animated(
 ) -> Stateful<Div> {
     let id = id.into();
     let hover = crate::common::hover::progress(id.clone(), window, cx);
-    button_shell_with_hover(id, kind, Some(hover), theme::bg())
+    button_shell_with_hover(id, kind, Some((hover, window.current_view())), theme::bg())
 }
 
 fn button_shell_with_hover(
     id: impl Into<ElementId>,
     kind: ButtonKind,
-    hover: Option<f32>,
+    hover: Option<(f32, EntityId)>,
     backdrop: Rgba,
 ) -> Stateful<Div> {
     if theme::is_textured() {
@@ -337,10 +341,10 @@ fn button_shell_with_hover(
         .role(Role::Button);
 
     shell = match hover {
-        Some(progress) => {
+        Some((progress, owner)) => {
             let radius = if plain { theme::radius_sm() } else { 0.0 };
             shell
-                .on_hover(crate::common::hover::bind(id))
+                .on_hover(crate::common::hover::bind(id, owner))
                 .hover(move |style| style.text_color(hover_color))
                 .child(crate::common::hover::fill(progress, hover_fill, radius))
         }
@@ -363,10 +367,9 @@ fn button_shell_with_hover(
 fn shittim_button_shell(
     id: impl Into<ElementId>,
     kind: ButtonKind,
-    hover: Option<f32>,
+    hover: Option<(f32, EntityId)>,
 ) -> Stateful<Div> {
     let id = id.into();
-    let instant = theme::hover_is_instant() || hover.is_none();
     let (bg, fg, border, press_edge, hover_fill, hover_text) = match kind {
         ButtonKind::Primary => (
             theme::accent(),
@@ -434,18 +437,19 @@ fn shittim_button_shell(
         shell = shell.border_1().border_color(theme::transparent());
     }
 
-    if instant {
-        shell.hover(move |style| style.bg(hover_fill).text_color(hover_text))
-    } else {
-        let progress = hover.unwrap_or(0.0);
+    if let Some((progress, owner)) = hover
+        && !theme::hover_is_instant()
+    {
         shell
-            .on_hover(crate::common::hover::bind(id))
+            .on_hover(crate::common::hover::bind(id, owner))
             .hover(move |style| style.text_color(hover_text))
             .child(crate::common::hover::fill(
                 progress,
                 hover_fill,
                 theme::radius_controls(),
             ))
+    } else {
+        shell.hover(move |style| style.bg(hover_fill).text_color(hover_text))
     }
 }
 

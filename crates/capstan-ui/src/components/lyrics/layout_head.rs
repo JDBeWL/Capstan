@@ -59,13 +59,84 @@ pub(super) fn has_romaji(lyrics: &Lyrics) -> bool {
     })
 }
 
-/// 计算当前行中心到列顶部的距离，用于从中线锚点定位长歌词列。
-pub(super) fn active_center_from_top(heights: &[f32], active: usize) -> f32 {
-    let Some(last) = heights.len().checked_sub(1) else {
-        return 0.0;
-    };
-    let active = active.min(last);
-    heights[..active].iter().sum::<f32>() + heights[active] / 2.0
+/// 邻行的累计高度只在重新排版时构建。换句时只记录新当前句增加的高度。
+#[derive(Default)]
+pub(super) struct RowOffsets {
+    edges: Vec<f32>,
+    active: Option<(usize, f32)>,
+}
+
+impl RowOffsets {
+    pub(super) fn rebuild(&mut self, heights: impl IntoIterator<Item = f32>) {
+        self.edges.clear();
+        self.edges.push(0.0);
+        self.edges
+            .extend(heights.into_iter().scan(0.0, |top, height| {
+                *top += height;
+                Some(*top)
+            }));
+        self.active = None;
+    }
+
+    pub(super) fn set_active(&mut self, row: Option<(usize, f32)>) {
+        self.active = row
+            .map(|(index, height)| (index, height - (self.edges[index + 1] - self.edges[index])));
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.edges.len().saturating_sub(1)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(super) fn top(&self, index: usize) -> f32 {
+        self.edges[index]
+            + self
+                .active
+                .filter(|(row, _)| *row < index)
+                .map_or(0.0, |(_, delta)| delta)
+    }
+
+    pub(super) fn center(&self, index: usize) -> f32 {
+        self.len().checked_sub(1).map_or(0.0, |last| {
+            let index = index.min(last);
+            f32::midpoint(self.top(index), self.top(index + 1))
+        })
+    }
+
+    pub(super) fn scroll_bounds(&self) -> (f32, f32) {
+        (0.0, self.center(self.len().saturating_sub(1)))
+    }
+
+    /// 内容坐标带所覆盖的首尾行。落在边界上但没有露出的行不算在内。
+    pub(super) fn rows_in_band(&self, top: f32, bottom: f32) -> (usize, usize) {
+        let last = self.len().saturating_sub(1);
+        let first = self
+            .partition(|edge| edge <= top)
+            .saturating_sub(1)
+            .min(last);
+        let end = self
+            .partition(|edge| edge < bottom)
+            .saturating_sub(1)
+            .min(last);
+        (first, end.max(first))
+    }
+
+    fn partition(&self, before: impl Fn(f32) -> bool) -> usize {
+        if let Some((row, delta)) = self.active {
+            let (leading, trailing) = self.edges.split_at(row + 1);
+            let first = leading.partition_point(|edge| before(*edge));
+            if first == leading.len() {
+                first + trailing.partition_point(|edge| before(*edge + delta))
+            } else {
+                first
+            }
+        } else {
+            self.edges.partition_point(|edge| before(*edge))
+        }
+    }
 }
 
 /// 将采样率格式化为千赫，不能整除 1000 时保留一位小数。

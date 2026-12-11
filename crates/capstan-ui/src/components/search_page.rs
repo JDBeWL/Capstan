@@ -263,7 +263,7 @@ impl SearchPage {
                         .is_some_and(|cache| cache.cover_ids.contains(&id))
                         || this.remote_cover_ids.contains(&id)
                 }
-                CoverCacheEvent::Evicted => true,
+                CoverCacheEvent::Evicted(_) | CoverCacheEvent::Cleared => true,
             };
             if relevant {
                 cx.notify();

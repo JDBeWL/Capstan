@@ -4,6 +4,7 @@ use super::*;
 
 impl Render for TrackList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.cover_watch.begin(window);
         // 查询、作用域、删除曲目都会让可见投影换代；只有这时才需要清掉看不见的勾选。
         let generation = self.library.read(cx).visible_generation();
         let content_revision = self.library.read(cx).content_revision();
@@ -226,6 +227,7 @@ impl Render for TrackList {
             let track_cache = Rc::clone(&track_cache);
             let library = self.library.clone();
             let covers = self.covers.clone();
+            let cover_watch = self.cover_watch.clone();
             let analysis = self.analysis.clone();
             let shell = self.shell.clone();
             let search_page = self.search_page.clone();
@@ -236,11 +238,16 @@ impl Render for TrackList {
             let scope_label = scope.clone();
             let page_body = list(page.clone(), move |ix, window, cx| {
                 if ix == 0 {
-                    let mut header = div().flex_none().flex().flex_col().w_full();
+                    let mut header = div().relative().flex_none().flex().flex_col().w_full();
                     match &head {
                         PageHead::Search => header = header.child(search_page.clone()),
                         PageHead::Scope(_) => {
                             if let Some(info) = hero.as_ref() {
+                                if let Some(path) = info.cover_file.as_deref() {
+                                    header = header.child(cover_watch.file(path));
+                                } else if let Some(id) = info.cover_id {
+                                    header = header.child(cover_watch.track(id));
+                                }
                                 // 多选开关进头图的「更多操作」菜单，不再单独占一行。
                                 let multi_select = (count > 0).then(|| detail::MultiSelectAction {
                                     selecting,
@@ -314,6 +321,7 @@ impl Render for TrackList {
                     &library,
                     &list_weak,
                     &covers,
+                    &cover_watch,
                     &analysis,
                     motion,
                     enter,
@@ -376,6 +384,7 @@ impl Render for TrackList {
         } else {
             let library = self.library.clone();
             let covers = self.covers.clone();
+            let cover_watch = self.cover_watch.clone();
             let analysis = self.analysis.clone();
             let list = Self::weak(cx);
             let track_cache = Rc::clone(&track_cache);
@@ -400,6 +409,7 @@ impl Render for TrackList {
                             &library,
                             &list,
                             &covers,
+                            &cover_watch,
                             &analysis,
                             motion,
                             enter,

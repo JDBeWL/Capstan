@@ -295,18 +295,25 @@ fn queue_cursor_points_at_the_first_track_before_anything_plays() {
 fn revision_advances_on_queue_mutations_not_on_label_refresh() {
     let mut p = playlist(3);
     let after_push = p.revision();
+    let order_after_push = p.queue_state().order_revision();
     assert_eq!(p.push([track(0)]), 0, "同 id 是替换，不是新增");
     assert_eq!(p.revision(), after_push, "只刷新标签不该让行模型失效");
 
     assert!(p.jump_to(track(2).id));
     let after_jump = p.revision();
     assert_ne!(after_jump, after_push, "换当前曲要重建行模型");
+    assert_eq!(
+        p.queue_state().order_revision(),
+        order_after_push,
+        "游标移动仍沿用原有播放顺序"
+    );
 
     assert_eq!(p.next(), Advance::Stop);
     assert_eq!(p.revision(), after_jump, "游标已经在末尾，再前进是空操作");
 
     p.remove(track(1).id);
     assert_ne!(p.revision(), after_jump, "删歌改变了队列成分");
+    assert_ne!(p.queue_state().order_revision(), order_after_push);
 }
 
 /// 队列定下来之后推进只在队列里走，走到头就停，不滑进整库的下一首。

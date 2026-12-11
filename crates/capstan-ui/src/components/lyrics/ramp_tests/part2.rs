@@ -1,5 +1,11 @@
 use super::*;
 
+fn active_center_from_top(heights: &[f32], index: usize) -> f32 {
+    let mut offsets = RowOffsets::default();
+    offsets.rebuild(heights.iter().copied());
+    offsets.center(index)
+}
+
 /// 手动浏览有 3 秒保质期，期内换行不抢画面，过期后换行就交还跟随。
 #[test]
 fn 手动浏览过三秒后换行就重新跟随() {

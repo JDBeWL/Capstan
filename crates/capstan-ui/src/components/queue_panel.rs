@@ -1,6 +1,7 @@
 //! 右侧面板的「队列」页签，显示真实播放顺序 `Playlist::order`，随机模式下与曲库顺序完全不同。
 //! 这里不参与搜索也不增删曲目，顺序只由播放模式决定。
 
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -9,8 +10,8 @@ use capstan_plugin_host::PluginHostManager;
 
 use crate::common::thousands;
 use crate::common::toast::ToastEntity;
-use crate::cover::CoverCache;
-use crate::entities::{AnalysisEntity, LibraryEntity};
+use crate::cover::{CoverCache, CoverWatch};
+use crate::entities::{AnalysisEntity, AnalysisEvent, LibraryEntity};
 use crate::icon::{Glyph, icon, icon_inherit};
 use crate::platform::*;
 use crate::shell::ShellEntity;
@@ -43,12 +44,14 @@ pub struct QueuePanel {
     shell: Entity<ShellEntity>,
     /// 行首封面。解码完成时会 notify，这一栏跟着重绘。
     covers: Entity<CoverCache>,
+    cover_watch: CoverWatch,
     analysis: Entity<AnalysisEntity>,
     toast: Entity<ToastEntity>,
     plugin_host: Option<Arc<PluginHostManager>>,
     _shell_sub: Subscription,
     _covers_sub: Subscription,
     _analysis_sub: Subscription,
+    _analysis_changes: Subscription,
     _queue_sub: Option<Subscription>,
     _change_subs: Vec<Subscription>,
     scroll: ListState,
@@ -59,6 +62,7 @@ pub struct QueuePanel {
     rows: QueueRows,
     /// 行模型对应的队列代次、游标、当前曲；任一变化才重建。
     rows_key: Option<QueueKey>,
+    analyzed: QueueAnalysisCount,
 }
 
 impl EventEmitter<QueuePanelEvent> for QueuePanel {}
@@ -80,6 +84,9 @@ impl QueuePanel {
             cx.subscribe(&signal, |this, _, _, cx| {
                 let library = this.library.clone();
                 this.anchor(&library, cx);
+                if this.analyzed.revision.is_some() {
+                    this.sync_analysis_count(cx);
+                }
                 cx.notify();
             })
         });
@@ -87,25 +94,53 @@ impl QueuePanel {
         // 浮层开关仅改变面板外观（关闭键显隐），但面板实体并非每次根视图重绘都会重渲染，
         // 需自行订阅外壳。
         let shell_sub = cx.observe(&shell, |_, _, cx| cx.notify());
-        // 封面是异步解码的，落地时这一栏要重绘一次，否则行首一直挂着占位图。
-        let covers_sub = cx.observe(&covers, |_, _, cx| cx.notify());
+        let cover_watch = CoverWatch::default();
+        let covers_sub = cover_watch.subscribe(&covers, cx);
         let analysis_sub = cx.observe(&analysis, |_, _, cx| cx.notify());
+        let analysis_changes = cx.subscribe(&analysis, |this, analysis, event, cx| {
+            let analysis = analysis.read(cx);
+            let mut update = |id| this.analyzed.update(id, analysis.is_analyzed(id));
+            match event {
+                AnalysisEvent::Ready(id) => update(*id),
+                AnalysisEvent::Hydrated(bpms) => bpms.iter().for_each(|&(id, _)| update(id)),
+                AnalysisEvent::Forgotten(ids) => ids.iter().copied().for_each(update),
+                AnalysisEvent::Failed(_) => {}
+            }
+        });
         Self {
             library,
             shell,
             covers,
+            cover_watch,
             analysis,
             toast,
             plugin_host,
             _shell_sub: shell_sub,
             _covers_sub: covers_sub,
             _analysis_sub: analysis_sub,
+            _analysis_changes: analysis_changes,
             _queue_sub: queue_sub,
             _change_subs: change_subs,
             scroll: ListState::new(0, ListAlignment::Top, px(ROW_H * 4.0)),
             last_anchored: None,
             rows: QueueRows::default(),
             rows_key: None,
+            analyzed: QueueAnalysisCount::default(),
+        }
+    }
+
+    fn sync_analysis_count(&mut self, cx: &App) {
+        let library = self.library.read(cx);
+        if library.is_remote_queue_active() || library.order_mode() != OrderMode::SmartMix {
+            return;
+        }
+        let playlist = library.playlist();
+        // 启动恢复会替换整个 Playlist，新队列的 revision 可能和读取期间的队列相同。
+        let revision = (playlist.queue_state().order_revision(), library.loading());
+        if self.analyzed.revision != Some(revision) {
+            let analysis = self.analysis.read(cx);
+            self.analyzed
+                .rebuild(revision, playlist.order(), |id| analysis.is_analyzed(id));
         }
     }
 
@@ -176,6 +211,45 @@ impl QueuePanel {
         self.sync_rows(cx);
         if let Some(row) = self.rows.current_row {
             self.scroll.scroll_to_reveal_item(row);
+        }
+    }
+}
+
+#[derive(Default)]
+struct QueueAnalysisCount {
+    revision: Option<(u64, bool)>,
+    // 同一首曲目可在队列里出现多次，每个位置都应计入摘要。
+    tracks: HashMap<TrackId, (usize, bool)>,
+    ready: usize,
+}
+
+impl QueueAnalysisCount {
+    fn rebuild(
+        &mut self,
+        revision: (u64, bool),
+        order: &[TrackId],
+        is_ready: impl Fn(TrackId) -> bool,
+    ) {
+        self.tracks.clear();
+        self.ready = 0;
+        for &id in order {
+            let (count, ready) = self.tracks.entry(id).or_insert_with(|| (0, is_ready(id)));
+            *count += 1;
+            self.ready += usize::from(*ready);
+        }
+        self.revision = Some(revision);
+    }
+
+    fn update(&mut self, id: TrackId, ready: bool) {
+        if let Some((count, previous)) = self.tracks.get_mut(&id)
+            && *previous != ready
+        {
+            if ready {
+                self.ready += *count;
+            } else {
+                self.ready -= *count;
+            }
+            *previous = ready;
         }
     }
 }

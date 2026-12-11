@@ -13,12 +13,30 @@ use capstan_plugin_api::ui::Block;
 use capstan_plugin_api::{Permission, SettingSchema, SourceStatus};
 use capstan_plugin_host::{PluginConfig, PluginHostManager, PluginRuntimeState, PluginSummary};
 
+use crate::common::button::{ButtonKind, button_shell_on};
 use crate::platform::*;
 use crate::theme;
 
 pub(super) use list::plugins_section;
 
 pub(super) const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn card_button(id: impl Into<ElementId>, kind: ButtonKind) -> Stateful<Div> {
+    let backdrop = theme::sunken();
+    if !theme::is_industrial() {
+        return button_shell_on(id, kind, backdrop);
+    }
+
+    match kind {
+        ButtonKind::Secondary => {
+            button_shell_on(id, kind, backdrop).bg(backdrop.blend(theme::text().opacity(0.22)))
+        }
+        ButtonKind::Ghost => {
+            button_shell_on(id, ButtonKind::Outline, backdrop).border_color(theme::text_faint())
+        }
+        ButtonKind::Primary | ButtonKind::Outline => button_shell_on(id, kind, backdrop),
+    }
+}
 
 /// 拖入设置页的本地路径分类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

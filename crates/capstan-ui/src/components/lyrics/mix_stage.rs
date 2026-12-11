@@ -342,58 +342,8 @@ pub(super) fn notice(
         })
 }
 
-/// 可见窗口的上下行数，限制单帧渲染量。
+/// 可见窗口上下保留的额外行数，覆盖缓动和布局变化。
 pub(super) const VISIBLE_ROWS: usize = 8;
-
-/// 当前句上下各 `VISIBLE_ROWS` 行的闭区间。没有当前句时从第一行起算。
-pub(super) fn visible_window(active: Option<usize>, total: usize) -> (usize, usize) {
-    let Some(last_line) = total.checked_sub(1) else {
-        return (0, 0);
-    };
-    let anchor = active.unwrap_or(0).min(last_line);
-    (
-        anchor.saturating_sub(VISIBLE_ROWS),
-        (anchor + VISIBLE_ROWS).min(last_line),
-    )
-}
-
-/// 计算行顶边相对中线锚点的距离，含滚动偏移。
-/// 正文与当前句共用高度表，确保两者定位逐像素一致。
-pub(super) fn row_top(heights: &[f32], offset: f32, index: usize) -> f32 {
-    heights[..index].iter().sum::<f32>() - offset
-}
-
-/// 内容坐标 `band_top..band_bottom` 覆盖到的行范围，闭区间。
-/// 偏移始终在内容范围内，所以至少能命中一行；高度表为空时返回 `(0, 0)`。
-pub(super) fn rows_in_band(heights: &[f32], band_top: f32, band_bottom: f32) -> (usize, usize) {
-    let Some(last_index) = heights.len().checked_sub(1) else {
-        return (0, 0);
-    };
-    let mut first = None;
-    let mut last = last_index;
-    let mut top = 0.0;
-    for (index, height) in heights.iter().enumerate() {
-        let bottom = top + height;
-        if bottom > band_top && top < band_bottom {
-            first.get_or_insert(index);
-            last = index;
-        }
-        top = bottom;
-        if top > band_bottom {
-            break;
-        }
-    }
-    (first.unwrap_or(last_index), last)
-}
-
-/// 手动滚动的可用范围是首行居中到末行居中。再往外没有内容可看。
-pub(super) fn scroll_bounds(heights: &[f32]) -> (f32, f32) {
-    let Some(last) = heights.last() else {
-        return (0.0, 0.0);
-    };
-    let content: f32 = heights.iter().sum();
-    (0.0, (content - last / 2.0).max(0.0))
-}
 
 /// 手动浏览是否已经过期。没有计时记录（理论上不会出现）按过期处理，
 /// 宁可跟回去，也不要一直卡在一个没人认领的偏移上。
@@ -597,8 +547,11 @@ impl Render for ActiveRow {
             return div().into_any_element();
         }
 
-        // 使用与正文相同的锚线；当前行上方均为邻行，可直接使用邻行高度表。
-        let top_in_body = body_h / 2.0 + row_top(&view.idle_heights, view.shown_offset, index);
+        // 使用与正文相同的锚线。手动浏览时当前句可能完全在正文框外。
+        let top_in_body = body_h / 2.0 + view.row_offsets.top(index) - view.shown_offset;
+        if top_in_body >= body_h || top_in_body + layout.height <= 0.0 {
+            return div().into_any_element();
+        }
 
         div()
             .absolute()

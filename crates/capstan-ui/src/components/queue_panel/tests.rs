@@ -1,6 +1,8 @@
 // 不用 glob 导入，`platform::*` 里的 gpui `test` 宏会遮蔽内置 `#[test]`，导致无限递归。
 use super::view::queue_accepts_local_drop;
-use super::{QueueEntry, QueueRows, RowKind, build_entries, drop_index, queue_sources};
+use super::{
+    QueueAnalysisCount, QueueEntry, QueueRows, RowKind, build_entries, drop_index, queue_sources,
+};
 use capstan_core::TrackId;
 use std::path::Path;
 
@@ -29,6 +31,25 @@ fn id(name: &str) -> TrackId {
 
 fn ids(names: &[&str]) -> Vec<TrackId> {
     names.iter().map(|name| id(name)).collect()
+}
+
+#[test]
+fn analysis_count_tracks_duplicates_and_removals() {
+    let (a, b, unrelated) = (id("a"), id("b"), id("unrelated"));
+    let mut count = QueueAnalysisCount::default();
+    count.rebuild((1, false), &[a, b, b], |id| id == a);
+    assert_eq!(count.ready, 1);
+
+    count.update(b, true);
+    count.update(b, true);
+    count.update(unrelated, true);
+    assert_eq!(count.ready, 3);
+
+    count.update(b, false);
+    assert_eq!(count.ready, 1);
+    count.rebuild((2, false), &[b], |_| false);
+    count.update(a, true);
+    assert_eq!(count.ready, 0);
 }
 
 fn track_ids(rows: &QueueRows) -> Vec<TrackId> {

@@ -666,8 +666,16 @@ impl RootView {
         if let Some((tab, closing)) = overlay_panel {
             layers.push(self.right_panel_overlay(tab, frame, closing));
         }
-        if self.mix_editor.read(cx).is_open() {
-            layers.push(self.mix_editor.clone().into_any_element());
+        let editor = self.mix_editor.read(cx);
+        if editor.is_open() {
+            // 播放头单独标脏，编辑器可复用波形、曲线和交互热区的布局与绘制。
+            layers.push(
+                self.mix_editor
+                    .clone()
+                    .cached(StyleRefinement::default().absolute().inset_0())
+                    .into_any_element(),
+            );
+            layers.push(editor.playhead_layer());
         }
         if self.lyric_picker.read(cx).is_open() {
             layers.push(self.lyric_picker.clone().into_any_element());

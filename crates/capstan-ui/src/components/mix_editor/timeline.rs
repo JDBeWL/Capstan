@@ -59,15 +59,9 @@ impl Render for MixEditor {
             self.analysis_b.as_ref().map(Arc::clone),
             self.plan.clone(),
         ) {
-            let playhead_t = self.playhead_time(cx);
-            let playhead_frac = playhead_t.and_then(|t| {
-                let os = plan.out_start.as_secs_f32();
-                let ov = plan.overlap_duration().as_secs_f32();
-                (ov > 0.05 && t >= os && t <= os + ov).then(|| (t - os) / ov)
-            });
             let meta_bar = render_meta_bar(&an_a, &an_b, &plan, drift_ms, has_override);
-            let timeline = self.render_timeline(an_a, an_b, &plan, drift_warning, playhead_t, cx);
-            let curve_area = self.render_curve_panel(&plan, playhead_frac, cx);
+            let timeline = self.render_timeline(an_a, an_b, &plan, drift_warning, cx);
+            let curve_area = self.render_curve_panel(&plan, cx);
             let footer = Self::render_footer(has_override, cx);
 
             div()
@@ -144,7 +138,6 @@ impl MixEditor {
         an_b: Arc<TrackAnalysis>,
         plan: &MixPlan,
         drift_warning: bool,
-        playhead_t: Option<f32>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (view_start, span) = self.timeline_window();
@@ -348,18 +341,62 @@ impl MixEditor {
                                 paint::track_b_color(),
                             );
 
-                            // 试听实时播放头。
-                            if let Some(pt) = playhead_t
-                                && pt >= view_start
-                                && pt <= view_start + span
-                            {
-                                paint::paint_playhead(window, to_x(pt), y, h);
-                            }
                         })
                         .size_full(),
                     ),
             )
             .child(nudge_strip)
             .into_any_element()
+    }
+}
+
+impl Render for MixPlayheads {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let editor = self.editor.clone();
+        div().absolute().inset_0().child(
+            canvas(
+                |_, _, _| (),
+                move |_, (), window, cx| {
+                    let Some(editor) = editor.upgrade() else {
+                        return;
+                    };
+                    let editor = editor.read(cx);
+                    let (Some(time), Some(plan)) = (editor.playhead_time(cx), editor.plan.as_ref())
+                    else {
+                        return;
+                    };
+
+                    // 两个底图的画布先记录实际布局，再以它们的窗口坐标绘制播放头。
+                    if let Some(bounds) = editor.timeline_bounds {
+                        let (start, span) = editor.timeline_window();
+                        if (start..=start + span).contains(&time) {
+                            let width = f32::from(bounds.size.width).max(1.0);
+                            let x = f32::from(bounds.origin.x) + (time - start) / span * width;
+                            paint::paint_playhead(
+                                window,
+                                x,
+                                bounds.origin.y.into(),
+                                f32::from(bounds.size.height).max(1.0),
+                            );
+                        }
+                    }
+                    if let Some(bounds) = editor.curve_bounds {
+                        let start = plan.out_start.as_secs_f32();
+                        let overlap = plan.overlap_duration().as_secs_f32();
+                        if overlap > 0.05 && (start..=start + overlap).contains(&time) {
+                            let width = (f32::from(bounds.size.width) - 2.0 * CURVE_PAD_X).max(1.0);
+                            let height =
+                                (f32::from(bounds.size.height) - 2.0 * CURVE_PAD_Y).max(1.0);
+                            let x = f32::from(bounds.origin.x)
+                                + CURVE_PAD_X
+                                + (time - start) / overlap * width;
+                            let y = f32::from(bounds.origin.y) + CURVE_PAD_Y;
+                            paint::paint_playhead(window, x, y, height);
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        )
     }
 }

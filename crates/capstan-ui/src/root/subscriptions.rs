@@ -563,7 +563,7 @@ impl RootView {
             |this, _, event: &AnalysisEvent, cx| match event {
                 AnalysisEvent::Ready(id) => this.on_analysis_ready(*id, cx),
                 AnalysisEvent::Hydrated(bpms) => this.on_analysis_hydrated(bpms, cx),
-                AnalysisEvent::Failed(_) => {}
+                AnalysisEvent::Failed(_) | AnalysisEvent::Forgotten(_) => {}
             },
         );
 

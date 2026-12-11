@@ -8,7 +8,8 @@ use capstan_plugin_api::{SettingKind, SettingSchema, SettingValue};
 
 use super::list::pending_confirm_card;
 use super::{
-    PluginDraft, PluginRow, config_path_for, log_path_for, runtime_state_badge, status_pill,
+    PluginDraft, PluginRow, card_button, config_path_for, log_path_for, runtime_state_badge,
+    status_pill,
 };
 use crate::common::button::{ButtonKind, button_shell};
 use crate::components::settings_panel::appearance::CONTENT_MAX_W;
@@ -178,7 +179,7 @@ impl SettingsPanel {
 
         if row.can_check_update {
             actions = actions.child(
-                button_shell("settings-plugin-detail-update", ButtonKind::Ghost)
+                card_button("settings-plugin-detail-update", ButtonKind::Ghost)
                     .when(busy, |button| button.opacity(0.55))
                     .on_click(move |_, _, cx| {
                         update_view.update(cx, |this, cx| this.check_plugin_update(&update_id, cx));
@@ -189,7 +190,7 @@ impl SettingsPanel {
 
         actions = actions
             .child(
-                button_shell(
+                card_button(
                     "settings-plugin-detail-toggle",
                     if row.enabled {
                         ButtonKind::Secondary
@@ -212,7 +213,7 @@ impl SettingsPanel {
                 }),
             )
             .child(
-                button_shell("settings-plugin-detail-remove", ButtonKind::Ghost)
+                card_button("settings-plugin-detail-remove", ButtonKind::Ghost)
                     .on_click(move |_, _, cx| {
                         remove_view.update(cx, |this, cx| this.uninstall_plugin(&remove_id, cx));
                     })
@@ -433,7 +434,7 @@ fn render_account_card(draft: &PluginDraft, entity: &Entity<SettingsPanel>) -> D
         let action_id = action_id.clone();
         let action_label = label.clone();
         header_actions = header_actions.child(
-            button_shell(
+            card_button(
                 format!("settings-plugin-account-header-{}-{btn_idx}", draft.id),
                 ButtonKind::Secondary,
             )
@@ -451,7 +452,7 @@ fn render_account_card(draft: &PluginDraft, entity: &Entity<SettingsPanel>) -> D
         );
     }
     header_actions = header_actions.child(
-        button_shell("settings-plugin-account-refresh", ButtonKind::Ghost)
+        card_button("settings-plugin-account-refresh", ButtonKind::Ghost)
             .on_click(move |_, _, cx| {
                 refresh_view.update(cx, |this, cx| {
                     this.fetch_plugin_account(refresh_id.clone(), true, cx);
@@ -553,7 +554,7 @@ fn render_account_card(draft: &PluginDraft, entity: &Entity<SettingsPanel>) -> D
                     ButtonKind::Secondary
                 };
                 row = row.child(
-                    button_shell(
+                    card_button(
                         format!("settings-plugin-account-btn-{}-{idx}", draft.id),
                         kind,
                     )
@@ -661,7 +662,7 @@ fn render_account_card(draft: &PluginDraft, entity: &Entity<SettingsPanel>) -> D
                             )
                         })
                         .child(
-                            button_shell(
+                            card_button(
                                 format!("settings-plugin-qr-copy-{idx}"),
                                 ButtonKind::Ghost,
                             )
@@ -754,7 +755,7 @@ fn render_settings_groups(draft: &PluginDraft, entity: &Entity<SettingsPanel>) -
             let save_view = entity.clone();
             card = card.child(
                 div().pt(px(theme::GAP_XS)).flex().justify_end().child(
-                    button_shell(
+                    card_button(
                         format!("settings-plugin-save-group-{group_idx}"),
                         ButtonKind::Primary,
                     )
@@ -824,7 +825,7 @@ fn render_setting_item(
                 .gap(px(theme::GAP_MD))
                 .child(label_col)
                 .child(
-                    button_shell(
+                    card_button(
                         format!("settings-plugin-opt-{plugin_id}-{key}"),
                         if current {
                             ButtonKind::Primary
@@ -854,7 +855,7 @@ fn render_setting_item(
                 let select_key = key.clone();
                 let value = option.value.clone();
                 choices = choices.child(
-                    button_shell(
+                    card_button(
                         format!("settings-plugin-opt-{plugin_id}-{key}-{value}"),
                         if selected {
                             ButtonKind::Primary
@@ -933,7 +934,7 @@ fn render_setting_item(
                 .gap(px(theme::GAP_MD))
                 .child(label_col)
                 .child(
-                    button_shell(format!("settings-plugin-action-{plugin_id}-{key}"), kind)
+                    card_button(format!("settings-plugin-action-{plugin_id}-{key}"), kind)
                         .on_click(move |_, _, cx| {
                             action_view.update(cx, |this, cx| {
                                 this.run_plugin_action(

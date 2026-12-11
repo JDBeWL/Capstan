@@ -1,7 +1,6 @@
-//! 交错 f32 采样 → 声卡要的 PCM 字节，独占渲染链路上最费 CPU 的一段。
-//! `F32` 走零拷贝视图，整数格式走 AVX2 与 SSE2 内核，标量兼作后备与基准，误差不得超过 1 LSB。
-//! 只有 SIMD 内核需要 `unsafe`。`[lints]` 在本 crate 局部放开，其余 crate 仍继承 forbid。
-
+//! 将交错 f32 采样转换为小端 PCM。整数格式饱和并就近取偶。
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod neon;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod x86;
 
@@ -39,17 +38,29 @@ impl PcmFormat {
     }
 }
 
-/// 把交错采样按目标格式写进 `out`。`out` 由调用方复用，必须先清空：
-/// 残留的字节会拼在这批数据前面，调用方看不到任何异常。
+/// 把交错采样按目标格式写进 `out`，覆盖上次的内容并复用容量。
 pub fn write(samples: &[f32], format: PcmFormat, out: &mut Vec<u8>) {
     out.clear();
-    out.reserve(samples.len() * format.bytes_per_sample());
+    if format == PcmFormat::F32 {
+        scalar::f32(samples, out);
+        return;
+    }
 
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if x86::write(samples, format, out) {
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if neon::write(samples, format, out) {
+        return;
+    }
+
+    out.reserve(samples.len() * format.bytes_per_sample());
     match format {
-        PcmFormat::F32 => scalar::f32(samples, out),
-        PcmFormat::I32 => int32(samples, out),
+        PcmFormat::I32 => scalar::i32(samples, out),
         PcmFormat::I24 => scalar::i24(samples, out),
-        PcmFormat::I16 => int16(samples, out),
+        PcmFormat::I16 => scalar::i16(samples, out),
+        PcmFormat::F32 => unreachable!(),
     }
 }
 
@@ -61,63 +72,63 @@ pub fn f32_as_bytes(samples: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), len) }
 }
 
-fn int32(samples: &[f32], out: &mut Vec<u8>) {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if x86::avx2_available() {
-            let head = x86::head_len(samples.len(), x86::avx2_lanes());
-            if head > 0 {
-                // SAFETY: 上面已确认 CPU 支持 AVX2，且 head 是 8 的整数倍。
-                unsafe { x86::i32(&samples[..head], out) };
-                scalar::i32(&samples[head..], out);
-                return;
-            }
-        }
-        if x86::sse2_available() {
-            let head = x86::head_len(samples.len(), x86::sse2_lanes());
-            if head > 0 {
-                // SAFETY: 上面已确认 CPU 支持 SSE2，且 head 是 4 的整数倍。
-                unsafe { x86::i32_sse2(&samples[..head], out) };
-                scalar::i32(&samples[head..], out);
-                return;
-            }
-        }
-    }
-    scalar::i32(samples, out);
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
+type Kernel = unsafe fn(&[f32], *mut u8);
+
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
+fn blocks(len: usize, width: usize) -> impl Iterator<Item = usize> {
+    let end = len - len % width;
+    // The final block ends exactly at len and may overlap the preceding block.
+    (0..end)
+        .step_by(width)
+        .chain((end != len).then_some(len - width))
 }
 
-fn int16(samples: &[f32], out: &mut Vec<u8>) {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if x86::avx2_available() {
-            let head = x86::head_len(samples.len(), x86::avx2_lanes());
-            if head > 0 {
-                // SAFETY: 同上，head 是 8 的整数倍。
-                unsafe { x86::i16(&samples[..head], out) };
-                scalar::i16(&samples[head..], out);
-                return;
-            }
-        }
-        if x86::sse2_available() {
-            let head = x86::head_len(samples.len(), x86::sse2_lanes());
-            if head > 0 {
-                // SAFETY: 同上，head 是 4 的整数倍。
-                unsafe { x86::i16_sse2(&samples[..head], out) };
-                scalar::i16(&samples[head..], out);
-                return;
-            }
-        }
+/// # Safety
+/// The CPU must support the kernel. The kernel must initialize the whole payload
+/// for `samples.len() >= width` and may write at most `padding` extra bytes.
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
+unsafe fn write_simd(
+    samples: &[f32],
+    format: PcmFormat,
+    out: &mut Vec<u8>,
+    width: usize,
+    padding: usize,
+    kernel: Kernel,
+) {
+    debug_assert!(samples.len() >= width);
+    let base = out.len();
+    let bytes = samples.len() * format.bytes_per_sample();
+    out.reserve(bytes + padding);
+    let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    // SAFETY: reserve covers the payload and any extra bytes the kernel stores.
+    // The kernel initializes the entire payload before it becomes visible.
+    unsafe {
+        kernel(samples, dst);
+        out.set_len(base + bytes);
     }
-    scalar::i16(samples, out);
 }
 
-/// 标量实现，用作所有平台的后备实现，也是 SIMD 内核的测试基准。
-/// 满刻度先乘 `2^(n-1)` 再饱和转整，与 cpal 的 f32 → 整数取法一致，两种模式输出一致。
 mod scalar {
     use super::PcmFormat;
 
     /// 追加写入，调用方负责先清空。
     pub(super) fn f32(samples: &[f32], out: &mut Vec<u8>) {
+        #[cfg(target_endian = "little")]
+        out.extend_from_slice(super::f32_as_bytes(samples));
+        #[cfg(target_endian = "big")]
         for &sample in samples {
             out.extend_from_slice(&sample.to_le_bytes());
         }
@@ -126,7 +137,7 @@ mod scalar {
     pub(super) fn i32(samples: &[f32], out: &mut Vec<u8>) {
         let scale = PcmFormat::I32.full_scale();
         for &sample in samples {
-            let scaled = (sample.clamp(-1.0, 1.0) * scale).round();
+            let scaled = (sample.clamp(-1.0, 1.0) * scale).round_ties_even();
             out.extend_from_slice(&(scaled as i32).to_le_bytes());
         }
     }
@@ -134,7 +145,7 @@ mod scalar {
     pub(super) fn i24(samples: &[f32], out: &mut Vec<u8>) {
         let scale = PcmFormat::I24.full_scale();
         for &sample in samples {
-            let scaled = (sample.clamp(-1.0, 1.0) * scale).round() as i32;
+            let scaled = (sample.clamp(-1.0, 1.0) * scale).round_ties_even() as i32;
             // 24 位有符号的上界是 2^23 − 1，而 +1.0 正好算到 2^23。
             let value = scaled.clamp(-8_388_608, 8_388_607);
             out.extend_from_slice(&value.to_le_bytes()[..3]);
@@ -144,7 +155,7 @@ mod scalar {
     pub(super) fn i16(samples: &[f32], out: &mut Vec<u8>) {
         let scale = PcmFormat::I16.full_scale();
         for &sample in samples {
-            let scaled = (sample.clamp(-1.0, 1.0) * scale).round();
+            let scaled = (sample.clamp(-1.0, 1.0) * scale).round_ties_even();
             out.extend_from_slice(&(scaled as i16).to_le_bytes());
         }
     }
@@ -285,7 +296,8 @@ mod tests {
     }
 
     #[test]
-    fn the_zero_copy_view_matches_the_sample_by_sample_path() {
+    #[cfg(target_endian = "little")]
+    fn f32_output_matches_the_zero_copy_view() {
         for samples in probes() {
             let mut written = Vec::new();
             write(&samples, PcmFormat::F32, &mut written);
@@ -294,66 +306,62 @@ mod tests {
         assert_eq!(f32_as_bytes(&[]), []);
     }
 
-    /// 容差 1 LSB。SIMD 就近取偶、标量就近取远，差只出现在半整数上。
-    #[test]
-    fn simd_kernels_agree_with_the_scalar_reference() {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        {
-            if !x86::avx2_available() && !x86::sse2_available() {
-                return; // 没有 SIMD 可测，标量就是唯一实现
-            }
-            #[cfg(target_arch = "x86_64")]
-            assert!(
-                x86::sse2_available(),
-                "x86_64 必然带 SSE2，这里不该退化成空测"
-            );
+    pub(super) fn check_integer_kernels(
+        convert: impl Fn(&[f32], PcmFormat, &mut Vec<u8>) -> bool,
+        formats: &[PcmFormat],
+    ) {
+        let mut actual = Vec::new();
+        for &format in formats {
+            let scale = format.full_scale();
+            let ties = [-3.5, -2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 3.5];
+            let input: Vec<_> = probes()
+                .into_iter()
+                .flatten()
+                .take(32)
+                .chain(ties.into_iter().map(|value| value / scale))
+                .chain([f32::NEG_INFINITY, f32::from_bits(0x7f80_0001), -f32::NAN])
+                .collect();
 
-            for samples in probes() {
-                for format in [PcmFormat::I32, PcmFormat::I16] {
-                    let mut fast = Vec::new();
-                    write(&samples, format, &mut fast);
-                    let mut baseline = Vec::new();
-                    match format {
-                        PcmFormat::I32 => scalar::i32(&samples, &mut baseline),
-                        PcmFormat::I16 => scalar::i16(&samples, &mut baseline),
-                        _ => unreachable!(),
-                    }
-
-                    assert_eq!(fast.len(), baseline.len(), "{format:?} 长度不一致");
-                    for index in 0..samples.len() {
-                        let a = value_at(&fast, index, format);
-                        let b = value_at(&baseline, index, format);
-                        assert!(
-                            (a - b).abs() <= 1,
-                            "{format:?} 第 {index} 个样本差了 {}（SIMD {a} / 标量 {b}）",
-                            (a - b).abs()
-                        );
-                    }
+            for len in 0..=67 {
+                let samples: Vec<_> = input.iter().copied().cycle().take(len).collect();
+                let mut expected = Vec::new();
+                match format {
+                    PcmFormat::I32 => scalar::i32(&samples, &mut expected),
+                    PcmFormat::I24 => scalar::i24(&samples, &mut expected),
+                    PcmFormat::I16 => scalar::i16(&samples, &mut expected),
+                    PcmFormat::F32 => unreachable!(),
                 }
+                actual.clear();
+                if convert(&samples, format, &mut actual) {
+                    assert_eq!(actual, expected, "{format:?}, len = {len}");
+                }
+            }
+
+            let samples: Vec<_> = ties
+                .into_iter()
+                .cycle()
+                .take(19)
+                .map(|value| value / scale)
+                .collect();
+            write(&samples, format, &mut actual);
+            let expected = [-4, -2, -2, 0, 0, 2, 2, 4];
+            for index in 0..samples.len() {
+                assert_eq!(
+                    value_at(&actual, index, format),
+                    expected[index % expected.len()]
+                );
             }
         }
     }
 
-    /// 内核只处理整块，尾巴必须由标量补齐且不能错位。
     #[test]
-    fn a_length_that_is_not_a_multiple_of_the_vector_width_stays_aligned() {
-        for len in [1_usize, 3, 7, 8, 9, 15, 16, 17, 63, 100] {
-            let samples: Vec<f32> = (0..len).map(|i| (i as f32 / len as f32) - 0.5).collect();
-            let mut mixed = Vec::new();
-            write(&samples, PcmFormat::I16, &mut mixed);
-
-            let mut baseline = Vec::new();
-            scalar::i16(&samples, &mut baseline);
-
-            assert_eq!(mixed.len(), baseline.len(), "长度 {len} 时字节数不对");
-            for index in 0..len {
-                let a = value_at(&mixed, index, PcmFormat::I16);
-                let b = value_at(&baseline, index, PcmFormat::I16);
-                assert!(
-                    (a - b).abs() <= 1,
-                    "长度 {len} 时第 {index} 个样本错位或偏离"
-                );
-            }
-        }
+    fn simd_kernels_agree_with_the_scalar_reference() {
+        check_integer_kernels(
+            |samples, format, out| {
+                write(samples, format, out);
+                true
+            },
+            &[PcmFormat::I16, PcmFormat::I24, PcmFormat::I32],
+        );
     }
 }

@@ -162,8 +162,11 @@ fn the_budget_is_measured_in_bytes_not_in_bitmaps() {
         ..Default::default()
     };
     let mut evicted = Vec::new();
+    let mut evicted_keys = Vec::new();
     for hash in 0..5u64 {
-        evicted.extend(cache.store_key(slot_of(hash, 512), Some(decoded(hash, 512))));
+        let dropped = cache.store_key(slot_of(hash, 512), Some(decoded(hash, 512)));
+        evicted.extend(dropped.images);
+        evicted_keys.extend(dropped.keys);
     }
 
     assert!(
@@ -181,6 +184,7 @@ fn the_budget_is_measured_in_bytes_not_in_bitmaps() {
         2,
         "淘汰下来的两张要交给调用方去还显存，不能只从表里摘掉就算完"
     );
+    assert_eq!(evicted_keys, [slot_of(0, 512), slot_of(1, 512)]);
     assert!(
         cache
             .ready_file(std::path::Path::new("0.png"), 512.0)

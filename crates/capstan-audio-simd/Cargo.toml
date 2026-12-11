@@ -1,10 +1,10 @@
 [package]
 name = "capstan-audio-simd"
-version = "0.2.1"
+version = "0.2.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "PCM byte conversion for Capstan's exclusive output path, with AVX2/SSE2 kernels."
+description = "PCM byte conversion for Capstan's exclusive output path, with AVX2, SSE2 and NEON kernels."
 
 # 故意不写 `[lints] workspace = true`：workspace 里 `unsafe_code = "forbid"` 优先级最高，
 # 内层 `allow` 覆盖不掉它。需要 unsafe 的只有这个 crate，自带的 [lints] 就是隔离边界；
@@ -40,3 +40,10 @@ struct_excessive_bools = "allow"
 cast_ptr_alignment = "allow"
 # 内核里就是指针与展开式，逐块说明只会淹没真正的理由，模块头已经统一交代过
 undocumented_unsafe_blocks = "allow"
+
+[dev-dependencies]
+criterion = "0.8.2"
+
+[[bench]]
+name = "pcm"
+harness = false

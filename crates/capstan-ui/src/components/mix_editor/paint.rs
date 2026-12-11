@@ -29,19 +29,15 @@ pub fn paint_playhead(window: &mut Window, x: f32, y: f32, h: f32) {
     paint_rect(window, x - 4.0, y, 8.0, 4.0, color);
 }
 
-/// 填充矩形（基于 `Path` 构造，兼容全部 GPUI 渲染管线）。
+/// 用 GPUI 的矩形图元绘制波形柱、参考线和播放头。
 pub fn paint_rect(window: &mut Window, x: f32, y: f32, w: f32, h: f32, color: Rgba) {
     if w <= 0.0 || h <= 0.0 {
         return;
     }
-    let mut path = PathBuilder::fill();
-    path.move_to(point(px(x), px(y)));
-    path.line_to(point(px(x + w), px(y)));
-    path.line_to(point(px(x + w), px(y + h)));
-    path.line_to(point(px(x), px(y + h)));
-    if let Ok(path) = path.build() {
-        window.paint_path(path, color);
-    }
+    window.paint_quad(fill(
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
+        color,
+    ));
 }
 
 /// 绘制连续折线。交给 `PathBuilder` 描边后一次提交，拐点由同一个 tessellator 做斜接，

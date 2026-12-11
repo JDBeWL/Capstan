@@ -83,6 +83,9 @@ pub struct PlaybackQueue {
     /// 队列结构或游标的代次。队列面板据此缓存行模型。
     #[serde(skip)]
     revision: u64,
+    /// 播放顺序的代次。游标单独移动时仍可复用按曲目构建的派生数据。
+    #[serde(skip)]
+    order_revision: u64,
 }
 
 impl PlaybackQueue {
@@ -96,6 +99,10 @@ impl PlaybackQueue {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn order_revision(&self) -> u64 {
+        self.order_revision
     }
 
     pub fn order_mode(&self) -> OrderMode {
@@ -119,6 +126,11 @@ impl PlaybackQueue {
     }
 
     pub(crate) fn touch(&mut self) {
+        self.order_revision = self.order_revision.wrapping_add(1);
+        self.touch_cursor();
+    }
+
+    fn touch_cursor(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -392,7 +404,7 @@ impl PlaybackQueue {
         if n < self.order.len() {
             if self.pos != n {
                 self.pos = n;
-                self.touch();
+                self.touch_cursor();
             }
             true
         } else {
@@ -405,7 +417,7 @@ impl PlaybackQueue {
             Some(n) => {
                 if self.pos != n {
                     self.pos = n;
-                    self.touch();
+                    self.touch_cursor();
                 }
                 true
             }
@@ -432,7 +444,7 @@ impl PlaybackQueue {
             if playable_at(catalog, &self.order, n) {
                 if self.pos != n {
                     self.pos = n;
-                    self.touch();
+                    self.touch_cursor();
                 }
                 return Advance::To(n);
             }
@@ -460,7 +472,7 @@ impl PlaybackQueue {
             if playable_at(catalog, &self.order, n) {
                 if self.pos != n {
                     self.pos = n;
-                    self.touch();
+                    self.touch_cursor();
                 }
                 return Advance::To(n);
             }

@@ -9,8 +9,10 @@ pub(super) fn queue_accepts_local_drop(remote_queue: bool) -> bool {
 }
 
 impl Render for QueuePanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.cover_watch.begin(window);
         self.sync_rows(cx);
+        self.sync_analysis_count(cx);
         let library = self.library.read(cx);
         let playing = library.now_playing();
         let remote_queue = library.is_remote_queue_active();
@@ -26,17 +28,7 @@ impl Render for QueuePanel {
         let ahead = self.rows.ahead;
         // 「共 N 首」说的是队列，不是曲库。有队列时两者不相等（列着 4 首却写 131 首）。
         let total = library.queue_len();
-        let analyzed_in_queue = if order == OrderMode::SmartMix && total > 0 {
-            let analysis = self.analysis.read(cx);
-            library
-                .playlist()
-                .order()
-                .iter()
-                .filter(|id| analysis.is_analyzed(**id))
-                .count()
-        } else {
-            total
-        };
+        let analyzed_in_queue = self.analyzed.ready;
 
         let header = div()
             .flex_none()
@@ -112,6 +104,7 @@ impl Render for QueuePanel {
         let library_entity = self.library.clone();
         let shell_entity = self.shell.clone();
         let covers_entity = self.covers.clone();
+        let cover_watch = self.cover_watch.clone();
         let analysis_entity = self.analysis.clone();
         let toast_entity = self.toast.clone();
         let plugin_host = self.plugin_host.clone();
@@ -193,6 +186,7 @@ impl Render for QueuePanel {
                                 &library_entity,
                                 &shell_entity,
                                 &covers_entity,
+                                &cover_watch,
                                 &toast_entity,
                                 plugin_host.as_ref(),
                                 window,
@@ -423,6 +417,7 @@ fn queue_row(
     library: &Entity<LibraryEntity>,
     shell: &Entity<ShellEntity>,
     covers: &Entity<CoverCache>,
+    cover_watch: &CoverWatch,
     toast: &Entity<ToastEntity>,
     plugin_host: Option<&Arc<PluginHostManager>>,
     window: &mut Window,
@@ -469,8 +464,9 @@ fn queue_row(
         .border_b_1()
         .border_color(theme::border_soft())
         .bg(theme::transparent())
+        .child(cover_watch.track(track_id))
         .when(!current, |row| {
-            row.on_hover(crate::common::hover::bind(hover_id))
+            row.on_hover(crate::common::hover::bind(hover_id, window.current_view()))
         });
 
     if !current {

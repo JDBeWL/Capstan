@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use capstan_core::{CollectionId, Track, TrackId};
 
 use crate::common::anim;
-use crate::cover::CoverCache;
+use crate::cover::{CoverCache, CoverWatch};
 use crate::entities::{
     AnalysisEntity, LibraryEntity, LibraryEvent, Scope, ScopeKind, UserDataEvent,
 };
@@ -87,6 +87,7 @@ pub struct TrackList {
     shell: Entity<ShellEntity>,
     /// 行首缩略图的封面缓存，列表只读、只发请求。
     covers: Entity<CoverCache>,
+    cover_watch: CoverWatch,
     /// 搜索结果页的摘要，合成页时作为列表项 0 的一部分出现在页头里。
     search_page: Entity<SearchPage>,
     /// 列宽的落盘点。拖动只改内存，停手后经它写 settings.json。
@@ -177,8 +178,8 @@ impl TrackList {
             .user_data()
             .map(|signal| cx.subscribe(&signal, |_, _, _: &UserDataEvent, cx| cx.notify()));
         let observe_shell = cx.observe(&shell, |_, _, cx| cx.notify());
-        // 封面解码完成时要重绘，否则行首占位图一直挂着。
-        let observe_covers = cx.observe(&covers, |_, _, cx| cx.notify());
+        let cover_watch = CoverWatch::default();
+        let observe_covers = cover_watch.subscribe(&covers, cx);
         let observe_settings = cx.observe(&settings, |_, _, cx| cx.notify());
         // 仅在 BPM 与调性列可见时响应分析落地，避免平时产生额外重绘。
         let observe_analysis = cx.observe(&analysis, |this, _, cx| {
@@ -219,6 +220,7 @@ impl TrackList {
             library,
             shell,
             covers,
+            cover_watch,
             search_page,
             settings,
             analysis,

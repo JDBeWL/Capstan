@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use capstan_core::{Track, TrackId, format_duration};
 
-use crate::cover::CoverCache;
+use crate::cover::{CoverCache, CoverWatch};
 use crate::entities::{AnalysisEntity, LibraryEntity, ScopeKind};
 use crate::icon::{Glyph, icon};
 use crate::platform::*;
@@ -230,6 +230,7 @@ pub(super) fn row(
     library: &Entity<LibraryEntity>,
     list: &WeakEntity<TrackList>,
     covers: &Entity<CoverCache>,
+    cover_watch: &CoverWatch,
     analysis: &Entity<AnalysisEntity>,
     motion: RowMotion,
     // `(世代, 延迟 ms)`，这一行属于本轮逐行入场。
@@ -270,7 +271,8 @@ pub(super) fn row(
             el.border_b_1().border_color(theme::border_soft())
         })
         .bg(state.background())
-        .on_hover(crate::common::hover::bind(hover_id));
+        .child(cover_watch.track(track_id))
+        .on_hover(crate::common::hover::bind(hover_id, window.current_view()));
 
     // 悬停底色只给空闲行；光标行和播放行已有底色。
     if idle {

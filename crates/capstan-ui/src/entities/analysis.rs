@@ -25,6 +25,7 @@ pub enum AnalysisPriority {
 #[derive(Clone, Debug, PartialEq)]
 pub enum AnalysisEvent {
     Ready(TrackId),
+    Forgotten(Vec<TrackId>),
     /// 启动时从磁盘缓存批量恢复完成，附带已就绪的 `(TrackId, bpm)`。
     Hydrated(Vec<(TrackId, f32)>),
     Failed(TrackId),
@@ -213,12 +214,18 @@ impl AnalysisEntity {
     /// 移出曲库时都要走这里，因为结果按 id 缓存，不丢的话 [`Self::request`] 会认为
     /// 「已经分析过」，旧 BPM 会一直跟着这个 id。磁盘缓存保留，撤销删除后可直接恢复。
     pub fn forget(&mut self, ids: &[TrackId], cx: &mut Context<Self>) {
-        let mut changed = false;
+        let mut forgotten = Vec::new();
+        let mut cleared_failure = false;
         for id in ids {
-            changed |= self.results.remove(id).is_some();
-            changed |= self.failed.remove(id);
+            if self.results.remove(id).is_some() {
+                forgotten.push(*id);
+            }
+            cleared_failure |= self.failed.remove(id);
         }
-        if changed {
+        if !forgotten.is_empty() {
+            cx.emit(AnalysisEvent::Forgotten(forgotten));
+            cx.notify();
+        } else if cleared_failure {
             cx.notify();
         }
     }

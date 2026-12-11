@@ -47,7 +47,7 @@ impl Sidebar {
         let observe_shell = cx.observe(&shell, |_, _, cx| cx.notify());
         let on_cover = cx.subscribe(&covers, |this, _, event: &CoverCacheEvent, cx| {
             let relevant = match event {
-                CoverCacheEvent::Evicted => true,
+                CoverCacheEvent::Evicted(_) | CoverCacheEvent::Cleared => true,
                 CoverCacheEvent::Ready(CoverKey::Remote(id, _)) => this
                     .shell
                     .read(cx)

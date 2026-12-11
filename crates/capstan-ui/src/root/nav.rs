@@ -159,7 +159,7 @@ pub fn inline_back_button(
             .justify_center()
             .bg(theme::control())
             .cursor_pointer()
-            .on_hover(crate::common::hover::bind(id))
+            .on_hover(crate::common::hover::bind(id, window.current_view()))
             .on_click(on_click)
             .child(crate::common::hover::fill(hover, theme::accent(), 0.0))
             .child(crate::common::ornament::cut_br(theme::CUT_SM, theme::bg()))

@@ -3,12 +3,7 @@ use super::state::*;
 use super::*;
 
 impl MixEditor {
-    pub(super) fn render_curve_panel(
-        &self,
-        plan: &MixPlan,
-        playhead_frac: Option<f32>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn render_curve_panel(&self, plan: &MixPlan, cx: &mut Context<Self>) -> AnyElement {
         let channel = self.channel;
         let active_lane = if channel.is_single_lane() {
             Lane::A
@@ -475,9 +470,6 @@ impl MixEditor {
                                     paint::track_b_color(),
                                     active_lane == Lane::B,
                                 );
-                            }
-                            if let Some(frac) = playhead_frac {
-                                paint::paint_playhead(window, left + frac * width, top, height);
                             }
                         })
                         .size_full(),

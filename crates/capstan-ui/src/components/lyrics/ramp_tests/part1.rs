@@ -167,13 +167,11 @@ fn 柔化带占小半个字身() {
 /// 手动滚动的范围是首行居中到末行居中。再往外没有内容，硬滚只会露出空白。
 #[test]
 fn 手动滚动被夹在内容范围内() {
-    let heights = vec![H; 3];
+    let mut offsets = RowOffsets::default();
+    offsets.rebuild([H; 3]);
+    assert_eq!(offsets.scroll_bounds(), (0.0, 2.5 * H));
     assert_eq!(
-        crate::components::lyrics::scroll_bounds(&heights),
-        (0.0, 2.5 * H)
-    );
-    assert_eq!(
-        crate::components::lyrics::scroll_bounds(&[]),
+        RowOffsets::default().scroll_bounds(),
         (0.0, 0.0),
         "空列不能 panic"
     );
@@ -182,26 +180,41 @@ fn 手动滚动被夹在内容范围内() {
 /// 手动浏览时视口可能离当前句很远，绘制窗口要按偏移算，否则那片区域是空白。
 #[test]
 fn 可见窗口跟着滚动偏移走() {
-    let heights = vec![H; 5];
+    let mut offsets = RowOffsets::default();
+    offsets.rebuild([H; 5]);
     // 可见带覆盖第 1、2 行，边界上的第 3 行不算。
     assert_eq!(
-        crate::components::lyrics::rows_in_band(&heights, H, 3.0 * H),
+        offsets.rows_in_band(H, 3.0 * H),
         (1, 2),
         "带内首尾都算，边界外不算"
     );
+    assert_eq!(offsets.rows_in_band(-H, H), (0, 0), "顶部只露首行");
     assert_eq!(
-        crate::components::lyrics::rows_in_band(&heights, -H, H),
-        (0, 0),
-        "顶部只露首行"
-    );
-    assert_eq!(
-        crate::components::lyrics::rows_in_band(&heights, 4.0 * H, 6.0 * H),
+        offsets.rows_in_band(4.0 * H, 6.0 * H),
         (4, 4),
         "滚到底也要画出末行"
     );
     assert_eq!(
-        crate::components::lyrics::rows_in_band(&[], 0.0, H),
+        RowOffsets::default().rows_in_band(0.0, H),
         (0, 0),
         "空列不能 panic"
+    );
+}
+
+#[test]
+fn 长歌词只查询视口附近的行且跟随当前句高度变化() {
+    let mut offsets = RowOffsets::default();
+    offsets.rebuild(std::iter::repeat_n(H, 10_000));
+    offsets.set_active(Some((10, H + T)));
+    let band = 8_000.0 * H + T;
+    assert_eq!(offsets.rows_in_band(band, band + 3.0 * H), (8_000, 8_002));
+    assert_eq!(offsets.top(8_000), band);
+
+    offsets.set_active(Some((8_001, H + 2.0 * T)));
+    assert_eq!(offsets.top(8_000), 8_000.0 * H);
+    assert_eq!(offsets.center(8_001), 8_001.5 * H + T);
+    assert_eq!(
+        offsets.rows_in_band(8_001.0 * H, 8_002.0 * H + 2.0 * T),
+        (8_001, 8_001)
     );
 }

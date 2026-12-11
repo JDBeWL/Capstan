@@ -72,11 +72,7 @@ impl LibraryHub {
             .user_data()
             .map(|signal| cx.subscribe(&signal, |_, _, _, cx| cx.notify()));
         let observe_shell = cx.observe(&shell, |_, _, cx| cx.notify());
-        let on_cover = cx.subscribe(&covers, |_, _, event: &CoverCacheEvent, cx| {
-            if matches!(event, CoverCacheEvent::Ready(_) | CoverCacheEvent::Evicted) {
-                cx.notify();
-            }
-        });
+        let on_cover = cx.subscribe(&covers, |_, _, _: &CoverCacheEvent, cx| cx.notify());
 
         Self {
             shell,
