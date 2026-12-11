@@ -27,7 +27,7 @@ const FALLBACK_RATES: [u32; 11] = [
 ];
 
 // AUDCLNT_E_DEVICE_IN_USE，保留 HRESULT 以便区分格式拒绝与设备占用。
-const DEVICE_IN_USE: i32 = 0x8889_000A_u32 as i32;
+const DEVICE_IN_USE: i32 = 0x8889_000A_u32.cast_signed();
 /// 设备仍被占用时的初始化尝试次数。
 const INIT_RETRIES: usize = 3;
 

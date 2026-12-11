@@ -124,7 +124,9 @@ fn an_unplugged_device_is_probed_after_missing_events() {
     let control = control(&controls, 0);
     control.timeout.store(true, Ordering::Relaxed);
     control.fail_space.store(true, Ordering::Relaxed);
-    renderer.last_event = Instant::now() - DEVICE_PROBE_AFTER;
+    renderer.last_event = Instant::now()
+        .checked_sub(DEVICE_PROBE_AFTER)
+        .expect("the device probe interval fits in Instant");
     renderer.last_probe = renderer.last_event;
 
     renderer.pump();

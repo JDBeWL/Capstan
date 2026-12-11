@@ -264,6 +264,7 @@ pub(crate) fn write_timed_recents(
     conn: &Connection,
     entries: &[(TrackId, Option<i64>)],
 ) -> Result<usize, StoreError> {
+    let count = sql_item_count(entries.len())?;
     let ids: Vec<_> = entries.iter().map(|&(id, _)| id_to_sql(id)).collect();
     let ids = serde_json::to_string(&ids)?;
     conn.execute(
@@ -278,9 +279,9 @@ pub(crate) fn write_timed_recents(
              OR (excluded.played_at IS NOT NULL AND played_at IS NOT excluded.played_at)",
     )?;
     let mut seen = HashSet::new();
-    for (position, &(id, time)) in entries.iter().enumerate() {
+    for (position, &(id, time)) in (0..count).zip(entries) {
         if seen.insert(id) {
-            upsert.execute(params![id_to_sql(id), position as i64, time])?;
+            upsert.execute(params![id_to_sql(id), position, time])?;
         }
     }
     Ok(entries.len())
@@ -291,6 +292,7 @@ pub(crate) fn write_collections(
     collections: &Collections,
 ) -> Result<usize, StoreError> {
     let (next, items) = collections.persistence_parts();
+    let count = sql_item_count(items.len())?;
     let metadata = serde_json::json!({"next": next}).to_string();
     let mut bytes = conn.execute(
         "INSERT INTO collections (id, payload) VALUES (1, ?1)
@@ -298,20 +300,21 @@ pub(crate) fn write_collections(
          WHERE payload IS NOT excluded.payload",
         [&metadata],
     )? * metadata.len();
-    conn.execute(
-        "DELETE FROM collection_items WHERE position >= ?1",
-        [items.len() as i64],
-    )?;
+    conn.execute("DELETE FROM collection_items WHERE position >= ?1", [count])?;
     let mut upsert = conn.prepare(
         "INSERT INTO collection_items (position, payload) VALUES (?1, ?2)
          ON CONFLICT(position) DO UPDATE SET payload = excluded.payload
          WHERE payload IS NOT excluded.payload",
     )?;
-    for (position, item) in items.iter().enumerate() {
+    for (position, item) in (0..count).zip(items) {
         let payload = serde_json::to_string(item)?;
-        bytes += upsert.execute(params![position as i64, &payload])? * payload.len();
+        bytes += upsert.execute(params![position, &payload])? * payload.len();
     }
     Ok(bytes)
+}
+
+fn sql_item_count(count: usize) -> Result<i64, rusqlite::Error> {
+    i64::try_from(count).map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))
 }
 
 pub(crate) fn write_analysis(
@@ -476,9 +479,9 @@ pub(crate) fn clear_cover_index_in(conn: &Connection) -> Result<usize, StoreErro
 }
 
 pub(crate) fn id_to_sql(id: TrackId) -> i64 {
-    id.0 as i64
+    id.0.cast_signed()
 }
 
 pub(crate) fn id_from_sql(raw: i64) -> TrackId {
-    TrackId(raw as u64)
+    TrackId(raw.cast_unsigned())
 }

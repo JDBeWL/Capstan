@@ -197,9 +197,6 @@ pub fn save_compact_lossy<T: Serialize + Send + 'static>(file: &'static str, val
     writer().enqueue_save(file, value, render_compact);
 }
 
-/// 曲库快照入 SQLite。写线程保留上一份快照，只对变化、新增与删除的曲目落库。
-/// 万首曲库改一个标签时，不再逐行 SELECT 与 JSON 序列化整库。
-
 /// 对比两份曲库快照，返回需要 upsert 的 `(曲目, 导入序号)` 与需要删除的 id。
 fn track_delta(
     old: &[Track],
@@ -337,6 +334,8 @@ impl PersistenceHandle {
         self.writer.flush();
     }
 
+    /// 曲库快照入 SQLite。写线程保留上一份快照，只对变化、新增与删除的曲目落库。
+    /// 万首曲库改一个标签时，不再逐行 SELECT 与 JSON 序列化整库。
     pub fn save_library(&self, tracks: Arc<Vec<Track>>, import_seq: Vec<TrackId>) {
         self.writer.save_library(tracks, import_seq);
     }
@@ -687,11 +686,12 @@ impl Writer {
             };
             let mut db = self.sync_db.lock().unwrap_or_else(PoisonError::into_inner);
             let result = (|| -> Result<usize, StoreError> {
-                if db.is_none() {
-                    *db = Some(store::Store::open(&path)?);
-                }
+                let database = match *db {
+                    Some(ref database) => database,
+                    None => db.insert(store::Store::open(&path)?),
+                };
                 let tx = rusqlite::Transaction::new_unchecked(
-                    db.as_ref().unwrap().connection(),
+                    database.connection(),
                     rusqlite::TransactionBehavior::Immediate,
                 )?;
                 let bytes = (job.apply)(&tx)?;
