@@ -81,7 +81,7 @@ impl ChannelLayout {
 
 #[derive(Clone, Copy, Debug)]
 pub struct LfeConfig {
-    /// 5.1 / 7.1 下混成立体声时是否也折入 LFE。默认关，沿用 ITU-R BS.775-1。
+    /// 5.1 与 7.1 下混成立体声时是否也折入 LFE。默认关，沿用 ITU-R BS.775-1。
     pub include_lfe: bool,
     /// LFE 相对主声道的增益。0.316 ≈ −10 dB，正好抵消 LFE 录音时的抬高。
     pub gain: f32,
@@ -186,7 +186,7 @@ fn downmix_to_stereo(src: &[f32], lfe: Option<&mut LfeLowPass>, config: LfeConfi
     }
 }
 
-/// 5.1 / 7.1 以及未知多声道布局的下混。LFE 是否参与由 [`LfeConfig::include_lfe`] 决定。
+/// 5.1、7.1 以及未知多声道布局的下混。LFE 是否参与由 [`LfeConfig::include_lfe`] 决定。
 fn surround_to_stereo(
     src: &[f32],
     layout: ChannelLayout,

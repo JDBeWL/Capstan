@@ -79,7 +79,7 @@ impl std::fmt::Display for TrackId {
 /// 三项全可选。读不到就留 `None`，不拿 0 或 44.1kHz 占位。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioInfo {
-    /// 采样率，单位 Hz（44100 / 48000 / 96000…）。
+    /// 采样率，单位 Hz（44100、48000、96000…）。
     pub sample_rate: Option<u32>,
     /// 每样本位数。有损编码没有这个概念，恒为 `None`。
     pub bit_depth: Option<u8>,

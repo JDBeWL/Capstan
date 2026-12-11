@@ -1,19 +1,27 @@
 //! `WavPack` 解码。symphonia 0.6 没有它的格式读取器，改用无 unsafe 实现的 `oxideav-wavpack`。
 //! 音频块后挂的 `APEv2` 标签要按块链截掉，块迭代器走到标签处报 `InvalidMagic` 而不是当流结束。
+//!
+//! `WavPack` 没有独立的 seek table，帧位置只能从块头链里扫出来。整份压缩数据不读进内存，
+//! 打开时只读第一个块组，采样率、声道数与位宽都在块头里；播放时按块组顺序读，
+//! 跳转时才扫描块头建一份「块组 → 字节区间」的索引，缓存里也只留这份索引。
+//! 任何时刻只持有当前块组的原始字节与解出的 PCM。
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use oxideav_wavpack::{StreamIndex, decode_range};
+use oxideav_wavpack::{
+    WavPackBlockHeader, decode_multichannel_stream, parse_block, parse_block_header,
+};
 
 use crate::error::{AudioError, Result};
 
-/// 块头里 `ck_size` 的位置与长度，`wvpk` 之后紧跟 4 字节小端。
+/// 块头魔数。
 const MAGIC: &[u8; 4] = b"wvpk";
-const HEADER_LEN: usize = 8;
+/// 固定块头长度。`wvpk` 与 `ck_size` 之后是 24 字节定长字段。
+const HEADER_LEN: usize = 32;
 
 /// `oxideav-wavpack` 解出的 `i32` 样本解释方式。
 /// 浮点块（`FLOAT_DATA`）在 `i32` 槽里直接存放 IEEE-754 `f32` 位模式；
@@ -24,32 +32,61 @@ enum SampleFormat {
     Int { scale: f32 },
 }
 
-/// 按组解码。`StreamIndex` 只走块头、不解码，播放时按成员组一组一组解。
-/// 整首解进内存（24bit 5.1）是每五分钟 500MB；独占后端拿 `open` 做格式协商，全解会额外等待一秒以上。
-pub struct WavPackSource {
-    /// 整个文件读进来并按块链截掉尾部标签。压缩数据比解出的 PCM 小得多，
-    /// 而按组跳转要能随机访问，所以留整份。跨 seek 复用同一份（见 [`load_package`]）。
-    audio: Arc<Vec<u8>>,
-    /// 只走块头的索引，每组的帧数、声道数、字节范围都在里面。
-    index: Arc<StreamIndex>,
-    /// 当前这一组解出的交错样本，整数为容器位宽值，浮点为 IEEE-754 位模式。
-    frame: Vec<i32>,
-    pos: usize,
-    /// 下一组要从哪一帧开始解。
-    next_frame: u64,
+/// 一个可独立解码的块组。普通单声道与立体声每块自成一组，
+/// 多声道则把同一帧区间的成员块合为一组，只有整组合起来才能还原交错顺序。
+#[derive(Clone, Copy, Debug)]
+struct BlockSet {
+    /// 组的首帧号（绝对帧号，取自块头）。
+    first_frame: u64,
+    /// 组覆盖的帧数。
+    frames: u64,
+    /// 组的声道数（成员块声道数之和）。
     channels: usize,
-    rate: u32,
-    /// 样本到 `f32` 的转换方式，由容器位宽与 `FLOAT_DATA` 标志决定。
-    sample_format: SampleFormat,
+    /// 组在文件里的字节起点。
+    byte_start: u64,
+    /// 组占用的字节长度（成员块首尾相接）。
+    byte_len: u64,
 }
 
-/// 解析一次得到的整份压缩数据与索引。seek 会重建解码器，但这两样不必重读。
+impl BlockSet {
+    /// 帧号落在本组内。
+    fn contains(&self, frame: u64) -> bool {
+        frame >= self.first_frame && frame < self.first_frame + self.frames
+    }
+}
+
+/// 在块组索引里定位某帧所在的那一组。
+fn set_for_frame(sets: &[BlockSet], frame: u64) -> Option<&BlockSet> {
+    let index = sets.partition_point(|set| set.first_frame <= frame);
+    let set = sets.get(index.checked_sub(1)?)?;
+    set.contains(frame).then_some(set)
+}
+
+/// 解析一次得到的流参数与块组索引。seek 会重建音源，但这些不必重读。
 struct Package {
-    audio: Arc<Vec<u8>>,
-    index: Arc<StreamIndex>,
+    path: PathBuf,
     rate: u32,
     channels: usize,
     sample_format: SampleFormat,
+    first_frame: u64,
+    total_frames: u64,
+    /// 首个块组的布局。缓存命中时不必再读一遍文件。
+    first_set: BlockSet,
+    /// 首次需要随机访问时扫描块头链建立；顺序播放不需要它。
+    sets: OnceLock<Vec<BlockSet>>,
+}
+
+impl Package {
+    /// 块组索引。首次调用会扫描整条块头链，只读 32 字节块头，不碰音频负载。
+    fn sets(&self) -> Result<&[BlockSet]> {
+        if let Some(sets) = self.sets.get() {
+            return Ok(sets);
+        }
+        let scanned = scan_sets(&self.path)?;
+        // 并发建立时后到者写入失败即可，两者内容一致。
+        let _ = self.sets.set(scanned);
+        Ok(self.sets.get().map_or(&[], Vec::as_slice))
+    }
 }
 
 struct CachedPackage {
@@ -59,9 +96,8 @@ struct CachedPackage {
     package: Arc<Package>,
 }
 
-/// 只留一格。正常播放与拖动都在同一首上，换曲后再回来重读一次是可以接受的。
-/// 最后一个音源释放时会清空这一格（见 [`WavPackSource`] 的 `Drop`），
-/// 避免切走后整份压缩数据（可达数百 MiB）常驻内存。
+/// 只留一格。正常播放与拖动都在同一首上，换曲后再回来重扫一次块头链是可以接受的。
+/// 最后一个音源释放时清空这一格，见 [`WavPackSource`] 的 `Drop`。
 static CACHE: OnceLock<Mutex<Option<CachedPackage>>> = OnceLock::new();
 
 fn cache() -> MutexGuard<'static, Option<CachedPackage>> {
@@ -71,8 +107,170 @@ fn cache() -> MutexGuard<'static, Option<CachedPackage>> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// 读整份文件并建索引；同一路径、同一长度与修改时间时直接复用上一次的结果。
-fn load_package(path: &Path) -> Result<Arc<Package>> {
+fn decode_error(err: &oxideav_wavpack::Error) -> AudioError {
+    AudioError::Decode(format!("{err:?}"))
+}
+
+/// 顺序读取器。地址连续时省掉每次的 seek。
+struct Reader {
+    file: File,
+    pos: u64,
+}
+
+impl Reader {
+    fn new(file: File) -> Self {
+        Self { file, pos: 0 }
+    }
+
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        if self.pos != offset {
+            self.file
+                .seek(SeekFrom::Start(offset))
+                .map_err(|err| AudioError::ReadPacket(err.to_string()))?;
+        }
+        self.file
+            .read_exact(buf)
+            .map_err(|err| AudioError::ReadPacket(err.to_string()))?;
+        self.pos = offset.saturating_add(buf.len() as u64);
+        Ok(())
+    }
+}
+
+/// 只读一个块头。魔数不对（尾部标签）或文件不够长时返回 `None`。
+fn header_at(file: &mut File, offset: u64, len: u64) -> Result<Option<(WavPackBlockHeader, u64)>> {
+    if offset.saturating_add(HEADER_LEN as u64) > len {
+        return Ok(None);
+    }
+    let mut head = [0u8; HEADER_LEN];
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|err| AudioError::ReadPacket(err.to_string()))?;
+    if file.read_exact(&mut head).is_err() {
+        return Ok(None);
+    }
+    if &head[..4] != MAGIC {
+        return Ok(None);
+    }
+    let (header, _) = parse_block_header(&head).map_err(|err| decode_error(&err))?;
+    let byte_len = 8 + u64::from(header.ck_size);
+    if offset.saturating_add(byte_len) > len {
+        return Ok(None);
+    }
+    Ok(Some((header, byte_len)))
+}
+
+/// 走一遍块头链，把每个可解码的块组记成「帧区间 → 字节区间」。
+/// 只读 32 字节块头，不读音频负载。
+fn scan_sets(path: &Path) -> Result<Vec<BlockSet>> {
+    let mut file = File::open(path).map_err(AudioError::FileOpen)?;
+    let len = file.metadata().map_err(AudioError::FileOpen)?.len();
+    let mut sets = Vec::new();
+    let mut offset = 0u64;
+    // 尚未闭合的块组，依次为字节起点、首帧、帧数与声道数。
+    let mut open: Option<(u64, u64, u64, usize)> = None;
+
+    while let Some((header, byte_len)) = header_at(&mut file, offset, len)? {
+        if header.block_samples == 0 {
+            offset = offset.saturating_add(byte_len);
+            continue;
+        }
+        let member_channels = if header.flags.mono { 1 } else { 2 };
+        if header.flags.is_first_block() {
+            open = Some((
+                offset,
+                u64::from(header.block_index),
+                u64::from(header.block_samples),
+                member_channels,
+            ));
+        } else if let Some((_, _, _, channels)) = open.as_mut() {
+            *channels += member_channels;
+        } else {
+            // 缺起始标记的续块按新块组的开头处理，与顺序路径一致，避免跳转整体失效。
+            open = Some((
+                offset,
+                u64::from(header.block_index),
+                u64::from(header.block_samples),
+                member_channels,
+            ));
+        }
+        if header.flags.is_final_block()
+            && let Some((byte_start, first_frame, frames, channels)) = open.take()
+        {
+            sets.push(BlockSet {
+                first_frame,
+                frames,
+                channels,
+                byte_start,
+                byte_len: offset.saturating_add(byte_len).saturating_sub(byte_start),
+            });
+        }
+        offset = offset.saturating_add(byte_len);
+    }
+    Ok(sets)
+}
+
+/// 从 `offset` 起读一个完整块组（跳过元数据块），把原始字节追加进 `bytes`。
+/// 走到尾部标签或文件尾时返回 `None`。
+fn read_set(
+    reader: &mut Reader,
+    len: u64,
+    mut offset: u64,
+    bytes: &mut Vec<u8>,
+) -> Result<Option<BlockSet>> {
+    bytes.clear();
+    let mut set: Option<BlockSet> = None;
+    loop {
+        if offset.saturating_add(HEADER_LEN as u64) > len {
+            break;
+        }
+        let mut head = [0u8; HEADER_LEN];
+        if reader.read_exact_at(offset, &mut head).is_err() {
+            break;
+        }
+        if &head[..4] != MAGIC {
+            break;
+        }
+        let (header, _) = parse_block_header(&head).map_err(|err| decode_error(&err))?;
+        let byte_len = 8 + u64::from(header.ck_size);
+        if offset.saturating_add(byte_len) > len {
+            break;
+        }
+        if header.block_samples == 0 {
+            offset = offset.saturating_add(byte_len);
+            continue;
+        }
+
+        let slot = set.get_or_insert(BlockSet {
+            first_frame: u64::from(header.block_index),
+            frames: u64::from(header.block_samples),
+            channels: 0,
+            byte_start: offset,
+            byte_len: 0,
+        });
+        slot.channels += if header.flags.mono { 1 } else { 2 };
+        slot.byte_len = offset
+            .saturating_add(byte_len)
+            .saturating_sub(slot.byte_start);
+
+        // 块头已经读过，负载紧接着读，顺序访问不额外 seek。
+        let start = bytes.len();
+        let total = start.saturating_add(usize::try_from(byte_len).unwrap_or(usize::MAX));
+        bytes.resize(total, 0);
+        bytes[start..start + HEADER_LEN].copy_from_slice(&head);
+        reader.read_exact_at(
+            offset.saturating_add(HEADER_LEN as u64),
+            &mut bytes[start + HEADER_LEN..],
+        )?;
+
+        offset = offset.saturating_add(byte_len);
+        if header.flags.is_final_block() {
+            break;
+        }
+    }
+    Ok(set)
+}
+
+/// 读第一个块组并解析出流参数；同一路径、同一长度与修改时间时复用上一次的结果。
+fn load_package(path: &Path) -> Result<(Arc<Package>, BlockSet)> {
     let meta = std::fs::metadata(path).map_err(AudioError::FileOpen)?;
     let len = meta.len();
     let modified = meta.modified().ok();
@@ -84,49 +282,36 @@ fn load_package(path: &Path) -> Result<Arc<Package>> {
             && cached.len == len
             && cached.modified == modified
         {
-            return Ok(Arc::clone(&cached.package));
+            return Ok((Arc::clone(&cached.package), cached.package.first_set));
         }
     }
 
-    let mut file = File::open(path).map_err(AudioError::FileOpen)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|err| AudioError::ReadPacket(err.to_string()))?;
+    let file = File::open(path).map_err(AudioError::FileOpen)?;
+    let mut reader = Reader::new(
+        file.try_clone()
+            .map_err(|err| AudioError::ReadPacket(err.to_string()))?,
+    );
+    let mut first_bytes = Vec::new();
+    let first = read_set(&mut reader, len, 0, &mut first_bytes)?.ok_or(AudioError::NoAudioData)?;
 
-    let audio_len = trim_trailing_tag(&bytes).len();
-    bytes.truncate(audio_len);
-    if !bytes.starts_with(MAGIC) {
-        return Err(AudioError::Decode("不是 WavPack 文件".to_owned()));
-    }
-
-    // 采样率、位宽与浮点标志在第一个音频块的块头里，只解析这一块，不解码。
-    let (rate, bytes_per_sample, is_float) = {
-        let block = oxideav_wavpack::first_audio_block(&bytes)
-            .map_err(|err| AudioError::Decode(format!("{err:?}")))?
-            .ok_or(AudioError::NoAudioData)?;
+    // 采样率、位宽与浮点标志在第一个音频块的块头里；自定义采样率须读 0x27 子块。
+    let (rate, is_float, bytes_per_sample, total_samples, first_frame) = {
+        let (block, _) = parse_block(&first_bytes).map_err(|err| decode_error(&err))?;
         let rate = block
             .sample_rate()
-            .map_err(|err| AudioError::Decode(format!("{err:?}")))?
+            .map_err(|err| decode_error(&err))?
             .unwrap_or(44_100);
         (
             rate,
-            block.header.flags.bytes_per_sample(),
             block.is_float(),
+            block.header.flags.bytes_per_sample(),
+            block.header.total_samples,
+            u64::from(block.header.block_index),
         )
     };
     if rate == 0 {
         return Err(AudioError::Decode("WavPack 文件头没给采样率".to_owned()));
     }
-
-    let index = StreamIndex::scan(&bytes).map_err(|err| AudioError::Decode(format!("{err:?}")))?;
-    let channels = index.channels();
-    if channels == 0 || index.set_count() == 0 {
-        return Err(AudioError::NoAudioData);
-    }
-
-    // `oxideav-wavpack` 的 `decode_range` 保留容器原生位宽。`FLOAT_DATA` 为真时，
-    // `i32` 槽位直接承载 IEEE-754 `f32` 位模式；整数流按 `bytes_per_sample` 落在
-    // 8、16、24 或 32 位有符号区间内。
     let sample_format = if is_float {
         SampleFormat::Float
     } else {
@@ -139,12 +324,25 @@ fn load_package(path: &Path) -> Result<Arc<Package>> {
         SampleFormat::Int { scale }
     };
 
+    // 总帧数取自首个块头的 `total_samples`；编码时未知的流只能扫一遍索引。
+    let total_frames = if total_samples == oxideav_wavpack::TOTAL_SAMPLES_UNKNOWN {
+        scan_sets(path)?
+            .last()
+            .map_or(0, |set| set.first_frame + set.frames)
+            .saturating_sub(first_frame)
+    } else {
+        u64::from(total_samples).saturating_sub(first_frame)
+    };
+
     let package = Arc::new(Package {
-        audio: Arc::new(bytes),
-        index: Arc::new(index),
+        path: path.to_path_buf(),
         rate,
-        channels,
+        channels: first.channels,
         sample_format,
+        first_frame,
+        total_frames,
+        first_set: first,
+        sets: OnceLock::new(),
     });
     let mut cache = cache();
     *cache = Some(CachedPackage {
@@ -153,23 +351,56 @@ fn load_package(path: &Path) -> Result<Arc<Package>> {
         modified,
         package: Arc::clone(&package),
     });
-    Ok(package)
+    Ok((package, first))
+}
+
+/// 按块组流式解码的 `WavPack` 音源。
+pub struct WavPackSource {
+    package: Arc<Package>,
+    reader: Reader,
+    len: u64,
+    /// 当前块组的原始字节，复用。
+    bytes: Vec<u8>,
+    /// 当前块组解出的交错样本，整数为容器位宽值，浮点为 IEEE-754 位模式。
+    frame: Vec<i32>,
+    pos: usize,
+    /// 下一个要输出的绝对帧号。
+    next_frame: u64,
+    /// 顺序游标，指向下一块组的字节起点。
+    cursor: u64,
+    /// 游标对应的帧号；与 `next_frame` 不等时改走索引定位。
+    cursor_frame: u64,
+    /// 首个块组的字节起点。
+    start_offset: u64,
+    channels: usize,
+    rate: u32,
+    sample_format: SampleFormat,
+    total_frames: u64,
+    first_frame: u64,
 }
 
 impl WavPackSource {
     pub fn new(path: &Path) -> Result<Self> {
-        let package = load_package(path)?;
-        let first_frame = package.index.first_frame();
+        let (package, first) = load_package(path)?;
+        let len = std::fs::metadata(path).map_err(AudioError::FileOpen)?.len();
+        let file = File::open(path).map_err(AudioError::FileOpen)?;
         Ok(Self {
-            audio: Arc::clone(&package.audio),
-            index: Arc::clone(&package.index),
+            rate: package.rate,
+            channels: package.channels,
+            sample_format: package.sample_format,
+            total_frames: package.total_frames,
+            first_frame: package.first_frame,
+            package,
+            reader: Reader::new(file),
+            len,
+            bytes: Vec::new(),
             frame: Vec::new(),
             pos: 0,
             // 游标用绝对帧号。流的首帧未必是 0，索引给出的区间端点也是绝对的。
-            next_frame: first_frame,
-            channels: package.channels,
-            rate: package.rate,
-            sample_format: package.sample_format,
+            next_frame: first.first_frame,
+            cursor: first.byte_start,
+            cursor_frame: first.first_frame,
+            start_offset: first.byte_start,
         })
     }
 
@@ -187,27 +418,19 @@ impl WavPackSource {
 
     #[cfg(test)]
     fn shares_package_with(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.audio, &other.audio) && Arc::ptr_eq(&self.index, &other.index)
-    }
-
-    /// 整首的帧数，取自索引里的帧区间。
-    fn total_frames(&self) -> u64 {
-        self.index
-            .end_frame()
-            .saturating_sub(self.index.first_frame())
+        Arc::ptr_eq(&self.package, &other.package)
     }
 
     pub fn total_duration(&self) -> Option<Duration> {
-        let frames = self.total_frames();
-        if frames == 0 {
+        if self.total_frames == 0 {
             return None;
         }
         Some(Duration::from_secs_f64(
-            frames as f64 / f64::from(self.rate),
+            self.total_frames as f64 / f64::from(self.rate),
         ))
     }
 
-    /// 先把第一组解出来，让「文件根本解不开」在建链阶段就暴露，而不是静默放完。
+    /// 先解第一个块组，让文件本身不可解的情况在建链阶段暴露，而不是静默播完。
     pub fn prefill(&mut self) -> Result<()> {
         if self.frame.is_empty() && !self.pump()? {
             return Err(AudioError::NoAudioData);
@@ -215,58 +438,83 @@ impl WavPackSource {
         Ok(())
     }
 
-    /// 只移动游标，真正的解码留到下一次取样本，因此跳转是零成本的。
+    /// 只移动游标，真正的解码留到下一次取样本。只有跳到非当前位置时才需要
+    /// 扫描块头链建索引，因此顺序播放从不付这份开销。
     #[allow(clippy::unnecessary_wraps)] // 签名对齐其它解码器，由 TrackDecoder 统一派发
     pub fn seek(&mut self, time: Duration) -> Result<()> {
         let offset = (time.as_secs_f64() * f64::from(self.rate)) as u64;
-        let last = self.index.end_frame();
-        self.next_frame = self.index.first_frame().saturating_add(offset).min(last);
+        let target = self
+            .first_frame
+            .saturating_add(offset.min(self.total_frames));
         self.frame.clear();
         self.pos = 0;
+        self.next_frame = target;
+        if target == self.first_frame {
+            // 回到开头不必建索引。
+            self.cursor = self.start_offset;
+            self.cursor_frame = self.first_frame;
+        } else {
+            // 让下一次 pump 走索引定位。
+            self.cursor_frame = u64::MAX;
+        }
         Ok(())
     }
 
-    /// 解下一组。`false` 表示整首已经解完。
+    /// 解下一个块组。`false` 表示整首已经解完。
     fn pump(&mut self) -> Result<bool> {
         if self.pos < self.frame.len() {
             return Ok(true);
         }
-        // 游标落在哪一组里，以及从游标到该组末尾还有多少帧。
-        let (start, count) = match self.index.set_for_frame(self.next_frame) {
-            Some(set) => {
-                let start = self.next_frame.max(u64::from(set.first_frame));
-                (start, set.end_frame().saturating_sub(start))
+        let start = self.next_frame;
+        if start >= self.first_frame.saturating_add(self.total_frames) {
+            return Ok(false);
+        }
+
+        let offset = if start == self.cursor_frame {
+            self.cursor
+        } else {
+            let located = {
+                let sets = self.package.sets()?;
+                set_for_frame(sets, start).map(|set| set.byte_start)
+            };
+            match located {
+                Some(offset) => offset,
+                None => return Ok(false),
             }
-            None => return Ok(false),
         };
-        if count == 0 {
+
+        let Some(set) = read_set(&mut self.reader, self.len, offset, &mut self.bytes)? else {
+            return Ok(false);
+        };
+        // 缓冲区里只有一个块组，整组解出来后按帧偏移起播，省掉一次切片拷贝。
+        let decoded = decode_multichannel_stream(&self.bytes).map_err(|err| decode_error(&err))?;
+        let channels = decoded.channels.max(1);
+        let skip = usize::try_from(start.saturating_sub(set.first_frame))
+            .unwrap_or(usize::MAX)
+            .min(set.frames as usize);
+        let pos = skip.saturating_mul(channels);
+        if pos >= decoded.samples.len() {
             return Ok(false);
         }
 
-        // 多声道拆成组成员块，`decode_range` 按组输出；逐块解再拼会破坏交错顺序。
-        let pcm = decode_range(self.audio.as_slice(), &self.index, start, count)
-            .map_err(|err| AudioError::Decode(format!("{err:?}")))?;
-        let frames = pcm.len() / self.channels;
-        if frames == 0 {
-            return Ok(false);
-        }
-
-        self.next_frame = start + frames as u64;
-        self.frame = pcm;
-        self.pos = 0;
+        self.cursor = set.byte_start.saturating_add(set.byte_len);
+        self.cursor_frame = set.first_frame.saturating_add(set.frames);
+        self.next_frame = self.cursor_frame;
+        self.frame = decoded.samples;
+        self.pos = pos;
         Ok(true)
     }
 }
 
 impl Drop for WavPackSource {
     fn drop(&mut self) {
-        // 缓存只服务同一曲目内的 seek 复用服务。最后一个音源释放后（`self` 与缓存各持一份
-        // `Arc<Vec<u8>>`，计数为 2）立即清空缓存，避免换曲后上一首的整份压缩数据常驻。
-        if Arc::strong_count(&self.audio) <= 2 {
+        // 缓存只用于同一曲目内的 seek 复用。最后一个音源释放后（`self` 与缓存各持一份
+        // `Arc<Package>`，计数为 2）立即清空缓存，避免换曲后上一首的索引常驻。
+        if Arc::strong_count(&self.package) <= 2 {
             let mut cache = cache();
             if cache
                 .as_ref()
-                .is_some_and(|cached| Arc::ptr_eq(&cached.package.audio, &self.audio))
+                .is_some_and(|cached| Arc::ptr_eq(&cached.package, &self.package))
             {
                 *cache = None;
             }
@@ -298,32 +546,6 @@ impl Iterator for WavPackSource {
     }
 }
 
-/// 按 `ck_size` 走块链，返回只含音频块的那一段，块 = `wvpk` + 4 字节长度 + 内容。
-/// 魔数不是 `wvpk` 就停。后面是 `APEv2` 标签，解码器遇到会报错而不是当流结束。
-fn trim_trailing_tag(bytes: &[u8]) -> &[u8] {
-    let mut offset = 0usize;
-    while offset + HEADER_LEN <= bytes.len() {
-        if bytes[offset..offset + 4] != *MAGIC {
-            break;
-        }
-        let size = u32::from_le_bytes([
-            bytes[offset + 4],
-            bytes[offset + 5],
-            bytes[offset + 6],
-            bytes[offset + 7],
-        ]) as usize;
-        let next = offset
-            .checked_add(HEADER_LEN)
-            .and_then(|v| v.checked_add(size))
-            .unwrap_or(bytes.len());
-        if next > bytes.len() {
-            break;
-        }
-        offset = next;
-    }
-    &bytes[..offset]
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::{Mutex, MutexGuard};
@@ -331,7 +553,7 @@ mod tests {
 
     use oxideav_wavpack::encode_stream_stereo;
 
-    use super::{WavPackSource, trim_trailing_tag};
+    use super::{BlockSet, WavPackSource, set_for_frame};
 
     /// 进程级缓存只留一格；并行测试会互相挤掉，串起来跑才能断言缓存命中。
     static CACHE_LOCK: Mutex<()> = Mutex::new(());
@@ -352,7 +574,7 @@ mod tests {
         std::fs::write(path, &bytes).expect("写测试文件");
     }
 
-    /// 打开同一文件时复用压缩数据与索引，共享播放后端每次 seek 都会重建音源。
+    /// 打开同一文件时复用流参数与索引，共享播放后端每次 seek 都会重建音源。
     #[test]
     fn reopening_the_same_file_reuses_the_scanned_package() {
         let _guard = cache_lock();
@@ -364,7 +586,7 @@ mod tests {
         let second = WavPackSource::new(&path).expect("第二次打开");
         assert!(
             first.shares_package_with(&second),
-            "同一路径、同一文件状态下不该重读整份文件并重扫索引"
+            "同一路径、同一文件状态下不该重扫块头链"
         );
         assert_eq!(second.sample_rate(), first.sample_rate());
         assert!(second.sample_rate() > 0);
@@ -405,10 +627,89 @@ mod tests {
         assert!(!old.shares_package_with(&new), "文件状态变了就不能复用");
     }
 
-    /// 性能基准。第二次打开应只剩一次 stat，而不是再读一遍整份文件。
+    /// 按块组流式解码必须与整轨一次解码逐样本一致。
+    #[test]
+    fn sequential_decode_matches_a_whole_file_decode() {
+        let _guard = cache_lock();
+        let dir = tempfile::tempdir().expect("建临时目录");
+        let path = dir.path().join("tone.wv");
+        fixture(&path, 3);
+
+        let bytes = std::fs::read(&path).expect("读回测试文件");
+        let expected = oxideav_wavpack::decode_stream(&bytes).expect("整轨解码");
+        let got: Vec<f32> = WavPackSource::new(&path).expect("打开").collect();
+        assert_eq!(got.len(), expected.len(), "样本数必须一致");
+        for (index, (&got, &want)) in got.iter().zip(expected.iter()).enumerate() {
+            let want = want as f32 / 32_768.0;
+            assert!(
+                (got - want).abs() < 1e-6,
+                "第 {index} 个样本不一致：{got} vs {want}"
+            );
+        }
+    }
+
+    /// 跳到帧中间也要解出与整轨一致的样本。
+    #[test]
+    fn seeking_into_a_frame_matches_the_whole_file_decode() {
+        let _guard = cache_lock();
+        let dir = tempfile::tempdir().expect("建临时目录");
+        let path = dir.path().join("tone.wv");
+        fixture(&path, 3);
+
+        let bytes = std::fs::read(&path).expect("读回测试文件");
+        let expected = oxideav_wavpack::decode_stream(&bytes).expect("整轨解码");
+
+        let mut source = WavPackSource::new(&path).expect("打开");
+        // 跳到整轨中点，落在一个 4096 帧块的中间，必须只丢掉块内前半段。
+        let rate = source.sample_rate();
+        let start = expected.len() / 2 / 2;
+        source
+            .seek(Duration::from_secs_f64(start as f64 / f64::from(rate)))
+            .expect("seek");
+        let got: Vec<f32> = source.by_ref().take(1000).collect();
+        for (index, &got) in got.iter().enumerate() {
+            let want = expected[start * 2 + index] as f32 / 32_768.0;
+            assert!(
+                (got - want).abs() < 1e-6,
+                "第 {index} 个样本不一致：{got} vs {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_lookup_finds_the_block_covering_a_frame() {
+        let sets = vec![
+            BlockSet {
+                first_frame: 0,
+                frames: 4096,
+                channels: 2,
+                byte_start: 0,
+                byte_len: 100,
+            },
+            BlockSet {
+                first_frame: 4096,
+                frames: 4096,
+                channels: 2,
+                byte_start: 100,
+                byte_len: 100,
+            },
+        ];
+        assert_eq!(set_for_frame(&sets, 0).map(|set| set.byte_start), Some(0));
+        assert_eq!(
+            set_for_frame(&sets, 4095).map(|set| set.byte_start),
+            Some(0)
+        );
+        assert_eq!(
+            set_for_frame(&sets, 4096).map(|set| set.byte_start),
+            Some(100)
+        );
+        assert!(set_for_frame(&sets, 8192).is_none(), "越界不该落到最后一组");
+    }
+
+    /// 性能基准。首次打开应只读第一个块组，而不是整份压缩数据。
     #[test]
     #[ignore = "性能基准，手动运行"]
-    fn a_cached_reopen_is_much_faster_than_the_first() {
+    fn opening_only_reads_the_first_block_set() {
         let _guard = cache_lock();
         let dir = tempfile::tempdir().expect("建临时目录");
         let path = dir.path().join("long.wv");
@@ -424,78 +725,16 @@ mod tests {
 
         assert!(a.shares_package_with(&b));
         println!(
-            "WavPack 首次打开 {first:?}（读整份 {file_bytes} 字节 + 扫索引），\
+            "WavPack 首次打开 {first:?}（只读首块组，文件 {file_bytes} 字节），\
              缓存命中 {second:?}（只 stat）"
         );
         assert!(
             second < first,
-            "缓存命中应当快于首次读取整份文件（{second:?} vs {first:?}）"
+            "缓存命中应当快于首次打开（{second:?} vs {first:?}）"
         );
     }
 
-    /// 造一个块，`wvpk` + 4 字节 `ck_size` + `ck_size` 字节内容。
-    fn block(payload: usize) -> Vec<u8> {
-        let mut bytes = b"wvpk".to_vec();
-        bytes.extend_from_slice(&(payload as u32).to_le_bytes());
-        bytes.extend(std::iter::repeat_n(0x11_u8, payload));
-        bytes
-    }
-
-    /// 尾部挂 `APEv2` 标签是 `WavPack` 的常态，必须按块链截掉。
-    /// 块迭代器走到标签处会报 `InvalidMagic` 而不是当流结束。
-    #[test]
-    fn a_trailing_apev2_tag_is_trimmed_off() {
-        let mut bytes = block(10);
-        let audio_len = bytes.len();
-        bytes.extend_from_slice(b"APETAGEX");
-        bytes.extend(std::iter::repeat_n(0x22_u8, 200));
-
-        assert_eq!(trim_trailing_tag(&bytes), &bytes[..audio_len]);
-    }
-
-    #[test]
-    fn every_audio_block_is_kept_in_order() {
-        let first = block(8);
-        let second = block(64);
-        let mut bytes = first.clone();
-        bytes.extend_from_slice(&second);
-        let audio_len = bytes.len();
-        bytes.extend_from_slice(b"APETAGEX");
-
-        assert_eq!(trim_trailing_tag(&bytes).len(), audio_len);
-    }
-
-    /// 声明了长度却没有后续字节。这一块是残的，连同它一起截掉。
-    #[test]
-    fn a_truncated_block_is_not_counted() {
-        let mut bytes = block(10);
-        let audio_len = bytes.len();
-        bytes.extend_from_slice(b"wvpk");
-        bytes.extend_from_slice(&64u32.to_le_bytes());
-
-        assert_eq!(trim_trailing_tag(&bytes), &bytes[..audio_len]);
-    }
-
-    /// 开头就不是 `wvpk`。什么都留不下，交给上层按「不是 WavPack」报错。
-    #[test]
-    fn a_non_wavpack_head_leaves_nothing() {
-        assert!(trim_trailing_tag(b"RIFF....WAVEfmt ").is_empty());
-        assert!(trim_trailing_tag(b"").is_empty());
-        assert!(trim_trailing_tag(b"wvpk").is_empty(), "只有魔数、没有头");
-    }
-
-    /// `ck_size` 为 0 也是合法块，走完它应当继续处理下一块，而不是反复读取同一块。
-    #[test]
-    fn a_zero_length_block_does_not_loop_forever() {
-        let mut bytes = block(0);
-        bytes.extend_from_slice(&block(4));
-        let audio_len = bytes.len();
-        bytes.extend_from_slice(b"APETAGEX");
-
-        assert_eq!(trim_trailing_tag(&bytes).len(), audio_len);
-    }
-
-    /// 8 / 16 / 24 / 32 位整数流按各自容器位宽归一化，不得把 8/24 位衰减 48 dB。
+    /// 8、16、24、32 位整数流按各自容器位宽归一化，不得把 8 位或 24 位衰减 48 dB。
     #[test]
     fn normalizes_integer_bit_depths_to_full_scale() {
         let _guard = cache_lock();

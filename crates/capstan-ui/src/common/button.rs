@@ -277,7 +277,16 @@ impl ButtonKind {
 /// 按钮外壳。直角、右下切角、内边距、字级、悬停反馈；内容用 `.child`、行为用 `.on_click` 补。
 /// 切角里不压字，右侧内边距 = 常态内边距 + 切角宽度。
 pub fn button_shell(id: impl Into<ElementId>, kind: ButtonKind) -> Stateful<Div> {
-    button_shell_with_hover(id, kind, None)
+    button_shell_with_hover(id, kind, None, theme::bg())
+}
+
+/// 与 [`button_shell`] 相同，但切角按 `backdrop` 盖色。
+pub fn button_shell_on(
+    id: impl Into<ElementId>,
+    kind: ButtonKind,
+    backdrop: Rgba,
+) -> Stateful<Div> {
+    button_shell_with_hover(id, kind, None, backdrop)
 }
 
 /// 与 [`button_shell`] 相同，但悬停底色按主题的 `hover_effect` 擦入或淡入。
@@ -289,13 +298,14 @@ pub fn button_shell_animated(
 ) -> Stateful<Div> {
     let id = id.into();
     let hover = crate::common::hover::progress(id.clone(), window, cx);
-    button_shell_with_hover(id, kind, Some(hover))
+    button_shell_with_hover(id, kind, Some(hover), theme::bg())
 }
 
 fn button_shell_with_hover(
     id: impl Into<ElementId>,
     kind: ButtonKind,
     hover: Option<f32>,
+    backdrop: Rgba,
 ) -> Stateful<Div> {
     if theme::is_textured() {
         return shittim_button_shell(id, kind, hover);
@@ -338,9 +348,10 @@ fn button_shell_with_hover(
     };
 
     // 切角画在背景之后、内容之前；右侧留白保证内容不进入切角。
-    shell = shell
-        .active(|style| style.top(px(1.)).opacity(0.92))
-        .child(crate::common::ornament::cut_br(theme::CUT, theme::bg()));
+    shell = shell.active(|style| style.top(px(1.)).opacity(0.92));
+    if base_bg.a > 0.0 {
+        shell = shell.child(crate::common::ornament::cut_br(theme::CUT, backdrop));
+    }
 
     if kind == ButtonKind::Outline {
         shell.border_1().border_color(theme::border())
@@ -457,6 +468,17 @@ pub fn toggle_chip(
     label: impl Into<SharedString>,
     active: bool,
 ) -> Stateful<Div> {
+    toggle_chip_on(id, glyph, label, active, theme::bg())
+}
+
+/// 与 [`toggle_chip`] 相同，但切角按 `backdrop` 盖色，供放在卡片等非页面底色上的 chip 使用。
+pub fn toggle_chip_on(
+    id: impl Into<ElementId>,
+    glyph: Glyph,
+    label: impl Into<SharedString>,
+    active: bool,
+    backdrop: Rgba,
+) -> Stateful<Div> {
     if theme::is_textured() {
         return shittim_chip_shell(id, glyph, label, active, theme::accent());
     }
@@ -498,7 +520,7 @@ pub fn toggle_chip(
         .active(|style| style.top(px(1.)).opacity(0.92))
         .text_size(px(theme::FONT_CAPTION))
         .font_weight(theme::WEIGHT_BUTTON)
-        .child(crate::common::ornament::cut_br(theme::CUT, theme::bg()))
+        .child(crate::common::ornament::cut_br(theme::CUT, backdrop))
         // 图标跟随父级 `text_color`，见 [`icon_inherit`]。
         .child(icon_inherit(glyph, 14.))
         .child(div().min_w_0().truncate().child(label))
@@ -511,8 +533,19 @@ pub fn bond_chip(
     label: impl Into<SharedString>,
     active: bool,
 ) -> Stateful<Div> {
+    bond_chip_on(id, glyph, label, active, theme::bg())
+}
+
+/// 与 [`bond_chip`] 相同，但切角按 `backdrop` 盖色。
+pub fn bond_chip_on(
+    id: impl Into<ElementId>,
+    glyph: Glyph,
+    label: impl Into<SharedString>,
+    active: bool,
+    backdrop: Rgba,
+) -> Stateful<Div> {
     if !theme::is_textured() || !active {
-        return toggle_chip(id, glyph, label, active);
+        return toggle_chip_on(id, glyph, label, active, backdrop);
     }
     let rose = if theme::mode().is_dark() {
         0xF2_8B_B2
@@ -616,5 +649,19 @@ mod tests {
         assert_ne!(ButtonKind::Primary, ButtonKind::Secondary);
         assert_ne!(ButtonKind::Secondary, ButtonKind::Ghost);
         assert_ne!(ButtonKind::Outline, ButtonKind::Ghost);
+    }
+
+    #[test]
+    fn only_buttons_with_an_opaque_fill_get_a_cut_corner() {
+        assert_eq!(ButtonKind::Ghost.colors().0.a, 0.0, "Ghost 常态底色应当全透明");
+        assert_eq!(
+            ButtonKind::Outline.colors().0.a,
+            0.0,
+            "Outline 常态底色应当全透明"
+        );
+        assert!(
+            ButtonKind::Secondary.colors().0.a > 0.0,
+            "Secondary 有底色，切角才有意义"
+        );
     }
 }

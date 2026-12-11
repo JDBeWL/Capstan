@@ -478,7 +478,7 @@ fn artist_row(
     } = line;
 
     // id 必须带序号。同一个卡里出现两枚同 id 的按钮，悬停与点击状态会串。
-    let follow = crate::common::button::bond_chip(
+    let follow = crate::common::button::bond_chip_on(
         SharedString::from(format!("np-follow-{index}")),
         if following {
             Glyph::HeartFilled
@@ -487,6 +487,7 @@ fn artist_row(
         },
         if following { "已关注" } else { "关注" },
         following,
+        theme::window_base(),
     )
     .tooltip(crate::common::tooltip::builder(if following {
         format!("取消关注 {name}")

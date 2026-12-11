@@ -25,7 +25,7 @@ rust-version = "1.100.1"
 license = "MIT OR Apache-2.0"
 
 [workspace.metadata.product]
-version = "0.9.5"
+version = "0.9.6"
 
 [workspace.dependencies]
 capstan-core = { path = "crates/capstan-core" }

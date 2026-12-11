@@ -530,7 +530,7 @@ pub(crate) mod test_support {
         }
     }
 
-    /// 44.1k / 2ch / 16-bit 全零 WAV，仅作为真实解码器的输入。
+    /// 44.1k、2ch、16-bit 全零 WAV，仅作为真实解码器的输入。
     pub fn silent_wav(dir: &Path, frames: usize) -> PathBuf {
         let sample_rate: u32 = 44_100;
         let channels: u16 = 2;

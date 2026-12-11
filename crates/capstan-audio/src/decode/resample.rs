@@ -1,6 +1,11 @@
 //! 高质量 sinc 重采样（基于 `rubato` BlackmanHarris2），供共享与独占输出共用。
 //! 仅在声源采样率与目标采样率不一致时介入；一致时整段跳过，独占路径保持位完美直出。
+//!
+//! 构造 sinc 重采样器要现算一整组滤波核，44.1k → 48k 约 1.1 ms，而首批输出只要 0.08 ms。
+//! 跳转与换曲都会重建整条解码链，因此按「源采样率 + 目标采样率 + 声道数」留一格
+//! 已建好的重采样器，重建时 `reset()` 即可。
 
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use audioadapter_buffers::direct::InterleavedSlice;
@@ -38,13 +43,55 @@ enum Feed {
     Done,
 }
 
+/// 重采样器的构造参数。参数一致时内部状态与滤波核完全等价，只差一份解码进度。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResamplerKey {
+    target_rate: u32,
+    source_rate: u32,
+    channels: usize,
+}
+
+/// 缓存槽的内容，即构造参数与已建好的重采样器。
+type Slot = Option<(ResamplerKey, Async<f32>)>;
+
+/// 只留一格。跳转与换曲都在同一个采样率组合上反复重建，命中率很高；
+/// 换到别的组合时丢掉旧的，避免按曲目累积。
+static POOL: OnceLock<Mutex<Slot>> = OnceLock::new();
+
+fn pool() -> MutexGuard<'static, Slot> {
+    POOL.get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 取走缓存里参数一致的重采样器并清空其内部状态。
+fn take_resampler(key: ResamplerKey) -> Option<Async<f32>> {
+    let (cached_key, mut resampler) = pool().take()?;
+    if cached_key != key {
+        return None;
+    }
+    resampler.reset();
+    Some(resampler)
+}
+
+/// 归还重采样器。槽位已被别的参数占住时直接丢弃。
+fn return_resampler(key: ResamplerKey, resampler: Async<f32>) {
+    let mut slot = pool();
+    if slot.is_none() {
+        *slot = Some((key, resampler));
+    }
+}
+
 /// 把源重采样到 `target_rate`，声道数保持不变。
 pub struct RubatoResampleSource<S> {
     inner: S,
     target_rate: SampleRate,
     channels: usize,
     frames_per_chunk: usize,
-    resampler: Async<f32>,
+    /// 参数标识，释放时按它把重采样器还回缓存。
+    key: ResamplerKey,
+    /// 释放时会被取走归还缓存，因此用 `Option` 包一层。
+    resampler: Option<Async<f32>>,
     feed: Feed,
     ratio: f64,
     input: Vec<f32>,
@@ -66,22 +113,30 @@ impl<S: PcmStream> RubatoResampleSource<S> {
         let source_rate = inner.sample_rate().get();
         let frames_per_chunk = chunk_frames(source_rate);
 
-        let parameters =
-            SincInterpolationParameters::new(SINC_LEN, WindowFunction::BlackmanHarris2)
-                .f_cutoff(CUTOFF)
-                .interpolation(SincInterpolationType::Linear)
-                .oversampling_factor(OVERSAMPLING);
-
         let ratio = f64::from(target_rate.get()) / f64::from(source_rate);
-        let resampler = Async::<f32>::new_sinc(
-            ratio,
-            2.0,
-            &parameters,
-            frames_per_chunk,
+        let key = ResamplerKey {
+            target_rate: target_rate.get(),
+            source_rate,
             channels,
-            FixedAsync::Input,
-        )
-        .map_err(|err| AudioError::Resampler(err.to_string()))?;
+        };
+        let resampler = if let Some(resampler) = take_resampler(key) {
+            resampler
+        } else {
+            let parameters =
+                SincInterpolationParameters::new(SINC_LEN, WindowFunction::BlackmanHarris2)
+                    .f_cutoff(CUTOFF)
+                    .interpolation(SincInterpolationType::Linear)
+                    .oversampling_factor(OVERSAMPLING);
+            Async::<f32>::new_sinc(
+                ratio,
+                2.0,
+                &parameters,
+                frames_per_chunk,
+                channels,
+                FixedAsync::Input,
+            )
+            .map_err(|err| AudioError::Resampler(err.to_string()))?
+        };
 
         let output_frames = resampler.output_frames_max();
         let flush_chunks = {
@@ -94,7 +149,8 @@ impl<S: PcmStream> RubatoResampleSource<S> {
             target_rate,
             channels,
             frames_per_chunk,
-            resampler,
+            key,
+            resampler: Some(resampler),
             feed: Feed::Data,
             ratio,
             input: vec![0.0; frames_per_chunk * channels],
@@ -155,8 +211,8 @@ impl<S: PcmStream> RubatoResampleSource<S> {
         let mut output =
             InterleavedSlice::new_mut(&mut self.output, self.channels, frames_out).ok()?;
 
-        let (_, written) = self
-            .resampler
+        let resampler = self.resampler.as_mut()?;
+        let (_, written) = resampler
             .process_into_buffer(&input, &mut output, None)
             .ok()?;
 
@@ -173,6 +229,14 @@ impl<S: PcmStream> RubatoResampleSource<S> {
         };
         self.out_frames += produced;
         Some(produced * self.channels)
+    }
+}
+
+impl<S> Drop for RubatoResampleSource<S> {
+    fn drop(&mut self) {
+        if let Some(resampler) = self.resampler.take() {
+            return_resampler(self.key, resampler);
+        }
     }
 }
 
@@ -326,6 +390,31 @@ mod tests {
         let out: Vec<f32> = resampled.collect();
         assert_eq!(out.len(), 70, "短素材的长度同样要按比例算");
         assert!(out.iter().all(|s| s.is_finite()), "不该出现 NaN / 无穷");
+    }
+
+    /// 复用缓存里的重采样器必须与新建的逐样本一致，即 `reset()` 确实清空了内部状态。
+    #[test]
+    fn reusing_a_cached_resampler_matches_a_fresh_one() {
+        let key = ResamplerKey {
+            target_rate: 48_000,
+            source_rate: 8_000,
+            channels: 2,
+        };
+        let _ = take_resampler(key);
+
+        let mut first =
+            RubatoResampleSource::new(Tone::new(4_000, 2, 8_000, 440.0), sample_rate(48_000))
+                .expect("第一次建起来");
+        let a: Vec<f32> = first.by_ref().take(2_000).collect();
+        // 中途丢弃，归还的一定是带残留状态的那一个。
+        drop(first);
+        assert!(pool().is_some(), "释放后应当把重采样器还回缓存");
+
+        let mut second =
+            RubatoResampleSource::new(Tone::new(4_000, 2, 8_000, 440.0), sample_rate(48_000))
+                .expect("复用后再建起来");
+        let b: Vec<f32> = second.by_ref().take(2_000).collect();
+        assert_eq!(a, b, "复用不能改变输出");
     }
 
     #[test]
