@@ -180,6 +180,9 @@ fn main() {
             }
 
             // 窗口根必须包一层组件库的 Root，否则主题、浮层、焦点陷阱拿不到 Context。
+            #[cfg(windows)]
+            window.activate_window();
+
             capstan_ui::platform::rooted(view, window, cx)
         });
         // `open_window` 在 gpui 新版返回 `Task`。开窗请求排进前台队列，由主循环执行。
@@ -243,6 +246,7 @@ fn exclusive_factory() -> ExclusiveOpenFn {
 fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        show: !cfg!(windows),
         // 底栏左右两栏各 240px、进度条两端时间标签各 52px。
         window_min_size: Some(size(px(settings::MIN_WINDOW_W), px(settings::MIN_WINDOW_H))),
         // GPUI 默认把非激活窗口的动画帧压到 30 fps（33.3 ms）。歌词页常被当第二块屏用，

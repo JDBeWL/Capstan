@@ -1,10 +1,10 @@
 //! 任务栏联动，负责窗口标题、缩略图封面、缩略图按钮与点击分发。
-//! 窗口过程把点击放进队列，这里用定时泵转投到 UI 线程；Windows 之外整体是空实现。
+//! 窗口过程把点击放进队列，这里在 UI 线程异步接收；Windows 之外整体是空实现。
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use capstan_core::Track;
-use capstan_taskbar::{Art, Labels, Taskbar, TaskbarAction};
+use capstan_core::{Track, playlist::Advance};
+use capstan_taskbar::{Art, Availability, Labels, Taskbar, TaskbarAction};
 
 use crate::cover::{CoverKey, TASKBAR_BUCKET};
 use crate::icon::Glyph;
@@ -33,12 +33,11 @@ impl RootView {
             log::warn!("任务栏集成不可用，使用默认缩略图");
             return;
         };
-        taskbar.set_art(fallback_art());
-        taskbar.set_track(APP_TITLE, false);
 
         let actions = taskbar.actions();
         self.taskbar = Some(taskbar);
         self.spawn_taskbar_pump(actions, cx);
+        self.sync_taskbar_track(cx);
     }
 
     #[allow(clippy::used_underscore_binding)]
@@ -82,56 +81,61 @@ impl RootView {
                     };
                     self.library
                         .update(cx, |library, cx| library.toggle_like(id, cx));
-                    self.sync_taskbar_like(cx);
+                    self.sync_taskbar_state(cx);
                 }
             }
         }
     }
 
-    /// 换曲后同步标题、按钮可用状态、收藏态与缩略图。
+    /// 换曲后同步工具栏状态与缩略图。
     pub(super) fn sync_taskbar_track(&mut self, cx: &mut Context<Self>) {
-        let current = self.playback.read(cx).current().cloned();
-        if let Some(taskbar) = &self.taskbar {
-            if let Some(track) = &current {
-                taskbar.set_track(&track_title(track), true);
-                taskbar.set_art(fallback_art());
-            } else {
-                taskbar.set_track(APP_TITLE, false);
-                taskbar.set_art(fallback_art());
-            }
-        }
-        if let Some(track) = &current {
-            self.sync_taskbar_cover(track, cx);
-        }
-        self.sync_taskbar_like(cx);
-    }
-
-    pub(super) fn sync_taskbar_state(&mut self, cx: &App) {
-        if let Some(taskbar) = &self.taskbar {
-            taskbar.set_playing(self.playback.read(cx).is_playing());
-        }
-    }
-
-    pub(super) fn sync_taskbar_like(&mut self, cx: &App) {
         let Some(taskbar) = &self.taskbar else {
             return;
         };
-        let liked = self
-            .playback
-            .read(cx)
-            .current()
-            .is_some_and(|track| self.library.read(cx).is_liked(cx, track.id));
-        taskbar.set_liked(liked);
+        let current = self.playback.read(cx).current().cloned();
+        if let Some(track) = &current {
+            self.sync_taskbar_cover(track, cx);
+        } else {
+            taskbar.set_shared_art(fallback_art());
+        }
+        self.sync_taskbar_state(cx);
+    }
+
+    pub(super) fn sync_taskbar_state(&mut self, cx: &App) {
+        let Some(taskbar) = &self.taskbar else {
+            return;
+        };
+        let playback = self.playback.read(cx);
+        let library = self.library.read(cx);
+        let current = playback.current();
+        let availability = Availability {
+            prev: match library.playlist().peek_prev() {
+                Advance::To(_) => true,
+                Advance::Restart => current.is_some(),
+                Advance::Stop => false,
+            },
+            play: current.is_some() || library.first_playable_id().is_some(),
+            next: matches!(library.playlist().peek_next(), Advance::To(_)),
+            like: current.is_some(),
+        };
+        let liked = current.is_some_and(|track| library.is_liked(cx, track.id));
+        taskbar.set_controls(availability, playback.is_playing(), liked);
     }
 
     /// 缓存里已有任务栏档位就直接用，没有就按曲目来源请求；请求期间先挂着品牌标。
     fn sync_taskbar_cover(&mut self, track: &Track, cx: &mut Context<Self>) {
         let key = CoverKey::Track(track.id, TASKBAR_BUCKET);
         let cached = self.covers.read(cx).ready_key(key);
-        if let Some(image) = cached {
-            if let Some(taskbar) = &self.taskbar {
-                taskbar.set_art(art_from_image(&image));
-            }
+        if let Some(taskbar) = &self.taskbar {
+            taskbar.set_shared_art(
+                cached
+                    .as_deref()
+                    .and_then(art_from_image)
+                    .map(Arc::new)
+                    .or_else(fallback_art),
+            );
+        }
+        if cached.is_some() {
             return;
         }
 
@@ -145,18 +149,15 @@ impl RootView {
 
     /// 封面解码完成。只认任务栏档位与当前曲，迟到的旧曲目事件直接丢弃。
     pub(super) fn on_cover_ready(&mut self, key: CoverKey, cx: &App) {
-        if key.bucket() != TASKBAR_BUCKET {
-            return;
-        }
         let current = self.playback.read(cx).current().map(|track| track.id);
-        if current != Some(key.track_id()) {
+        if current.map(|id| CoverKey::Track(id, TASKBAR_BUCKET)) != Some(key) {
             return;
         }
         let Some(image) = self.covers.read(cx).ready_key(key) else {
             return;
         };
         if let Some(taskbar) = &self.taskbar {
-            taskbar.set_art(art_from_image(&image));
+            taskbar.set_shared_art(art_from_image(&image).map(Arc::new).or_else(fallback_art));
         }
     }
 
@@ -186,9 +187,9 @@ fn art_from_image(image: &RenderImage) -> Option<Art> {
     })
 }
 
-/// 无曲目或没有封面时的缩略图。PNG 只解一次，之后克隆字节。
-fn fallback_art() -> Option<Art> {
-    static FALLBACK: OnceLock<Option<Art>> = OnceLock::new();
+/// 无曲目或没有封面时的缩略图。PNG 只解一次，后续共享像素。
+fn fallback_art() -> Option<Arc<Art>> {
+    static FALLBACK: OnceLock<Option<Arc<Art>>> = OnceLock::new();
     FALLBACK
         .get_or_init(|| {
             let image = image::load_from_memory(FALLBACK_PNG).ok()?.to_rgba8();
@@ -197,11 +198,12 @@ fn fallback_art() -> Option<Art> {
             for pixel in bgra.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
             }
-            Some(Art {
+            Some(Arc::new(Art {
                 width,
                 height,
                 bgra,
-            })
+            }))
         })
-        .clone()
+        .as_ref()
+        .map(Arc::clone)
 }

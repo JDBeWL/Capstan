@@ -426,6 +426,27 @@ impl PlaybackQueue {
     }
 
     pub fn next(&mut self, catalog: &TrackCatalog) -> Advance {
+        let advance = self.peek_next(catalog);
+        self.apply_advance(advance);
+        advance
+    }
+
+    pub fn prev(&mut self, catalog: &TrackCatalog) -> Advance {
+        let advance = self.peek_prev(catalog);
+        self.apply_advance(advance);
+        advance
+    }
+
+    fn apply_advance(&mut self, advance: Advance) {
+        if let Advance::To(n) = advance
+            && self.pos != n
+        {
+            self.pos = n;
+            self.touch_cursor();
+        }
+    }
+
+    pub fn peek_next(&self, catalog: &TrackCatalog) -> Advance {
         if self.order.is_empty() {
             return Advance::Stop;
         }
@@ -442,10 +463,6 @@ impl PlaybackQueue {
             }
 
             if playable_at(catalog, &self.order, n) {
-                if self.pos != n {
-                    self.pos = n;
-                    self.touch_cursor();
-                }
                 return Advance::To(n);
             }
         }
@@ -453,7 +470,7 @@ impl PlaybackQueue {
         Advance::Stop
     }
 
-    pub fn prev(&mut self, catalog: &TrackCatalog) -> Advance {
+    pub fn peek_prev(&self, catalog: &TrackCatalog) -> Advance {
         if self.order.is_empty() {
             return Advance::Stop;
         }
@@ -470,10 +487,6 @@ impl PlaybackQueue {
             }
 
             if playable_at(catalog, &self.order, n) {
-                if self.pos != n {
-                    self.pos = n;
-                    self.touch_cursor();
-                }
                 return Advance::To(n);
             }
         }
@@ -493,26 +506,7 @@ impl PlaybackQueue {
         if self.repeat_mode == RepeatMode::One && !self.order.is_empty() {
             return Advance::Restart;
         }
-        if self.order.is_empty() {
-            return Advance::Stop;
-        }
-        let wrap = self.repeat_mode == RepeatMode::All || self.wrap_at_end;
-        let mut n = self.pos;
-
-        for _ in 0..self.order.len() {
-            if n + 1 < self.order.len() {
-                n += 1;
-            } else if wrap {
-                n = 0;
-            } else {
-                return Advance::Stop;
-            }
-            if playable_at(catalog, &self.order, n) {
-                return Advance::To(n);
-            }
-        }
-
-        Advance::Stop
+        self.peek_next(catalog)
     }
 }
 

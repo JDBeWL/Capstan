@@ -107,7 +107,13 @@ fn control_button(control: Control) -> impl IntoElement {
         .active(|style| style.top(px(1.)).opacity(0.9))
         .tooltip(crate::common::tooltip::builder(control.tooltip()))
         .on_click(move |_, window, cx| match control {
-            Control::Minimize => window.minimize_window(),
+            Control::Minimize => {
+                #[cfg(windows)]
+                if let Some(hwnd) = window_hwnd(window) {
+                    capstan_taskbar::Taskbar::prepare_minimize(hwnd);
+                }
+                window.minimize_window();
+            }
             Control::Maximize | Control::Restore => window.zoom_window(),
             Control::Close => {
                 // 自绘关闭直接 `remove_window`，不走 `WM_CLOSE` 的移动落定补发；且窗口

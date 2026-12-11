@@ -146,16 +146,18 @@ impl LibraryEntity {
         self.activate_in_view(id, cx)
     }
 
-    /// 从可见行里挑第一首引擎能播的并开始播放；一首都没有时只提示。
-    /// 空格在什么都没装载时走这条，而不是走光标那一首，光标可能停在一首播不了的曲目上。
-    pub fn play_first_playable(&mut self, cx: &mut Context<Self>) -> Option<Track> {
-        let found = (0..self.visible_len()).find_map(|row| {
+    pub(crate) fn first_playable_id(&self) -> Option<TrackId> {
+        (0..self.visible_len()).find_map(|row| {
             self.track_at_row(row)
                 .filter(|track| track.is_playable())
                 .map(|track| track.id)
-        });
+        })
+    }
 
-        if let Some(id) = found {
+    /// 从可见行里挑第一首引擎能播的并开始播放；一首都没有时只提示。
+    /// 空格在什么都没装载时走这条，而不是走光标那一首，光标可能停在一首播不了的曲目上。
+    pub fn play_first_playable(&mut self, cx: &mut Context<Self>) -> Option<Track> {
+        if let Some(id) = self.first_playable_id() {
             // 详情页的播放键同样要先换队列，从别处切进来时旧队列里没有这张专辑与艺术家的曲目。
             return self.activate_in_view(id, cx);
         }

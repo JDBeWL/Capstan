@@ -88,7 +88,6 @@ impl RootView {
                     this.sync_resume_watcher(cx);
                     this.sync_preload(cx);
                     this.sync_taskbar_track(cx);
-                    this.sync_taskbar_state(cx);
                     let payload = this
                         .playback
                         .read(cx)
@@ -180,7 +179,6 @@ impl RootView {
                 PlaybackEvent::Restored => {
                     this.refresh_preload(cx);
                     this.sync_taskbar_track(cx);
-                    this.sync_taskbar_state(cx);
                 }
                 PlaybackEvent::VolumeChanged
                 | PlaybackEvent::MixingChanged
@@ -198,6 +196,7 @@ impl RootView {
                 LibraryEvent::FollowChanged => cx.notify(),
                 // 换作用域后遮罩会把新内容整个盖住。
                 LibraryEvent::ScopeChanged => {
+                    this.sync_taskbar_state(cx);
                     this.close_lyrics_on_scope_change(cx);
                 }
                 // FocusMoved 由 TrackList 自行处理（滚动跟随）
@@ -292,6 +291,7 @@ impl RootView {
                 // 曲库侧的偏好（随机、智能混排、循环、排序、跟随播放）由曲库实体决定何时改，
                 // 落盘只在根视图做，设置实体是 `settings.json` 的唯一写者。
                 LibraryEvent::PrefsChanged => {
+                    this.sync_taskbar_state(cx);
                     this.remember_library_prefs(cx);
                     this.sync_analysis_demand(cx);
                 }
@@ -305,6 +305,7 @@ impl RootView {
                 // 曲库是后台读完的，先零解码恢复已有分析缓存，再恢复插件队列与上次播放位置。
                 // 排至本次通知之后，使曲库自身的后续通知先行落地。
                 LibraryEvent::Loaded => {
+                    this.sync_taskbar_state(cx);
                     let tracks: Vec<_> = this
                         .library
                         .read(cx)
@@ -508,6 +509,7 @@ impl RootView {
         let catalog_signal = library.read(cx).catalog_entity();
         let on_catalog_changed = catalog_signal.map(|catalog| {
             cx.subscribe(&catalog, |this, _, _: &CatalogEvent, cx| {
+                this.sync_taskbar_state(cx);
                 let revision = this.library.read(cx).playlist().revision();
                 if revision != this.last_queue_revision {
                     this.last_queue_revision = revision;
@@ -521,8 +523,8 @@ impl RootView {
         let on_user_data = cx.subscribe(
             &user_data,
             |this, _, event: &crate::entities::UserDataEvent, cx| {
-                this.sync_taskbar_like(cx);
                 if matches!(event, crate::entities::UserDataEvent::LikesChanged) {
+                    this.sync_taskbar_state(cx);
                     let current = this.playback.read(cx).current().cloned();
                     if let Some(track) = current {
                         let liked = this.library.read(cx).is_liked(cx, track.id);
@@ -542,6 +544,7 @@ impl RootView {
         );
         let on_queue_changed =
             cx.subscribe(&queue, |this, _, _: &crate::entities::QueueEvent, cx| {
+                this.sync_taskbar_state(cx);
                 this.sync_preload(cx);
                 let len = this.library.read(cx).queue_len();
                 let payload = serde_json::json!({ "queue_len": len }).to_string();

@@ -313,6 +313,17 @@ impl Playlist {
     }
 
     #[allow(clippy::should_implement_trait)]
+    /// Resolve a manual queue step without moving the cursor.
+    pub fn peek_next(&self) -> Advance {
+        self.queue.peek_next(&self.catalog)
+    }
+
+    /// Resolve a manual previous step without moving the cursor.
+    pub fn peek_prev(&self) -> Advance {
+        self.queue.peek_prev(&self.catalog)
+    }
+
+    #[allow(clippy::should_implement_trait)] // A playback command also reports restart and stop.
     pub fn next(&mut self) -> Advance {
         self.queue.next(&self.catalog)
     }

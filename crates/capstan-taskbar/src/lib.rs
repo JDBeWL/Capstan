@@ -11,6 +11,15 @@ pub enum TaskbarAction {
     ToggleLike,
 }
 
+/// Availability of each thumbnail toolbar action.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Availability {
+    pub prev: bool,
+    pub play: bool,
+    pub next: bool,
+    pub like: bool,
+}
+
 /// 一张 BGRA 位图，供任务栏缩略图绘制。宽高是像素数，不是显示单位。
 #[derive(Clone)]
 pub struct Art {

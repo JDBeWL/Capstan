@@ -542,3 +542,22 @@ fn leaving_smart_mix_restores_the_explicit_queue() {
     p.set_order_mode(OrderMode::Sequential, 1);
     assert_eq!(p.order(), album.as_slice(), "关掉混排要摊回原队列");
 }
+
+#[test]
+fn manual_step_preview_matches_queue_actions_without_moving_cursor() {
+    let mut p = playlist(3);
+    let _ = p.play_order_index(0);
+    let revision = p.revision();
+    assert_eq!(p.peek_prev(), Advance::Restart);
+    assert_eq!(p.peek_next(), Advance::To(1));
+    assert_eq!(p.cursor(), 0);
+    assert_eq!(p.revision(), revision);
+    let _ = p.play_order_index(2);
+    assert_eq!(p.peek_next(), Advance::Stop);
+    p.set_wrap_at_end(true);
+    assert_eq!(p.peek_next(), Advance::To(0));
+    assert_eq!(p.cursor(), 2);
+    assert_eq!(p.next(), Advance::To(0));
+    assert_eq!(p.peek_prev(), Advance::To(2));
+    assert_eq!(p.prev(), Advance::To(2));
+}
