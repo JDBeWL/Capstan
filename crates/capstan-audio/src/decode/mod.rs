@@ -9,6 +9,7 @@ mod dsp;
 pub mod external;
 mod fade;
 mod gapless;
+mod matroska;
 mod opus;
 mod resample;
 mod slice;

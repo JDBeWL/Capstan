@@ -1,19 +1,19 @@
 [package]
 name = "capstan-net-guard"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Shared SSRF guard and public-only DNS resolver for Capstan network clients."
 
 [dependencies]
-reqwest = { version = "0.12", default-features = false }
+reqwest = { version = "0.13", default-features = false }
 # 仅用 `spawn_blocking` 把阻塞 DNS 解析移出 reqwest::blocking 的单线程运行时。
 tokio = { version = "1", features = ["rt"] }
 
 # 读取 Windows 系统代理设置，用于在连接期解析器里放行代理主机本身。
 [target.'cfg(windows)'.dependencies]
-windows-registry = "0.6"
+windows-registry = "0.101"
 
 [lints]
 workspace = true

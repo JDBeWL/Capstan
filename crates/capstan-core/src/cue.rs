@@ -120,7 +120,7 @@ pub struct CueEntry {
 /// 音频容器扩展名按「无损优先、可播优先」排序，`FILE` 里写 `.wav` 而磁盘上是其他文件时按它命中。
 const AUDIO_PREFERENCE: &[&str] = &[
     "flac", "tta", "wav", "wave", "tak", "wv", "ape", "alac", "aiff", "aif", "m4a", "opus", "ogg",
-    "mp3", "aac",
+    "mp3", "aac", "mp2", "mp1", "aifc", "caf", "mka", "webm", "mkv",
 ];
 
 /// 读一份 `.cue` 并解码。文件读不到时返回 [`CoreError::Io`]；内容畸形只影响解析结果，

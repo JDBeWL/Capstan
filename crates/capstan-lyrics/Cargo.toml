@@ -1,6 +1,6 @@
 [package]
 name = "capstan-lyrics"
-version = "0.2.9"
+version = "0.2.10"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -9,21 +9,22 @@ description = "Anonymous multi-provider lyrics search, matching, normalization a
 [dependencies]
 capstan-core = { workspace = true }
 capstan-net-guard = { workspace = true }
-lyrics-helper = { version = "=0.6.2", default-features = false }
+lyrics-helper = { version = "=0.6.3", default-features = false }
 wana_kana = { version = "=5.0.0", default-features = false }
 unicode-normalization = "0.1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 url = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = [
+reqwest = { version = "0.13", default-features = false, features = [
     "blocking",
-    "rustls-tls-native-roots",
+    "form", "query",
+    "rustls",
     "system-proxy",
     "json",
     "charset",
 ] }
-base64 = "0.22"
+base64 = "0.23"
 encoding_rs = "0.8"
 # QRC/KRC 解密链内部不带输出上限，先对压缩载荷做限量解压校验，挡住 zlib 炸弹。
 flate2 = "1"

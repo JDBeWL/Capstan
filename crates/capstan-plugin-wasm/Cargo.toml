@@ -1,6 +1,6 @@
 [package]
 name = "capstan-plugin-wasm"
-version = "0.4.2"
+version = "0.4.3"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -24,8 +24,8 @@ tempfile = "3"
 toml = { workspace = true }
 # 测试用 WAT 文本构造模块；生产构建不启用 `wat`，避免把文本解析器带进运行时。
 wasmtime = { version = "51", default-features = false, features = ["wat"] }
-wit-component = { version = "0.263", features = ["dummy-module"] }
-wit-parser = "0.263"
+wit-component = { version = "0.264", features = ["dummy-module"] }
+wit-parser = "0.264"
 
 # `wasmtime::component::bindgen!` 展开含 FFI unsafe；根 workspace 保持 `forbid`，
 # 本 crate 单独收口为 `deny`，仅在 `bindings` 模块局部 allow，其余业务代码仍禁止 unsafe。

@@ -206,7 +206,12 @@ mod tests {
         let world = resolve
             .select_world(&[package], Some(world_name))
             .expect("选择 world");
-        let mut module = wit_component::dummy_module(&resolve, world, ManglingAndAbi::Standard32);
+        let mut module = wit_component::dummy_module(
+            &resolve,
+            world,
+            ManglingAndAbi::Standard32,
+            wit_component::IndexType::I32,
+        );
         wit_component::embed_component_metadata(
             &mut module,
             &resolve,
@@ -642,7 +647,12 @@ default = "lossless"
         let world = resolve
             .select_world(&[package], Some("audio-decoder-plugin"))
             .expect("选择 audio-decoder-plugin world");
-        let mut module = wit_component::dummy_module(&resolve, world, ManglingAndAbi::Standard32);
+        let mut module = wit_component::dummy_module(
+            &resolve,
+            world,
+            ManglingAndAbi::Standard32,
+            wit_component::IndexType::I32,
+        );
         wit_component::embed_component_metadata(
             &mut module,
             &resolve,

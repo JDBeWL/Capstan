@@ -12,7 +12,7 @@ use crate::track::{FileStamp, Track, TrackId};
 /// 扫得到的音频扩展名。进这一份只代表「这是个音频文件」，能不能播见 [`UNSUPPORTED_EXTENSIONS`]。
 pub const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "wav", "wave", "ogg", "oga", "opus", "m4a", "m4b", "aac", "mp4", "aiff", "aif",
-    "alac", "wma", "mka", "ape", "wv", "tta", "tak",
+    "alac", "wma", "mka", "mp1", "mp2", "caf", "aifc", "webm", "mkv", "ape", "wv", "tta", "tak",
 ];
 
 /// 扫得到的歌本扩展名。
@@ -583,6 +583,10 @@ mod tests {
 
     #[test]
     fn extension_lookup_ignores_case() {
+        for ext in ["MP1", "mp2", "CaF", "aifc", "WebM", "mkv"] {
+            assert!(is_audio_extension(ext) && is_decodable_extension(ext));
+        }
+        assert!(!is_audio_extension("wvc"));
         assert!(is_audio_extension("FLAC"));
         assert!(is_audio_extension("Wma"));
         assert!(!is_decodable_extension("WMA"), "WMA 仍是唯一解不了的");

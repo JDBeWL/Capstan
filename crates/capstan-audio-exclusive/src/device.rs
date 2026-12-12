@@ -179,7 +179,7 @@ impl RenderStream for ExclusiveStream {
         let mut flags = BufferFlags::none();
         flags.silent = true;
         self.render
-            .write_to_device(self.buffer_frames, &self.silence, Some(flags))
+            .write_to_device(&self.silence, Some(flags))
             .map_err(|err| ExclusiveError::Initialize(format!("预填独占缓冲失败：{err:?}")))?;
         self.client
             .start_stream()
@@ -217,8 +217,11 @@ impl RenderStream for ExclusiveStream {
     }
 
     fn write(&self, frames: usize, payload: &[u8]) -> Result<()> {
+        if frames.checked_mul(usize::from(self.format.block_align)) != Some(payload.len()) {
+            return Err(ExclusiveError::Write("音频数据长度与帧数不匹配".into()));
+        }
         self.render
-            .write_to_device(frames, payload, None)
+            .write_to_device(payload, None)
             .map_err(|err| ExclusiveError::Write(format!("写入设备失败：{err:?}")))
     }
 }
@@ -231,7 +234,7 @@ fn find_device(
 ) -> Result<(Device, String, String)> {
     let Some(id) = device_id else {
         let device = enumerator
-            .get_default_device(&Direction::Render)
+            .get_default_device(Direction::Render)
             .map_err(|err| ExclusiveError::Initialize(format!("取默认输出设备失败：{err:?}")))?;
         let name = device
             .get_friendlyname()
@@ -242,7 +245,7 @@ fn find_device(
 
     let wanted = endpoint_of(id);
     let collection = enumerator
-        .get_device_collection(&Direction::Render)
+        .get_device_collection(Direction::Render)
         .map_err(|err| ExclusiveError::Initialize(format!("枚举输出设备失败：{err:?}")))?;
 
     let mut by_name: Option<Device> = None;
@@ -274,7 +277,7 @@ fn find_device(
 
     log::warn!("输出设备不可用，独占回退默认设备");
     let device = enumerator
-        .get_default_device(&Direction::Render)
+        .get_default_device(Direction::Render)
         .map_err(|err| ExclusiveError::Initialize(format!("取默认输出设备失败：{err:?}")))?;
     let name = device
         .get_friendlyname()
@@ -322,7 +325,7 @@ fn wave_format(
     WaveFormat::new(
         bits,
         valid,
-        &sample_type,
+        sample_type,
         sample_rate as usize,
         channels,
         mask,
@@ -382,7 +385,7 @@ fn initialize(
     let mode = StreamMode::EventsExclusive { period_hns: period };
 
     for attempt in 1..INIT_RETRIES {
-        match client.initialize_client(accepted, &Direction::Render, &mode) {
+        match client.initialize_client(accepted, Direction::Render, mode, None) {
             Ok(()) => return Ok(client),
             Err(error) if device_in_use(&error) => {
                 std::thread::sleep(Duration::from_millis(100 * attempt as u64));
@@ -392,7 +395,7 @@ fn initialize(
             Err(error) => return Err(error),
         }
     }
-    client.initialize_client(accepted, &Direction::Render, &mode)?;
+    client.initialize_client(accepted, Direction::Render, mode, None)?;
     Ok(client)
 }
 

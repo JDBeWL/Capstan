@@ -15,7 +15,7 @@ use crate::error::PkgError;
 pub fn sha256_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 /// 流式计算文件摘要，不把整包读进内存。
@@ -36,7 +36,7 @@ pub fn sha256_file(path: &Path) -> Result<String, PkgError> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// 解析 `SHA256SUMS` / `.sha256`。支持 `hash  name` 与 `hash *name`，忽略空行与注释。
@@ -81,7 +81,7 @@ pub fn sha256_tree(root: &Path) -> Result<String, PkgError> {
         hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(&bytes);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn collect_files(

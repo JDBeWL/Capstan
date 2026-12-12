@@ -1,6 +1,6 @@
 [package]
 name = "capstan-audio"
-version = "0.8.6"
+version = "0.8.7"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -27,9 +27,9 @@ audioadapter-buffers = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = [
+reqwest = { version = "0.13", default-features = false, features = [
     "blocking",
-    "rustls-tls-native-roots",
+    "rustls",
     "system-proxy",
 ] }
 url = { workspace = true }
@@ -38,7 +38,7 @@ tokio = { version = "1", features = ["rt"] }
 
 [target.'cfg(windows)'.dependencies]
 # 仅用它的安全封装注册 IMMNotificationClient，不在本 crate 引入 unsafe。
-wasapi = "0.26"
+wasapi = "0.28"
 
 [dev-dependencies]
 tempfile = "3"

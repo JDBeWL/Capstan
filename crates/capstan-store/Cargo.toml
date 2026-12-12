@@ -1,6 +1,6 @@
 [package]
 name = "capstan-store"
-version = "0.3.3"
+version = "0.3.4"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -9,7 +9,7 @@ description = "Capstan persistence: SQLite library store, incremental writes and
 [dependencies]
 capstan-core = { workspace = true }
 capstan-analysis = { workspace = true }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

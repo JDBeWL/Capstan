@@ -4,8 +4,10 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
 
+use opus_pure::{MAX_PACKET_SAMPLES, OpusMSDecoder};
 use symphonia::core::audio::{Channels, GenericAudioBufferRef};
 use symphonia::core::codecs::CodecParameters;
+use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
@@ -152,6 +154,83 @@ impl MediaSource for PrefixedMediaSource {
     }
 }
 
+// CAF 和 Matroska 由 Symphonia 拆包，Opus 包沿用已有的纯 Rust 解码器。
+enum PacketDecoder {
+    Native(Box<dyn symphonia::core::codecs::audio::AudioDecoder>),
+    Opus(Box<OpusMSDecoder>),
+}
+
+impl PacketDecoder {
+    fn new(params: &AudioCodecParameters, channels: u16) -> Result<Self> {
+        if params.codec != CODEC_ID_OPUS {
+            let options = AudioDecoderOptions::default().gapless(true);
+            return symphonia::default::get_codecs()
+                .make_audio_decoder(params, &options)
+                .map(Self::Native)
+                .map_err(|err| AudioError::DecoderCreate(err.to_string()));
+        }
+        let (family, gain) = match params.extra_data.as_deref() {
+            Some(h) if h.starts_with(b"OpusHead") => {
+                if h.len() < 19 || u16::from(h[9]) != channels {
+                    return Err(AudioError::DecoderCreate("无效的 OpusHead".into()));
+                }
+                (h[18], i16::from_le_bytes([h[16], h[17]]))
+            }
+            _ => (0, 0),
+        };
+        let mut opus = OpusMSDecoder::new(48_000, usize::from(channels), family)
+            .map_err(|err| AudioError::DecoderCreate(format!("{err:?}")))?;
+        if family != 0
+            && let Some(head) = params.extra_data.as_deref()
+        {
+            let layout = opus.layout();
+            if head.get(19).copied().map(usize::from) != Some(layout.nb_streams)
+                || head.get(20).copied().map(usize::from) != Some(layout.nb_coupled_streams)
+                || head.get(21..21 + usize::from(channels)) != Some(layout.mapping.as_slice())
+            {
+                return Err(AudioError::Unsupported("非标准 Opus 声道映射".into()));
+            }
+        }
+        for stream in opus.streams_mut() {
+            stream.gain_q8 = i32::from(gain);
+        }
+        Ok(Self::Opus(Box::new(opus)))
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::Native(decoder) => decoder.reset(),
+            Self::Opus(opus) => {
+                let _ = opus.reset_state();
+            }
+        }
+    }
+
+    fn decode(
+        &mut self,
+        packet: &symphonia::core::packet::Packet,
+        out: &mut Vec<f32>,
+        channels: u16,
+    ) -> std::result::Result<(), Error> {
+        out.clear();
+        match self {
+            Self::Native(decoder) => {
+                let audio = decoder.decode(packet)?;
+                SymphoniaDecoder::convert(&audio, out, channels);
+            }
+            Self::Opus(opus) => {
+                let channels = usize::from(channels);
+                out.resize(MAX_PACKET_SAMPLES * channels, 0.0);
+                let frames = opus
+                    .decode(&packet.data, MAX_PACKET_SAMPLES, out)
+                    .map_err(|_| Error::DecodeError("invalid Opus packet"))?;
+                out.truncate(frames * channels);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// 一个音轨的 symphonia 解码器。实现 [`Iterator`]，逐样本输出交错 f32，声道数与声源一致。
 pub struct SymphoniaDecoder {
     sample_rate: u32,
@@ -162,11 +241,16 @@ pub struct SymphoniaDecoder {
     buffer: AudioBuffer,
     scratch: Vec<f32>,
     codec_params: Option<AudioCodecParameters>,
-    decoder: Option<Box<dyn symphonia::core::codecs::audio::AudioDecoder>>,
+    decoder: Option<PacketDecoder>,
     format: Option<Box<dyn FormatReader>>,
     track_id: Option<u32>,
     /// 解码器初始化前收到的跳转目标，留待 `initialize` 执行 `SeekTo::Time`。
     pending_seek: Option<Duration>,
+    // CAF 变长包和 EBML 读取器在 EOF 后不能直接 seek，需要重开本地文件。
+    reopen_at_eof: Option<std::path::PathBuf>,
+    // CAF 的有效帧数不含开头的预滚和末包填充。
+    opus_end: Option<u64>,
+    last_opus_packet: Option<Box<[u8]>>,
     /// `SeekMode::Accurate` 落到目标帧所在包头后，需要丢弃的前导样本数（交错后）。
     skip_samples: usize,
     source_channels: u16,
@@ -219,6 +303,15 @@ impl SymphoniaDecoder {
         if let Some(signature) = capstan_core::signature_of(&head) {
             return Err(AudioError::Unsupported(signature.label().to_owned()));
         }
+        let caf = head.starts_with(b"caff");
+        let reopen_at_eof = match input {
+            MediaInput::Local(path) | MediaInput::LocalSlice { path, .. }
+                if caf || head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) =>
+            {
+                Some(path.clone())
+            }
+            _ => None,
+        };
         let media_source: Box<dyn MediaSource> = if seekable {
             source.rewind().map_err(AudioError::FileOpen)?;
             source
@@ -258,7 +351,23 @@ impl SymphoniaDecoder {
             .clone();
 
         // 报 0 的畸形采样率（`Some(0)`）按「没写」同样退默认值。0 让缓冲尺寸算成 0，除法变 inf。
-        let stated_rate = params.sample_rate.filter(|rate| *rate > 0);
+        let opus = params.codec == CODEC_ID_OPUS;
+        let stated_rate = if opus {
+            Some(48_000)
+        } else {
+            params.sample_rate.filter(|rate| *rate > 0)
+        };
+        let delay = if opus {
+            params
+                .extra_data
+                .as_deref()
+                .filter(|h| h.starts_with(b"OpusHead") && h.len() >= 19)
+                .map_or(track.delay.unwrap_or(0), |h| {
+                    u32::from(u16::from_le_bytes([h[10], h[11]]))
+                })
+        } else {
+            0
+        };
         let sample_rate = stated_rate.unwrap_or(44_100);
         // 声道数同样取自容器头；写 0 的畸形头退成单声道，因它会同时充当除数与帧长。
         let source_channels = (params.channels.as_ref().map_or(2, Channels::count) as u16).max(1);
@@ -268,6 +377,10 @@ impl SymphoniaDecoder {
         // 再按 `track.duration` 与轨道 `time_base` 折算真实时长。
         let total_duration = if seekable {
             compute_total_duration(track.num_frames, stated_rate, track.duration, time_base)
+                .or_else(|| {
+                    let media = format.media_info();
+                    compute_total_duration(None, None, media.duration, media.time_base)
+                })
         } else {
             None
         };
@@ -287,12 +400,16 @@ impl SymphoniaDecoder {
             scratch: Vec::with_capacity(4096),
             codec_params: Some(params),
             decoder: None,
-            format: Some(format),
+
             track_id: Some(track_id),
             pending_seek: None,
-            skip_samples: 0,
+            reopen_at_eof,
+            last_opus_packet: None,
+            opus_end: if caf && opus { track.num_frames } else { None },
+            skip_samples: delay as usize * usize::from(source_channels),
             source_channels,
             decoded_samples: 0,
+            format: Some(format),
         })
     }
 
@@ -367,6 +484,18 @@ impl SymphoniaDecoder {
             return Err(AudioError::Seek("直播流不支持跳转".to_owned()));
         }
 
+        if self.state == DecoderState::EndOfStream
+            && let Some(path) = &self.reopen_at_eof
+        {
+            let mut fresh = Self::new(path)?;
+            fresh.initialize()?;
+            if !time.is_zero() {
+                fresh.seek(time)?;
+            }
+            *self = fresh;
+            return Ok(());
+        }
+
         if let (Some(format), Some(decoder), Some(track_id)) =
             (self.format.as_mut(), self.decoder.as_mut(), self.track_id)
         {
@@ -388,6 +517,7 @@ impl SymphoniaDecoder {
                         self.buffer.channels,
                     );
                     self.buffer.clear();
+                    self.last_opus_packet = None;
                     decoder.reset();
                     self.state = DecoderState::Ready;
                     Ok(())
@@ -411,11 +541,7 @@ impl SymphoniaDecoder {
             return Err(AudioError::NotInitialized);
         };
 
-        // 让编码器在头尾写入的补静音被切除，连播时曲间无缝。
-        let options = AudioDecoderOptions::default().gapless(true);
-        let mut decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(params, &options)
-            .map_err(|err| AudioError::DecoderCreate(err.to_string()))?;
+        let mut decoder = PacketDecoder::new(params, self.buffer.channels)?;
 
         if let Some(target) = self.pending_seek.take()
             && !target.is_zero()
@@ -434,8 +560,6 @@ impl SymphoniaDecoder {
                     self.buffer.channels,
                 );
                 decoder.reset();
-            } else {
-                self.skip_samples = 0;
             }
         }
 
@@ -492,11 +616,22 @@ impl SymphoniaDecoder {
                 continue;
             }
 
-            match decoder.decode(&packet) {
-                Ok(audio_buf) => {
-                    self.scratch.clear();
-                    let expected = self.buffer.channels;
-                    Self::convert(&audio_buf, &mut self.scratch, expected);
+            match decoder.decode(&packet, &mut self.scratch, self.buffer.channels) {
+                Ok(()) => {
+                    if let Some(end) = self.opus_end {
+                        let frames = end.saturating_add_signed(packet.pts.get().saturating_neg());
+                        self.scratch.truncate(
+                            usize::try_from(frames)
+                                .unwrap_or(usize::MAX)
+                                .saturating_mul(usize::from(self.buffer.channels)),
+                        );
+                    }
+                    if matches!(decoder, PacketDecoder::Opus(_))
+                        && self.opus_end.is_none()
+                        && self.reopen_at_eof.is_some()
+                    {
+                        self.last_opus_packet = Some(packet.data);
+                    }
                     self.decoded_samples += self.scratch.len() as u64;
                     if self.skip_samples > 0 {
                         let drop = self.skip_samples.min(self.scratch.len());
@@ -523,6 +658,18 @@ impl SymphoniaDecoder {
             }
         }
 
+        if self.state == DecoderState::EndOfStream
+            && let Some(packet) = self.last_opus_packet.take()
+            && let Some(path) = &self.reopen_at_eof
+            && let Some(frames) = super::matroska::opus_padding(path, track_id, &packet)
+        {
+            let trim = (frames * usize::from(self.buffer.channels))
+                .min(self.scratch.len())
+                .min(self.buffer.remaining());
+            self.buffer
+                .samples
+                .truncate(self.buffer.samples.len() - trim);
+        }
         Ok(())
     }
 
@@ -656,6 +803,30 @@ mod tests {
     use super::{
         SymphoniaDecoder, buffer_samples, compute_total_duration, overshoot_samples, symphonia_time,
     };
+
+    #[test]
+    fn caf_opus_trims_priming_and_padding_and_seeks_after_eof() {
+        use opus_pure::{CafOpusWriter, OpusHead};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("silence.caf");
+        let head = OpusHead::new(2, 48_000).unwrap();
+        let delay = u64::from(head.pre_skip);
+        let mut writer = CafOpusWriter::new(std::fs::File::create(&path).unwrap(), head).unwrap();
+        // 标准 20 ms Opus 静音包，末包只取 600 帧。
+        for _ in 0..60 {
+            writer.write_packet(&[0xf8, 0xff, 0xfe]).unwrap();
+        }
+        writer
+            .write_packet_with_duration(&[0xf8, 0xff, 0xfe], 600)
+            .unwrap();
+        drop(writer.finish().unwrap());
+        let mut decoder = SymphoniaDecoder::new(&path).unwrap();
+        decoder.prefill().unwrap();
+        let frames = 60 * 960 + 600 - delay;
+        assert_eq!(decoder.by_ref().count() as u64, frames * 2);
+        decoder.seek(Duration::from_secs(1)).unwrap();
+        assert_eq!(decoder.count() as u64, (frames - 48_000) * 2);
+    }
 
     /// 容量必须夹在可用区间里。采样率直接取自文件头，坏数据可以是任意 u32。
     #[test]

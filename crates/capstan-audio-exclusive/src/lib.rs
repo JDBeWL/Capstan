@@ -44,7 +44,7 @@ mod hardware {
         let _ = initialize_mta();
         let enumerator = DeviceEnumerator::new().expect("创建设备枚举器失败");
         let device = enumerator
-            .get_default_device(&Direction::Render)
+            .get_default_device(Direction::Render)
             .expect("取默认输出设备失败");
         let manager = device.get_iaudiosessionmanager().expect("取会话管理器失败");
         let list = manager

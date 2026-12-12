@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use oxideav_wavpack::{
-    WavPackBlockHeader, decode_multichannel_stream, parse_block, parse_block_header,
+    WavPackBlockHeader, decode_multichannel_stream,
+    decode_multichannel_stream_with_correction_muted_bounded, parse_block, parse_block_header,
 };
 
 use crate::error::{AudioError, Result};
@@ -64,6 +65,7 @@ fn set_for_frame(sets: &[BlockSet], frame: u64) -> Option<&BlockSet> {
 
 /// 解析一次得到的流参数与块组索引。seek 会重建音源，但这些不必重读。
 struct Package {
+    hybrid: bool,
     path: PathBuf,
     rate: u32,
     channels: usize,
@@ -295,7 +297,7 @@ fn load_package(path: &Path) -> Result<(Arc<Package>, BlockSet)> {
     let first = read_set(&mut reader, len, 0, &mut first_bytes)?.ok_or(AudioError::NoAudioData)?;
 
     // 采样率、位宽与浮点标志在第一个音频块的块头里；自定义采样率须读 0x27 子块。
-    let (rate, is_float, bytes_per_sample, total_samples, first_frame) = {
+    let (rate, is_float, bytes_per_sample, total_samples, first_frame, hybrid) = {
         let (block, _) = parse_block(&first_bytes).map_err(|err| decode_error(&err))?;
         let rate = block
             .sample_rate()
@@ -307,6 +309,7 @@ fn load_package(path: &Path) -> Result<(Arc<Package>, BlockSet)> {
             block.header.flags.bytes_per_sample(),
             block.header.total_samples,
             u64::from(block.header.block_index),
+            block.header.flags.hybrid,
         )
     };
     if rate == 0 {
@@ -335,6 +338,7 @@ fn load_package(path: &Path) -> Result<(Arc<Package>, BlockSet)> {
     };
 
     let package = Arc::new(Package {
+        hybrid,
         path: path.to_path_buf(),
         rate,
         channels: first.channels,
@@ -354,9 +358,69 @@ fn load_package(path: &Path) -> Result<(Arc<Package>, BlockSet)> {
     Ok((package, first))
 }
 
+/// 校正文件有独立的字节偏移。顺播只读取当前组，跳转时才建立块头索引。
+struct Correction {
+    path: PathBuf,
+    reader: Reader,
+    len: u64,
+    bytes: Vec<u8>,
+    cursor: u64,
+    next_frame: u64,
+    sets: Option<Vec<BlockSet>>,
+}
+
+impl Correction {
+    fn open(path: &Path, first_frame: u64) -> Option<Self> {
+        if !path.extension()?.eq_ignore_ascii_case("wv") {
+            return None;
+        }
+        let (path, file) = ["wvc", "WVC"].into_iter().find_map(|ext| {
+            let path = path.with_extension(ext);
+            let file = File::open(&path).ok()?;
+            Some((path, file))
+        })?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let len = meta.len();
+        Some(Self {
+            path,
+            reader: Reader::new(file),
+            len,
+            bytes: Vec::new(),
+            cursor: 0,
+            next_frame: first_frame,
+            sets: None,
+        })
+    }
+
+    fn matching_bytes(&mut self, main: &BlockSet) -> Option<&[u8]> {
+        let offset = if main.first_frame == self.next_frame {
+            self.cursor
+        } else {
+            if self.sets.is_none() {
+                self.sets = Some(scan_sets(&self.path).ok()?);
+            }
+            set_for_frame(self.sets.as_ref()?, main.first_frame)?.byte_start
+        };
+        let set = read_set(&mut self.reader, self.len, offset, &mut self.bytes).ok()??;
+        if set.first_frame != main.first_frame
+            || set.frames != main.frames
+            || set.channels != main.channels
+        {
+            return None;
+        }
+        self.cursor = set.byte_start + set.byte_len;
+        self.next_frame = set.first_frame + set.frames;
+        Some(&self.bytes)
+    }
+}
+
 /// 按块组流式解码的 `WavPack` 音源。
 pub struct WavPackSource {
     package: Arc<Package>,
+    correction: Option<Correction>,
     reader: Reader,
     len: u64,
     /// 当前块组的原始字节，复用。
@@ -390,6 +454,11 @@ impl WavPackSource {
             sample_format: package.sample_format,
             total_frames: package.total_frames,
             first_frame: package.first_frame,
+            correction: if package.hybrid {
+                Correction::open(path, first.first_frame)
+            } else {
+                None
+            },
             package,
             reader: Reader::new(file),
             len,
@@ -487,7 +556,23 @@ impl WavPackSource {
             return Ok(false);
         };
         // 缓冲区里只有一个块组，整组解出来后按帧偏移起播，省掉一次切片拷贝。
-        let decoded = decode_multichannel_stream(&self.bytes).map_err(|err| decode_error(&err))?;
+        // 同名文件可能属于另一份录音。只有帧区间匹配且所有声道 CRC 通过才采用校正结果。
+        let corrected = self.correction.as_mut().and_then(|correction| {
+            let bytes = correction.matching_bytes(&set)?;
+            let budget = set.frames.saturating_mul(self.channels as u64);
+            let (decoded, valid) = decode_multichannel_stream_with_correction_muted_bounded(
+                &self.bytes,
+                bytes,
+                budget,
+            )
+            .ok()?;
+            (valid && decoded.channels == self.channels && decoded.samples.len() as u64 == budget)
+                .then_some(decoded)
+        });
+        let decoded = match corrected {
+            Some(decoded) => decoded,
+            None => decode_multichannel_stream(&self.bytes).map_err(|err| decode_error(&err))?,
+        };
         let channels = decoded.channels.max(1);
         let skip = usize::try_from(start.saturating_sub(set.first_frame))
             .unwrap_or(usize::MAX)
@@ -562,6 +647,43 @@ mod tests {
         CACHE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[test]
+    fn hybrid_correction_restores_pcm_and_falls_back_on_bad_crc() {
+        use oxideav_wavpack::{HybridOptions, encode_stream_stereo_hybrid};
+        let _guard = cache_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hybrid.wv");
+        let sidecar = path.with_extension("wvc");
+        let pcm: Vec<i32> = (0..88_200)
+            .map(|i| ((i * 7919) % 60_001) - 30_000)
+            .collect();
+        let pair = encode_stream_stereo_hybrid(&pcm, 4096, 2, &HybridOptions::default()).unwrap();
+        std::fs::write(&path, pair.wv).unwrap();
+        let mut correction = pair.wvc.unwrap();
+        let expected: Vec<_> = pcm.iter().map(|&v| v as f32 / 32768.0).collect();
+        let lossy: Vec<_> = WavPackSource::new(&path).unwrap().collect();
+        assert_ne!(lossy, expected);
+        std::fs::write(&sidecar, &correction).unwrap();
+        let mut source = WavPackSource::new(&path).unwrap();
+        assert!(source.by_ref().eq(expected.iter().copied()));
+        source.seek(Duration::from_millis(500)).unwrap();
+        // 立体声的 0.5 秒对应一倍采样率的交错样本数。
+        let start = source.sample_rate() as usize;
+        assert!(
+            source.by_ref().eq(expected[start..].iter().copied()),
+            "seek, rate {start}"
+        );
+        source.seek(Duration::ZERO).unwrap();
+        assert!(source.eq(expected.iter().copied()));
+        correction[28] ^= 1;
+        std::fs::write(&sidecar, &correction).unwrap();
+        let actual: Vec<_> = WavPackSource::new(&path).unwrap().collect();
+        assert!(actual[..8192] == lossy[..8192]);
+        assert!(actual[8192..] == expected[8192..]);
+        std::fs::write(&sidecar, b"wvpk").unwrap();
+        assert!(WavPackSource::new(&path).unwrap().eq(lossy));
     }
 
     /// 写一个真实的 `WavPack` 文件。3 秒 44.1kHz 立体声，值域在 16 位内。
