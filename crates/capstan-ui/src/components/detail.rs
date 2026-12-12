@@ -20,6 +20,21 @@ pub(crate) fn cover_size() -> f32 {
 
 const PLAY_BTN: f32 = 52.0;
 
+/// 曲目标题至少保留一行可读宽度，再将列表左右边缘与头图对齐。
+pub(crate) const TITLE_MIN_W: f32 = 140.0;
+
+pub(crate) fn album_inset(title_space: f32) -> f32 {
+    ((title_space - TITLE_MIN_W) * 0.5).clamp(0.0, theme::GAP_XL)
+}
+
+pub(crate) fn inset_item(item: AnyElement, inset: f32) -> AnyElement {
+    if inset > 0.0 {
+        div().w_full().px(px(inset)).child(item).into_any_element()
+    } else {
+        item
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HeroKind {
     Album,
@@ -321,8 +336,6 @@ pub fn hero(
     let actions = action_row(info, library, shell, multi_select, cx);
 
     let meta = info.meta.replace(" · ", " │ ");
-    let plain = theme::is_plain();
-
     div()
         .flex_none()
         .flex()
@@ -330,7 +343,9 @@ pub fn hero(
         .px(px(theme::GAP_XL))
         .pt(px(crate::root::BACK_INSET_TOP))
         .pb(px(theme::GAP_LG))
-        .when(!plain, |el| el.border_b_1().border_color(theme::border()))
+        .when(theme::is_industrial(), |el| {
+            el.border_b_1().border_color(theme::border())
+        })
         .child(top_row)
         .child(
             div()
@@ -351,19 +366,36 @@ pub fn hero(
                         .justify_end()
                         .pb(px(6.0))
                         .child(crate::common::section::page_title(info.title.clone()))
-                        .when(!plain, |col| {
-                            col.child(
-                                div()
-                                    .w(px(160.))
-                                    .child(crate::common::ornament::tri_strip()),
-                            )
-                        })
+                        .children(hero_divider())
                         .when(!info.subtitle.trim().is_empty(), |col| col.child(subtitle))
                         .child(crate::common::section::field(meta))
                         .child(div().mt(px(theme::GAP_XS)).child(actions)),
                 ),
         )
         .into_any_element()
+}
+
+/// 标题装饰沿用主题自己的分隔条，缺少槽位时不占据标题与艺术家之间的间距。
+pub(super) fn hero_divider() -> Option<Div> {
+    if theme::is_industrial() {
+        return Some(
+            div()
+                .w(px(160.))
+                .child(crate::common::ornament::tri_strip()),
+        );
+    }
+    if theme::is_textured() {
+        let rule = theme::SurfaceRenderer::slice3("section.divider")?;
+        return Some(
+            div()
+                .relative()
+                .w(px(128.))
+                .h(px(9.))
+                .opacity(0.72)
+                .child(rule),
+        );
+    }
+    None
 }
 
 /// 副标题。专辑页把艺术家拆成可点的人名，其余页仍是一句说明。
@@ -403,72 +435,24 @@ fn subtitle_row(
 /// 头图外框。`默认` 为大圆角（艺术家正圆）配柔阴影，`Endfield` 为切角配斜线阴影，`Shittim` 为双层相框。
 pub(crate) fn framed_cover(cover: AnyElement, kind: HeroKind) -> AnyElement {
     let cover_px = cover_size();
-    let plain = theme::is_plain();
-    let shittim = theme::is_textured();
-    let radius = theme::radius_lg();
-    if plain {
+    if theme::is_plain() {
         let round = kind == HeroKind::Artist;
         return div()
             .flex_none()
             .size(px(cover_px))
             .when(round, Styled::rounded_full)
-            .when(!round, |el| el.rounded(px(radius)))
+            .when(!round, |el| el.rounded(px(theme::radius_lg())))
             .overflow_hidden()
             .shadow(theme::card_shadow())
             .child(cover)
             .into_any_element();
     }
-    if shittim {
-        return div()
-            .flex_none()
-            .relative()
-            .size(px(cover_px + 6.0))
-            .p(px(3.))
-            .rounded(px(radius))
-            .bg(theme::panel())
-            .border_1()
-            .border_color(theme::border_strong())
-            .shadow(theme::card_shadow())
-            .child(
-                div()
-                    .size_full()
-                    .rounded(px((radius - 3.0).max(2.0)))
-                    .overflow_hidden()
-                    .child(cover),
-            )
-            .into_any_element();
-    }
-
-    div()
-        .flex_none()
-        .relative()
-        .w(px(cover_px + 10.0))
-        .h(px(cover_px + 10.0))
-        .child(
-            div()
-                .absolute()
-                .top(px(10.))
-                .left(px(10.))
-                .size(px(cover_px))
-                .rounded(px(radius))
-                .overflow_hidden()
-                .bg(theme::elevated())
-                .child(crate::common::ornament::hatch_fill(
-                    theme::text().opacity(0.22),
-                )),
-        )
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size(px(cover_px))
-                .rounded(px(radius))
-                .child(cover)
-                .child(crate::common::ornament::cut_tl(14., theme::bg()))
-                .child(crate::common::ornament::cut_br(14., theme::bg())),
-        )
-        .into_any_element()
+    let size = if theme::is_textured() {
+        cover_px + 8.0
+    } else {
+        cover_px
+    };
+    crate::common::cover::playback_frame(cover, size)
 }
 
 fn action_row(
@@ -656,30 +640,36 @@ pub(crate) fn hero_play_button(
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let button = div()
+        .id(el_id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .when(enabled, |el| {
+            el.tab_index(crate::common::button::TAB_STOP)
+                .focus_visible(theme::focus_ring)
+                .cursor_pointer()
+                .on_click(on_click)
+        })
+        .when(!enabled, |el| el.opacity(0.45))
+        .tooltip(crate::common::tooltip::builder(label))
+        .flex_none()
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center();
     if theme::is_plain() {
-        return div()
-            .id(el_id)
-            .flex_none()
-            .h(px(36.))
-            .px(px(16.))
+        let (fill, ink, hover_fill, hover_ink) =
+            crate::common::button::ButtonKind::Primary.colors();
+        return button
+            .h(px(crate::common::button::BTN_H))
+            .px(px(crate::common::button::BTN_PX))
             .rounded(px(theme::radius_sm()))
-            .bg(theme::active_row_bg())
-            .text_color(theme::active_row_fg())
-            .flex()
-            .items_center()
-            .justify_center()
+            .bg(fill)
+            .text_color(ink)
             .gap(px(6.))
-            .when(!enabled, |el| el.opacity(0.45))
             .when(enabled, |el| {
-                el.cursor_pointer()
-                    .hover(|style| {
-                        style
-                            .bg(theme::accent())
-                            .text_color(theme::text_on_accent())
-                    })
-                    .on_click(on_click)
+                el.hover(move |style| style.bg(hover_fill).text_color(hover_ink))
             })
-            .tooltip(crate::common::tooltip::builder(label))
             .child(icon_inherit(Glyph::Play, 15.))
             .child(
                 div()
@@ -690,55 +680,37 @@ pub(crate) fn hero_play_button(
             .into_any_element();
     }
 
-    if crate::common::shittim_assets::available(
-        crate::common::shittim_assets::AssetId::BtnPrimaryYellow,
-    ) {
-        return div()
-            .id(el_id)
-            .flex_none()
-            .w(px(64.))
+    if let Some((plate, ink)) = crate::common::shittim_assets::primary_button() {
+        return button
+            .w(px(96.))
             .h(px(44.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .relative()
-            .when(!enabled, |el| el.opacity(0.45))
             .when(enabled, |el| {
-                el.cursor_pointer()
-                    .hover(|style| style.opacity(0.92))
+                el.hover(|style| style.opacity(0.92))
                     .active(|style| style.top(px(1.)).opacity(0.94))
-                    .on_click(on_click)
             })
-            .child(crate::common::shittim_assets::slice3(
-                crate::common::shittim_assets::AssetId::BtnPrimaryYellow,
-                crate::common::shittim_assets::BakeMode::AsIs,
-            ))
-            .tooltip(crate::common::tooltip::builder(label))
+            .child(plate)
             .child(
                 div()
                     .relative()
-                    .child(icon(Glyph::Play, 20., theme::on_cyan_btn())),
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_color(ink)
+                    .text_size(px(theme::FONT_BODY))
+                    .font_weight(FontWeight::BOLD)
+                    .child(icon_inherit(Glyph::Play, 16.))
+                    .child("播放"),
             )
             .into_any_element();
     }
 
-    div()
-        .id(el_id)
-        .flex_none()
+    button
         .size(px(PLAY_BTN))
-        .flex()
-        .items_center()
-        .justify_center()
-        .relative()
         .bg(theme::accent())
-        .when(!enabled, |el| el.opacity(0.45))
         .when(enabled, |el| {
-            el.cursor_pointer()
-                .hover(|style| style.bg(theme::accent_hover()))
-                .on_click(on_click)
+            el.hover(|style| style.bg(theme::accent_hover()))
         })
         .child(crate::common::ornament::cut_br(theme::CUT, theme::bg()))
-        .tooltip(crate::common::tooltip::builder(label))
         .child(icon(Glyph::Play, 20., theme::text_on_accent()))
         .into_any_element()
 }

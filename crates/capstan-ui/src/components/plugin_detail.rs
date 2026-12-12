@@ -13,7 +13,8 @@ use capstan_plugin_host::PluginHostManager;
 use crate::common::thousands;
 use crate::common::toast::ToastEntity;
 use crate::components::detail::{
-    HeroKind, cover_size, eyebrow_row, framed_cover, hero_more_trigger, hero_play_button,
+    HeroKind, album_inset, cover_size, eyebrow_row, framed_cover, hero_more_trigger,
+    hero_play_button, inset_item,
 };
 use crate::components::plugin_page::{
     format_plugin_host_error, item_artist_links, open_plugin_artist, play_plugin_item_in_queue,
@@ -462,7 +463,6 @@ impl Render for PluginDetailView {
 
         let (hero_kind, kind_en, tag) = detail_kind(&detail);
         let show_album_col = breakpoint.shows_album_column() && hero_kind != HeroKind::Album;
-        let thumb_size = if two_lines { 40.0 } else { 32.0 };
 
         let title = self
             .resolved_title
@@ -480,6 +480,20 @@ impl Render for PluginDetailView {
         let artist_links = Rc::new(self.resolved_artist_links.clone());
 
         let items = Rc::clone(&self.items);
+        let album_detail = theme::aligned_track_table() && hero_kind == HeroKind::Album;
+        let shared_art = album_detail && items.iter().all(|item| item.cover_url == cover_url);
+        let thumb_size = (!shared_art).then_some(if two_lines { 40.0 } else { 32.0 });
+        let inset = if album_detail {
+            let width = self.shell.read(cx).center_width();
+            let fixed = theme::ROW_PAD_LEFT
+                + theme::GAP_MD
+                + INDEX_COL_W
+                + LIKE_COL_W
+                + theme::COLUMN_TIME_W;
+            album_inset(width - fixed)
+        } else {
+            0.
+        };
         let loading = self.loading;
         let error = self.error.clone();
         let meta_text = format_meta(items.as_slice(), loading);
@@ -510,6 +524,7 @@ impl Render for PluginDetailView {
                     error.as_deref(),
                     show_album_col,
                     thumb_size,
+                    inset,
                     &shell,
                     &library,
                     &covers,
@@ -524,7 +539,7 @@ impl Render for PluginDetailView {
             let Some(item) = items.get(index) else {
                 return div().into_any_element();
             };
-            render_track_row(
+            let row = render_track_row(
                 index,
                 item,
                 &detail.plugin_id,
@@ -542,7 +557,8 @@ impl Render for PluginDetailView {
                 host.as_ref(),
                 &self_ref,
                 cx,
-            )
+            );
+            inset_item(row, inset)
         })
         .size_full();
 
@@ -643,7 +659,8 @@ fn render_page_head(
     loading: bool,
     error: Option<&str>,
     show_album_col: bool,
-    thumb_size: f32,
+    thumb_size: Option<f32>,
+    inset: f32,
     shell: &Entity<ShellEntity>,
     library: &Entity<LibraryEntity>,
     covers: &Entity<CoverCache>,
@@ -653,7 +670,6 @@ fn render_page_head(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let plain = theme::is_plain();
     let cover_px = cover_size();
     let cover_radius = if hero_kind == HeroKind::Artist && !theme::is_industrial() {
         cover_px / 2.0
@@ -811,7 +827,9 @@ fn render_page_head(
         .px(px(theme::GAP_XL))
         .pt(px(crate::root::BACK_INSET_TOP))
         .pb(px(theme::GAP_LG))
-        .when(!plain, |el| el.border_b_1().border_color(theme::border()))
+        .when(theme::is_industrial(), |el| {
+            el.border_b_1().border_color(theme::border())
+        })
         .child(top_row)
         .child(
             div()
@@ -831,13 +849,7 @@ fn render_page_head(
                         .justify_end()
                         .pb(px(6.0))
                         .child(crate::common::section::page_title(title.to_owned()))
-                        .when(!plain, |col| {
-                            col.child(
-                                div()
-                                    .w(px(160.))
-                                    .child(crate::common::ornament::tri_strip()),
-                            )
-                        })
+                        .children(super::detail::hero_divider())
                         .when_some(subtitle_el, ParentElement::child)
                         .child(crate::common::section::field(meta_text.to_owned()))
                         .child(
@@ -857,7 +869,8 @@ fn render_page_head(
     let mut head = div().flex_none().flex().flex_col().w_full().child(hero);
 
     if can_play {
-        head = head.child(render_column_header(show_album_col, thumb_size));
+        let header = render_column_header(show_album_col, thumb_size);
+        head = head.child(inset_item(header.into_any_element(), inset));
     } else if let Some(err) = error {
         head = head.child(
             div()
@@ -890,8 +903,7 @@ fn render_page_head(
     head.into_any_element()
 }
 
-fn render_column_header(show_album_col: bool, thumb_size: f32) -> Div {
-    let plain = theme::is_plain();
+fn render_column_header(show_album_col: bool, thumb_size: Option<f32>) -> Div {
     let mut row = div()
         .flex_none()
         .h(px(theme::COLUMN_HEADER_H))
@@ -901,15 +913,15 @@ fn render_column_header(show_album_col: bool, thumb_size: f32) -> Div {
         .pl(px(theme::ROW_PAD_LEFT))
         .pr(px(theme::GAP_MD))
         .border_b_1()
-        .border_color(if plain {
-            theme::border_soft()
-        } else {
-            theme::text()
-        })
+        .border_color(theme::track_header_rule())
         .font(theme::ui_font())
         .text_size(px(theme::FONT_CAPTION))
         .font_weight(theme::WEIGHT_BUTTON)
         .text_color(theme::text_muted())
+        .when(theme::is_builtin_default(), |el| {
+            el.font_weight(FontWeight::NORMAL)
+                .text_color(theme::text_faint())
+        })
         .child(
             div()
                 .flex_none()
@@ -924,7 +936,7 @@ fn render_column_header(show_album_col: bool, thumb_size: f32) -> Div {
             div()
                 .flex_1()
                 .min_w_0()
-                .pl(px(thumb_size + theme::GAP_MD))
+                .pl(px(thumb_size.map_or(0., |size| size + theme::GAP_MD)))
                 .child("标题"),
         );
 
@@ -954,6 +966,7 @@ fn render_column_header(show_album_col: bool, thumb_size: f32) -> Div {
             .flex()
             .items_center()
             .justify_start()
+            .when(theme::aligned_track_table(), Styled::justify_end)
             .child("时长"),
     )
 }
@@ -968,7 +981,7 @@ fn render_track_row(
     current_playing: Option<capstan_core::TrackId>,
     row_height: f32,
     two_lines: bool,
-    thumb_size: f32,
+    thumb_size: Option<f32>,
     show_album_col: bool,
     shell: &Entity<ShellEntity>,
     library: &Entity<LibraryEntity>,

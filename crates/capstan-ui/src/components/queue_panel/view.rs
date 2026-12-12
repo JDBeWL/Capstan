@@ -320,9 +320,7 @@ fn mode_badge(
         .gap(px(theme::GAP_XS))
         .px(px(theme::GAP_SM))
         .py(px(3.))
-        .when(theme::is_textured(), |el| {
-            el.rounded(px(theme::radius_sm()))
-        })
+        .rounded(px(theme::radius_sm()))
         .bg(if active {
             theme::control()
         } else {
@@ -432,15 +430,6 @@ fn queue_row(
     let hover_id = ElementId::from(("queue-row", number));
     let hover = crate::common::hover::row_progress(hover_id.clone(), window, cx);
 
-    let title_color = match kind {
-        RowKind::Played => theme::text_muted(),
-        RowKind::Current | RowKind::Upcoming => theme::text(),
-    };
-    let meta_color = match kind {
-        RowKind::Played => theme::text_faint(),
-        RowKind::Current | RowKind::Upcoming => theme::text_muted(),
-    };
-
     // 每行独立的 group 名。共用一个的话鼠标进任意一行、所有行都会亮。
     let group: SharedString = format!("queue-row-{number}").into();
 
@@ -456,39 +445,21 @@ fn queue_row(
         .h(px(ROW_H))
         .flex()
         .items_center()
-        .pl(px(
-            theme::ROW_PAD_LEFT + if current { 0.0 } else { 6.0 * hover }
-        ))
+        .pl(px(theme::ROW_PAD_LEFT))
         .pr(px(theme::GAP_MD))
         .cursor_pointer()
-        .border_b_1()
-        .border_color(theme::border_soft())
-        .bg(theme::transparent())
+        .rounded(px(theme::track_row_radius()))
+        .when(theme::is_industrial(), |row| {
+            row.border_b_1().border_color(theme::border_soft())
+        })
+        .when(current, |row| row.bg(theme::playing_row_bg()))
         .child(cover_watch.track(track_id))
         .when(!current, |row| {
             row.on_hover(crate::common::hover::bind(hover_id, window.current_view()))
         });
 
     if !current {
-        row = row
-            .child(
-                div()
-                    .absolute()
-                    .when(theme::wipes_on_hover(), |el| {
-                        el.left_0().top_0().bottom_0().w(relative(hover))
-                    })
-                    .when(!theme::wipes_on_hover(), |el| el.inset_0().opacity(hover))
-                    .bg(theme::hover()),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(0.))
-                    .top(px(0.))
-                    .w(px(4.))
-                    .h(relative(hover))
-                    .bg(theme::trace()),
-            );
+        row = crate::components::track_style::hover_layer(row, hover);
     }
 
     row = row.on_click({
@@ -532,7 +503,7 @@ fn queue_row(
                     cx,
                 )),
         )
-        .child(title_cell(number, track, title_color, meta_color));
+        .child(title_cell(number, track, kind));
 
     // 队列行本身也可拖拽，拖到别的行上就是重排（`queue_insert` 对已在队列里的曲目是挪位）。
     // 远程插件队列不允许拖出混入本地队列，因此不挂拖拽源。
@@ -723,58 +694,7 @@ fn index_cell(
     library: &Entity<LibraryEntity>,
 ) -> impl IntoElement {
     if current {
-        return div()
-            .flex_none()
-            .w(px(INDEX_W))
-            .flex()
-            .items_center()
-            .justify_end()
-            .pr(px(theme::ROW_INDEX_GAP))
-            .child(if theme::is_textured() {
-                div()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(28.))
-                    .h(px(20.))
-                    .child(crate::common::shittim::skewed_plate(
-                        crate::common::shittim::SkewPlateSpec {
-                            top: theme::accent(),
-                            bottom: theme::accent_hover(),
-                            bevel: theme::border_strong(),
-                            outline: None,
-                            bevel_px: 0.0,
-                            specular: false,
-                        },
-                    ))
-                    .child(
-                        div()
-                            .relative()
-                            .font(theme::field_font())
-                            .text_size(px(theme::FONT_CAPTION))
-                            .text_color(theme::text_on_accent())
-                            .child(format!("{number}")),
-                    )
-            } else {
-                div()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(24.))
-                    .h(px(18.))
-                    .bg(theme::accent())
-                    .child(crate::common::ornament::cut_br(theme::CUT_SM, theme::bg()))
-                    .child(
-                        div()
-                            .font(theme::field_font())
-                            .text_size(px(theme::FONT_CAPTION))
-                            .text_color(theme::text_on_accent())
-                            .child(format!("{number}")),
-                    )
-            })
-            .into_any_element();
+        return crate::components::track_style::playing_index(number, INDEX_W);
     }
 
     div()
@@ -799,6 +719,7 @@ fn index_cell(
         })
         .child(
             div()
+                .font(theme::field_font())
                 .text_size(px(theme::FONT_CAPTION))
                 .text_color(theme::text_faint())
                 .group_hover(group.clone(), |style| style.opacity(0.0))
@@ -823,12 +744,17 @@ fn index_cell(
 
 /// 队列行标题格的副标题。优先艺术家，缺失时退回专辑；专辑等于文件所在目录名时视为未填。
 /// 队列是有序的行，专辑名不参与辨认，只在没有艺术家时兜底。
-fn title_cell(
-    number: usize,
-    track: &Track,
-    title_color: Rgba,
-    meta_color: Rgba,
-) -> impl IntoElement {
+fn title_cell(number: usize, track: &Track, kind: RowKind) -> impl IntoElement {
+    let title_color = match kind {
+        RowKind::Played => theme::text_muted(),
+        RowKind::Current => theme::playing_row_fg(),
+        RowKind::Upcoming => theme::text(),
+    };
+    let meta_color = if kind == RowKind::Played {
+        theme::text_faint()
+    } else {
+        theme::text_muted()
+    };
     let subtitle = queue_meta(track);
 
     let title_line = div()
@@ -844,6 +770,9 @@ fn title_cell(
                 .truncate()
                 .text_size(px(theme::FONT_TRACK))
                 .text_color(title_color)
+                .when(kind == RowKind::Current, |title| {
+                    title.font_weight(theme::WEIGHT_SUBTITLE)
+                })
                 .tooltip(crate::common::tooltip::builder(track.title.clone()))
                 .child(track.title.clone()),
         );

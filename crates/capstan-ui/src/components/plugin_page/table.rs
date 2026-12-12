@@ -203,14 +203,17 @@ impl PluginPageView {
                     .gap(px(theme::GAP_MD))
                     .px(px(theme::GAP_MD))
                     .py(px(theme::GAP_SM))
-                    .when(is_playing && !theme::is_industrial(), |row| {
-                        row.bg(theme::active_row_bg())
-                    })
+                    .rounded(px(theme::track_row_radius()))
+                    .when(is_playing, |row| row.bg(theme::playing_row_bg()))
                     .when(is_playing && theme::is_industrial(), |row| {
-                        row.border_l_2().border_color(theme::trace())
+                        row.border_l_2()
+                            .border_color(theme::trace())
+                            .pl(px(theme::GAP_MD - 2.0))
                     })
                     .cursor_pointer()
-                    .hover(|style| style.bg(theme::hover()))
+                    .when(!(is_playing && theme::aligned_track_table()), |row| {
+                        row.hover(|style| style.bg(theme::hover()))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.play_in_queue(
                             click_plugin.clone(),
@@ -240,8 +243,8 @@ impl PluginPageView {
                                             } else {
                                                 theme::WEIGHT_TRACK
                                             })
-                                            .text_color(if is_playing && !theme::is_industrial() {
-                                                theme::active_row_fg()
+                                            .text_color(if is_playing {
+                                                theme::playing_row_fg()
                                             } else {
                                                 theme::text()
                                             })

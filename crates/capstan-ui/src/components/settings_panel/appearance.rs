@@ -93,10 +93,13 @@ pub(super) fn header(panel: &Entity<SettingsPanel>) -> impl IntoElement {
                         .items_center()
                         .gap(px(theme::GAP_MD))
                         .child(
-                            crate::common::section::field(concat!("v", env!("CARGO_PKG_VERSION")))
-                                // 只动位置，不跟着按钮一起改字号，版本号仍是页头里最轻的一档。
-                                .relative()
-                                .top(px(VERSION_DROP)),
+                            crate::common::section::field(concat!(
+                                "v",
+                                env!("CAPSTAN_PRODUCT_VERSION")
+                            ))
+                            // 只动位置，不跟着按钮一起改字号，版本号仍是页头里最轻的一档。
+                            .relative()
+                            .top(px(VERSION_DROP)),
                         )
                         .child(close),
                 ),

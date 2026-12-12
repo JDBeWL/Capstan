@@ -11,6 +11,88 @@ use crate::icon::{Glyph, icon_inherit};
 use crate::platform::*;
 use crate::theme;
 
+/// 专辑、歌词和正在播放共用的单张封面。贴图边框内收，工业衬板向右下延伸。
+pub(crate) fn playback_frame(cover: AnyElement, size: f32) -> AnyElement {
+    if theme::is_industrial() {
+        return industrial_cover(cover, size);
+    }
+    if theme::is_textured() {
+        return textured_cover(cover, size);
+    }
+    div()
+        .relative()
+        .flex_none()
+        .size(px(size))
+        .rounded(px(theme::radius_lg()))
+        .overflow_hidden()
+        .bg(theme::elevated())
+        .shadow(theme::card_shadow())
+        .child(cover)
+        .into_any_element()
+}
+
+/// 贴图主题的相框使用外径布局，歌词切换封面时绝对定位的图层留在内框中。
+fn textured_cover(cover: AnyElement, outer_px: f32) -> AnyElement {
+    let radius = theme::radius_lg();
+    div()
+        .flex_none()
+        .relative()
+        .size(px(outer_px))
+        .p(px(3.))
+        .rounded(px(radius))
+        .bg(theme::panel())
+        .border_1()
+        .border_color(theme::border_strong())
+        .shadow(theme::card_shadow())
+        .child(
+            div()
+                .relative()
+                .size_full()
+                .rounded(px((radius - 3.0).max(2.0)))
+                .overflow_hidden()
+                .child(cover),
+        )
+        .into_any_element()
+}
+
+/// 专辑页与歌词舞台共用切角和斜纹衬板，衬板不缩小实际图像。
+fn industrial_cover(cover: AnyElement, cover_px: f32) -> AnyElement {
+    let radius = theme::radius_lg();
+    div()
+        .flex_none()
+        .relative()
+        .size(px(cover_px + 10.0))
+        .child(
+            div()
+                .absolute()
+                .top(px(10.))
+                .left(px(10.))
+                .size(px(cover_px))
+                .rounded(px(radius))
+                .overflow_hidden()
+                .bg(theme::elevated())
+                .child(crate::common::ornament::hatch_fill(
+                    theme::text().opacity(0.22),
+                ))
+                .child(crate::common::ornament::cut_br(14., theme::bg())),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size(px(cover_px))
+                .rounded(px(radius))
+                .overflow_hidden()
+                // 透明封面也要挡住背后的斜纹，右下切角露出衬板底色。
+                .bg(theme::elevated())
+                .child(cover)
+                .child(crate::common::ornament::cut_tl(14., theme::bg()))
+                .child(crate::common::ornament::cut_br(14., theme::elevated())),
+        )
+        .into_any_element()
+}
+
 /// 无封面占位的底色。Endfield 为墨色块配反白字，Shittim 为学院主色块配反色字。
 pub fn monogram_color(_initial: char) -> Rgba {
     if theme::is_textured() {

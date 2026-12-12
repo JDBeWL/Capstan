@@ -39,7 +39,7 @@ pub(crate) struct RemoteTrackRow<'a> {
     pub current_playing: Option<TrackId>,
     pub row_height: f32,
     pub two_lines: bool,
-    pub thumb_size: f32,
+    pub thumb_size: Option<f32>,
     pub show_album_col: bool,
     /// 艺术家详情页的曲目行不重复显示艺术家，避免与头图标题重复。
     pub show_artist: bool,
@@ -79,7 +79,6 @@ pub(crate) fn render(row: RemoteTrackRow<'_>, cx: &mut App) -> AnyElement {
         on_like,
     } = row;
 
-    let plain = theme::is_plain();
     let industrial = theme::is_industrial();
     let track_id = track_from_plugin_item(plugin_id, item).id;
     let is_playing = current_playing == Some(track_id);
@@ -96,13 +95,13 @@ pub(crate) fn render(row: RemoteTrackRow<'_>, cx: &mut App) -> AnyElement {
         .map_or_else(String::new, |ms| format_duration(Duration::from_millis(ms)));
 
     let group: SharedString = format!("{group_prefix}-{index}").into();
-    let row_bg = if is_playing && !industrial {
-        theme::active_row_bg()
+    let row_bg = if is_playing {
+        theme::playing_row_bg()
     } else {
         theme::transparent()
     };
-    let title_color = if is_playing && !industrial {
-        theme::active_row_fg()
+    let title_color = if is_playing {
+        theme::playing_row_fg()
     } else {
         theme::text()
     };
@@ -112,79 +111,20 @@ pub(crate) fn render(row: RemoteTrackRow<'_>, cx: &mut App) -> AnyElement {
         theme::WEIGHT_TRACK
     };
 
-    let thumb = remote_cover_thumb(
-        covers,
-        Some(plugin_id),
-        item_cover.as_deref(),
-        thumb_size,
-        theme::radius_sm(),
-        Glyph::Music,
-        cx,
-    );
+    let thumb = thumb_size.map(|size| {
+        remote_cover_thumb(
+            covers,
+            Some(plugin_id),
+            item_cover.as_deref(),
+            size,
+            theme::radius_sm(),
+            Glyph::Music,
+            cx,
+        )
+    });
 
     let index_cell: AnyElement = if is_playing {
-        let badge = if plain {
-            div()
-                .font(theme::field_font())
-                .text_size(px(theme::FONT_BODY))
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme::active_row_fg())
-                .child(format!("{}", index + 1))
-                .into_any_element()
-        } else if theme::is_textured() {
-            div()
-                .relative()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(28.))
-                .h(px(20.))
-                .child(crate::common::shittim::skewed_plate(
-                    crate::common::shittim::SkewPlateSpec {
-                        top: theme::accent(),
-                        bottom: theme::accent_hover(),
-                        bevel: theme::border_strong(),
-                        outline: None,
-                        bevel_px: 0.0,
-                        specular: false,
-                    },
-                ))
-                .child(
-                    div()
-                        .relative()
-                        .font(theme::field_font())
-                        .text_size(px(theme::FONT_CAPTION))
-                        .text_color(theme::text_on_accent())
-                        .child(format!("{}", index + 1)),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(24.))
-                .h(px(18.))
-                .bg(theme::accent())
-                .relative()
-                .child(crate::common::ornament::cut_br(theme::CUT_SM, theme::bg()))
-                .child(
-                    div()
-                        .font(theme::field_font())
-                        .text_size(px(theme::FONT_CAPTION))
-                        .text_color(theme::text_on_accent())
-                        .child(format!("{}", index + 1)),
-                )
-                .into_any_element()
-        };
-        div()
-            .flex_none()
-            .w(px(INDEX_COL_W))
-            .flex()
-            .justify_end()
-            .pr(px(theme::ROW_INDEX_GAP))
-            .child(badge)
-            .into_any_element()
+        crate::components::track_style::playing_index(index + 1, INDEX_COL_W)
     } else {
         div()
             .flex_none()
@@ -444,15 +384,15 @@ pub(crate) fn render(row: RemoteTrackRow<'_>, cx: &mut App) -> AnyElement {
         .items_center()
         .pl(px(theme::ROW_PAD_LEFT))
         .pr(px(theme::GAP_MD))
-        .when(plain, |el| el.rounded(px(theme::radius_md())))
-        .when(!plain, |el| {
+        .when(!industrial, |el| el.rounded(px(theme::track_row_radius())))
+        .when(industrial, |el| {
             el.border_b_1().border_color(theme::border_soft())
         })
         .bg(row_bg)
         .cursor_pointer()
         .hover(move |style| {
-            if is_playing && !industrial {
-                style.bg(theme::active_row_bg())
+            if is_playing {
+                style.bg(row_bg)
             } else {
                 style.bg(theme::hover())
             }
@@ -466,7 +406,7 @@ pub(crate) fn render(row: RemoteTrackRow<'_>, cx: &mut App) -> AnyElement {
                 .flex()
                 .items_center()
                 .gap(px(theme::GAP_MD))
-                .child(thumb)
+                .children(thumb)
                 .child(title_block),
         )
         .children(album_cell)
@@ -475,6 +415,7 @@ pub(crate) fn render(row: RemoteTrackRow<'_>, cx: &mut App) -> AnyElement {
             div()
                 .flex_none()
                 .w(px(theme::COLUMN_TIME_W))
+                .when(theme::aligned_track_table(), Styled::text_right)
                 .font(theme::field_font())
                 .text_size(px(theme::FONT_CAPTION))
                 .text_color(theme::text_muted())

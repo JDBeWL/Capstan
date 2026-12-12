@@ -369,6 +369,7 @@ impl SearchPage {
             .pb(px(theme::GAP_MD));
         for (index, (tab, label)) in tabs.into_iter().enumerate() {
             let selected = self.scope_tab == tab;
+            let (fill, ink) = crate::common::button::chip_colors(selected);
             row = row.child(
                 div()
                     .id(("search-scope-tab", index))
@@ -382,22 +383,10 @@ impl SearchPage {
                     } else {
                         FontWeight::NORMAL
                     })
-                    .bg(if selected {
-                        theme::active_row_bg()
-                    } else {
-                        theme::elevated()
-                    })
-                    .text_color(if selected {
-                        theme::active_row_fg()
-                    } else {
-                        theme::text_muted()
-                    })
-                    .hover(|style| {
-                        if selected {
-                            style.bg(theme::active_row_bg())
-                        } else {
-                            style.bg(theme::hover()).text_color(theme::text())
-                        }
+                    .bg(fill)
+                    .text_color(ink)
+                    .when(!selected, |tab| {
+                        tab.hover(|style| style.bg(theme::hover()).text_color(theme::text()))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.scope_tab != tab {

@@ -237,6 +237,9 @@ pub(super) fn nav_row(
                 .flex()
                 .items_center()
                 .justify_center()
+                .when(selected && theme::is_builtin_default(), |el| {
+                    el.text_color(theme::trace())
+                })
                 .child(icon_inherit(glyph, 17.)),
         );
 
@@ -389,6 +392,9 @@ pub(super) fn utility_row(
                 .flex()
                 .items_center()
                 .justify_center()
+                .when(selected && theme::is_builtin_default(), |el| {
+                    el.text_color(theme::trace())
+                })
                 .child(icon_inherit(glyph, 16.)),
         )
         .child(
@@ -448,7 +454,11 @@ pub(super) fn icon_tile(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let plain = theme::is_plain();
-    let active_text = active_fg();
+    let active_text = if theme::is_builtin_default() {
+        theme::trace()
+    } else {
+        active_fg()
+    };
     let active_fill = if plain {
         theme::active_row_bg()
     } else {

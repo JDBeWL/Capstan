@@ -26,6 +26,7 @@ pub mod source_switcher;
 pub mod top_bar;
 pub mod track_drag;
 pub mod track_list;
+mod track_style;
 pub mod transport;
 pub mod volume;
 pub mod window_controls;

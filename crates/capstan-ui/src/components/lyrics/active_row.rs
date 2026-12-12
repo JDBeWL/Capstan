@@ -182,14 +182,6 @@ impl LyricsView {
 
         let has_track = display.is_some();
 
-        let cover_shadow = vec![BoxShadow {
-            color: rgba(0x0000_0036).into(),
-            offset: point(px(0.0), px(14.0)),
-            blur_radius: px(32.0),
-            spread_radius: px(0.0),
-            inset: false,
-        }];
-
         let info = div()
             .w(px(cover_px))
             .flex()
@@ -285,15 +277,6 @@ impl LyricsView {
             prev_bpm,
             next_bpm: cur_bpm,
         };
-        let single = div()
-            .absolute()
-            .inset_0()
-            .rounded(px(theme::radius_lg()))
-            .overflow_hidden()
-            .bg(theme::elevated())
-            .shadow(cover_shadow.clone())
-            .child(cover_el);
-
         let mut cover_stack = div().relative().size(px(cover_px));
         if capsule_visible {
             cover_stack = cover_stack.child(crate::common::anim::mix_halo(
@@ -350,7 +333,7 @@ impl LyricsView {
                         .rounded(px(radius))
                         .overflow_hidden()
                         .bg(theme::elevated())
-                        .shadow(cover_shadow.clone())
+                        .shadow(theme::card_shadow())
                         .opacity(frame.opacity)
                         .child(
                             img(ImageSource::Render(image))
@@ -400,7 +383,8 @@ impl LyricsView {
             }
             // 非混音或图像不足时使用常规单张。
             None => {
-                cover_stack = cover_stack.child(single);
+                cover_stack =
+                    cover_stack.child(crate::common::cover::playback_frame(cover_el, cover_px));
             }
         }
 
@@ -498,6 +482,13 @@ impl LyricsView {
             return div().size_full().into_any_element();
         };
         let anchor = self.active.unwrap_or(0).min(last_row);
+        // 手动浏览时，视口附近的歌词仍需清晰。实际播放行继续由独立视图标记。
+        let reading = if let Some(offset) = self.manual_offset {
+            self.row_offsets.rows_in_band(offset, offset).0
+        } else {
+            anchor
+        };
+        let viewport = self.body_rect.get().map(|rect| f32::from(rect.size.height));
         let (view_first, view_last) = self.rows_in_view().unwrap_or((anchor, anchor));
         // 缓动和首帧布局各留几行余量，手动翻页时只排布视口附近。
         let first = view_first.saturating_sub(VISIBLE_ROWS);
@@ -547,24 +538,47 @@ impl LyricsView {
                 column = column.child(slot);
                 continue;
             }
-            column = column.child(lyric_row(
-                index,
-                line,
-                &self.idle_layouts[index],
-                false,
-                None,
-                Duration::ZERO,
-                self.split,
-                anchor,
-                &self.playback,
-            ));
+            let layout = &self.idle_layouts[index];
+            let visibility = viewport.map_or(1.0, |height| {
+                lyric_edge_opacity(
+                    self.row_offsets.center(index) - self.shown_offset,
+                    layout.height,
+                    height,
+                )
+            });
+            if visibility <= 0.01 {
+                // 不给完全淡出的句子留下可点击区域。
+                column = column.child(div().flex_none().h(px(layout.height)));
+                continue;
+            }
+            column = column.child(
+                lyric_row(
+                    index,
+                    line,
+                    layout,
+                    false,
+                    None,
+                    Duration::ZERO,
+                    self.split,
+                    reading,
+                    &self.playback,
+                )
+                .opacity(visibility),
+            );
         }
         column = column.child(div().flex_none().h(px(below)));
 
         // 记录正文列矩形，供 `ActiveRow` 使用相同区域定位与裁切。
         let body_cell = Rc::clone(&self.body_rect);
-        let capture_body = move |bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut App| {
-            body_cell.set(Some(bounds));
+        let view = self.frame_tick.clone();
+        let capture_body = move |bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App| {
+            let previous = body_cell.replace(Some(bounds));
+            // 首次排版和调整窗口高度后，按新视口补画一次边缘。
+            if previous.is_none_or(|old| old.size.height != bounds.size.height) {
+                window.on_next_frame(move |_, cx| {
+                    view.update(cx, |_, cx| cx.notify()).ok();
+                });
+            }
         };
 
         div()

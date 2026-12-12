@@ -22,26 +22,26 @@ pub(super) fn show_album_column(breakpoint_allows: bool, kind: ScopeKind) -> boo
 /// 列头。三处分隔线可拖，每根线管它左边那一列（NO.、标题与专辑）。
 /// 主区多余宽度落在时长右侧的空白里，拖一列不会牵动别的列。
 pub(super) fn column_header(env: &RowEnv, list: WeakEntity<TrackList>) -> impl IntoElement {
-    let plain = theme::is_plain();
     let mut row = div()
         .flex_none()
         .h(px(theme::COLUMN_HEADER_H))
+        .mx(px(env.inset))
         .flex()
         .items_center()
         .pl(px(theme::ROW_PAD_LEFT))
         .pr(px(theme::GAP_MD))
         .border_b_1()
-        .border_color(if plain {
-            theme::border_soft()
-        } else {
-            theme::text()
-        })
+        .border_color(theme::track_header_rule())
         // 列头只写中文，12px。10px 的拉丁字清楚，同字号汉字却会变模糊，
         // 「TITLE / 标题」并排时中文先失去可读性。
         .font(theme::ui_font())
         .text_size(px(theme::FONT_CAPTION))
         .font_weight(theme::WEIGHT_BUTTON)
         .text_color(theme::text_muted())
+        .when(theme::is_builtin_default(), |el| {
+            el.font_weight(FontWeight::NORMAL)
+                .text_color(theme::text_faint())
+        })
         // 勾选列与手柄列没有表头文字，但要占同样的宽，否则切换多选会造成整列错位。
         .when(env.selectable, |row| {
             row.child(div().flex_none().w(px(CHECK_W)))
@@ -75,8 +75,7 @@ pub(super) fn column_header(env: &RowEnv, list: WeakEntity<TrackList>) -> impl I
                 .w(px(env.title_width))
                 .flex()
                 .items_center()
-                // 标题格前面还有封面缩略图；列头让出同一段宽度才和标题同一条竖线。
-                .pl(px(env.thumb_size() + theme::GAP_MD))
+                .pl(px(env.title_inset()))
                 .child(div().min_w_0().truncate().child("标题"))
                 .child(columns::handle(
                     columns::ColumnEdge::Title,
@@ -135,6 +134,7 @@ pub(super) fn column_header(env: &RowEnv, list: WeakEntity<TrackList>) -> impl I
             .flex()
             .items_center()
             .justify_start()
+            .when(theme::aligned_track_table(), Styled::justify_end)
             .child("时长"),
     )
     .child(div().flex_1())
@@ -178,13 +178,10 @@ impl RowState {
     }
 
     fn background(self) -> Rgba {
-        // `默认` 与 `Shittim` 整行采用主题柔色底标记播放行，`Endfield` 保持透明配首列黄块。
         match self {
             Self::Focused => theme::cursor(),
-            Self::Playing | Self::PlayingFocused if !theme::is_industrial() => {
-                theme::active_row_bg()
-            }
-            Self::Playing | Self::PlayingFocused | Self::Idle => theme::transparent(),
+            Self::Playing | Self::PlayingFocused => theme::playing_row_bg(),
+            Self::Idle => theme::transparent(),
         }
     }
 
@@ -195,8 +192,8 @@ impl RowState {
     }
 
     pub(super) fn title_color(self) -> Rgba {
-        if self.is_playing() && !theme::is_industrial() {
-            theme::active_row_fg()
+        if self.is_playing() {
+            theme::playing_row_fg()
         } else {
             theme::text()
         }
@@ -208,15 +205,6 @@ impl RowState {
         } else {
             theme::WEIGHT_TRACK
         }
-    }
-}
-
-/// 行首黄块切角露出的底色。光标行是 chip 色，其余是白板。
-fn if_focused_backdrop(state: RowState) -> Rgba {
-    if state.is_focused() {
-        theme::cursor()
-    } else {
-        theme::bg()
     }
 }
 
@@ -247,9 +235,8 @@ pub(super) fn row(
     let idle = matches!(state, RowState::Idle);
     let liked = library.read(cx).is_liked(cx, track_id);
 
-    let plain = theme::is_plain();
     let endfield = theme::is_industrial();
-    let row_radius = if plain { theme::radius_md() } else { 0.0 };
+    let row_radius = theme::track_row_radius();
 
     let mut element = div()
         .id(hover_id.clone())
@@ -262,43 +249,20 @@ pub(super) fn row(
         .min_w_0()
         .flex()
         .items_center()
-        .pl(px(
-            theme::ROW_PAD_LEFT + if idle && endfield { 6.0 * hover } else { 0.0 }
-        ))
+        // 擦入只移动底色，指针经过时标题、收藏键与时长仍对齐列头。
+        .pl(px(theme::ROW_PAD_LEFT))
         .pr(px(theme::GAP_MD))
-        .when(plain, |el| el.rounded(px(row_radius)))
-        .when(!plain, |el| {
+        .when(!endfield, |el| el.rounded(px(row_radius)))
+        .when(endfield, |el| {
             el.border_b_1().border_color(theme::border_soft())
         })
         .bg(state.background())
-        .child(cover_watch.track(track_id))
+        .when(!env.hide_thumb, |el| el.child(cover_watch.track(track_id)))
         .on_hover(crate::common::hover::bind(hover_id, window.current_view()));
 
     // 悬停底色只给空闲行；光标行和播放行已有底色。
     if idle {
-        element = element.child(
-            div()
-                .absolute()
-                .when(theme::wipes_on_hover(), |el| {
-                    el.left_0().top_0().bottom_0().w(relative(hover))
-                })
-                .when(!theme::wipes_on_hover(), |el| el.inset_0().opacity(hover))
-                .when(plain, |el| el.rounded(px(row_radius)))
-                .bg(theme::hover()),
-        );
-    }
-
-    // 悬停左侧竖条仅用于 `Endfield` 工业风格。
-    if endfield {
-        element = element.child(
-            div()
-                .absolute()
-                .left(px(0.))
-                .top(px(0.))
-                .w(px(4.))
-                .h(relative(hover))
-                .bg(theme::trace()),
-        );
+        element = crate::components::track_style::hover_layer(element, hover);
     }
 
     // `left(0)` 相对行的 padding box，绝对定位不挤占任何一列。
@@ -324,71 +288,7 @@ pub(super) fn row(
     }
 
     let index_cell: AnyElement = if state.is_playing() {
-        let badge = if plain {
-            div()
-                .font(theme::field_font())
-                .text_size(px(theme::FONT_BODY))
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme::active_row_fg())
-                .child(format!("{}", index + 1))
-                .into_any_element()
-        } else if theme::is_textured() {
-            div()
-                .relative()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(28.))
-                .h(px(20.))
-                .child(crate::common::shittim::skewed_plate(
-                    crate::common::shittim::SkewPlateSpec {
-                        top: theme::accent(),
-                        bottom: theme::accent_hover(),
-                        bevel: theme::border_strong(),
-                        outline: None,
-                        bevel_px: 0.0,
-                        specular: false,
-                    },
-                ))
-                .child(
-                    div()
-                        .relative()
-                        .font(theme::field_font())
-                        .text_size(px(theme::FONT_CAPTION))
-                        .text_color(theme::text_on_accent())
-                        .child(format!("{}", index + 1)),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(24.))
-                .h(px(18.))
-                .bg(theme::accent())
-                .relative()
-                .child(crate::common::ornament::cut_br(
-                    theme::CUT_SM,
-                    if_focused_backdrop(state),
-                ))
-                .child(
-                    div()
-                        .font(theme::field_font())
-                        .text_size(px(theme::FONT_CAPTION))
-                        .text_color(theme::text_on_accent())
-                        .child(format!("{}", index + 1)),
-                )
-                .into_any_element()
-        };
-        div()
-            .flex_none()
-            .w(px(env.columns.index))
-            .flex()
-            .justify_end()
-            .pr(px(theme::ROW_INDEX_GAP))
-            .child(badge)
-            .into_any_element()
+        crate::components::track_style::playing_index(index + 1, env.columns.index)
     } else {
         // 序号与悬停播放键重叠在同一格，用 `group_hover` 切换两层透明度。
         // 不用父级 `hover` + 每行的 `hovered` 布尔。鼠标经过一行就 notify 一次，滚动时每秒数十次重绘。
@@ -519,6 +419,7 @@ pub(super) fn row(
                 .flex()
                 .items_center()
                 .justify_start()
+                .when(theme::aligned_track_table(), Styled::justify_end)
                 .font(theme::field_font())
                 .text_size(px(theme::FONT_CAPTION))
                 .text_color(theme::text_muted())
@@ -628,7 +529,7 @@ mod tests {
         assert_ne!(
             RowState::Playing.background(),
             RowState::Focused.background(),
-            "光标行有底色，播放行没有"
+            "光标行和播放行的底色必须能区分"
         );
     }
 

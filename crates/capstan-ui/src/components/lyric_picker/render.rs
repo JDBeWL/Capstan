@@ -102,12 +102,12 @@ impl Render for LyricPicker {
                 .rounded(px(theme::radius_sm()))
                 .border_1()
                 .border_color(if selected {
-                    theme::accent()
+                    theme::trace()
                 } else {
                     theme::border()
                 })
                 .bg(if selected {
-                    theme::active_row_bg()
+                    theme::playing_row_bg()
                 } else {
                     theme::elevated()
                 })

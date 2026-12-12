@@ -612,47 +612,26 @@ impl HomeView {
             let heart_lib = self.library.clone();
             let reroll_lib = self.library.clone();
 
-            let play_button = div()
-                .id("home-fm-play")
-                .relative()
-                .flex_none()
-                .size(px(38.))
-                .rounded(px(theme::radius_pill()))
-                .bg(theme::active_row_bg())
-                .text_color(theme::active_row_fg())
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|s| s.bg(theme::accent()).text_color(theme::text_on_accent()))
-                .tooltip(crate::common::tooltip::builder(if playing_this {
-                    "暂停漫游"
+            let play_button = crate::components::transport::play_toggle(
+                "home-fm-play",
+                playing_this,
+                true,
+                theme::elevated(),
+            )
+            .tooltip(crate::common::tooltip::builder(if playing_this {
+                "暂停漫游"
+            } else {
+                "开始私人漫游"
+            }))
+            .on_click(move |_, _, cx| {
+                if playing_this {
+                    toggle_playback.update(cx, PlaybackEntity::toggle_play);
                 } else {
-                    "开始私人漫游"
-                }))
-                .on_click(move |_, _, cx| {
-                    if playing_this {
-                        toggle_playback.update(cx, PlaybackEntity::toggle_play);
-                    } else {
-                        start_lib.update(cx, |library, cx| {
-                            library.start_personal_fm(display, cx);
-                        });
-                    }
-                })
-                .child(icon_inherit(
-                    if playing_this {
-                        Glyph::Pause
-                    } else {
-                        Glyph::Play
-                    },
-                    20.,
-                ))
-                .when(theme::is_industrial(), |el| {
-                    el.child(crate::common::ornament::cut_br(
-                        theme::CUT_SM,
-                        theme::elevated(),
-                    ))
-                });
+                    start_lib.update(cx, |library, cx| {
+                        library.start_personal_fm(display, cx);
+                    });
+                }
+            });
 
             let next_button = fm_control(
                 "home-fm-next",

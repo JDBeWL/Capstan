@@ -97,6 +97,25 @@ impl Render for TrackList {
 
         let center_width = self.shell.read(cx).center_width().min(theme::CONTENT_MAX_W);
         let breakpoint = self.shell.read(cx).breakpoint();
+        let current_scope = self.library.read(cx).scope().clone();
+        let hero: Option<HeroInfo> = if self.shell.read(cx).nav_section() == NavSection::Tracks {
+            App::update_entity(cx, &self.library, |library, app| {
+                detail::hero_for(library, &current_scope, app)
+            })
+        } else {
+            None
+        };
+        let album_detail =
+            theme::aligned_track_table() && kind == ScopeKind::Album && hero.is_some();
+        let hide_thumb = album_detail
+            && hero
+                .as_ref()
+                .and_then(|info| info.cover_id)
+                .is_some_and(|id| {
+                    self.track_cache
+                        .borrow_mut()
+                        .shares_album_cover(self.library.read(cx), id)
+                });
         let row_extras = theme::ROW_PAD_LEFT
             + theme::GAP_MD
             + if selecting { CHECK_W } else { 0.0 }
@@ -106,7 +125,13 @@ impl Render for TrackList {
                 || sort_key == capstan_core::SortKey::Bpm
                 || self.library.read(cx).is_smart_mix());
         let bpm_w = if show_bpm { BPM_W } else { 0.0 };
-        let content_width = (center_width - row_extras - bpm_w).max(0.0);
+        let width = (center_width - row_extras - bpm_w).max(0.0);
+        let inset = if album_detail {
+            detail::album_inset(width - self.columns.index - LIKE_W - theme::COLUMN_TIME_W)
+        } else {
+            0.0
+        };
+        let content_width = width - 2.0 * inset;
         let available =
             (content_width - self.columns.index - LIKE_W - theme::COLUMN_TIME_W - self.columns.gap)
                 .max(0.0);
@@ -119,6 +144,8 @@ impl Render for TrackList {
         );
 
         let env = RowEnv {
+            inset,
+            hide_thumb,
             row_height: self.shell.read(cx).row_height(),
             show_album: fit.album.is_some(),
             show_bpm,
@@ -133,14 +160,6 @@ impl Render for TrackList {
 
         // 页头并入滚动区只发生在两种页面，即搜索结果与专辑或艺术家详情。
         // 曲库页没有页头，工具条固定、只滚行。
-        let current_scope = self.library.read(cx).scope().clone();
-        let hero: Option<HeroInfo> = if self.shell.read(cx).nav_section() == NavSection::Tracks {
-            App::update_entity(cx, &self.library, |library, app| {
-                detail::hero_for(library, &current_scope, app)
-            })
-        } else {
-            None
-        };
         let page_head = if in_search && filtering && count > 0 {
             Some(PageHead::Search)
         } else if hero.is_some() {
@@ -312,7 +331,7 @@ impl Render for TrackList {
                 let picked = selected.contains(&track.id);
                 let motion = row_motion(index, removal, remove_progress, env.row_height);
                 let enter = stagger.and_then(|seq| stagger_enter(seq, index));
-                row::row(
+                let item = row::row(
                     index,
                     track.as_ref(),
                     state,
@@ -327,7 +346,8 @@ impl Render for TrackList {
                     enter,
                     window,
                     cx,
-                )
+                );
+                detail::inset_item(item, env.inset)
             })
             .size_full()
             .into_any_element();
@@ -598,6 +618,8 @@ pub(super) fn column_fit(
 #[derive(Clone, Copy)]
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct RowEnv {
+    pub(super) inset: f32,
+    pub(super) hide_thumb: bool,
     /// 行高，来自密度设置；`uniform_list` 用它算每一项的位置。
     pub(super) row_height: f32,
     pub(super) show_album: bool,
@@ -621,6 +643,15 @@ impl RowEnv {
     /// 与 `cells::title_cell` 同一判据，列头据此让出缩略图的宽度。
     pub(super) fn two_lines(self) -> bool {
         self.row_height >= TWO_LINE_MIN
+    }
+
+    pub(super) fn title_inset(self) -> f32 {
+        if self.hide_thumb {
+            // 保持文字与序号列拖动手柄之间的留白。
+            theme::GAP_SM
+        } else {
+            self.thumb_size() + theme::GAP_MD
+        }
     }
 
     pub(super) fn thumb_size(self) -> f32 {

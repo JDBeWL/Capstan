@@ -144,6 +144,18 @@ pub fn icon(glyph: Glyph, size: f32, color: Rgba) -> impl IntoElement {
     optically_centered(glyph, size, el)
 }
 
+/// 静态波形标出当前曲目，暂停时仍保留。悬停可查看原序号。
+pub(crate) fn current_track_marker(number: usize) -> AnyElement {
+    let label = format!("当前曲目 · 第 {number} 首");
+    div()
+        .id(("current-track-marker", number))
+        .flex_none()
+        .aria_label(label.clone())
+        .tooltip(crate::common::tooltip::builder(label))
+        .child(icon(Glyph::SmartMix, 18., crate::theme::trace()))
+        .into_any_element()
+}
+
 /// 颜色继承父级的图标。不设色时 `Icon` 回退到 `window.text_style().color`，
 /// 因此能跟随 `.hover(|s| s.text_color(..))`；[`icon`] 设了色就烘死在子元素上。
 pub fn icon_inherit(glyph: Glyph, size: f32) -> impl IntoElement {

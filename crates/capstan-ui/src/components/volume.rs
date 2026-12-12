@@ -254,7 +254,7 @@ impl Render for VolumeControl {
                             .relative()
                             .w_full()
                             .h(px(track_height))
-                            .when(shittim, Styled::rounded_full)
+                            .rounded(px(theme::radius_pill()))
                             .bg(theme::track())
                             .child(
                                 div()
@@ -263,16 +263,25 @@ impl Render for VolumeControl {
                                     .top_0()
                                     .h_full()
                                     .w(relative(volume))
-                                    .when(shittim, Styled::rounded_full)
+                                    .rounded(px(theme::radius_pill()))
                                     .when(muted, |el| el.bg(theme::text_faint()))
                                     .when(!muted && shittim, |el| {
                                         el.bg(linear_gradient(
                                             90.0,
                                             linear_color_stop(theme::accent(), 0.0),
-                                            linear_color_stop(theme::cyan(), 1.0),
+                                            linear_color_stop(theme::progress_tip(), 1.0),
                                         ))
                                     })
-                                    .when(!muted && !shittim, |el| el.bg(theme::control())),
+                                    .when(!muted && !shittim, |el| {
+                                        el.bg(
+                                            if theme::is_industrial() || theme::is_builtin_default()
+                                            {
+                                                theme::progress_fill()
+                                            } else {
+                                                theme::control()
+                                            },
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -282,13 +291,16 @@ impl Render for VolumeControl {
                                     .left(relative(volume))
                                     .ml(px(-5.))
                                     .size(px(10.))
-                                    .when(shittim, |el| {
-                                        el.rounded_full()
-                                            .bg(theme::cyan())
-                                            .border_2()
-                                            .border_color(theme::panel())
+                                    .rounded(px(theme::radius_pill()))
+                                    .bg(if muted {
+                                        theme::text_faint()
+                                    } else if shittim {
+                                        theme::progress_tip()
+                                    } else {
+                                        theme::progress_fill()
                                     })
-                                    .when(!shittim, |el| el.bg(theme::accent()))
+                                    .border_2()
+                                    .border_color(theme::panel())
                                     .opacity(if active { 1.0 } else { 0.0 }),
                             ),
                     ),

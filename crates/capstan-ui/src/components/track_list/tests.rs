@@ -4,6 +4,26 @@ use super::{
 use crate::settings::TrackColumns;
 use crate::shell::Density;
 
+#[test]
+fn album_thumbnails_require_a_distinct_or_unknown_source() {
+    use super::{Track, same_artwork};
+    let mut a = Track::fallback(std::path::Path::new("01.flac"));
+    let mut b = Track::fallback(std::path::Path::new("02.flac"));
+    a.external_cover = Some("cover.png".into());
+    b.external_cover = a.external_cover.clone();
+    assert!(same_artwork(&a, &b));
+    b.has_cover = true;
+    assert!(!same_artwork(&a, &b));
+    b.has_cover = false;
+    b.external_cover = Some("other.png".into());
+    assert!(!same_artwork(&a, &b));
+
+    let first = Track::remote("a", "first", false).with_cover_url("album");
+    let second = Track::remote("b", "second", false).with_cover_url("album");
+    assert!(same_artwork(&first, &second));
+    assert!(!same_artwork(&first, &second.with_cover_url("other")));
+}
+
 fn columns(index: f32, gap: f32, album: f32) -> TrackColumns {
     TrackColumns { index, gap, album }
 }

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use super::super::cover_motion::*;
 use super::super::layout_head::*;
 use super::super::state::{Loaded, MixRamp, map_lyrics_state, same_document};
-use super::super::{LINE_BOX_RATIO, TRANSLATION_STEP, WIPE_FEATHER};
+use super::super::{LINE_BOX_RATIO, OPACITY_UNSUNG, WIPE_FEATHER};
 use crate::entities::{LyricOrigin, LyricsState, ResolvedLyrics};
 use crate::settings::LyricSize;
 use crate::theme;

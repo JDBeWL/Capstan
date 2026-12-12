@@ -83,17 +83,18 @@ pub(super) fn title_cell(
 ) -> impl IntoElement {
     let two_lines = env.two_lines();
     let artist = track.artist.clone().unwrap_or_default();
-    let thumb_size = env.thumb_size();
-    let cover = crate::common::cover::thumb(
-        covers,
-        library,
-        track_id,
-        thumb_size,
-        theme::radius_sm(),
-        Glyph::Music,
-        crate::common::cover::initial_of(&track.title),
-        cx,
-    );
+    let cover = (!env.hide_thumb).then(|| {
+        crate::common::cover::thumb(
+            covers,
+            library,
+            track_id,
+            env.thumb_size(),
+            theme::radius_sm(),
+            Glyph::Music,
+            crate::common::cover::initial_of(&track.title),
+            cx,
+        )
+    });
 
     let row_library = library.clone();
     let row_list = list.clone();
@@ -151,8 +152,7 @@ pub(super) fn title_cell(
     if two_lines {
         // 副标题必须自行确定宽度。`w_full` 在 gpui 下解不出一个确定宽度，`truncate` 就只剩裁切、
         // 没有省略号；专辑列之所以能收尾，是因为它的单元格写死了宽度。
-        let subtitle_w =
-            (env.title_width - env.thumb_size() - theme::GAP_MD - theme::GAP_MD).max(0.0);
+        let subtitle_w = (env.title_width - env.title_inset() - theme::GAP_MD).max(0.0);
         cell = cell.child(title_line).child(subtitle_line(
             index,
             track.artist.clone(),
@@ -198,7 +198,8 @@ pub(super) fn title_cell(
         .gap(px(theme::GAP_MD))
         .flex_none()
         .w(px(env.title_width))
-        .child(cover)
+        .when(env.hide_thumb, |el| el.pl(px(env.title_inset())))
+        .children(cover)
         .child(cell)
 }
 

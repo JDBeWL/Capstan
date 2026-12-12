@@ -348,21 +348,15 @@ impl LibraryHub {
                         .child("还没有收藏或曲库记录"),
                 )
                 .child(
-                    div()
-                        .id("hub-empty-import")
-                        .px(px(16.))
-                        .py(px(8.))
-                        .rounded(px(theme::radius_sm()))
-                        .bg(theme::active_row_bg())
-                        .text_size(px(theme::FONT_BODY))
-                        .font_weight(theme::WEIGHT_BUTTON)
-                        .text_color(theme::active_row_fg())
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme::accent()).text_color(theme::text_on_accent()))
-                        .on_click(move |_, _, cx| {
-                            import_lib.update(cx, LibraryEntity::open_dialog);
-                        })
-                        .child("选择音乐文件夹"),
+                    crate::common::button::button_shell_on(
+                        "hub-empty-import",
+                        crate::common::button::ButtonKind::Primary,
+                        theme::elevated(),
+                    )
+                    .on_click(move |_, _, cx| {
+                        import_lib.update(cx, LibraryEntity::open_dialog);
+                    })
+                    .child("选择音乐文件夹"),
                 )
                 .into_any_element();
         }
@@ -473,6 +467,7 @@ impl LibraryHub {
 
         for (index, tab) in HubTab::ALL.iter().copied().enumerate() {
             let active = self.tab == tab;
+            let (fill, ink) = crate::common::button::chip_colors(active);
             bar = bar.child(
                 div()
                     .id(("hub-tab", index))
@@ -482,25 +477,11 @@ impl LibraryHub {
                     .cursor_pointer()
                     .text_size(px(theme::FONT_BODY))
                     .font_weight(FontWeight::BOLD)
-                    .bg(if active {
-                        if theme::is_industrial() {
-                            theme::accent()
-                        } else {
-                            theme::active_row_bg()
-                        }
-                    } else {
-                        theme::transparent()
+                    .bg(if active { fill } else { theme::transparent() })
+                    .text_color(ink)
+                    .when(!active, |tab| {
+                        tab.hover(|s| s.bg(theme::hover()).text_color(theme::text()))
                     })
-                    .text_color(if active {
-                        if theme::is_industrial() {
-                            theme::text_on_accent()
-                        } else {
-                            theme::active_row_fg()
-                        }
-                    } else {
-                        theme::text_muted()
-                    })
-                    .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
                     .child(tab.label()),
             );
@@ -849,21 +830,15 @@ impl LibraryHub {
                     ),
             )
             .child(
-                div()
-                    .id("hub-open-tracks")
-                    .px(px(18.))
-                    .py(px(10.))
-                    .rounded(px(theme::radius_sm()))
-                    .bg(theme::active_row_bg())
-                    .text_size(px(theme::FONT_BODY))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme::active_row_fg())
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::accent()).text_color(theme::text_on_accent()))
-                    .on_click(move |_, _, cx| {
-                        crate::shell::go_to(NavSection::Tracks, &shell, &library, cx);
-                    })
-                    .child("打开全部曲目"),
+                crate::common::button::button_shell_on(
+                    "hub-open-tracks",
+                    crate::common::button::ButtonKind::Primary,
+                    theme::elevated(),
+                )
+                .on_click(move |_, _, cx| {
+                    crate::shell::go_to(NavSection::Tracks, &shell, &library, cx);
+                })
+                .child("打开全部曲目"),
             )
             .into_any_element()
     }

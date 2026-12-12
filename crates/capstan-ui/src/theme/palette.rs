@@ -59,6 +59,8 @@ pub(crate) struct Palette {
     pub(crate) control_hover: u32,
     pub(crate) on_control_hover: u32,
     pub(crate) trace: u32,
+    playing_fg: Rgba8,
+    progress_tip: Rgba8,
 }
 
 /// 打包存储当前主题态，避免切换风格、明暗与学院时读到半更新组合。
@@ -76,6 +78,11 @@ pub fn variant_label() -> Option<String> {
 
 pub fn is_plain() -> bool {
     matches!(flavor(), Flavor::Plain)
+}
+
+/// Plain 也包括无贴图、无切角的外部主题。仅内置 Default 采用这套控件层级。
+pub(crate) fn is_builtin_default() -> bool {
+    runtime::active().root.is_none()
 }
 
 pub fn is_industrial() -> bool {
@@ -103,7 +110,8 @@ fn palette() -> Palette {
         {
             return *palette;
         }
-        let palette = palette_from_tokens(&tokens());
+        let theme = runtime::active();
+        let palette = palette_from_tokens(&theme.tokens, theme.flavor);
         *cache = Some((generation, palette));
         palette
     })
@@ -113,8 +121,35 @@ pub(crate) fn rgb24(color: Rgba8) -> u32 {
     (u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b)
 }
 
-fn palette_from_tokens(tokens: &ThemeTokens) -> Palette {
+fn palette_from_tokens(tokens: &ThemeTokens, flavor: Flavor) -> Palette {
+    // 仅在切换学院或明暗后计算，避免在进度条的每一帧重复算亮度。
+    let mut playing_fg = if flavor == Flavor::Industrial {
+        tokens.ink
+    } else {
+        tokens.active_row_fg
+    };
+    let mut progress_tip = tokens.cyan;
+    if flavor == Flavor::Textured {
+        let row = tokens.active_row_bg.composite_over(tokens.panel);
+        if playing_fg.contrast_on(row) < 4.5 {
+            playing_fg = if tokens.accent_hover.contrast_on(row) >= 4.5 {
+                tokens.accent_hover
+            } else {
+                tokens.ink
+            };
+        }
+        // 进度与音量共用渐变末端和滑柄。亮色辅色在浅底上过淡时向学院主色收拢。
+        let visible = |color: Rgba8| {
+            color.contrast_on(tokens.rule_soft) >= 3.0 && color.contrast_on(tokens.chip) >= 3.0
+        };
+        if !visible(progress_tip) {
+            let tint = tokens.signal.mix(tokens.cyan, 0.25);
+            progress_tip = if visible(tint) { tint } else { tokens.signal };
+        }
+    }
     Palette {
+        playing_fg,
+        progress_tip,
         paper: rgb24(tokens.paper),
         panel: rgb24(tokens.panel),
         ink: rgb24(tokens.ink),
@@ -401,6 +436,14 @@ pub fn cyan() -> Rgba {
     rgba8(tokens().cyan)
 }
 
+pub(crate) fn progress_tip() -> Rgba {
+    rgba8(palette().progress_tip)
+}
+
+pub(crate) fn playing_row_fg() -> Rgba {
+    rgba8(palette().playing_fg)
+}
+
 pub fn cyan_bright() -> Rgba {
     rgba8(tokens().cyan_bright)
 }
@@ -423,4 +466,39 @@ pub fn shadow_color() -> Rgba {
 
 pub fn dialogue_bg() -> Rgba {
     rgba8(tokens().dialogue_bg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Flavor, palette_from_tokens};
+    use capstan_theme::{Appearance, ThemePackage};
+
+    #[test]
+    fn shittim_playback_contrast_across_installed_variants() {
+        let Some(root) = std::env::var_os("CAPSTAN_THEME_TEST_ROOT") else {
+            return;
+        };
+        let path = std::path::PathBuf::from(root).join("shittim");
+        if !path.join("theme.toml").is_file() {
+            return;
+        }
+        let pack = ThemePackage::load_dir(&path).expect("加载 Shittim");
+        for variant in &pack.manifest.variants {
+            for mode in [Appearance::Light, Appearance::Dark] {
+                let t = pack
+                    .theme(mode, Some(&variant.id))
+                    .expect("解析学院配色")
+                    .tokens;
+                let p = palette_from_tokens(&t, Flavor::Textured);
+                let row = t.active_row_bg.composite_over(t.panel);
+                let label = format!("{} {mode:?}", variant.id);
+                assert!(t.on_signal.contrast_on(t.signal) >= 4.5, "{label} 播放键");
+                assert!(p.playing_fg.contrast_on(row) >= 4.5, "{label} 正在播放");
+                for track in [t.rule_soft, t.chip] {
+                    assert!(t.signal.contrast_on(track) >= 3.0, "{label} 轨道起点");
+                    assert!(p.progress_tip.contrast_on(track) >= 3.0, "{label} 滑柄");
+                }
+            }
+        }
+    }
 }

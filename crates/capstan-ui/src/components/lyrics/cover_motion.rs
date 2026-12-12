@@ -185,7 +185,12 @@ pub(super) fn mix_rail(stage: f32, p: f32, alpha: f32) -> AnyElement {
                 .left(relative((-0.3 + 1.3 * p).clamp(-0.3, 1.0)))
                 .w(relative(0.26))
                 .rounded(px(theme::radius_pill()))
-                .bg(theme::cyan().opacity(alpha)),
+                .bg(if theme::is_textured() {
+                    theme::progress_tip()
+                } else {
+                    theme::progress_fill()
+                }
+                .opacity(alpha)),
         )
         .into_any_element()
 }

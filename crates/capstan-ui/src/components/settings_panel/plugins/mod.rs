@@ -19,7 +19,7 @@ use crate::theme;
 
 pub(super) use list::plugins_section;
 
-pub(super) const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(super) const HOST_VERSION: &str = env!("CAPSTAN_PRODUCT_VERSION");
 
 fn card_button(id: impl Into<ElementId>, kind: ButtonKind) -> Stateful<Div> {
     let backdrop = theme::sunken();

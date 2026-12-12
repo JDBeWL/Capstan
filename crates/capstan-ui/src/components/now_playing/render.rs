@@ -27,24 +27,7 @@ impl Render for NowPlaying {
             )
         };
 
-        let shittim = theme::is_textured();
         let cover_radius = theme::radius_lg();
-        let canvas = div()
-            .relative()
-            .flex_none()
-            .size(px(COVER_SIZE))
-            .rounded(px(cover_radius))
-            .overflow_hidden()
-            .when(shittim, |el| {
-                el.border_1()
-                    .border_color(theme::border_strong())
-                    .shadow(theme::card_shadow())
-            })
-            .bg(theme::elevated())
-            .flex()
-            .items_center()
-            .justify_center();
-
         let reduce = cx.reduce_motion();
         let (cover_image, cover_pending) = match track.as_ref() {
             Some(track) => match crate::common::cover::cover_state_for_track(
@@ -95,9 +78,13 @@ impl Render for NowPlaying {
             )
         };
         let capsule_visible = self.mix_capsule.visible(is_mixing, 200);
-        let mut canvas = canvas
-            .child(cover_layer)
-            .child(crate::common::ornament::cut_br(14., theme::bg()));
+        let mut canvas = div()
+            .relative()
+            .flex_none()
+            .child(crate::common::cover::playback_frame(
+                cover_layer,
+                COVER_SIZE,
+            ));
         if capsule_visible {
             let info = crate::common::anim::MixInfo {
                 prev: prev_track.as_ref().map_or("上一首", |t| t.title.as_str()),

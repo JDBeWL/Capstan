@@ -19,7 +19,26 @@ pub(super) fn idle_size(base: f32) -> f32 {
 }
 
 pub(super) fn translation_size(original: f32) -> f32 {
-    original - TRANSLATION_STEP
+    (original * TRANSLATION_RATIO)
+        .round()
+        .max(TRANSLATION_FLOOR)
+}
+
+/// 每隔一行降低一级。原文、译文与罗马音使用相同的距离基准。
+pub(super) fn lyric_opacity(distance: usize) -> f32 {
+    match distance {
+        0 => 1.0,
+        1 => OPACITY_NEAR,
+        2 => 0.46,
+        _ => 0.32,
+    }
+}
+
+/// 按文字实际落入视口的高度淡出。跨多行的长句只在最后一小段离开时淡出。
+pub(super) fn lyric_edge_opacity(center: f32, height: f32, viewport: f32) -> f32 {
+    let text = (height - ROW_GAP - 2.0 * PILL_PAD_Y).max(1.0);
+    let visible = f32::midpoint(viewport, text) - center.abs();
+    smoothstep(visible / text.min(56.0).min(viewport).max(1.0))
 }
 
 /// 药丸内文字宽度，需扣除左右各一个 `GAP_LG` 的内边距。

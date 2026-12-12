@@ -199,6 +199,11 @@ impl SurfaceRenderer {
 
     /// 3-slice 槽位。
     pub fn slice3(name: &str) -> Option<AnyElement> {
+        Self::slice3_with_bake(name).map(|(surface, _)| surface)
+    }
+
+    /// 附带最终生效的烘焙方式。显式 tint 的优先级高于槽位的 bake。
+    pub(crate) fn slice3_with_bake(name: &str) -> Option<(AnyElement, shittim_assets::BakeMode)> {
         match Self::slot(name)? {
             Slot::Slice3 {
                 asset,
@@ -218,13 +223,9 @@ impl SurfaceRenderer {
                         },
                     );
                 let rendered = shittim_assets::slice3_asset(&asset, borders, bake);
-                let Some(indicator) = leading_indicator else {
-                    return Some(rendered);
-                };
-                let Some(color) = resolve(&indicator.color) else {
-                    return Some(rendered);
-                };
-                Some(
+                let surface = if let Some(indicator) = leading_indicator
+                    && let Some(color) = resolve(&indicator.color)
+                {
                     div()
                         .absolute()
                         .inset_0()
@@ -238,8 +239,11 @@ impl SurfaceRenderer {
                                 .w(px(indicator.width))
                                 .bg(color),
                         )
-                        .into_any_element(),
-                )
+                        .into_any_element()
+                } else {
+                    rendered
+                };
+                Some((surface, bake))
             }
             _ => None,
         }

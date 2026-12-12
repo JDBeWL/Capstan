@@ -4,6 +4,14 @@ use super::HeroInfo;
 use capstan_core::{Track, TrackId};
 use std::time::Duration;
 
+#[test]
+fn album_insets_give_way_to_the_title_in_narrow_windows() {
+    assert_eq!(super::album_inset(400.0), crate::theme::GAP_XL);
+    assert_eq!(super::album_inset(164.0), 12.0);
+    assert_eq!(super::album_inset(140.0), 0.0);
+    assert_eq!(super::album_inset(-10.0), 0.0);
+}
+
 /// 造一首曲目；`AlbumGroup` / `ArtistGroup` 的聚合字段私有，只能由真实分组函数得出。
 fn track(id: u64, title: &str, album: &str, artist: &str, secs: Option<u64>) -> Track {
     Track {

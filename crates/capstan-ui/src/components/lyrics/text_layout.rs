@@ -182,9 +182,14 @@ impl LyricRowLayout {
         };
         style.font_weight = theme::WEIGHT_TRACK;
         style.font_size = px(translation_size(size)).into();
-        style.color = theme::text_muted().into();
+        // 邻句整体已经淡出，避免辅助行再次叠加灰色后难以辨认。
+        if active {
+            style.color = theme::text_muted().into();
+        }
         let translation = secondary_text(&translation_rows(line), &style, column, system);
-        style.color = theme::text_faint().into();
+        if active {
+            style.color = theme::text_faint().into();
+        }
         let romaji = secondary_text(&romaji_rows(line, show_romaji), &style, column, system);
         let secondary_height: Pixels = translation
             .iter()

@@ -17,7 +17,54 @@ pub fn active_row_bg() -> Rgba {
 
 /// 正在播放曲目行与胶囊选中态的高亮前景色。
 pub fn active_row_fg() -> Rgba {
-    rgba8(tokens().active_row_fg)
+    if is_textured() {
+        playing_row_fg()
+    } else {
+        rgba8(tokens().active_row_fg)
+    }
+}
+
+/// 播放行与导航选中态分开。工业主题保留醒目的切角序号，行底只用少量信号色。
+pub(crate) fn playing_row_bg() -> Rgba {
+    let t = tokens();
+    let alpha = if is_builtin_default() {
+        18
+    } else if is_industrial() && t.active_row_bg.a == 0 {
+        if mode().is_dark() { 19 } else { 32 }
+    } else {
+        return rgba8(t.active_row_bg);
+    };
+    rgba8(t.signal.with_alpha(alpha).composite_over(t.panel))
+}
+
+/// 采用与头图对齐的专辑列表，时长列统一靠右。
+pub(crate) fn aligned_track_table() -> bool {
+    is_builtin_default() || !is_plain()
+}
+
+pub(crate) fn track_header_rule() -> Rgba {
+    match flavor() {
+        Flavor::Plain => border_soft(),
+        Flavor::Industrial => text(),
+        Flavor::Textured => border_strong(),
+    }
+}
+
+/// 细线和滑柄使用指示色，避免深色 Default 的蓝和浅色工业主题的黄融入轨道。
+pub(crate) fn progress_fill() -> Rgba {
+    if is_builtin_default() || is_industrial() {
+        trace()
+    } else {
+        accent()
+    }
+}
+
+pub(crate) fn track_row_radius() -> f32 {
+    if is_builtin_default() {
+        radius_sm()
+    } else {
+        radius_md()
+    }
 }
 
 /// 关注按钮的背景、边框与前景色。激活态用主题包令牌，未激活态退回常规 chip。

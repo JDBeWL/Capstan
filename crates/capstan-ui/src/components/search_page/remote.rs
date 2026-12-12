@@ -759,7 +759,7 @@ impl SearchPage {
                 current_playing,
                 row_height,
                 two_lines,
-                thumb_size,
+                thumb_size: Some(thumb_size),
                 show_album_col,
                 show_artist: true,
                 id_prefix: &id_prefix,
@@ -836,6 +836,7 @@ fn remote_columns_header(show_album_col: bool, thumb_size: f32) -> Div {
                 .flex()
                 .items_center()
                 .justify_start()
+                .when(theme::aligned_track_table(), Styled::justify_end)
                 .child("时长"),
         )
 }

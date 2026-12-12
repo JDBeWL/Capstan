@@ -79,6 +79,7 @@ pub(super) fn handle(
         .bottom(px(0.))
         .w(px(HIT_W))
         .flex()
+        .items_center()
         .justify_center()
         .cursor(CursorStyle::ResizeLeftRight)
         .on_drag(ColumnDrag { edge }, |_: &ColumnDrag, _, _, cx| {
@@ -103,7 +104,11 @@ pub(super) fn handle(
                 .flex_none()
                 .w(px(2.))
                 .h_full()
-                .bg(theme::border_soft()),
+                .bg(theme::border_soft())
+                .when(
+                    theme::is_builtin_default() || theme::is_textured(),
+                    |line| line.w(px(1.)).h(px(14.)).bg(theme::border()),
+                ),
         )
         .right(px(-HIT_W / 2.0))
         .into_any_element()

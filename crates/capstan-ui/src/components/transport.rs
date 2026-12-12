@@ -64,6 +64,49 @@ impl Transport {
     }
 }
 
+/// 首页漫游和底栏的播放键共用尺寸、配色和交互反馈，切角露出所在面板的底色。
+pub(super) fn play_toggle(
+    id: &'static str,
+    playing: bool,
+    enabled: bool,
+    backdrop: Rgba,
+) -> Stateful<Div> {
+    let mut play = div()
+        .id(id)
+        .role(Role::Button)
+        .when(enabled, |el| {
+            el.tab_index(crate::common::button::TAB_STOP)
+                .focus_visible(theme::focus_ring)
+        })
+        .aria_label(if playing { "暂停" } else { "播放" })
+        .relative()
+        .flex_none()
+        .size(px(38.))
+        .rounded(px(theme::radius_pill()))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(theme::accent())
+        .text_color(theme::text_on_accent())
+        .child(icon_inherit(
+            if playing { Glyph::Pause } else { Glyph::Play },
+            20.,
+        ))
+        .when(theme::is_industrial(), |el| {
+            el.child(crate::common::ornament::cut_br(theme::CUT_SM, backdrop))
+        });
+    if enabled {
+        play = play
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::accent_hover()))
+            .active(|style| style.top(px(1.)).opacity(0.9));
+    } else {
+        play = play.opacity(0.4).cursor_default();
+    }
+
+    play
+}
+
 impl Render for Transport {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = self.has_track;
@@ -94,40 +137,7 @@ impl Render for Transport {
         let mut prev = secondary("transport-prev", Glyph::SkipBack);
         let mut next = secondary("transport-next", Glyph::SkipForward);
 
-        // 主操作采用唯一的实心强调色按键，Endfield 下切右下角以呼应整套工业直角语言。
-        let mut play = div()
-            .id("transport-play")
-            .relative()
-            .flex_none()
-            .size(px(38.))
-            .rounded(px(theme::radius_pill()))
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(theme::accent())
-            .text_color(theme::text_on_accent())
-            .child(icon_inherit(
-                if self.playing {
-                    Glyph::Pause
-                } else {
-                    Glyph::Play
-                },
-                20.,
-            ))
-            .when(theme::is_industrial(), |el| {
-                el.child(crate::common::ornament::cut_br(
-                    theme::CUT_SM,
-                    theme::chrome(),
-                ))
-            });
-        if enabled {
-            play = play
-                .cursor_pointer()
-                .hover(|style| style.bg(theme::accent_hover()))
-                .active(|style| style.top(px(1.)).opacity(0.9));
-        } else {
-            play = play.opacity(0.4).cursor_default();
-        }
+        let mut play = play_toggle("transport-play", self.playing, enabled, theme::chrome());
 
         if enabled {
             prev = prev

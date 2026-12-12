@@ -369,11 +369,7 @@ pub(super) fn lyric_row(
     } else {
         index.abs_diff(anchor).max(1)
     };
-    let opacity = match distance {
-        0 => 1.0,
-        1..=2 => OPACITY_NEAR,
-        _ => OPACITY_FAR,
-    };
+    let opacity = lyric_opacity(distance);
     let align = if split {
         TextAlign::Left
     } else {
@@ -400,8 +396,13 @@ pub(super) fn lyric_row(
         .px(px(theme::GAP_LG))
         .py(px(PILL_PAD_Y))
         .rounded(px(theme::radius_lg()))
+        .when(is_active && theme::is_textured(), |pill| {
+            pill.bg(theme::playing_row_bg())
+        })
         .cursor_pointer()
-        .hover(|style| style.bg(theme::hover()))
+        .when(!is_active || !theme::is_textured(), |pill| {
+            pill.hover(|style| style.bg(theme::hover()))
+        })
         .on_click(seek_handler(playback, line.start))
         .when_some(layout.romaji.as_ref(), |pill, text| {
             pill.child(
@@ -429,6 +430,9 @@ pub(super) fn lyric_row(
         .top_0()
         .bottom_0()
         .w(px(if is_active { 3. } else { 2. }))
+        .when(theme::is_textured(), |bar| {
+            bar.left(px(5.)).top(px(10.)).bottom(px(10.)).rounded_full()
+        })
         .bg(theme::trace())
         .when(!is_active, |bar| bar.opacity(0.0));
 

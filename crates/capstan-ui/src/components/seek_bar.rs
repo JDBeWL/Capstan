@@ -92,6 +92,14 @@ impl Render for SeekBar {
         };
 
         let shittim = theme::is_textured();
+        let mix_gradient = theme::is_plain() && !theme::is_builtin_default();
+        let fill = theme::progress_fill();
+        let tip = theme::progress_tip();
+        let thumb = if shittim || (mixing && mix_gradient) {
+            tip
+        } else {
+            fill
+        };
         let active = !live && (self.hovered || self.drag.is_some());
         let track_height = if active { TRACK_H_ACTIVE } else { TRACK_H };
 
@@ -173,7 +181,7 @@ impl Render for SeekBar {
                             )
                         },
                     )
-                    // 混音期换成前曲强调色到后曲薄荷青的双色轨，结束后淡回单色。
+                    // 学院主题保持双色轨，Default 与工业主题始终使用指示色。
                     .child(
                         div()
                             .relative()
@@ -186,32 +194,36 @@ impl Render for SeekBar {
                                 el.bg(linear_gradient(
                                     90.0,
                                     linear_color_stop(theme::accent(), 0.0),
-                                    linear_color_stop(theme::cyan(), 1.0),
+                                    linear_color_stop(tip, 1.0),
                                 ))
                             })
-                            .when(!shittim, |el| el.bg(theme::accent()))
-                            .child({
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .bg(linear_gradient(
-                                        90.0,
-                                        linear_color_stop(theme::accent(), 0.0),
-                                        linear_color_stop(theme::cyan(), 1.0),
-                                    ))
-                                    .with_animation(
-                                        SharedString::from(format!("seek-mix-fill-{mixing}")),
-                                        Animation::new(Duration::from_millis(160)),
-                                        move |el, t| el.opacity(if mixing { t } else { 1.0 - t }),
-                                    )
+                            .when(!shittim, |el| el.bg(fill))
+                            .when(mix_gradient, |bar| {
+                                bar.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .bg(linear_gradient(
+                                            90.0,
+                                            linear_color_stop(theme::accent(), 0.0),
+                                            linear_color_stop(tip, 1.0),
+                                        ))
+                                        .with_animation(
+                                            SharedString::from(format!("seek-mix-fill-{mixing}")),
+                                            Animation::new(Duration::from_millis(160)),
+                                            move |el, t| {
+                                                el.opacity(if mixing { t } else { 1.0 - t })
+                                            },
+                                        ),
+                                )
                             }),
                     )
                     // 混音前沿的呼吸光晕，明暗只走透明度，不挪位置。
                     .when(mixing && ratio > 0.0, |track| {
                         if reduce {
-                            track.child(glow(ratio, 0.22))
+                            track.child(glow(ratio, thumb).opacity(0.22))
                         } else {
-                            track.child(glow(ratio, 0.0).with_animation(
+                            track.child(glow(ratio, thumb).with_animation(
                                 "seek-mix-glow",
                                 Animation::new(Duration::from_millis(900)).repeat(),
                                 |el, t| {
@@ -230,11 +242,7 @@ impl Render for SeekBar {
                             .ml(px(-5.))
                             .size(px(10.))
                             .rounded(px(theme::radius_pill()))
-                            .bg(if shittim || mixing {
-                                theme::cyan()
-                            } else {
-                                theme::accent()
-                            })
+                            .bg(thumb)
                             .border_2()
                             .border_color(theme::panel())
                             .opacity(if active { 1.0 } else { 0.0 }),
@@ -277,7 +285,7 @@ impl Render for SeekBar {
 }
 
 /// 混音前沿的光晕。位置跟随播放比例，呼吸靠外层动画改透明度。
-fn glow(ratio: f32, opacity: f32) -> Div {
+fn glow(ratio: f32, color: Rgba) -> Div {
     div()
         .absolute()
         .top(relative(0.5))
@@ -286,6 +294,5 @@ fn glow(ratio: f32, opacity: f32) -> Div {
         .ml(px(-5.))
         .size(px(10.))
         .rounded(px(theme::radius_pill()))
-        .bg(theme::cyan())
-        .opacity(opacity)
+        .bg(color)
 }

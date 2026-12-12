@@ -179,7 +179,7 @@ impl LyricSize {
         }
     }
 
-    /// 当前句的基准字号。邻行按比例退一档，译文再退 `TRANSLATION_STEP`。
+    /// 当前句的基准字号。邻行和译文分别按原文字号缩放。
     /// `Large` 与主题的 `FONT_HERO` 同高，`Huge` 再上一档，再往上就不像歌词、更像海报了。
     pub fn base(self) -> f32 {
         match self {

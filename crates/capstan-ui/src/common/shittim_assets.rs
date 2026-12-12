@@ -952,6 +952,32 @@ pub fn available(asset: AssetId) -> bool {
         || crate::theme::runtime::asset_bytes(&format!("assets/{}", asset.file_name())).is_some()
 }
 
+/// 播放键的图标与实际绘制的底板配对。旧版未染色的黄底仍用深蓝前景。
+pub(crate) fn primary_button() -> Option<(AnyElement, Rgba)> {
+    let asset = AssetId::BtnPrimaryYellow;
+    if let Some((plate, bake)) = theme::SurfaceRenderer::slice3_with_bake(asset.slot_name()?) {
+        let ink = match bake {
+            BakeMode::CrystalTint { color } | BakeMode::Tint { color, .. } => {
+                if color == theme::accent_rgb() {
+                    theme::text_on_accent()
+                } else {
+                    let bg = capstan_theme::Rgba8::from_rgb24(color);
+                    if bg.contrast_ratio(capstan_theme::Rgba8::WHITE) >= 4.5 {
+                        rgb(0xffffff)
+                    } else {
+                        rgb(0x000000)
+                    }
+                }
+            }
+            BakeMode::SurfaceAdaptive { .. } | BakeMode::MosaicAdaptive { .. } => theme::text(),
+            BakeMode::AsIs => theme::on_cyan_btn(),
+        };
+        return Some((plate, ink));
+    }
+    theme::runtime::asset_bytes(&format!("assets/{}", asset.file_name()))?;
+    Some((slice3(asset, BakeMode::AsIs), theme::on_cyan_btn()))
+}
+
 /// 铺满父容器的水平 3-slice 贴图绘制，保留斜边端帽不拉伸。
 pub fn slice3(asset: AssetId, bake: BakeMode) -> AnyElement {
     if let Some(slot) = asset.slot_name()

@@ -500,6 +500,89 @@ mod tests {
     }
 
     #[test]
+    fn plain_packages_keep_their_own_selection_colors() {
+        use crate::common::button::ButtonKind;
+        use crate::theme;
+
+        let _guard = super::test_lock();
+        let previous = theme::mode();
+        let temp = tempfile::tempdir().expect("临时目录");
+        write_theme(
+            temp.path(),
+            r##"
+schema_version = 1
+id = "test.plain"
+name = "Plain"
+version = "1.0.0"
+
+[palettes.light]
+active_row_bg = "#ffeedd"
+"##,
+        );
+        activate_from_dir(temp.path(), None, Appearance::Light).expect("激活普通外部主题");
+        assert!(theme::is_plain());
+        assert!(!theme::is_builtin_default());
+        assert_eq!(theme::playing_row_bg(), theme::active_row_bg());
+        assert_eq!(theme::progress_fill(), theme::accent());
+        assert!(!theme::aligned_track_table());
+        assert_eq!(ButtonKind::Primary.colors().0, theme::active_row_bg());
+        assert_eq!(theme::track_row_radius(), theme::radius_md());
+        super::set_builtin(previous);
+    }
+
+    #[test]
+    fn industrial_progress_and_playing_row_remain_distinct_in_both_modes() {
+        use crate::theme;
+
+        let _guard = super::test_lock();
+        let previous = theme::mode();
+        let temp = tempfile::tempdir().expect("临时目录");
+        write_theme(
+            temp.path(),
+            r##"
+schema_version = 1
+id = "test.industrial"
+name = "Industrial"
+version = "1.0.0"
+
+[geometry.corner_cut]
+enabled = true
+size = 8.0
+
+[palettes.light]
+signal = "#fffa00"
+trace = "#161616"
+rule_soft = "#e4e4e0"
+active_row_bg = "#00000000"
+
+[palettes.dark]
+signal = "#fffa00"
+trace = "#fffa00"
+rule_soft = "#2a2a2a"
+active_row_bg = "#00000000"
+"##,
+        );
+        for mode in [Appearance::Light, Appearance::Dark] {
+            activate_from_dir(temp.path(), None, mode).expect("激活工业主题");
+            let t = active().tokens;
+            assert!(theme::aligned_track_table());
+            assert_eq!(theme::progress_fill(), theme::trace());
+            assert_eq!(theme::playing_row_fg(), theme::text());
+            assert_eq!(
+                crate::common::button::chip_colors(true),
+                (theme::accent(), theme::text_on_accent())
+            );
+            assert!(t.trace.contrast_ratio(t.rule_soft) >= 3.0);
+            let row = theme::playing_row_bg();
+            assert_eq!(row.a, 1.0);
+            assert_ne!(row, theme::panel());
+            assert_ne!(row, theme::accent());
+            assert_ne!(row, theme::cursor());
+        }
+        super::set_builtin(previous);
+    }
+
+    #[test]
     fn activates_an_industrial_package_from_its_geometry() {
         let _guard = super::test_lock();
         let temp = tempfile::tempdir().expect("临时目录");
@@ -522,6 +605,69 @@ size = 8.0
         assert_eq!(theme.flavor, Flavor::Industrial);
         assert!(theme.geometry.corner_cut.enabled);
         assert!(!theme.is_textured());
+    }
+
+    #[test]
+    fn textured_playback_colors_follow_the_plate_and_appearance() {
+        use crate::common::shittim_assets::primary_button;
+        use crate::theme;
+
+        let _guard = super::test_lock();
+        let previous = theme::mode();
+        let temp = tempfile::tempdir().expect("临时目录");
+        let body = r##"
+schema_version = 1
+id = "test.plate"
+name = "Plate"
+version = "1.0.0"
+
+[palettes.light]
+signal = "#0076dc"
+on_signal = "#ffffff"
+accent_hover = "#005bb2"
+active_row_bg = "#dbecfa"
+active_row_fg = "#0076dc"
+rule_soft = "#e6f2fc"
+chip = "#e8f4fe"
+cyan = "#38b6ff"
+
+[palettes.dark]
+signal = "#f28bb2"
+on_signal = "#18131b"
+cyan = "#ffadca"
+
+[slots."button.primary"]
+kind = "slice3"
+asset = "assets/btn_primary_yellow.png"
+borders = [1, 0, 1, 0]
+bake = "crystal_tint_accent"
+"##;
+        write_theme(temp.path(), body);
+        fs::write(temp.path().join("assets/btn_primary_yellow.png"), b"png").expect("写贴图");
+        for mode in [Appearance::Light, Appearance::Dark] {
+            activate_from_dir(temp.path(), None, mode).expect("激活贴图主题");
+            assert!(theme::aligned_track_table());
+            assert_eq!(primary_button().unwrap().1, theme::text_on_accent());
+            assert_eq!(theme::active_row_fg(), theme::playing_row_fg());
+            assert_eq!(
+                crate::common::button::chip_colors(true),
+                (theme::accent(), theme::text_on_accent())
+            );
+            if mode.is_dark() {
+                assert_eq!(theme::progress_tip(), theme::cyan());
+            } else {
+                assert_eq!(theme::playing_row_fg(), theme::accent_hover());
+                let t = active().tokens;
+                let tip = t.signal.mix(t.cyan, 0.25);
+                assert_eq!(theme::progress_tip(), theme::rgba8(tip));
+                assert!(tip.contrast_ratio(t.rule_soft) >= 3.0);
+                assert!(tip.contrast_ratio(t.chip) >= 3.0);
+            }
+        }
+        write_theme(temp.path(), &body.replace("crystal_tint_accent", "none"));
+        activate_from_dir(temp.path(), None, Appearance::Light).expect("激活原色贴图");
+        assert_eq!(primary_button().unwrap().1, theme::on_cyan_btn());
+        super::set_builtin(previous);
     }
 
     #[test]

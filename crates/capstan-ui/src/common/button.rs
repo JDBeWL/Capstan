@@ -231,9 +231,15 @@ pub enum ButtonKind {
 
 impl ButtonKind {
     /// 常态底色、常态文字色、悬停底色与悬停文字色。
-    fn colors(self) -> (Rgba, Rgba, Rgba, Rgba) {
+    pub(crate) fn colors(self) -> (Rgba, Rgba, Rgba, Rgba) {
         if theme::is_plain() {
             return match self {
+                Self::Primary if theme::is_builtin_default() => (
+                    theme::control(),
+                    theme::text_on_control(),
+                    theme::control_hover(),
+                    theme::text_on_control_hover(),
+                ),
                 Self::Primary => (
                     theme::active_row_bg(),
                     theme::active_row_fg(),
@@ -259,13 +265,13 @@ impl ButtonKind {
                 theme::control(),
                 theme::text_on_control(),
                 theme::control_hover(),
-                theme::text_on_accent(),
+                theme::text_on_control_hover(),
             ),
             Self::Secondary => (
                 theme::elevated(),
                 theme::text(),
                 theme::control_hover(),
-                theme::text_on_accent(),
+                theme::text_on_control_hover(),
             ),
             // Ghost 与 Outline 仅在描边上有别；颜色完全一致。
             Self::Ghost | Self::Outline => (
@@ -646,6 +652,32 @@ pub fn text_button_animated(
 #[cfg(test)]
 mod tests {
     use super::ButtonKind;
+
+    #[test]
+    fn default_distinguishes_primary_buttons_navigation_and_playback() {
+        use crate::theme::{self, Appearance, runtime};
+        let _guard = runtime::test_lock();
+        let original = theme::mode();
+        for mode in [Appearance::Light, Appearance::Dark] {
+            runtime::set_builtin(mode);
+            let (fill, ink, hover, hover_ink) = ButtonKind::Primary.colors();
+            assert_eq!((fill, ink), (theme::control(), theme::text_on_control()));
+            assert_eq!(
+                (hover, hover_ink),
+                (theme::control_hover(), theme::text_on_control_hover())
+            );
+            assert_ne!(fill, theme::active_row_bg());
+            assert_ne!(theme::playing_row_bg(), theme::active_row_bg());
+            assert_ne!(theme::playing_row_bg(), theme::panel());
+            assert_ne!(theme::playing_row_bg(), theme::cursor());
+            let tokens = runtime::active().tokens;
+            assert_eq!(theme::progress_fill(), theme::trace());
+            for track in [tokens.rule_soft, tokens.chip] {
+                assert!(tokens.trace.contrast_on(track) >= 3.0);
+            }
+        }
+        runtime::set_builtin(original);
+    }
 
     #[test]
     fn button_kinds_are_distinct() {

@@ -25,6 +25,11 @@ pub(crate) fn library_tabs(
         .unwrap_or(1);
     let seg_w = max_chars as f32 * theme::FONT_BODY + 2.0 * theme::GAP_MD;
     let hover = hover_fill();
+    let (fill, ink) = if theme::is_plain() {
+        (theme::raised(), theme::trace())
+    } else {
+        crate::common::button::chip_colors(true)
+    };
 
     let mut tabs = div()
         .flex_none()
@@ -60,18 +65,15 @@ pub(crate) fn library_tabs(
                 } else {
                     theme::WEIGHT_TRACK
                 })
-                .text_color(if selected {
-                    theme::trace()
-                } else {
-                    theme::text_muted()
-                })
+                .text_color(if selected { ink } else { theme::text_muted() })
                 .tab_index(crate::common::button::TAB_STOP)
                 .focus_visible(theme::focus_ring)
                 .role(Role::Tab)
                 .aria_selected(selected)
-                .when(selected, |tab| {
-                    tab.bg(theme::raised()).shadow(vec![BoxShadow {
-                        color: rgba(0x0000_0022).into(),
+                .when(selected, |tab| tab.bg(fill))
+                .when(selected && theme::is_plain(), |tab| {
+                    tab.shadow(vec![BoxShadow {
+                        color: theme::shadow_color().into(),
                         offset: point(px(0.0), px(1.0)),
                         blur_radius: px(3.0),
                         spread_radius: px(0.0),

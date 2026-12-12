@@ -139,20 +139,42 @@ fn 单栏宽度从歌词层计算() {
 }
 
 #[test]
-fn 译文只比原文小四像素() {
+fn 译文随各档原文缩放且保留可读下限() {
     for size in LyricSize::ALL {
         let original = size.base();
-        assert_eq!(
-            translation_size(original),
-            original - TRANSLATION_STEP,
-            "{size:?} 档的译文差得不对"
-        );
-        assert!(
-            translation_size(idle_size(original)) >= 12.0,
-            "邻句的译文小到读不清：{}",
-            translation_size(idle_size(original))
-        );
+        let translated = translation_size(original);
+        assert!((0.75..=0.8).contains(&(translated / original)));
+        let idle = idle_size(original);
+        assert!(translation_size(idle) >= 14.0);
+        assert!(translation_size(idle) < idle);
     }
+    assert_eq!(translation_size(BASE), 23.0);
+    assert_eq!(translation_size(idle_size(BASE)), 17.0);
+}
+
+#[test]
+fn 视口两端对称淡出且不压暗跨行长句() {
+    let height = 80.0;
+    let viewport = 500.0;
+    assert_eq!(lyric_edge_opacity(0.0, height, viewport), 1.0);
+    assert_eq!(lyric_edge_opacity(250.0, height, viewport), 0.5);
+    assert_eq!(lyric_edge_opacity(-250.0, height, viewport), 0.5);
+    assert_eq!(lyric_edge_opacity(275.0, height, viewport), 0.0);
+    assert_eq!(lyric_edge_opacity(0.0, 420.0, 220.0), 1.0);
+}
+
+#[test]
+fn 未唱字符比邻句明显且远句逐级淡出() {
+    let levels = [
+        lyric_opacity(0),
+        OPACITY_UNSUNG,
+        lyric_opacity(1),
+        lyric_opacity(2),
+        lyric_opacity(3),
+    ];
+    assert_eq!(levels[0], 1.0);
+    assert!(levels.windows(2).all(|pair| pair[0] > pair[1]));
+    assert_eq!(lyric_opacity(3), lyric_opacity(100));
 }
 
 #[test]

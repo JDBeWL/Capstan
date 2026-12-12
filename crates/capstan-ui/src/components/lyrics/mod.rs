@@ -32,17 +32,15 @@ const PILL_PAD_Y: f32 = theme::GAP_XS;
 /// 相邻两行的净间距。字号档位与当前行状态不影响该间距。
 const ROW_GAP: f32 = 22.0;
 /// 邻行相对当前行的字号比例，避免固定像素差在小字号档下压缩过多。
-const IDLE_RATIO: f32 = 0.7;
+const IDLE_RATIO: f32 = 0.74;
 /// 邻行字号的可读下限，用于防止设置异常导致字号过小。
 const IDLE_FLOOR: f32 = 16.0;
-/// 译文相对原文的字号差，单位为像素。
-const TRANSLATION_STEP: f32 = 4.0;
-/// 近邻行的不透明度，替代 gpui 元素样式不支持的 `blur` 雾化效果。
-const OPACITY_NEAR: f32 = 0.5;
-/// 远邻行的不透明度。
-const OPACITY_FAR: f32 = 0.22;
-/// 未唱字符的不透明度，必须高于邻行以保持可读性。
-const OPACITY_UNSUNG: f32 = 0.6;
+/// 辅助行随原文一起缩放，小字号也要能读清。
+const TRANSLATION_RATIO: f32 = 0.78;
+const TRANSLATION_FLOOR: f32 = 14.0;
+/// 未唱字符需要比最近的邻句更明显。
+const OPACITY_NEAR: f32 = 0.58;
+const OPACITY_UNSUNG: f32 = 0.66;
 const _: () = assert!(OPACITY_UNSUNG > OPACITY_NEAR);
 /// 已唱段末尾的柔化带宽度，单位为字符格宽度；约三分之一字身可形成连续渐变。
 const WIPE_FEATHER: f32 = 0.35;

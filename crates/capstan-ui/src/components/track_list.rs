@@ -30,7 +30,7 @@ use crate::theme;
 
 use super::SearchPage;
 use super::SettingsEntity;
-use super::detail::{self, HeroInfo};
+use super::detail::{self, HeroInfo, TITLE_MIN_W};
 
 mod render;
 #[allow(unused_imports)]
@@ -53,8 +53,6 @@ const TWO_LINE_MIN: f32 = 48.0;
 const LIKE_W: f32 = 88.0;
 /// BPM 与调性列宽，容得下 `128 · 8B`，在启用自动混音、智能混排或按 BPM 排序时展示。
 const BPM_W: f32 = 82.0;
-/// 标题列的最小宽度。再窄就只剩封面，表头文字会竖着排。
-const TITLE_MIN_W: f32 = 140.0;
 /// 专辑列的硬下限。拖到最窄只剩几个截断字；主区连它都放不下就收起整列。
 const ALBUM_MIN_W: f32 = 64.0;
 
@@ -144,6 +142,7 @@ struct Removal {
 struct TrackProjectionCache {
     visible_generation: u64,
     content_revision: u64,
+    shared_cover: Option<(TrackId, bool)>,
     entries: HashMap<TrackId, Rc<Track>>,
 }
 
@@ -153,10 +152,42 @@ impl TrackProjectionCache {
             || self.content_revision != content_revision
         {
             self.entries.clear();
+            self.shared_cover = None;
             self.visible_generation = visible_generation;
             self.content_revision = content_revision;
         }
     }
+
+    /// 只在投影或曲目信息变化时检查一次。不同文件的内嵌图无法靠标签判断，保留缩略图。
+    fn shares_album_cover(&mut self, library: &LibraryEntity, id: TrackId) -> bool {
+        if let Some((cached, shared)) = self.shared_cover
+            && cached == id
+        {
+            return shared;
+        }
+        let playlist = library.playlist();
+        let Some(cover) = playlist.by_id(id) else {
+            return false;
+        };
+        let shared = library
+            .visible_ids(0..library.visible_len())
+            .into_iter()
+            .all(|key| {
+                key == id
+                    || playlist
+                        .by_id(key)
+                        .is_some_and(|track| same_artwork(cover, track))
+            });
+        self.shared_cover = Some((id, shared));
+        shared
+    }
+}
+
+fn same_artwork(cover: &Track, track: &Track) -> bool {
+    if cover.cover_url().is_some() || track.cover_url().is_some() {
+        return cover.cover_url() == track.cover_url();
+    }
+    !cover.has_cover && !track.has_cover && cover.external_cover == track.external_cover
 }
 
 impl EventEmitter<TrackListEvent> for TrackList {}
