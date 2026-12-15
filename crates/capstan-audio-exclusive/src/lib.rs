@@ -447,6 +447,8 @@ pub(crate) mod test_support {
 
     /// 用于控制假流行为的参数。流被渲染线程持有后，测试仍通过它注入故障。
     pub struct FakeControl {
+        pub format: ExclusiveFormat,
+        pub captured: std::sync::Mutex<Vec<u8>>,
         pub wait_calls: AtomicUsize,
         pub write_calls: AtomicUsize,
         pub fail_wait: AtomicBool,
@@ -462,6 +464,8 @@ pub(crate) mod test_support {
     impl Default for FakeControl {
         fn default() -> Self {
             Self {
+                format: FORMAT,
+                captured: std::sync::Mutex::default(),
                 wait_calls: AtomicUsize::new(0),
                 write_calls: AtomicUsize::new(0),
                 fail_wait: AtomicBool::new(false),
@@ -480,7 +484,7 @@ pub(crate) mod test_support {
 
     impl RenderStream for FakeStream {
         fn format(&self) -> ExclusiveFormat {
-            FORMAT
+            self.control.format
         }
 
         fn device_name(&self) -> &'static str {
@@ -529,7 +533,14 @@ pub(crate) mod test_support {
             Ok(self.control.available_frames.load(Ordering::Relaxed))
         }
 
-        fn write(&self, _frames: usize, _payload: &[u8]) -> Result<()> {
+        fn write(&self, _frames: usize, payload: &[u8]) -> Result<()> {
+            if self.control.format.samples != PcmFormat::F32 {
+                self.control
+                    .captured
+                    .lock()
+                    .expect("capture")
+                    .clone_from(&payload.to_vec());
+            }
             self.control.write_calls.fetch_add(1, Ordering::Relaxed);
             if self.control.fail_write.load(Ordering::Relaxed) {
                 return Err(ExclusiveError::Write("fake write failure".to_owned()));

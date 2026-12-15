@@ -1,4 +1,4 @@
-//! Symphonia 0.6 读取了 BlockGroup 的 DiscardPadding，但没有传给音频包。
+//! Symphonia 0.6 读取了 `BlockGroup` 的 `DiscardPadding`，但没有传给音频包。
 //! 仅检查本地文件末尾的非交织单包组，同时匹配轨号和末包内容，不能确认时保留原样。
 
 use std::io::{Read, Seek, SeekFrom};
@@ -7,7 +7,7 @@ use std::path::Path;
 pub(super) fn opus_padding(path: &Path, track: u32, packet: &[u8]) -> Option<usize> {
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len().min(64 * 1024) as usize;
-    file.seek(SeekFrom::End(-(len as i64))).ok()?;
+    file.seek(SeekFrom::End(-i64::try_from(len).ok()?)).ok()?;
     let mut tail = vec![0; len];
     file.read_exact(&mut tail).ok()?;
     tail.iter()

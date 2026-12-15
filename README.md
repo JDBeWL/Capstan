@@ -16,7 +16,12 @@
 - **语言**：Rust edition 2024，MSRV 1.100.1
 - **UI**：`gpui-pre` 0.3.16，Zed main 的快照分叉，配 `gpui-component` 0.13.0 提供输入框 / 菜单 / 浮层
 - **音频输出**：`cpal` 共享输出 + `wasapi` 独占输出，自建无锁采样环与推流线程
-- **解码**：`symphonia` 0.6 为主，`ape-decoder` / `opus-pure` / `oxideav-wavpack` / `oxideav-tta` 补齐 APE / Opus / WavPack / TTA；`rubato` 重采样。`.tak` 走可选 WASM 解码插件（`ExternalAudioSource` 抽象），主程序零 C/FFI
+- **解码**：以 Symphonia 0.6 为主，另支持 APE、Opus、WavPack、TTA 和 Musepack（SV7 / SV8）。TAK 使用可选 WASM 插件。
+- **DSD**：DSF、DSDIFF（含 DST）默认经 FIR 滤波转换为 PCM。Windows 下可在播放栏指定 DAC，选择「设置 → 音频 → 输出模式 → 独占」，再将「当前设备的 DSD 输出」切换为 DoP。仅在确认 DAC 支持 DoP 后开启，请先调低硬件音量，避免误解码噪声。直通时软件音量只响应静音，关闭混音与重采样。设置页当前独占格式显示 DoP 时表示正在发送封装数据。
+  - 仅对指定设备的本地双声道整轨生效。DSD64/128/256 分别要求 176.4/352.8/705.6 kHz 的 24 或 32 位整数独占输出。跟随默认设备、格式协商失败、共享输出或混音预览使用 PCM。驱动接受高采样率不代表 DAC 支持 DoP。未实现 Native DSD。
+  - 进入「设置 → 音频」或切换设备时，后台查询驱动报告的双声道独占格式。24/32 表示 32 位容器中的 24 位有效数据。缺少标准载波时，设置页显示原因并隐藏 DoP 开关。设备只支持部分载波时，超出范围的曲目自动转 PCM。
+  - 独占播放本地 DSD 整轨时，设置页显示音源、PCM 抽取及实际输出格式。例如 DSD128 优先转为 176.4 kHz，设备仅支持相邻的 192 kHz 时再重采样至 192 kHz。共享输出及混音预览沿用常规 PCM 管线。
+- **WMA**：Windows 通过系统 Media Foundation 播放本地 WMA / ASF 音频。实际支持的编码取决于系统安装的媒体组件。
 - **歌本编码**：`chardetng` 统计检测 + `encoding_rs` 解码，覆盖 Shift-JIS / GB18030 / BIG5 / EUC-JP
 - **标签与歌词**：`lofty` 读写标签；`.lrc` 编码嗅探用 `encoding_rs`；在线歌词由 `capstan-lyrics` 经 `reqwest` + rustls 获取
 - **数据**：`rusqlite`（bundled SQLite）存曲库与分析缓存，`serde` / `serde_json` 存小状态，`walkdir` 扫目录
@@ -29,6 +34,7 @@
 | `capstan-store` | SQLite 曲库、分析缓存与封面索引，JSON 数据目录，单写线程增量落盘 |
 | `capstan-net-guard` | 出站 URL 门控、公网 DNS 复核、系统代理识别与总截止读取器 |
 | `capstan-audio` | 解码链、播放线程、共享输出、命令 / 事件通道、进度快照、无缝与混音推流 |
+| `capstan-wma` | Windows 本地 ASF 音频读取，隔离 COM 和 Media Foundation 调用 |
 | `capstan-audio-simd` | 采样转 PCM 的 AVX2 / SSE2 内核，标量兜底 |
 | `capstan-audio-exclusive` | WASAPI 独占输出、格式协商、渲染线程与失联重建；非 Windows 平台提供显式不可用空实现 |
 | `capstan-analysis` | 离线 BPM / 节拍 / 乐句 / 能量 / 响度 / 调性分析、智能混排与自动混音规划 |
@@ -112,12 +118,14 @@ CAPSTAN_LOG=debug cargo run -p capstan-app         # 调整日志级别（off/er
 
 - **Windows**：完整功能，包括 WASAPI 独占输出、任务栏缩略图与工具栏、无边框窗口缩放。
 - **macOS / Linux**：workspace 纳入 `cargo check` ；共享输出可用，WASAPI 独占后端返回“不支持”并自动回退。任务栏集成使用空实现。
-- 音源、插件与主题包格式跨平台一致；平台差异集中在 `capstan-taskbar`、`capstan-audio-exclusive` 和 GPUI 平台层。
+- 插件与主题包格式跨平台一致；平台差异集中在 `capstan-wma`、`capstan-taskbar`、`capstan-audio-exclusive` 和 GPUI 平台层。
 
 ## 许可
 
 MIT OR Apache-2.0 双许可，全文见 [LICENSE-MIT](LICENSE-MIT) 与 [LICENSE-APACHE](LICENSE-APACHE)。
 Copyright 2026 JDBeWL。
+
+DSD 解码组件采用 MIT OR Apache-2.0，oxideav-musepack 采用 MIT。发布包附带[新增音频组件的版权和许可声明](AUDIO-LICENSES.txt)。
 
 第三方组件保留各自许可：`gpui-pre` / `gpui-component` / `gpui-base` / `cpal` / `lyrics-helper` 为 Apache-2.0；
 `wasmtime` 为 Apache-2.0 WITH LLVM-exception；

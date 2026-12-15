@@ -100,8 +100,8 @@ pub enum Quality {
 
 /// 无损编码集合。判据是容器与编码而不是采样规格：
 /// 16bit/44.1kHz 的 FLAC 仍是无损，24bit 的 mp3 仍是有损。
-const LOSSLESS_FORMATS: [&str; 10] = [
-    "flac", "wav", "wave", "ape", "alac", "aiff", "aif", "wv", "tta", "tak",
+const LOSSLESS_FORMATS: [&str; 13] = [
+    "flac", "wav", "wave", "ape", "alac", "aiff", "aif", "wv", "tta", "tak", "dsf", "dff", "dsdiff",
 ];
 
 /// 高于 CD 的门槛。≥ 24bit 且 ≥ 96kHz，两个条件都要。只抬采样率而仍是 16bit，量化噪声没变。
@@ -710,13 +710,15 @@ impl Track {
 
     /// 是否无损编码。判据是容器而不是采样规格，见 `LOSSLESS_FORMATS`。
     pub fn is_lossless(&self) -> bool {
-        self.format()
-            .is_some_and(|f| LOSSLESS_FORMATS.contains(&f.as_str()))
+        self.format().is_some_and(|f| {
+            LOSSLESS_FORMATS.contains(&f.as_str())
+                || (matches!(f.as_str(), "wma" | "asf") && self.audio.bit_depth.is_some())
+        })
     }
 
     /// 当前引擎能否播放该曲目，取决于扩展名对应编码是否有解码实现，
     /// 见 [`crate::scanner::UNSUPPORTED_EXTENSIONS`]；与 [`Self::is_lossless`] 不同。
-    /// WMA 有损且引擎解不了，APE 无损且能播。
+    /// WMA 由 Windows 系统解码，TAK 需要插件。
     pub fn is_playable(&self) -> bool {
         if self.is_remote() {
             return true;
@@ -984,8 +986,10 @@ mod tests {
 
     #[test]
     fn 可播性看编码有没有解码实现而不是无损与否() {
-        // 有损且引擎解不了。标签与时长都能读到，只是无法播放。
-        assert!(!Track::fallback(Path::new("/m/x.wma")).is_playable());
+        assert_eq!(
+            Track::fallback(Path::new("/m/x.wma")).is_playable(),
+            cfg!(windows)
+        );
         assert!(!Track::fallback(Path::new("/m/x.wma")).is_lossless());
         // 无损且能播。
         assert!(Track::fallback(Path::new("/m/x.ape")).is_playable());
@@ -1007,7 +1011,10 @@ mod tests {
 
     #[test]
     fn 可播性大小写不敏感() {
-        assert!(!Track::fallback(Path::new("/m/x.WMA")).is_playable());
+        assert_eq!(
+            Track::fallback(Path::new("/m/x.WMA")).is_playable(),
+            cfg!(windows)
+        );
         assert!(Track::fallback(Path::new("/m/x.FLAC")).is_playable());
     }
 
@@ -1019,11 +1026,11 @@ mod tests {
             "能播的曲目没有原因可讲"
         );
 
-        let reason = Track::fallback(Path::new("/m/夜航西飞.wma"))
+        let reason = Track::fallback(Path::new("/m/夜航西飞.tak"))
             .unplayable_reason()
-            .expect("wma 应当给出原因");
+            .expect("未安装 TAK 插件时应当给出原因");
         assert!(reason.contains("夜航西飞"), "要点名是哪一首：{reason}");
-        assert!(reason.contains("wma"), "要点明是哪个格式：{reason}");
+        assert!(reason.contains("TAK"), "要点明是哪个格式：{reason}");
     }
 
     #[test]

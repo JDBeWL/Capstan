@@ -238,6 +238,7 @@ impl RootView {
         // 静音退出时以 0 起播，但存档里留的是静音前的值（见 `VolumeControl::persist`）
         playback.update(cx, |playback, cx| {
             // 输出模式先定，它决定后面第一次开流走哪条后端。
+            playback.set_dop_device(stored.dop_device.as_deref());
             playback.set_exclusive_output(stored.exclusive_output);
             playback.set_volume(if stored.muted { 0.0 } else { stored.volume }, cx);
             playback.set_smooth_switch(stored.smooth_device_switch);

@@ -107,6 +107,7 @@ fn thread(open: OpenFn) -> (AudioThread, crate::EventReceiver, Arc<Snapshot>) {
         seen_content: false,
         ended_reported: false,
         smooth_switch: false,
+        dop_device: None,
         auto_mix: false,
         detached: None,
         pending_switch: None,

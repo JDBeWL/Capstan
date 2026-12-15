@@ -43,7 +43,7 @@ fn a_failed_device_switch_rolls_back_to_the_previous_output() {
     let open: OpenStream = {
         let controls = Arc::clone(&controls);
         let devices = Arc::clone(&devices);
-        Box::new(move |device, _| {
+        Box::new(move |device, _, _| {
             devices
                 .lock()
                 .expect("devices lock")
@@ -118,7 +118,7 @@ fn a_lost_device_is_retried_with_backoff_and_playback_resumes() {
         let controls = Arc::clone(&controls);
         let attempts = Arc::clone(&attempts);
         let opened = Arc::clone(&opened);
-        Box::new(move |_, _| {
+        Box::new(move |_, _, _| {
             attempts.lock().expect("attempts lock").push(Instant::now());
             if opened.fetch_add(1, Ordering::SeqCst) == 1 {
                 return Err(ExclusiveError::Unsupported("设备被占用".to_owned()));
@@ -198,7 +198,7 @@ fn auto_mix_disabled_keeps_exclusive_single_segment_and_ignores_set_next() {
     let dir_b = tempfile::tempdir().expect("临时目录");
     let b = silent_wav(dir_b.path(), 44_100 * 2);
 
-    let open: OpenStream = Box::new(move |_, _| {
+    let open: OpenStream = Box::new(move |_, _, _| {
         let control = Arc::new(FakeControl::default());
         Ok(Box::new(FakeStream { control }) as Box<dyn RenderStream>)
     });
@@ -223,7 +223,7 @@ fn auto_mix_advances_only_after_written_reaches_ring_boundary() {
     let a = silent_wav(dir_a.path(), 44_100 * 5);
     let b = silent_wav(dir_b.path(), 44_100 * 5);
 
-    let open: OpenStream = Box::new(move |_, _| {
+    let open: OpenStream = Box::new(move |_, _, _| {
         let control = Arc::new(FakeControl::default());
         Ok(Box::new(FakeStream { control }) as Box<dyn RenderStream>)
     });
@@ -301,7 +301,7 @@ fn the_mix_path_still_ramps_in_to_avoid_a_click() {
 
 #[test]
 fn mix_progress_follows_the_device_side_window() {
-    let open: OpenStream = Box::new(|_, _| {
+    let open: OpenStream = Box::new(|_, _, _| {
         let control = Arc::new(FakeControl::default());
         Ok(Box::new(FakeStream { control }) as Box<dyn RenderStream>)
     });
@@ -320,4 +320,140 @@ fn mix_progress_follows_the_device_side_window() {
 
     backend.shared.written.store(9_000, Ordering::SeqCst);
     assert_eq!(backend.mix_progress(), 1.0, "越过窗口后不得超出 1.0");
+}
+
+#[test]
+fn dop_is_endpoint_bound_and_bypasses_volume_and_mix() {
+    use capstan_audio_simd::PcmFormat;
+    let dir = tempfile::tempdir().expect("temp");
+    let path = dir.path().join("sample.dff");
+    let data = dsd_file::dff::build_dff(2_822_400, &[vec![0x55; 352800], vec![0xaa; 352800]], None);
+    std::fs::write(&path, data).expect("fixture");
+    let control = Arc::new(FakeControl {
+        format: ExclusiveFormat {
+            sample_rate: 176400,
+            channels: 2,
+            samples: PcmFormat::I24,
+            block_align: 6,
+        },
+        ..Default::default()
+    });
+    let capture = Arc::clone(&control);
+    let open: OpenStream = Box::new(move |_, preferred, dop| {
+        let control = if dop {
+            assert_eq!(preferred, Some((176400, 2)));
+            Arc::clone(&capture)
+        } else {
+            Arc::new(FakeControl::default())
+        };
+        Ok(Box::new(FakeStream { control }))
+    });
+    let id = "wasapi:fake-endpoint";
+    let mut backend = ExclusiveBackend::open_with(Some(id), open).expect("backend");
+    backend.set_dop_device(Some(id.into())).expect("enable");
+    backend.set_volume(0.12);
+    backend.set_auto_mix(true);
+    backend.load(&path, true).expect("load");
+    assert!(backend.dop);
+    assert!(backend.describe_output().contains("DoP / 176400 Hz"));
+    wait_position(&backend, Duration::from_millis(20));
+    let check = |left, right| {
+        let bytes = control.captured.lock().expect("capture");
+        assert_eq!(bytes.len(), 480 * 6);
+        for (i, &frame) in bytes.as_chunks::<6>().0.iter().enumerate() {
+            let m = if i % 2 == 0 { 5 } else { 250 };
+            assert_eq!(frame, [left, left, m, right, right, m]);
+        }
+    };
+    check(0x55, 0xaa);
+    backend.pause();
+    backend.seek(Duration::from_millis(500)).expect("seek");
+    backend.set_volume(0.);
+    backend.play().expect("play");
+    wait_position(&backend, Duration::from_millis(520));
+    check(105, 105);
+    backend.set_device(Some("wasapi:other")).expect("switch");
+    assert!(!backend.dop);
+    assert!(backend.describe_output().contains("PCM"));
+    backend.set_device(Some(id)).expect("switch back");
+    assert!(backend.dop);
+    assert!(backend.describe_output().contains("DoP / 176400 Hz"));
+    backend.set_dop_device(None).expect("disable");
+    assert!(!backend.dop);
+    assert!(backend.describe_output().contains("PCM"));
+}
+
+#[test]
+fn dop_rejects_wrong_endpoint_and_float_streams() {
+    use capstan_audio_simd::PcmFormat;
+    for (id, samples) in [
+        ("wasapi:other", PcmFormat::I32),
+        ("wasapi:fake-endpoint", PcmFormat::F32),
+    ] {
+        let open: OpenStream = Box::new(move |_, _, _| {
+            let control = Arc::new(FakeControl {
+                format: ExclusiveFormat {
+                    sample_rate: 176400,
+                    channels: 2,
+                    samples,
+                    block_align: 8,
+                },
+                ..Default::default()
+            });
+            Ok(Box::new(FakeStream { control }))
+        });
+        let mut backend = ExclusiveBackend::open_with(Some(id), open).expect("backend");
+        backend.set_dop_device(Some(id.into())).expect("enable");
+        assert!(
+            backend
+                .configure_mode(Some(id.into()), Some((176400, 2)), true)
+                .is_err()
+        );
+        assert!(!backend.stream_alive);
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join("fallback.dff");
+        let data =
+            dsd_file::dff::build_dff(2_822_400, &[vec![0x69; 35280], vec![0x69; 35280]], None);
+        std::fs::write(&path, data).expect("fixture");
+        backend.load(&path, true).expect("PCM fallback");
+        assert!(!backend.dop);
+        wait_position(&backend, Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn dsd128_on_48k_family_uses_192k_and_reports_missing_carrier() {
+    let dir = tempfile::tempdir().expect("temp");
+    let path = dir.path().join("dsd128.dff");
+    let data = dsd_file::dff::build_dff(5_644_800, &[vec![0x69; 70560], vec![0x69; 70560]], None);
+    std::fs::write(&path, data).expect("fixture");
+    let open: OpenStream = Box::new(move |_, preferred, dop| {
+        assert!(!dop);
+        let control = Arc::new(FakeControl {
+            format: ExclusiveFormat {
+                sample_rate: preferred.map_or(384000, |p| p.0),
+                ..crate::test_support::FORMAT
+            },
+            ..Default::default()
+        });
+        Ok(Box::new(FakeStream { control }))
+    });
+    let id = "wasapi:fake-endpoint";
+    let mut backend = ExclusiveBackend::open_with(Some(id), open).expect("backend");
+    backend.caps = Some((
+        id.into(),
+        capstan_audio::capabilities::Capabilities {
+            name: String::new(),
+            formats: [44100, 48000, 96000, 192000, 384000]
+                .map(|r| (r, vec!["16", "24", "32"]))
+                .into(),
+        },
+    ));
+    backend.set_dop_device(Some(id.into())).expect("enable");
+    backend.load(&path, true).expect("load");
+    wait_position(&backend, Duration::from_millis(10));
+    let detail = backend.describe_output();
+    for expected in ["DSD128", "352800", "176400", "192000"] {
+        assert!(detail.contains(expected), "{detail}");
+    }
 }

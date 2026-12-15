@@ -16,7 +16,10 @@ use crate::error::Result;
 
 /// 外部解码器产出的音源。语义与内置解码器一致，逐样本交错输出 `f32`。
 pub trait ExternalAudioSource: Iterator<Item = f32> + Send {
-    /// 解码器名，只用于日志。
+    /// 原始 DSD 位采样率。
+    fn dsd_rate(&self) -> Option<u32> {
+        None
+    }
     fn kind(&self) -> &'static str;
     fn sample_rate(&self) -> u32;
     fn channels(&self) -> u16;

@@ -680,8 +680,8 @@ mod tests {
         correction[28] ^= 1;
         std::fs::write(&sidecar, &correction).unwrap();
         let actual: Vec<_> = WavPackSource::new(&path).unwrap().collect();
-        assert!(actual[..8192] == lossy[..8192]);
-        assert!(actual[8192..] == expected[8192..]);
+        assert_eq!(actual[..8192], lossy[..8192]);
+        assert_eq!(actual[8192..], expected[8192..]);
         std::fs::write(&sidecar, b"wvpk").unwrap();
         assert!(WavPackSource::new(&path).unwrap().eq(lossy));
     }

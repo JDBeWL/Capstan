@@ -3,6 +3,7 @@
 //! 实时回调零分配、零锁；UI 经 [`PlayerCommand`]、[`PlayerEvent`] 交互，进度走 [`Snapshot`]。
 
 pub mod backend;
+pub mod capabilities;
 pub mod command;
 pub mod decode;
 pub mod device;

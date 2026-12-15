@@ -1,5 +1,5 @@
 //! 按实际内容而非扩展名挑解码器，如 `MAC ` → `ape-decoder`、`wvpk` → `oxideav-wavpack`、
-//! `OggS` + `OpusHead` → `opus-pure`、`TTA1` → `oxideav-tta`，ASF（WMA）拒绝，
+//! `OggS` + `OpusHead` → `opus-pure`、`TTA1` → `oxideav-tta`，ASF 交给 Windows Media Foundation，
 //! `tBaK` 交给插件解码器，其余交给 symphonia。
 //! 判扩展名不够。改了名的 APE 会被 symphonia 的 MPEG 探测当成 MP3 帧同步，放出满刻度噪声。
 
@@ -35,6 +35,18 @@ pub enum TrackDecoder {
 }
 
 impl TrackDecoder {
+    pub fn dsd_rate(&self) -> Option<u32> {
+        match self {
+            Self::External(source) => source.dsd_rate(),
+            _ => None,
+        }
+    }
+
+    pub fn open_dsd_pcm(path: &Path, max_rate: u32) -> Result<Self> {
+        Ok(Self::External(Box::new(super::dsd::Dsd::open_pcm(
+            path, max_rate,
+        )?)))
+    }
     pub fn open(path: &Path) -> Result<Self> {
         // 跳过 ID3v2 再读魔数，TLMC 的 `.tta` 常在 `TTA1` 前挂一整块封面标签。
         let signature =
@@ -44,7 +56,14 @@ impl TrackDecoder {
             Some(Signature::WavPack) => Ok(Self::WavPack(WavPackSource::new(path)?)),
             Some(Signature::Opus) => Ok(Self::Opus(OpusSource::new(path)?)),
             Some(Signature::Tta) => Ok(Self::Tta(TtaSource::new(path)?)),
-            Some(Signature::Wma) => Err(AudioError::Unsupported("WMA / ASF".to_owned())),
+            Some(Signature::Dsd) => Ok(Self::External(Box::new(super::dsd::Dsd::open(path)?))),
+            Some(Signature::Musepack) => Ok(Self::External(Box::new(
+                super::legacy::Musepack::open(path)?,
+            ))),
+            #[cfg(windows)]
+            Some(Signature::Wma) => Ok(Self::External(Box::new(super::legacy::Wma::open(path)?))),
+            #[cfg(not(windows))]
+            Some(Signature::Wma) => Self::open_external(path, Some(Signature::Wma)),
             Some(Signature::Tak) => Self::open_external(path, Some(Signature::Tak)),
             None => {
                 // Symphonia 探测失败的扩展格式（如插件新支持的格式）也给它一次机会。

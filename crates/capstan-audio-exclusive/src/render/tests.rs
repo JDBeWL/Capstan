@@ -7,7 +7,7 @@ use crate::test_support::{FakeControl, FakeStream};
 type Controls = Arc<Mutex<Vec<Arc<FakeControl>>>>;
 
 fn opener(controls: Controls) -> OpenStream {
-    Box::new(move |_, _| {
+    Box::new(move |_, _, _| {
         let control = Arc::new(FakeControl::default());
         controls
             .lock()
@@ -23,6 +23,8 @@ fn renderer(open: OpenStream) -> (Renderer, Receiver<RenderResponse>) {
     let shared = RenderShared::new();
     let epoch = shared.current_epoch();
     let renderer = Renderer {
+        dop: false,
+        marker: 5,
         reader,
         stream: None,
         format: None,
@@ -53,6 +55,7 @@ fn configured() -> (Renderer, Receiver<RenderResponse>, Controls) {
     let controls = Arc::new(Mutex::new(Vec::new()));
     let (mut renderer, responses) = renderer(opener(Arc::clone(&controls)));
     renderer.handle(RenderCommand::Configure {
+        dop: false,
         request_id: 1,
         device: None,
         preferred: None,
@@ -143,8 +146,8 @@ fn a_full_large_packet_is_written_and_position_lags_one_packet() {
     let controls = Arc::new(Mutex::new(Vec::new()));
     let mut make_stream = opener(Arc::clone(&controls));
     let setup_controls = Arc::clone(&controls);
-    let (mut renderer, _responses) = renderer(Box::new(move |device, preferred| {
-        let stream = make_stream(device, preferred)?;
+    let (mut renderer, _responses) = renderer(Box::new(move |device, preferred, _| {
+        let stream = make_stream(device, preferred, false)?;
         control(&setup_controls, 0)
             .available_frames
             .store(10_000, Ordering::Relaxed);
@@ -153,6 +156,7 @@ fn a_full_large_packet_is_written_and_position_lags_one_packet() {
     let (ring, writer, reader) = capstan_audio::SampleRing::new();
     renderer.reader = reader;
     renderer.handle(RenderCommand::Configure {
+        dop: false,
         request_id: 1,
         device: None,
         preferred: None,
@@ -293,6 +297,7 @@ fn a_fresh_stream_resumes_after_a_device_failure() {
 
     // 设备回来了，重新协商并起播，样本要重新往设备里写。
     renderer.handle(RenderCommand::Configure {
+        dop: false,
         request_id: 2,
         device: None,
         preferred: None,
@@ -325,7 +330,7 @@ fn the_render_loop_does_not_spin_on_a_dead_device() {
     let (_ring, _writer, reader) = capstan_audio::SampleRing::new();
 
     let opener_controls = Arc::clone(&controls);
-    let open: OpenStream = Box::new(move |_, _| {
+    let open: OpenStream = Box::new(move |_, _, _| {
         let control = Arc::new(FakeControl::default());
         control.fail_wait.store(true, Ordering::Relaxed);
         control.wait_delay_ms.store(1, Ordering::Relaxed);
@@ -342,6 +347,7 @@ fn the_render_loop_does_not_spin_on_a_dead_device() {
 
     commands
         .send(RenderCommand::Configure {
+            dop: false,
             request_id: 3,
             device: None,
             preferred: None,
@@ -457,6 +463,7 @@ fn configure_echoes_its_request_id() {
     let controls = Arc::new(Mutex::new(Vec::new()));
     let (mut renderer, responses) = renderer(opener(Arc::clone(&controls)));
     renderer.handle(RenderCommand::Configure {
+        dop: false,
         request_id: 77,
         device: None,
         preferred: None,
@@ -515,4 +522,20 @@ fn stale_drain_before_flush_does_not_mark_new_epoch_finished() {
         "新代次真正排空后应当正常上报已播完"
     );
     assert!(renderer.release_deadline.is_some());
+}
+
+#[test]
+fn dop_uses_same_marker_per_frame_and_keeps_phase_across_underruns() {
+    let mut marker = 5;
+    let mut packed = [0; 6];
+    pack_dop(&mut packed, PcmFormat::I24, &[4660., 43981.], &mut marker);
+    assert_eq!(packed, [0x34, 0x12, 5, 0xcd, 0xab, 5]);
+    let mut wide = [0; 16];
+    pack_dop(&mut wide, PcmFormat::I32, &[4660., 43981.], &mut marker);
+    assert_eq!(
+        wide,
+        [
+            0, 0x34, 0x12, 250, 0, 0xcd, 0xab, 250, 0, 105, 105, 5, 0, 105, 105, 5
+        ]
+    );
 }

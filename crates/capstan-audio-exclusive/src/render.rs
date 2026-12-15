@@ -36,6 +36,7 @@ pub enum RenderCommand {
         request_id: u64,
         device: Option<String>,
         preferred: Option<(u32, u16)>,
+        dop: bool,
     },
     Start,
     Pause,
@@ -183,6 +184,8 @@ pub fn run(
 ) {
     let epoch = shared.current_epoch();
     let mut renderer = Renderer {
+        dop: false,
+        marker: 5,
         reader,
         stream: None,
         format: None,
@@ -263,7 +266,23 @@ pub fn run(
     log::info!("独占输出渲染线程已退出");
 }
 
+/// WASAPI little-endian stereo. Each frame has one marker shared by both channels.
+/// MSB first on the wire. Left-align 24 valid bits in a 32-bit container.
+pub(crate) fn pack_dop(out: &mut [u8], format: PcmFormat, words: &[f32], marker: &mut u8) {
+    let width = if format == PcmFormat::I24 { 3 } else { 4 };
+    let mut input = words.iter();
+    for frame in out.chunks_exact_mut(width * 2) {
+        for sample in frame.chunks_exact_mut(width) {
+            let [lo, hi] = input.next().map_or(0x6969, |v| *v as u16).to_le_bytes();
+            sample.copy_from_slice(&[0, lo, hi, *marker][4 - width..]);
+        }
+        *marker = !*marker;
+    }
+}
+
 struct Renderer {
+    dop: bool,
+    marker: u8,
     reader: RingReader,
     stream: Option<Box<dyn RenderStream>>,
     format: Option<ExclusiveFormat>,
@@ -300,6 +319,7 @@ impl Renderer {
                 request_id,
                 device,
                 preferred,
+                dop,
             } => {
                 // 独占具有排他性，不先释放现有流，新的流永远无法开启，因设备已被本进程占用。
                 // 顺序错误表现为「初始化超时」，而非明确的错误信息。
@@ -308,7 +328,7 @@ impl Renderer {
                 self.drain_deadline = None;
                 self.release_deadline = None;
 
-                let opened = (self.open)(device.as_deref(), preferred);
+                let opened = (self.open)(device.as_deref(), preferred, dop);
                 let reply = match opened {
                     Ok(stream) => {
                         let format = stream.format();
@@ -322,6 +342,7 @@ impl Renderer {
                         let period_ms =
                             (frames as u64 * 1_000).div_ceil(u64::from(format.sample_rate.max(1)));
                         self.event_timeout_ms = (period_ms as u32).saturating_add(EVENT_MARGIN_MS);
+                        self.dop = dop;
                         self.format = Some(format);
                         self.stream = Some(stream);
                         // 新设备上从静音起播，起播时 `start()` 会从当前增益淡入到 1.0，
@@ -387,6 +408,12 @@ impl Renderer {
         }
         let Some(stream) = self.stream.as_ref() else {
             return;
+        };
+        // WASAPI prefill already emitted one complete buffer of marked silence.
+        self.marker = if stream.buffer_frames().is_multiple_of(2) {
+            5
+        } else {
+            0xfa
         };
         let started = stream.start();
         if let Err(err) = started {
@@ -546,6 +573,33 @@ impl Renderer {
         let channels = usize::from(format.channels);
         let needed = frames * channels;
         let samples = &mut self.samples[..needed];
+        if self.dop {
+            let filled = self.reader.read_current(samples);
+            if filled < needed && !self.shared.producer_done() {
+                self.shared
+                    .starved
+                    .fetch_add((needed - filled) as u64, Ordering::Relaxed);
+                self.underrun.record(needed - filled);
+            }
+            self.bytes
+                .resize(frames * usize::from(format.block_align), 0);
+            let audible = if self.volume == 0.0 { 0 } else { filled };
+            pack_dop(
+                &mut self.bytes,
+                format.samples,
+                &samples[..audible],
+                &mut self.marker,
+            );
+            if let Some(stream) = self.stream.as_ref()
+                && let Err(err) = stream.write(frames, &self.bytes)
+            {
+                self.fail_stream(format!("DoP: {err}"));
+                return;
+            }
+            self.pending_samples = filled as u64;
+            self.check_drained();
+            return;
+        }
         let gain_start = self.last_gain;
         let target = self.volume * self.fade.target;
         let ramp_frames = |duration: Duration| {

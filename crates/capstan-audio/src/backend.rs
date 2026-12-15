@@ -93,6 +93,10 @@ pub trait AudioBackend: 'static {
         self.preview_mix(&from.path, from.start, &to.path, plan)
     }
 
+    fn set_dop_device(&mut self, _device: Option<String>) -> Result<()> {
+        Ok(())
+    }
+
     /// 自动混音总开关。独占后端据此决定是否包装双轨混音链；关闭时维持位完美单段链。
     fn set_auto_mix(&mut self, enabled: bool) {
         let _ = enabled;

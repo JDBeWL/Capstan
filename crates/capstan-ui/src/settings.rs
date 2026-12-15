@@ -317,6 +317,8 @@ pub struct Settings {
     pub smooth_device_switch: bool,
     /// 用 WASAPI 独占输出。默认关。独占会占住设备，其它程序一起听不到声音。
     pub exclusive_output: bool,
+    #[serde(default)]
+    pub dop_device: Option<String>,
     /// 自动混音偏好，默认关闭，保持原有无缝直连口径。
     pub auto_mix: AutoMixPrefs,
     /// 曲库列表 NO. 与专辑两列的宽度及列尾空白。标题列占用剩余宽度，不单独存。
@@ -368,6 +370,7 @@ impl Default for Settings {
             preferred_device: None,
             smooth_device_switch: false,
             exclusive_output: false,
+            dop_device: None,
             auto_mix: AutoMixPrefs::default(),
             track_columns: TrackColumns::default(),
             library_listing: None,
@@ -711,6 +714,7 @@ mod tests {
             preferred_device: Some("wasapi:{0.0.0.00000000}.{abc}".to_owned()),
             smooth_device_switch: true,
             exclusive_output: true,
+            dop_device: Some("wasapi:test".into()),
             track_columns: TrackColumns {
                 index: 48.0,
                 gap: 120.0,

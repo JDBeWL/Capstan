@@ -1,6 +1,6 @@
 [package]
 name = "capstan-audio"
-version = "0.8.7"
+version = "0.8.8"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -18,6 +18,10 @@ opus-pure = "0.2"
 oxideav-wavpack = "0.0"
 # TTA（True Audio）纯 Rust 解码，MIT、零 unsafe，与 oxideav-wavpack 同源。
 oxideav-tta = "0.0"
+oxideav-musepack = "0.0.4"
+dsd-file = "0.1"
+dsd-pcm = "0.1"
+dsd-dst = "0.1"
 crossbeam-channel = "0.5"
 async-channel = "2.5"
 rtrb = "0.4"
@@ -39,8 +43,10 @@ tokio = { version = "1", features = ["rt"] }
 [target.'cfg(windows)'.dependencies]
 # 仅用它的安全封装注册 IMMNotificationClient，不在本 crate 引入 unsafe。
 wasapi = "0.28"
+capstan-wma = { path = "../capstan-wma" }
 
 [dev-dependencies]
+dsd-file = { version = "0.1", features = ["write"] }
 tempfile = "3"
 wiremock = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

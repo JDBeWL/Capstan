@@ -388,6 +388,45 @@ impl MixPipeline {
         }
     }
 
+    /// Send unmodified stereo DSD words directly to an exclusive `DoP` renderer.
+    pub fn rebuild_dop(
+        &mut self,
+        source: crate::decode::DopSource,
+        path: &Path,
+        start: Duration,
+        autoplay: bool,
+        before_push: impl FnOnce(),
+    ) -> Result<Duration> {
+        let duration = source.duration();
+        let rate = source.rate();
+        self.reset_after_stop();
+        self.chain = None;
+        self.ring.invalidate();
+        let generation = self.sync.begin_producer();
+        before_push();
+        self.push = Some(push::spawn(
+            source,
+            SampleRing::writer(&self.ring),
+            rate,
+            2,
+            self.sync.done_flag(),
+            generation,
+        )?);
+        self.segment_start_written = 0;
+        self.consumed_seq = 0;
+        self.current = Some(LoadedTrack {
+            path: path.to_owned(),
+            track_id: None,
+            duration,
+            base: start,
+            playing: autoplay,
+            download: None,
+            reader_abort: None,
+        });
+        self.stopped = false;
+        Ok(duration)
+    }
+
     /// 准备并切换到一条新链路。先在旧推送继续运行时建完解码、重采样与混音链，
     /// 全部就绪后一次性停止旧推送、作废环、调用 `before_push` 通知输出端归零并启动新推送。
     pub fn rebuild_with_next<F>(

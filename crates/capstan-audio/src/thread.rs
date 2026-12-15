@@ -79,6 +79,7 @@ pub(crate) fn run(
         seen_content: false,
         ended_reported: false,
         smooth_switch: false,
+        dop_device: None,
         auto_mix: false,
         detached: None,
         pending_switch: None,
@@ -175,6 +176,7 @@ struct AudioThread {
     /// 换设备时是否交叉淡化。后端是懒创建的，所以标志得先在控制线程里存着。
     smooth_switch: bool,
     /// 自动混音总开关。与 `smooth_switch` 同理，在控制线程留存供后端懒创建时补发。
+    dop_device: Option<String>,
     auto_mix: bool,
     /// 被拔掉的选定设备。它存在时输出暂时落在默认设备上，插回后要切回去。
     detached: Option<String>,
@@ -729,6 +731,9 @@ impl AudioThread {
             match self.open_backend() {
                 Ok((mut backend, mode, detail)) => {
                     backend.set_smooth_switch(self.smooth_switch);
+                    if let Err(err) = backend.set_dop_device(self.dop_device.clone()) {
+                        log::warn!("DoP: {err}");
+                    }
                     backend.set_auto_mix(self.auto_mix);
                     // 音量可能在设备打开之前就设过了，新后端得补上，否则会是默认的满音量。
                     backend.set_volume(self.snapshot.volume());
@@ -1254,6 +1259,15 @@ impl AudioThread {
 
             PlayerCommand::SetDevice { id } => self.select_device(id),
 
+            PlayerCommand::SetDopDevice(device) => {
+                self.dop_device.clone_from(&device);
+                if let Some(backend) = self.backend.as_deref_mut() {
+                    if let Err(e) = backend.set_dop_device(device) {
+                        let _ = self.events.send(PlayerEvent::Notice(e.to_string()));
+                    }
+                    self.announce_output();
+                }
+            }
             PlayerCommand::SetOutputMode { exclusive } => self.select_output_mode(exclusive),
 
             PlayerCommand::SetSmoothSwitch(enabled) => {

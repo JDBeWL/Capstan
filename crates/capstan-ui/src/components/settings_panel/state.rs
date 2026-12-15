@@ -21,6 +21,9 @@ fn comparable_path(path: &std::path::Path) -> std::path::PathBuf {
 }
 
 pub struct SettingsPanel {
+    capabilities: Option<capstan_audio::capabilities::Capabilities>,
+    probing: bool,
+    probe_generation: u64,
     pub(super) settings: Entity<SettingsEntity>,
     /// 主题包安装输入框与状态。
     pub(super) theme_input: Entity<InputState>,
@@ -75,7 +78,10 @@ impl SettingsPanel {
         });
         let plugins = plugins::PluginsState::new(plugin_host.as_deref(), window, cx);
         let sub = cx.observe(&settings, |_, _, cx| cx.notify());
-        Self {
+        let mut panel = Self {
+            capabilities: None,
+            probing: false,
+            probe_generation: 0,
             settings,
             theme_input,
             installing_theme: false,
@@ -97,7 +103,9 @@ impl SettingsPanel {
             shortcuts_open: false,
             scroll: ScrollHandle::new(),
             _subs: vec![sub],
-        }
+        };
+        panel.probe_device(cx);
+        panel
     }
 
     /// 后台安装主题包。输入可以是仓库链接或直链，也可以是本地目录或包文件路径。
@@ -296,13 +304,46 @@ impl SettingsPanel {
     }
 
     /// 根视图在播放、外壳或曲库变化时推入新快照；内容不变则不重绘。
+    fn probe_device(&mut self, cx: &mut Context<Self>) {
+        self.capabilities = None;
+        self.probing = false;
+        self.probe_generation = self.probe_generation.wrapping_add(1);
+        let generation = self.probe_generation;
+        if !cfg!(windows) || !self.snapshot.nav_is_settings {
+            return;
+        }
+        let Some(id) = self.snapshot.endpoint.clone() else {
+            return;
+        };
+        self.probing = true;
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let caps = executor
+                .spawn(async move { capstan_audio::capabilities::probe(&id) })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                if panel.probe_generation == generation {
+                    panel.probing = false;
+                    panel.capabilities = caps;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn set_snapshot(&mut self, snapshot: SettingsSnapshot, cx: &mut Context<Self>) {
         if self.snapshot == snapshot {
             return;
         }
         let leaving_settings = !snapshot.nav_is_settings;
         let leaving_plugin_detail = snapshot.active_plugin_id.is_none();
+        let changed = self.snapshot.endpoint != snapshot.endpoint
+            || self.snapshot.nav_is_settings != snapshot.nav_is_settings;
         self.snapshot = snapshot;
+        if changed {
+            self.probe_device(cx);
+        }
         if leaving_settings {
             self.stop_plugin_account_poll();
             // 离开设置页可能仍保留单插件页目标，若不释放草稿与二维码显存，
@@ -472,24 +513,6 @@ impl SettingsPanel {
             });
         }));
         cx.notify();
-    }
-
-    /// 独占协商到的口径。非独占或尚未协商时没有可显示的内容。
-    fn output_detail(&self) -> Option<impl IntoElement> {
-        if !self.snapshot.exclusive_output {
-            return None;
-        }
-        let text = if self.snapshot.output_detail.is_empty() {
-            "正在协商独占格式…".to_owned()
-        } else {
-            format!("当前独占格式：{}", self.snapshot.output_detail)
-        };
-        Some(
-            div()
-                .text_size(px(theme::FONT_CAPTION))
-                .text_color(theme::text_muted())
-                .child(text),
-        )
     }
 }
 
@@ -716,6 +739,10 @@ impl Render for SettingsPanel {
             for_smooth.update(cx, |this, cx| this.set_smooth_device_switch(value, cx));
         });
 
+        let for_dop = self.settings.clone();
+        let dop: Picker = Rc::new(move |index: usize, cx: &mut App| {
+            for_dop.update(cx, |this, cx| this.set_dop(index == 1, cx));
+        });
         let output: Picker = Rc::new(move |index: usize, cx: &mut App| {
             let exclusive = index == 0;
             for_output.update(cx, |this, cx| this.set_exclusive_output(exclusive, cx));
@@ -898,6 +925,24 @@ impl Render for SettingsPanel {
                 ],
                 &resume,
             ));
+        let carriers = self.capabilities.as_ref().map_or_default(dop_carriers);
+        let can_toggle_dop = cfg!(windows)
+            && !carriers.is_empty()
+            && settings.exclusive_output
+            && settings.preferred_device.is_some()
+            && settings.preferred_device == self.snapshot.endpoint;
+        let dop_enabled = can_toggle_dop && settings.preferred_device == settings.dop_device;
+        let audio_status = audio_status_card(
+            &AudioStatusState {
+                capabilities: self.capabilities.as_ref(),
+                probing: self.probing,
+                exclusive_output: self.snapshot.exclusive_output,
+                output_detail: &self.snapshot.output_detail,
+                can_toggle_dop,
+                dop_enabled,
+            },
+            &carriers,
+        );
         let audio_section = section("Audio", "音频")
             .child(choice_row(
                 window,
@@ -921,7 +966,10 @@ impl Render for SettingsPanel {
                 ],
                 &smooth,
             ))
-            .children(self.output_detail().map(block_row));
+            .when(can_toggle_dop, |section| {
+                section.child(dop_choice_row(window, cx, dop_enabled, &dop))
+            })
+            .children(audio_status.map(block_row));
         let mix = &settings.auto_mix;
         let mut automix_section = section("Auto-Mix", "自动混音").child(choice_row(
             window,

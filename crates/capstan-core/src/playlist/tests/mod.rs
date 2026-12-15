@@ -13,9 +13,9 @@ fn track(n: usize) -> Track {
     track_ext(n, "flac")
 }
 
-/// 引擎放不出来的一首，`.wma` 没有解码实现。
+/// 未安装 TAK 插件时不可播放。
 fn unplayable(n: usize) -> Track {
-    track_ext(n, "wma")
+    track_ext(n, "tak")
 }
 
 fn playlist(n: usize) -> Playlist {

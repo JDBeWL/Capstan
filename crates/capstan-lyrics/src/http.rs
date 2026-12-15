@@ -108,7 +108,8 @@ impl Default for Endpoints {
     fn default() -> Self {
         Self {
             qq_music_search: "https://u.y.qq.com/cgi-bin/musicu.fcg".into(),
-            qq_search_fallback: "https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp".into(),
+            // 备用搜索走 `shc.y.qq.com`；`c.y.qq.com` 同路径持续返回 HTTP 500。
+            qq_search_fallback: "https://shc.y.qq.com/soso/fcgi-bin/search_for_qq_cp".into(),
             qq_lyric_download: "https://c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg".into(),
             qq_lrc: "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg".into(),
             netease_search: "https://music.163.com/api/search/get/web".into(),

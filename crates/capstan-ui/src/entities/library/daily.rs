@@ -362,7 +362,7 @@ mod tests {
     #[test]
     fn unplayable_tracks_are_never_picked() {
         let mut tracks = many_artists(30);
-        tracks[0].path = PathBuf::from("/music/broken.wma");
+        tracks[0].path = PathBuf::from("/music/broken.tak");
         let picked = daily_ids(&tracks, &HashSet::new(), &[], 20_261_129);
         assert_eq!(picked.len(), DAILY_LIMIT);
         assert!(

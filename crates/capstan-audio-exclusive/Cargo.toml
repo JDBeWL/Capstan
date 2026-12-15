@@ -1,6 +1,6 @@
 [package]
 name = "capstan-audio-exclusive"
-version = "0.5.5"
+version = "0.5.6"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -24,6 +24,7 @@ windows = { version = "0.101", features = [
 # 同 capstan-audio-simd 的说明：本 crate 用的是 wasapi 的安全封装，全程零 unsafe，
 # 所以可以和 workspace 共用同一套规则（含 `unsafe_code = "forbid"`）。
 [dev-dependencies]
+dsd-file = { version = "0.1", features = ["write"] }
 cpal = "0.18"
 tempfile = "3"
 

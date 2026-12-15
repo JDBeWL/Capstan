@@ -6,6 +6,7 @@ use crate::net::MediaInput;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlayerCommand {
+    SetDopDevice(Option<String>),
     /// 装载本地曲目。`autoplay` 为假时装载后停在开头。
     Load {
         path: PathBuf,

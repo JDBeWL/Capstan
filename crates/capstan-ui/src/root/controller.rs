@@ -152,6 +152,7 @@ impl AppController {
         });
         self.playback.update(cx, |playback, _cx| {
             playback.set_smooth_switch(stored.smooth_device_switch);
+            playback.set_dop_device(stored.dop_device.as_deref());
             playback.set_exclusive_output(stored.exclusive_output);
             playback.set_auto_mix(stored.auto_mix.enabled);
         });

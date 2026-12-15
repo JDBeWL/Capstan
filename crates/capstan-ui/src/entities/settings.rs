@@ -428,6 +428,16 @@ impl SettingsEntity {
         self.update_and_save(cx, |settings| settings.smooth_device_switch = smooth);
     }
 
+    pub fn set_dop(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.update_and_save(cx, |settings| {
+            settings.dop_device = if enabled {
+                settings.preferred_device.clone()
+            } else {
+                None
+            };
+        });
+    }
+
     pub fn set_exclusive_output(&mut self, exclusive: bool, cx: &mut Context<Self>) {
         self.update_and_save(cx, |settings| settings.exclusive_output = exclusive);
     }

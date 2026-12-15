@@ -4,6 +4,7 @@ members = [
     "crates/capstan-core",
     "crates/capstan-net-guard",
     "crates/capstan-audio",
+    "crates/capstan-wma",
     "crates/capstan-audio-simd",
     "crates/capstan-audio-exclusive",
     "crates/capstan-store",
@@ -25,7 +26,7 @@ rust-version = "1.100.1"
 license = "MIT OR Apache-2.0"
 
 [workspace.metadata.product]
-version = "0.9.12"
+version = "0.9.13"
 
 [workspace.dependencies]
 capstan-core = { path = "crates/capstan-core" }

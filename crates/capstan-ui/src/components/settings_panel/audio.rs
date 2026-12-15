@@ -1,5 +1,385 @@
+use capstan_audio::capabilities::Capabilities;
+
 use super::appearance::*;
 use super::*;
+
+const DOP_CARRIER_RATES: [u32; 4] = [176_400, 352_800, 705_600, 1_411_200];
+const DOP_UNAVAILABLE_TIP: &str =
+    "DoP 不可用：缺少 176.4 / 352.8 / 705.6 / 1411.2 kHz 的 24 或 32 位整数载波。";
+
+pub(super) struct AudioStatusState<'a> {
+    pub capabilities: Option<&'a Capabilities>,
+    pub probing: bool,
+    pub exclusive_output: bool,
+    pub output_detail: &'a str,
+    pub can_toggle_dop: bool,
+    pub dop_enabled: bool,
+}
+
+fn format_khz(rate: u32) -> String {
+    (f64::from(rate) / 1000.0).to_string()
+}
+
+pub(super) fn format_bit_depths(depths: &[&str]) -> String {
+    let mut ints = Vec::new();
+    let mut has_float = false;
+    for &depth in depths {
+        if depth == "Float32" {
+            has_float = true;
+        } else {
+            ints.push(depth);
+        }
+    }
+    match (ints.is_empty(), has_float) {
+        (false, false) => format!("{} bit", ints.join("、")),
+        (false, true) => format!("{} bit、Float32", ints.join("、")),
+        (true, true) => "Float32".to_owned(),
+        (true, false) => String::new(),
+    }
+}
+
+pub(super) fn format_exclusive_groups(formats: &[(u32, Vec<&'static str>)]) -> Vec<String> {
+    let mut groups: Vec<(&[&str], Vec<String>)> = Vec::new();
+    for (rate, depths) in formats {
+        let khz = format_khz(*rate);
+        if let Some((_, rates)) = groups
+            .iter_mut()
+            .find(|(bits, _)| *bits == depths.as_slice())
+        {
+            rates.push(khz);
+        } else {
+            groups.push((depths, vec![khz]));
+        }
+    }
+    let single = groups.len() == 1;
+    groups
+        .into_iter()
+        .map(|(bits, rates)| {
+            let rates = rates.join(" / ");
+            let bits = format_bit_depths(bits);
+            if single {
+                format!("{rates} kHz · {bits}")
+            } else {
+                format!("{rates} kHz（{bits}）")
+            }
+        })
+        .collect()
+}
+
+pub(super) fn dop_carriers(caps: &Capabilities) -> Vec<String> {
+    DOP_CARRIER_RATES
+        .into_iter()
+        .filter(|&hz| caps.carrier(hz))
+        .map(|hz| format!("DSD{}（{} kHz）", hz / 44_100 * 16, format_khz(hz)))
+        .collect()
+}
+
+/// 当前指定且独占设备支持 `DoP` 载波时展示的 DSD 输出开关，安全提示收在同一行内。
+pub(super) fn dop_choice_row(
+    window: &mut Window,
+    cx: &mut Context<SettingsPanel>,
+    enabled: bool,
+    on_pick: &Picker,
+) -> Div {
+    row()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(theme::GAP_SM))
+                        .child(icon(Glyph::Devices, 15., theme::text_muted()))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(theme::FONT_BODY))
+                                .text_color(theme::text())
+                                .child("当前设备的 DSD 输出"),
+                        ),
+                )
+                .child(
+                    div()
+                        .pl(px(15. + theme::GAP_SM))
+                        .text_size(px(theme::FONT_CAPTION))
+                        .text_color(theme::text_muted())
+                        .child("驱动接受载波不代表 DAC 支持 DoP。请确认设备规格并调低硬件音量，直通时仅保留静音。"),
+                ),
+        )
+        .child(
+            div().flex_none().flex().child(segmented(
+                window,
+                cx,
+                "当前设备的 DSD 输出",
+                &[("PCM", !enabled), ("DoP", enabled)],
+                on_pick,
+            )),
+        )
+}
+
+fn audio_card_shell() -> Div {
+    div()
+        .w_full()
+        .rounded(px(theme::radius_md()))
+        .bg(theme::sunken())
+        .border_1()
+        .border_color(theme::border())
+        .px(px(theme::GAP_LG))
+        .py(px(theme::GAP_MD))
+        .flex()
+        .flex_col()
+        .gap(px(theme::GAP_SM))
+}
+
+fn audio_badge(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    tooltip: Option<&'static str>,
+) -> Stateful<Div> {
+    let (bg, fg, border) = if active {
+        (
+            theme::tag_bg(),
+            theme::tag_fg(),
+            theme::is_industrial().then(theme::border_strong),
+        )
+    } else {
+        (theme::raised(), theme::text_muted(), Some(theme::border()))
+    };
+    div()
+        .id(id)
+        .flex_none()
+        .px(px(7.))
+        .py(px(1.))
+        .rounded(px(theme::radius_sm()))
+        .bg(bg)
+        .when_some(border, |el, color| el.border_1().border_color(color))
+        .text_size(px(theme::FONT_MICRO))
+        .font_weight(theme::WEIGHT_BUTTON)
+        .text_color(fg)
+        .when_some(tooltip, |el, tip| {
+            el.tooltip(crate::common::tooltip::builder(tip))
+        })
+        .child(label)
+}
+
+fn exclusive_readout(exclusive_output: bool, output_detail: &str) -> Option<Div> {
+    if !exclusive_output {
+        return None;
+    }
+    if output_detail.is_empty() {
+        return Some(
+            div()
+                .flex_none()
+                .text_size(px(theme::FONT_CAPTION))
+                .text_color(theme::text_muted())
+                .child("正在协商独占格式…"),
+        );
+    }
+    Some(
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(theme::GAP_XS + 2.))
+            .child(
+                div()
+                    .text_size(px(theme::FONT_CAPTION))
+                    .text_color(theme::text_faint())
+                    .child("当前独占"),
+            )
+            .child(
+                div()
+                    .font(theme::field_font())
+                    .text_size(px(theme::FONT_CAPTION))
+                    .text_color(theme::text())
+                    .child(output_detail.to_owned()),
+            ),
+    )
+}
+
+fn spec_row(label: &str, value: impl IntoElement) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .items_start()
+        .gap(px(theme::GAP_SM))
+        .child(
+            div()
+                .flex_none()
+                .w(px(68.))
+                .text_size(px(theme::FONT_CAPTION))
+                .text_color(theme::text_faint())
+                .child(label.to_owned()),
+        )
+        .child(div().flex_1().min_w_0().child(value))
+}
+
+/// 将设备独占能力、`DoP` 状态与当前协商格式收进一张紧凑状态卡，替代多条分隔线散落排布。
+pub(super) fn audio_status_card(state: &AudioStatusState<'_>, carriers: &[String]) -> Option<Div> {
+    let readout = exclusive_readout(state.exclusive_output, state.output_detail);
+    if !cfg!(windows) {
+        let readout = readout?;
+        return Some(
+            audio_card_shell().child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::GAP_SM))
+                    .child(icon(Glyph::VolumeHigh, 14., theme::text_muted()))
+                    .child(readout),
+            ),
+        );
+    }
+
+    let Some(caps) = state.capabilities else {
+        let status = if state.probing {
+            "正在检测双声道独占格式…"
+        } else {
+            "未取得设备格式，请检查设备连接后重新进入设置。"
+        };
+        return Some(
+            audio_card_shell().child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(theme::GAP_SM))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(theme::GAP_SM))
+                            .child(icon(Glyph::Devices, 14., theme::text_muted()))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(theme::FONT_CAPTION))
+                                    .text_color(theme::text_muted())
+                                    .child(status),
+                            ),
+                    )
+                    .children(readout),
+            ),
+        );
+    };
+
+    let dsd_badge = if carriers.is_empty() {
+        audio_badge(
+            "audio-dsd-status",
+            "DSD · 仅 PCM",
+            false,
+            Some(DOP_UNAVAILABLE_TIP),
+        )
+    } else if !state.can_toggle_dop {
+        audio_badge(
+            "audio-dsd-status",
+            "支持 DoP",
+            true,
+            Some("开启独占模式并在播放栏指定输出设备后可切换 DoP"),
+        )
+    } else if state.dop_enabled {
+        audio_badge("audio-dsd-status", "DSD · DoP", true, None)
+    } else {
+        audio_badge("audio-dsd-status", "DSD · PCM", false, None)
+    };
+
+    let header_row = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(theme::GAP_SM))
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(theme::GAP_SM))
+                .child(icon(Glyph::Devices, 14., theme::text_muted()))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(theme::FONT_CAPTION))
+                        .font_weight(theme::WEIGHT_SUBTITLE)
+                        .text_color(theme::text())
+                        .child(caps.name.clone()),
+                )
+                .child(dsd_badge),
+        )
+        .children(readout);
+
+    let groups = format_exclusive_groups(&caps.formats);
+    let mut specs = div().w_full().flex().flex_col().gap(px(theme::GAP_XS));
+    if !groups.is_empty() {
+        let mut formats_line = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(theme::GAP_SM));
+        for (index, group) in groups.into_iter().enumerate() {
+            if index > 0 {
+                formats_line = formats_line.child(
+                    div()
+                        .flex_none()
+                        .font(theme::field_font())
+                        .text_size(px(theme::FONT_CAPTION))
+                        .text_color(theme::border())
+                        .child("│"),
+                );
+            }
+            formats_line = formats_line.child(
+                div()
+                    .font(theme::field_font())
+                    .text_size(px(theme::FONT_CAPTION))
+                    .text_color(theme::text_muted())
+                    .child(group),
+            );
+        }
+        specs = specs.child(spec_row("双声道独占", formats_line));
+    }
+
+    if !carriers.is_empty() {
+        let mut dop_line = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(theme::GAP_SM))
+            .child(
+                div()
+                    .font(theme::field_font())
+                    .text_size(px(theme::FONT_CAPTION))
+                    .text_color(theme::text_muted())
+                    .child(carriers.join("、")),
+            );
+        if !state.can_toggle_dop {
+            dop_line = dop_line.child(
+                div()
+                    .text_size(px(theme::FONT_CAPTION))
+                    .text_color(theme::text_faint())
+                    .child("· 开启独占并在播放栏指定输出设备后可切换"),
+            );
+        }
+        specs = specs.child(spec_row("DoP 载波", dop_line));
+    }
+
+    Some(audio_card_shell().child(header_row).child(specs))
+}
 
 /// 一行「名字 + 长值」（数据目录那种路径）。与 [`info_row`] 相反。值必须能截断，
 /// 否则一条 `/Users/…/Library/Application Support/…` 会把整张卡撑宽。
@@ -724,8 +1104,62 @@ pub(super) fn pretty_keys(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{CACHE_SLIDER_THUMB_R, budget_from_track, budget_ratio};
+    use super::{
+        CACHE_SLIDER_THUMB_R, budget_from_track, budget_ratio, dop_carriers, format_bit_depths,
+        format_exclusive_groups,
+    };
     use crate::settings::CacheBudget;
+    use capstan_audio::capabilities::Capabilities;
+
+    #[test]
+    fn format_bit_depths_handles_int_packed_and_float_variants() {
+        assert_eq!(format_bit_depths(&["16", "24", "32"]), "16、24、32 bit");
+        assert_eq!(
+            format_bit_depths(&["16", "24", "24/32", "Float32"]),
+            "16、24、24/32 bit、Float32"
+        );
+        assert_eq!(format_bit_depths(&["Float32"]), "Float32");
+    }
+
+    #[test]
+    fn format_exclusive_groups_merges_rates_sharing_depths() {
+        let single = format_exclusive_groups(&[
+            (44_100, vec!["16", "24", "32"]),
+            (48_000, vec!["16", "24", "32"]),
+            (384_000, vec!["16", "24", "32"]),
+        ]);
+        assert_eq!(single, vec!["44.1 / 48 / 384 kHz · 16、24、32 bit"]);
+
+        let multi = format_exclusive_groups(&[
+            (44_100, vec!["16", "24"]),
+            (48_000, vec!["16", "24"]),
+            (176_400, vec!["24/32", "Float32"]),
+        ]);
+        assert_eq!(
+            multi,
+            vec![
+                "44.1 / 48 kHz（16、24 bit）",
+                "176.4 kHz（24/32 bit、Float32）",
+            ]
+        );
+    }
+
+    #[test]
+    fn dop_carriers_lists_supported_dsd_rates() {
+        let caps = Capabilities {
+            name: "DAC".to_owned(),
+            formats: vec![
+                (44_100, vec!["16", "24"]),
+                (176_400, vec!["24"]),
+                (352_800, vec!["24/32"]),
+                (705_600, vec!["16", "Float32"]),
+            ],
+        };
+        assert_eq!(
+            dop_carriers(&caps),
+            vec!["DSD64（176.4 kHz）", "DSD128（352.8 kHz）"]
+        );
+    }
 
     #[test]
     fn cache_slider_maps_track_edges_and_every_gb_stop() {

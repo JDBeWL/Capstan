@@ -920,17 +920,22 @@ dependencies = [
 
 [[package]]
 name = "capstan-audio"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "ape-decoder",
  "async-channel",
  "audioadapter-buffers",
  "capstan-core",
  "capstan-net-guard",
+ "capstan-wma",
  "cpal",
  "crossbeam-channel",
+ "dsd-dst",
+ "dsd-file",
+ "dsd-pcm",
  "log",
  "opus-pure",
+ "oxideav-musepack",
  "oxideav-tta",
  "oxideav-wavpack",
  "reqwest",
@@ -948,13 +953,14 @@ dependencies = [
 
 [[package]]
 name = "capstan-audio-exclusive"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "capstan-audio",
  "capstan-audio-simd",
  "capstan-core",
  "cpal",
  "crossbeam-channel",
+ "dsd-file",
  "log",
  "tempfile",
  "thiserror 2.0.21",
@@ -971,10 +977,11 @@ dependencies = [
 
 [[package]]
 name = "capstan-core"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "chardetng",
  "criterion",
+ "dsd-file",
  "encoding_rs",
  "lofty",
  "log",
@@ -986,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-lyrics"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "base64 0.23.1",
  "capstan-core",
@@ -1119,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "capstan-ui"
-version = "0.9.10"
+version = "0.9.11"
 dependencies = [
  "async-channel",
  "capstan-analysis",
@@ -1146,6 +1153,13 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
+name = "capstan-wma"
+version = "0.1.0"
+dependencies = [
+ "windows 0.101.0",
 ]
 
 [[package]]
@@ -2184,6 +2198,24 @@ checksum = "d4b8a88685455ed29a21542a33abd9cb6510b6b129abadabdcef0f4c55bc8f61"
 dependencies = [
  "litrs",
 ]
+
+[[package]]
+name = "dsd-dst"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "309da72d43462fffa768daec9e704660dbd07586b45689ade258b3613e533408"
+
+[[package]]
+name = "dsd-file"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "374f67e5b0d2e44dc0a5f93c7bf21f72c6a56cf5c3ff472ab76e6974f870e442"
+
+[[package]]
+name = "dsd-pcm"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45584d879cc9a113de53ab1ceeadde2cea02ecd546c239a91816ac64411a5b82"
 
 [[package]]
 name = "dunce"
@@ -5812,6 +5844,15 @@ dependencies = [
  "bytemuck",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "oxideav-musepack"
+version = "0.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "708d7555046637411a3ebe95fc0e4982fa44dba0e2553ce181b7c39756d1eb3b"
+dependencies = [
+ "oxideav-core",
 ]
 
 [[package]]

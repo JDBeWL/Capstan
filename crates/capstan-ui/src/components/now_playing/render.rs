@@ -246,19 +246,14 @@ impl Render for NowPlaying {
             ));
         }
 
+        // 面板宽度与背景均由外层卡片容器提供，避免直角底色盖过圆角卡片四角。
         div()
-            .flex_none()
             .relative()
-            .w(px(theme::RIGHT_PANEL_W))
-            // flex 默认 `min-width: auto`，长标题会撑宽面板。
-            // 宽度须由 `min_w` 与 `max_w` 共同约束，单靠 `w()` 无法限制内容。
-            .min_w(px(theme::RIGHT_PANEL_W))
-            .max_w(px(theme::RIGHT_PANEL_W))
+            .size_full()
+            .min_w_0()
             .overflow_hidden()
-            .h_full()
             .flex()
             .flex_col()
-            .bg(theme::panel())
             .child(
                 div()
                     .id("now-playing-scroll")

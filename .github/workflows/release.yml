@@ -41,7 +41,8 @@ jobs:
             throw "缺少 capstan.pdb：崩溃日志将无法定位行号"
           }
           Copy-Item target/release/capstan.pdb dist/
-          Compress-Archive -Path dist/capstan.exe,dist/capstan.pdb -DestinationPath $env:RELEASE_ARCHIVE
+          Copy-Item AUDIO-LICENSES.txt dist/
+          Compress-Archive -Path dist/capstan.exe,dist/capstan.pdb,dist/AUDIO-LICENSES.txt -DestinationPath $env:RELEASE_ARCHIVE
 
       - name: Smoke test packaged app
         shell: pwsh

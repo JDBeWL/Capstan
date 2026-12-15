@@ -35,6 +35,7 @@ impl LibrarySnapshot {
 pub struct SettingsSnapshot {
     pub exclusive_output: bool,
     pub output_detail: String,
+    pub endpoint: Option<String>,
     pub wide: bool,
     pub nav_is_settings: bool,
     pub active_plugin_id: Option<String>,

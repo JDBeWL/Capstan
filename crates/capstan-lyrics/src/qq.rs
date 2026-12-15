@@ -34,7 +34,8 @@ pub(crate) fn search(
         param.insert("duration".into(), json!(duration.as_millis()));
     }
     let payload = json!({
-        "comm": {"ct": 24, "cv": 0},
+        // `ct: 24` 匿名搜索会被服务端静默过滤为空列表，`ct: 26` 保持返回完整曲目结果。
+        "comm": {"ct": 26, "cv": 0},
         "req": {
             "method": "DoSearchForQQMusicDesktop",
             "module": "music.search.SearchCgiService",
@@ -300,14 +301,25 @@ fn find_xml_text(node: &XmlNode, name: &str) -> Option<String> {
 }
 
 fn decode_lrc_payload(raw: &str) -> Result<Lyrics, LyricsError> {
-    if let Ok(lyrics) = parse_helper(raw, lyrics_helper::LyricsRawTypes::Lrc)
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Lyrics::default());
+    }
+    let parsed_plain = parse_helper(raw, lyrics_helper::LyricsRawTypes::Lrc);
+    if let Ok(lyrics) = &parsed_plain
         && !lyrics.is_empty()
     {
-        return Ok(lyrics);
+        return Ok(lyrics.clone());
     }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(raw.trim())
-        .map_err(|error| LyricsError::InvalidPayload(format!("invalid QQ LRC payload: {error}")))?;
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(trimmed) else {
+        // 仅含 `[ti:...]` 等标签头的纯音乐明文 LRC 解析为空，不得再走 Base64 报错为格式无效。
+        if parsed_plain.is_ok() && trimmed.contains('[') {
+            return Ok(Lyrics::default());
+        }
+        return Err(LyricsError::InvalidPayload(
+            "invalid QQ LRC payload: neither plain LRC nor valid base64".into(),
+        ));
+    };
     let text = String::from_utf8(bytes).unwrap_or_else(|error| {
         encoding_rs::GB18030
             .decode_without_bom_handling(error.as_bytes())
@@ -461,6 +473,7 @@ mod tests {
             .find(|request| request.url.path() == "/musicu.fcg")
             .unwrap();
         let payload: Value = primary.body_json().unwrap();
+        assert_eq!(payload["comm"]["ct"], 26);
         let params = &payload["req"]["param"];
         assert_eq!(params["page_num"], 1);
         assert!(params.get("page_no").is_none());
@@ -546,5 +559,37 @@ mod tests {
                 Err(LyricsError::InvalidPayload(_))
             ));
         }
+    }
+
+    #[test]
+    fn metadata_only_plain_lrc_is_empty_not_invalid_payload() {
+        let lyrics = super::decode_lrc_payload("[ti:Instrumental]\n[ar:Artist]\n[offset:0]")
+            .expect("仅含标签头的明文 LRC 应归类为无歌词而非格式无效");
+        assert!(lyrics.is_empty());
+    }
+
+    #[test]
+    fn real_qq_command_envelope_with_malformed_miniversion_tag_parses() {
+        let xml = format!(
+            "<!--\n<command-lable-xwl78-qq-music>\n\
+            <cmd value=\"1031\" verson=\"4\"><miniversion=\"1\" /><result>0</result>\
+            <lyric musicid=\"711805585\">\
+            <content><![CDATA[{}]]></content>\
+            <contentts><![CDATA[[00:00.00]你好]]></contentts>\
+            <contentroma><![CDATA[{}]]></contentroma>\
+            </lyric></cmd>\n</command-lable-xwl78-qq-music>\n-->",
+            crate::test_fixtures::QRC_SAMPLE,
+            crate::test_fixtures::QRC_SAMPLE,
+        );
+        let envelope = super::parse_qrc_envelope(&xml).unwrap();
+        assert_eq!(
+            envelope.content.as_deref(),
+            Some(crate::test_fixtures::QRC_SAMPLE)
+        );
+        assert_eq!(envelope.translation.as_deref(), Some("[00:00.00]你好"));
+        assert_eq!(
+            envelope.romaji.as_deref(),
+            Some(crate::test_fixtures::QRC_SAMPLE)
+        );
     }
 }

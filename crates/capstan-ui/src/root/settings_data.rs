@@ -79,6 +79,13 @@ pub(super) fn collect(
     SettingsSnapshot {
         exclusive_output,
         output_detail,
+        endpoint: playback.current_device().map(str::to_owned).or_else(|| {
+            playback
+                .device_list()
+                .iter()
+                .find(|d| d.is_default)
+                .map(|d| d.id.clone())
+        }),
         wide: center_width >= WIDE_MIN,
         nav_is_settings: true,
         active_plugin_id,

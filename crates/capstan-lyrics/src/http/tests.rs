@@ -479,7 +479,7 @@ fn production_endpoints_are_https_and_test_endpoints_are_injectable() {
     assert_eq!(endpoints.urls().len(), 9);
     assert_eq!(
         endpoints.qq_search_fallback,
-        "https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp"
+        "https://shc.y.qq.com/soso/fcgi-bin/search_for_qq_cp"
     );
     assert_eq!(
         endpoints.qq_lyric_download,

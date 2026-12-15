@@ -332,6 +332,13 @@ impl RootView {
                     .right_0()
                     .child(crate::common::ornament::tri_strip_sweep()),
             )
+            .when(plain, |card| {
+                card.child(crate::common::ornament::rounded_corners_mask(
+                    theme::radius_md(),
+                    theme::RULE_W,
+                    theme::sidebar_bg(),
+                ))
+            })
     }
 
     /// 歌词全屏遮罩，覆盖顶栏与侧栏区域，底边停在底栏上沿，右缘避让停靠中的右面板。
@@ -482,6 +489,7 @@ impl RootView {
             theme::motion_panel_in_ms(),
             8.0,
             div()
+                .relative()
                 .flex_none()
                 .h_full()
                 .w(px(theme::RIGHT_PANEL_W))
@@ -495,7 +503,14 @@ impl RootView {
                     card.border_l_1().border_color(theme::border())
                 })
                 .bg(theme::bg())
-                .child(panel),
+                .child(panel)
+                .when(plain, |card| {
+                    card.child(crate::common::ornament::rounded_corners_mask(
+                        theme::radius_md(),
+                        theme::RULE_W,
+                        theme::sidebar_bg(),
+                    ))
+                }),
         )
         .into_any_element()
     }
@@ -528,6 +543,13 @@ impl RootView {
             // 退出动画期间不得再让点击穿透到已展开的内容上。
             .occlude()
             .child(panel)
+            .when(plain, |card| {
+                card.child(crate::common::ornament::rounded_corners_mask(
+                    theme::radius_md(),
+                    theme::RULE_W,
+                    theme::sidebar_bg(),
+                ))
+            })
             .with_animation(
                 SharedString::from(format!("panel-dock-out-{}", panel_id(tab))),
                 Animation::new(Duration::from_millis(theme::motion_panel_out_ms()))

@@ -1,6 +1,7 @@
 //! Capstan 的领域内核，含曲目模型、播放队列语义与目录扫描。
 //! 不依赖 GPUI 也不依赖声卡，可脱离窗口与音频设备单测。
 
+mod asf;
 pub mod collections;
 pub mod cover_scan;
 pub mod cue;

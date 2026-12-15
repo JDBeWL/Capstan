@@ -102,6 +102,7 @@ pub struct PlaybackEntity {
     load_epoch: u64,
     /// 已经下发给音频线程的独占开关。
     exclusive_wanted: bool,
+    dop_device: Option<String>,
     /// 实际生效的输出模式。
     output_mode: OutputMode,
     /// 独占协商到的口径，由音频线程报上来。
@@ -217,6 +218,7 @@ impl PlaybackEntity {
             track_seq: 0,
             load_epoch: 0,
             exclusive_wanted: false,
+            dop_device: None,
             output_mode: OutputMode::Shared,
             output_detail: String::new(),
             buffering: false,
@@ -831,6 +833,13 @@ impl PlaybackEntity {
         self.send(PlayerCommand::SetAutoMix(enabled));
     }
 
+    pub fn set_dop_device(&mut self, device: Option<&str>) {
+        if self.dop_device.as_deref() != device {
+            self.dop_device = device.map(str::to_owned);
+            self.send(PlayerCommand::SetDopDevice(self.dop_device.clone()));
+        }
+    }
+
     /// 是否启用 WASAPI 独占输出。独占无法建立时，音频线程会自行退回共享模式并发回事件。
     pub fn set_exclusive_output(&mut self, exclusive: bool) {
         if self.exclusive_wanted == exclusive {
@@ -1066,6 +1075,7 @@ impl PlaybackEntity {
             track_seq: 0,
             load_epoch: 0,
             exclusive_wanted: false,
+            dop_device: None,
             output_mode: OutputMode::Shared,
             output_detail: String::new(),
             buffering: false,

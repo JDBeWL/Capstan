@@ -116,6 +116,101 @@ pub fn cut_corner_raw(corner: capstan_theme::Corner, size: f32, backdrop: Rgba) 
     cut.w(px(size)).h(px(size)).into_any_element()
 }
 
+/// 圆角卡片的四角外廓遮罩，用于在 `overflow_hidden` 仅按矩形裁切时
+/// 以父容器底色覆盖弧外溢出的子元素像素，再由容器边框叠画其上。
+pub fn rounded_corners_mask(radius: f32, border: f32, backdrop: Rgba) -> AnyElement {
+    if !radius.is_finite() || radius <= 0.0 {
+        return div().absolute().into_any_element();
+    }
+    let border = if border.is_finite() {
+        border.max(0.0)
+    } else {
+        0.0
+    };
+    canvas(
+        |_bounds, _window, _cx| (),
+        move |bounds, (), window, _cx| {
+            let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+            let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            if let Some(path) = build_rounded_corners_mask(x, y, w, h, radius, border) {
+                window.paint_path(path, backdrop);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
+fn build_rounded_corners_mask(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    border: f32,
+) -> Option<Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    // `bounds` 是扣除边框后的内容矩形，外圆角半径 `radius` 对应的内圆角半径为 `radius - border`。
+    let inner_r = (radius - border).max(0.0).min(w * 0.5).min(h * 0.5);
+    if inner_r <= 0.0 {
+        return None;
+    }
+    // 遮罩弧落在边框中线，避免压暗内半侧边框同时完全覆盖弧外溢出的子元素。
+    let mask_r = inner_r + border * 0.5;
+    let dx = (mask_r * mask_r - inner_r * inner_r).max(0.0).sqrt();
+    let offset = (inner_r - dx).max(0.0);
+    let radii = point(px(mask_r), px(mask_r));
+
+    let mut path = PathBuilder::fill();
+
+    // 左上角。
+    path.move_to(point(px(x), px(y)));
+    path.line_to(point(px(x + offset), px(y)));
+    path.arc_to(radii, px(0.0), false, false, point(px(x), px(y + offset)));
+    path.line_to(point(px(x), px(y)));
+
+    // 右上角。
+    path.move_to(point(px(x + w), px(y)));
+    path.line_to(point(px(x + w), px(y + offset)));
+    path.arc_to(
+        radii,
+        px(0.0),
+        false,
+        false,
+        point(px(x + w - offset), px(y)),
+    );
+    path.line_to(point(px(x + w), px(y)));
+
+    // 右下角。
+    path.move_to(point(px(x + w), px(y + h)));
+    path.line_to(point(px(x + w - offset), px(y + h)));
+    path.arc_to(
+        radii,
+        px(0.0),
+        false,
+        false,
+        point(px(x + w), px(y + h - offset)),
+    );
+    path.line_to(point(px(x + w), px(y + h)));
+
+    // 左下角。
+    path.move_to(point(px(x), px(y + h)));
+    path.line_to(point(px(x), px(y + h - offset)));
+    path.arc_to(
+        radii,
+        px(0.0),
+        false,
+        false,
+        point(px(x + offset), px(y + h)),
+    );
+    path.line_to(point(px(x), px(y + h)));
+
+    path.build().ok()
+}
+
 /// 贴在容器底边的一条 1px 分隔线。绝对定位，不占布局。
 /// 用 `border_b_1` 的话，定高容器会被吃掉 1px 内容区，只有部分风格画线时
 /// 那一套风格的内容也会整体矮 1px。容器需要 `relative`。
@@ -513,7 +608,7 @@ const _: () = assert!(crate::theme::TRI_H <= 4.0);
 #[cfg(test)]
 mod tests {
     // 不写 `use super::*`，`crate::platform::*` 带进来的 gpui `test` 宏会遮蔽内置 `#[test]`。
-    use super::PatchKey;
+    use super::{PatchKey, build_rounded_corners_mask};
     use crate::platform::Rgba;
 
     #[test]
@@ -522,5 +617,14 @@ mod tests {
         let (w, h) = key.bake_extent();
         assert_eq!(w, 464.0, "宽度应按 16px 向上取整，不能受主题代次影响");
         assert_eq!(h, 160.0, "高度应按 16px 向上取整，不能拿宽度当高度");
+    }
+
+    #[test]
+    fn rounded_corners_mask_builds_for_positive_radius_and_skips_degenerate_bounds() {
+        assert!(build_rounded_corners_mask(0.0, 0.0, 358.0, 640.0, 12.0, 1.0).is_some());
+        assert!(build_rounded_corners_mask(0.0, 0.0, 10.0, 10.0, 12.0, 1.0).is_some());
+        assert!(build_rounded_corners_mask(0.0, 0.0, 358.0, 640.0, 0.0, 1.0).is_none());
+        assert!(build_rounded_corners_mask(0.0, 0.0, 358.0, 640.0, 1.0, 1.0).is_none());
+        assert!(build_rounded_corners_mask(0.0, 0.0, 0.0, 640.0, 12.0, 1.0).is_none());
     }
 }

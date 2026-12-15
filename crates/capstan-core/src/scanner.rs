@@ -12,16 +12,23 @@ use crate::track::{FileStamp, Track, TrackId};
 /// 扫得到的音频扩展名。进这一份只代表「这是个音频文件」，能不能播见 [`UNSUPPORTED_EXTENSIONS`]。
 pub const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "wav", "wave", "ogg", "oga", "opus", "m4a", "m4b", "aac", "mp4", "aiff", "aif",
-    "alac", "wma", "mka", "mp1", "mp2", "caf", "aifc", "webm", "mkv", "ape", "wv", "tta", "tak",
+    "alac", "wma", "mka", "mp1", "mp2", "caf", "aifc", "webm", "mkv", "dsf", "dff", "dsdiff",
+    "mpc", "mpp", "mp+", "asf", "ape", "wv", "tta", "tak",
 ];
 
 /// 扫得到的歌本扩展名。
 pub const CUE_EXTENSION: &str = "cue";
 
 /// 引擎解不出声的扩展名。标签、时长、采样率都读得到，但没有解码器，入库后点播放只会报错。
-/// WMA 没有任何路线；`tak` 需要用户安装 `capstan-plugin-tak` 解码插件，
+/// WMA 依赖 Windows Media Foundation；`tak` 需要用户安装 `capstan-plugin-tak` 解码插件，
 /// 未安装时置灰并给出引导文案，见 [`needs_decoder_plugin`]。
-pub const UNSUPPORTED_EXTENSIONS: &[&str] = &["wma", "tak"];
+pub const UNSUPPORTED_EXTENSIONS: &[&str] = &[
+    #[cfg(not(windows))]
+    "wma",
+    #[cfg(not(windows))]
+    "asf",
+    "tak",
+];
 
 /// 只有装上外部解码插件才可播的扩展名，以及引导文案里点名的解码器。
 const PLUGIN_DECODABLE: [(&str, &str); 1] = [("tak", "TAK")];
@@ -48,6 +55,8 @@ pub enum Signature {
     Opus,
     /// ASF 容器，WMA 各版本都在里面。
     Wma,
+    Dsd,
+    Musepack,
     /// True Audio（`TTA1`），内置纯 Rust 解码器。
     Tta,
     /// TAK（`tBaK`），需要 `capstan-plugin-tak` 外部解码插件。
@@ -61,6 +70,8 @@ impl Signature {
             Self::Ape => "APE",
             Self::WavPack => "WavPack",
             Self::Opus => "Opus",
+            Self::Dsd => "DSD",
+            Self::Musepack => "Musepack",
             Self::Wma => "WMA / ASF",
             Self::Tta => "TTA",
             Self::Tak => "TAK",
@@ -69,6 +80,13 @@ impl Signature {
 }
 
 pub fn signature_of(head: &[u8]) -> Option<Signature> {
+    if head.starts_with(b"DSD ") || (head.starts_with(b"FRM8") && head.get(12..16) == Some(b"DSD "))
+    {
+        return Some(Signature::Dsd);
+    }
+    if head.starts_with(b"MPCK") || head.starts_with(b"MP+") {
+        return Some(Signature::Musepack);
+    }
     if head.starts_with(b"MAC ") {
         return Some(Signature::Ape);
     }
@@ -575,7 +593,11 @@ mod tests {
     fn the_unsupported_set_matches_what_the_engine_lacks() {
         assert_eq!(
             UNSUPPORTED_EXTENSIONS,
-            &["wma", "tak"],
+            if cfg!(windows) {
+                &["tak"][..]
+            } else {
+                &["wma", "asf", "tak"][..]
+            },
             "改这张表之前先确认解码链路（见 UNSUPPORTED_EXTENSIONS 的文档）。\
              新增解码器后要同时把它从这里去掉"
         );
@@ -589,7 +611,10 @@ mod tests {
         assert!(!is_audio_extension("wvc"));
         assert!(is_audio_extension("FLAC"));
         assert!(is_audio_extension("Wma"));
-        assert!(!is_decodable_extension("WMA"), "WMA 仍是唯一解不了的");
+        assert_eq!(is_decodable_extension("WMA"), cfg!(windows));
+        for ext in ["dsf", "dff", "dsdiff", "mpc", "mpp", "mp+"] {
+            assert!(is_audio_extension(ext) && is_decodable_extension(ext));
+        }
         assert!(is_decodable_extension("APE"));
         assert!(is_decodable_extension("Wv"));
         assert!(is_decodable_extension("Opus"));
@@ -614,6 +639,10 @@ mod tests {
             (b"MAC \x0a\x0b".to_vec(), Signature::Ape),
             (b"wvpk\x04\x05".to_vec(), Signature::WavPack),
             (ASF_HEADER_GUID.to_vec(), Signature::Wma),
+            (b"DSD ".to_vec(), Signature::Dsd),
+            (b"FRM812345678DSD ".to_vec(), Signature::Dsd),
+            (b"MPCK".to_vec(), Signature::Musepack),
+            (b"MP+".to_vec(), Signature::Musepack),
             (ogg_opus, Signature::Opus),
         ] {
             let read = &head[..head.len().min(SIGNATURE_PROBE_LEN)];

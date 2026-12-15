@@ -50,6 +50,10 @@ pub struct ExclusiveBackend {
     loss: Option<LostStream>,
     /// 需要上浮给音频线程的异步通知（中断、恢复与换段）。
     notices: VecDeque<BackendNotice>,
+    caps: Option<(String, capstan_audio::capabilities::Capabilities)>,
+    dsd_route: String,
+    dop_device: Option<String>,
+    dop: bool,
     volume: f32,
 }
 
@@ -97,6 +101,10 @@ impl ExclusiveBackend {
             preferred: None,
             loss: None,
             notices: VecDeque::new(),
+            caps: None,
+            dsd_route: String::new(),
+            dop_device: None,
+            dop: false,
             volume: 1.0,
         };
 
@@ -135,10 +143,20 @@ impl ExclusiveBackend {
 
     /// 让渲染线程协商一次。`preferred` 是声源口径，设备能接受就是位完美直出。
     fn configure(&mut self, device: Option<String>, preferred: Option<(u32, u16)>) -> Result<()> {
+        self.configure_mode(device, preferred, false)
+    }
+
+    fn configure_mode(
+        &mut self,
+        device: Option<String>,
+        preferred: Option<(u32, u16)>,
+        dop: bool,
+    ) -> Result<()> {
         self.configure_seq = self.configure_seq.wrapping_add(1);
         let request_id = self.configure_seq;
         self.commands
             .send(RenderCommand::Configure {
+                dop,
                 request_id,
                 device,
                 preferred,
@@ -168,6 +186,24 @@ impl ExclusiveBackend {
                         format.channels,
                         format.describe()
                     );
+                    if dop
+                        && (preferred != Some((format.sample_rate, format.channels))
+                            || format.channels != 2
+                            || !matches!(
+                                format.samples,
+                                capstan_audio_simd::PcmFormat::I24
+                                    | capstan_audio_simd::PcmFormat::I32
+                            )
+                            || device_endpoint.is_empty()
+                            || self.dop_device.as_deref().map(endpoint_of)
+                                != Some(device_endpoint.as_str()))
+                    {
+                        self.stream_alive = false;
+                        return Err(ExclusiveError::Unsupported(
+                            "DoP format or endpoint mismatch".into(),
+                        ));
+                    }
+                    self.dop = dop;
                     self.format = Some(format);
                     self.device_name = device_name;
                     self.opened_endpoint = Some(device_endpoint);
@@ -199,7 +235,8 @@ impl ExclusiveBackend {
 
     /// 保证当前流的口径能接下这一首。现成口径就能位完美直出时不动设备，重开流要几百毫秒。
     fn ensure_format(&mut self, preferred: (u32, u16)) -> Result<()> {
-        if self.stream_alive
+        if !self.dop
+            && self.stream_alive
             && self
                 .format
                 .is_some_and(|format| format.is_bit_perfect_for(preferred.0, preferred.1))
@@ -235,7 +272,121 @@ impl ExclusiveBackend {
         start: Duration,
         autoplay: bool,
     ) -> Result<Duration> {
+        let rate = decoder.dsd_rate();
+        self.dsd_route.clear();
+        if rate.is_some() && decoder.channels() == 2 {
+            let id = self
+                .device_id
+                .clone()
+                .or_else(capstan_audio::device::default_device_id);
+            if let Some(id) = id
+                && self.caps.as_ref().is_none_or(|(key, _)| key != &id)
+            {
+                self.caps = capstan_audio::capabilities::probe(&id).map(|caps| (id, caps));
+            }
+        }
+        if self.dop_requested()
+            && rate.is_some_and(|hz| {
+                self.caps
+                    .as_ref()
+                    .is_none_or(|(_, caps)| caps.carrier(hz / 16))
+            })
+            && let Ok(source) = capstan_audio::decode::DopSource::open(path, start)
+        {
+            let target = (source.rate(), 2);
+            let ready = self.dop
+                && self.preferred == Some(target)
+                && self.stream_is_on(self.device_id.as_deref());
+            if ready
+                || self
+                    .configure_mode(self.device_id.clone(), Some(target), true)
+                    .inspect_err(|e| log::warn!("DoP unavailable, using PCM: {e}"))
+                    .is_ok()
+            {
+                self.dsd_route = format!(
+                    "DSD{} ({} Hz) → ",
+                    target.0 * 16
+                        / if target.0.is_multiple_of(44100) {
+                            44100
+                        } else {
+                            48000
+                        },
+                    target.0 * 16
+                );
+                self.preferred = Some(target);
+                self.loss = None;
+                let commands = &self.commands;
+                let shared = &self.shared;
+                let duration = self
+                    .pipeline
+                    .rebuild_dop(source, path, start, autoplay, || {
+                        let _ = commands.send(RenderCommand::Flush {
+                            epoch: shared.begin_flush(),
+                        });
+                    })?;
+                let _ = commands.send(if autoplay {
+                    RenderCommand::Start
+                } else {
+                    RenderCommand::Pause
+                });
+                return Ok(duration);
+            }
+        }
+        if let Some(rate) = rate {
+            let mut source = (rate / 32).max(decoder.sample_rate());
+            while source > 768000 {
+                source /= 2;
+            }
+            let stereo = decoder.channels() == 2;
+            let caps = self.caps.as_ref().map(|(_, c)| c).filter(|_| stereo);
+            let target = caps.map_or(source, |c| c.pcm_target(source));
+            let reason = if !stereo {
+                "仅双声道支持 DoP".to_owned()
+            } else if caps.is_some_and(|c| !c.carrier(rate / 16)) {
+                format!("设备缺少 {} Hz 的 DoP 整数载波", rate / 16)
+            } else if self.dop_requested() {
+                format!("DoP {} Hz 独占协商失败", rate / 16)
+            } else {
+                "未启用 DoP".to_owned()
+            };
+            let preferred = (target, decoder.channels());
+            self.ensure_format(preferred)?;
+            self.preferred = Some(preferred);
+            let actual = self.output_format()?.sample_rate;
+            while source > actual && source > 96000 {
+                source /= 2;
+            }
+            let (decoder, prefilled) = if decoder.sample_rate() == source {
+                (decoder, prefilled)
+            } else {
+                (TrackDecoder::open_dsd_pcm(path, source)?, false)
+            };
+            let via = if actual == decoder.sample_rate() {
+                String::new()
+            } else {
+                format!("PCM {} Hz → ", decoder.sample_rate())
+            };
+            self.dsd_route = format!(
+                "{reason} · DSD{} ({} Hz) → {via}PCM ",
+                rate / if rate.is_multiple_of(44100) {
+                    44100
+                } else {
+                    48000
+                },
+                rate
+            );
+            return self.rebuild_with_next(decoder, prefilled, path, start, autoplay, None, None);
+        }
+        if self.dop || !self.stream_alive {
+            let preferred = (decoder.sample_rate(), decoder.channels());
+            self.ensure_format(preferred)?;
+            self.preferred = Some(preferred);
+        }
         self.rebuild_with_next(decoder, prefilled, path, start, autoplay, None, None)
+    }
+
+    fn dop_requested(&self) -> bool {
+        self.dop_device.is_some() && self.dop_device == self.device_id
     }
 
     fn rebuild_with_next(
@@ -301,6 +452,7 @@ impl ExclusiveBackend {
     }
 
     fn note_lost(&mut self, message: String) {
+        self.caps = None;
         self.stream_alive = false;
         if let Some(loss) = self.loss.as_mut() {
             loss.message = message;
@@ -366,8 +518,10 @@ impl ExclusiveBackend {
         let position = if ended { current.base } else { self.position() };
         let playing = autoplay.unwrap_or(current.playing && !ended);
 
-        self.configure(self.device_id.clone(), preferred)?;
         let decoder = TrackDecoder::open(&path)?;
+        if !self.dop {
+            self.configure(self.device_id.clone(), preferred)?;
+        }
         self.rebuild(decoder, false, &path, position, playing)?;
         Ok(())
     }
@@ -381,8 +535,10 @@ impl ExclusiveBackend {
         autoplay: bool,
     ) -> std::result::Result<Duration, AudioError> {
         let preferred = (decoder.sample_rate(), decoder.channels());
-        self.preferred = Some(preferred);
-        self.ensure_format(preferred).map_err(AudioError::from)?;
+        if decoder.dsd_rate().is_none() {
+            self.preferred = Some(preferred);
+            self.ensure_format(preferred).map_err(AudioError::from)?;
+        }
         self.rebuild(decoder, prefilled, path, start, autoplay)
             .map_err(AudioError::from)
     }
@@ -392,6 +548,16 @@ impl ExclusiveBackend {
 fn retry_delay(attempts: u32) -> Duration {
     let factor = 1u32 << attempts.min(4);
     (RETRY_INITIAL * factor).min(RETRY_MAX)
+}
+
+fn is_dsd_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["dsf", "dff", "dsdiff"]
+                .iter()
+                .any(|x| ext.eq_ignore_ascii_case(x))
+        })
 }
 
 impl AudioBackend for ExclusiveBackend {
@@ -426,6 +592,7 @@ impl AudioBackend for ExclusiveBackend {
         let Ok(format) = self.output_format() else {
             return Ok(());
         };
+        let next = next.filter(|item| !self.dop_requested() || !is_dsd_path(&item.path));
         let written = self.shared.played_samples();
         let finished = self.shared.is_finished();
         self.pipeline.set_next(
@@ -452,6 +619,10 @@ impl AudioBackend for ExclusiveBackend {
         match prepared {
             Some(p) => {
                 let (next, segment) = p.split();
+                if self.dop_requested() && is_dsd_path(&next.path) {
+                    self.pipeline.clear_next();
+                    return Ok(());
+                }
                 self.pipeline.set_next(
                     format,
                     after,
@@ -481,6 +652,7 @@ impl AudioBackend for ExclusiveBackend {
         to: &Path,
         plan: &MixPlan,
     ) -> std::result::Result<Duration, AudioError> {
+        self.dsd_route.clear();
         let from_decoder = TrackDecoder::open(from)?;
         let preferred = (from_decoder.sample_rate(), from_decoder.channels());
         self.preferred = Some(preferred);
@@ -508,6 +680,7 @@ impl AudioBackend for ExclusiveBackend {
         to: PreparedTrack,
         plan: &MixPlan,
     ) -> std::result::Result<Duration, AudioError> {
+        self.dsd_route.clear();
         let preferred = (from.decoder.sample_rate(), from.decoder.channels());
         self.preferred = Some(preferred);
         self.ensure_format(preferred).map_err(AudioError::from)?;
@@ -534,11 +707,32 @@ impl AudioBackend for ExclusiveBackend {
         .map_err(AudioError::from)
     }
 
+    fn set_dop_device(&mut self, device: Option<String>) -> std::result::Result<(), AudioError> {
+        if self.dop_device == device {
+            return Ok(());
+        }
+        self.dop_device = device;
+        if let Some(current) = self.pipeline.current()
+            && !self.pipeline.is_stopped()
+            && (self.dop
+                || (self.dop_requested()
+                    && current.track_id.is_none()
+                    && is_dsd_path(&current.path)))
+        {
+            let (path, playing) = (current.path.clone(), current.playing);
+            let decoder = TrackDecoder::open(&path)?;
+            self.load_decoder(decoder, false, &path, self.position(), playing)?;
+        }
+        Ok(())
+    }
     fn set_auto_mix(&mut self, enabled: bool) {
         if self.pipeline.auto_mix() == enabled {
             return;
         }
         self.pipeline.set_auto_mix_flag(enabled);
+        if self.dop {
+            return;
+        }
         if !enabled {
             self.pipeline.clear_next();
             return;
@@ -669,6 +863,14 @@ impl AudioBackend for ExclusiveBackend {
         self.drain_responses();
         let written = self.shared.played_samples();
         self.pipeline.advance_if_needed(written, &mut self.notices);
+        if !self.dsd_route.is_empty()
+            && self
+                .pipeline
+                .current()
+                .is_some_and(|t| !is_dsd_path(&t.path))
+        {
+            self.dsd_route.clear();
+        }
 
         if let Some(loss) = self.loss.as_mut()
             && !loss.reported
@@ -752,7 +954,9 @@ impl AudioBackend for ExclusiveBackend {
     fn describe_output(&self) -> String {
         match self.format {
             Some(format) => format!(
-                "{} Hz / {} 声道 / {}",
+                "{}{}{} Hz / {} 声道 / {}",
+                self.dsd_route,
+                if self.dop { "DoP / " } else { "" },
                 format.sample_rate,
                 format.channels,
                 format.describe()

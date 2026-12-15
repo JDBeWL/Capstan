@@ -45,6 +45,7 @@ pub struct ExclusiveStream {
     pub client: AudioClient,
     buffer_frames: usize,
     silence: Vec<u8>,
+    dop: bool,
     pub render: AudioRenderClient,
     pub event: Handle,
     pub format: ExclusiveFormat,
@@ -56,19 +57,21 @@ pub struct ExclusiveStream {
 
 /// 渲染线程的开流工厂。拿到渲染线程上调用，保证 COM 对象只在创建它的线程里使用。
 pub(crate) type OpenStream =
-    Box<dyn FnMut(Option<&str>, Option<(u32, u16)>) -> Result<Box<dyn RenderStream>> + Send>;
+    Box<dyn FnMut(Option<&str>, Option<(u32, u16)>, bool) -> Result<Box<dyn RenderStream>> + Send>;
 
 pub(crate) fn open_stream(
     device: Option<&str>,
     preferred: Option<(u32, u16)>,
+    dop: bool,
 ) -> Result<Box<dyn RenderStream>> {
-    ExclusiveStream::open(device, preferred).map(|stream| Box::new(stream) as Box<dyn RenderStream>)
+    ExclusiveStream::open(device, preferred, dop)
+        .map(|stream| Box::new(stream) as Box<dyn RenderStream>)
 }
 
 impl ExclusiveStream {
     /// 打开独占流。`device_id` 是 `capstan_audio` 那套 `host:endpoint` 形式的稳定标识，
     /// `None` 表示系统默认设备；`preferred` 是声源的口径。
-    pub fn open(device_id: Option<&str>, preferred: Option<(u32, u16)>) -> Result<Self> {
+    pub fn open(device_id: Option<&str>, preferred: Option<(u32, u16)>, dop: bool) -> Result<Self> {
         // COM 必须先在这个线程上初始化成 MTA，否则后面每个调用都会失败。
         if !initialize_mta().is_ok() {
             log::warn!("独占输出：COM 初始化失败，继续尝试");
@@ -78,6 +81,14 @@ impl ExclusiveStream {
             .map_err(|err| ExclusiveError::Initialize(format!("创建设备枚举器失败：{err:?}")))?;
         let (device, device_name, device_endpoint) = find_device(&enumerator, device_id)?;
 
+        if dop
+            && !device_id
+                .is_some_and(|id| !device_endpoint.is_empty() && endpoint_of(id) == device_endpoint)
+        {
+            return Err(ExclusiveError::Unsupported(
+                "DoP endpoint unavailable".into(),
+            ));
+        }
         let mut client = device
             .get_iaudioclient()
             .map_err(|err| ExclusiveError::Initialize(format!("取音频客户端失败：{err:?}")))?;
@@ -100,7 +111,13 @@ impl ExclusiveStream {
                 break;
             }
 
+            if dop && preferred != Some((rate, channels)) {
+                break;
+            }
             for (bits, valid, sample_type) in BIT_DEPTHS {
+                if dop && (sample_type != SampleType::Int || valid < 24) {
+                    continue;
+                }
                 let requested = wave_format(bits, valid, sample_type, rate, channels);
                 // `is_supported_exclusive_with_quirks` 会连通道掩码的变体一起试，
                 // 返回设备真正接受的那一份（可能与我们请求的不完全一样）
@@ -111,6 +128,12 @@ impl ExclusiveStream {
                     continue;
                 };
 
+                if dop
+                    && (!format.is_bit_perfect_for(rate, 2)
+                        || !matches!(format.samples, PcmFormat::I24 | PcmFormat::I32))
+                {
+                    continue;
+                }
                 match initialize(&device, &accepted, default_period.max(min_period)) {
                     Ok(client) => {
                         let buffer_frames = client.get_buffer_size().map_err(|err| {
@@ -129,10 +152,15 @@ impl ExclusiveStream {
                             format.channels,
                             format.describe()
                         );
+                        let mut silence = vec![0; buffer_frames * usize::from(format.block_align)];
+                        if dop {
+                            crate::render::pack_dop(&mut silence, format.samples, &[], &mut 0x05);
+                        }
                         return Ok(Self {
                             client,
                             buffer_frames,
-                            silence: vec![0; buffer_frames * usize::from(format.block_align)],
+                            silence,
+                            dop,
                             render,
                             event,
                             format,
@@ -179,7 +207,7 @@ impl RenderStream for ExclusiveStream {
         let mut flags = BufferFlags::none();
         flags.silent = true;
         self.render
-            .write_to_device(&self.silence, Some(flags))
+            .write_to_device(&self.silence, (!self.dop).then_some(flags))
             .map_err(|err| ExclusiveError::Initialize(format!("预填独占缓冲失败：{err:?}")))?;
         self.client
             .start_stream()

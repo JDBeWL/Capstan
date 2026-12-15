@@ -36,6 +36,26 @@ pub fn read_track_in(path: &Path, folder: &FolderContext<'_>) -> Result<Track> {
     // lofty 不认识 TTA 与 TAK。这两个容器的头与标签由本 crate 直接读，
     // 既避免扫描时把整份文件交给通用探测，也让「插件未装也能入库」成立。
     match extension_of(path).as_deref() {
+        Some("wma" | "asf") => {
+            let mut track = infer(path, folder);
+            if let Some(meta) = crate::asf::read(path) {
+                track.audio = meta.info;
+                track.duration = meta.duration;
+                apply_lite_tag(&mut track, &meta.tag);
+            }
+            track.external_cover = external_cover_for(path, false);
+            return Ok(track);
+        }
+        // DSF 交由 lofty 读取，保留内嵌 ID3 标签和封面。
+        Some("dff" | "dsdiff") => {
+            let mut track = infer(path, folder);
+            if let Some((audio, duration)) = dsd_info(path) {
+                track.audio = audio;
+                track.duration = Some(duration);
+            }
+            track.external_cover = external_cover_for(path, false);
+            return Ok(track);
+        }
         Some("tta") => return Ok(read_tta_track(path, folder)),
         Some("tak") => return Ok(read_tak_track(path, folder)),
         _ => {}
@@ -203,6 +223,25 @@ fn external_cover_for_cue(
     cover_scan::detect_for(dir, &stems)
 }
 
+fn dsd_info(path: &Path) -> Option<(AudioInfo, Duration)> {
+    let file = std::fs::File::open(path).ok()?;
+    let bytes = file.metadata().ok()?.len();
+    let reader = dsd_file::DsdReader::new(std::io::BufReader::new(file)).ok()?;
+    let rate = reader.sample_rate();
+    let secs = reader.sample_count() as f64 / f64::from(rate);
+    let duration = Duration::try_from_secs_f64(secs)
+        .ok()
+        .filter(|d| !d.is_zero())?;
+    Some((
+        AudioInfo {
+            sample_rate: Some(rate),
+            bit_depth: Some(1),
+            bitrate: Some((bytes as f64 * 8.0 / secs / 1000.0).round() as u32),
+        },
+        duration,
+    ))
+}
+
 fn read_tta_track(path: &Path, folder: &FolderContext<'_>) -> Track {
     let mut track = infer(path, folder);
     let Ok(meta) = tta_meta::read_meta(path) else {
@@ -301,6 +340,8 @@ const fn u16_to_u8(value: u16) -> Option<u8> {
 #[must_use]
 pub fn probe_audio_info(path: &Path) -> AudioInfo {
     match extension_of(path).as_deref() {
+        Some("wma" | "asf") => crate::asf::read(path).map_or_default(|meta| meta.info),
+        Some("dsf" | "dff" | "dsdiff") => dsd_info(path).map_or_default(|info| info.0),
         Some("tta") => tta_meta::read_meta(path).map_or_default(|meta| AudioInfo {
             sample_rate: Some(meta.info.sample_rate).filter(|rate| *rate > 0),
             bit_depth: u16_to_u8(meta.info.bit_depth),
@@ -330,6 +371,8 @@ pub fn probe_audio_info(path: &Path) -> AudioInfo {
 #[must_use]
 pub fn probe_duration(path: &Path) -> Option<Duration> {
     match extension_of(path).as_deref() {
+        Some("wma" | "asf") => crate::asf::read(path).and_then(|meta| meta.duration),
+        Some("dsf" | "dff" | "dsdiff") => dsd_info(path).map(|info| info.1),
         Some("tta") => tta_meta::read_meta(path)
             .ok()
             .and_then(|meta| meta.info.duration()),
@@ -427,6 +470,16 @@ struct AudioHead {
 
 fn probe_audio_head(path: &Path) -> AudioHead {
     match extension_of(path).as_deref() {
+        Some("wma" | "asf") => crate::asf::read(path).map_or_default(|meta| AudioHead {
+            duration: meta.duration,
+            info: meta.info,
+            has_cover: false,
+        }),
+        Some("dff" | "dsdiff") => dsd_info(path).map_or_default(|(info, duration)| AudioHead {
+            duration: Some(duration),
+            info,
+            has_cover: false,
+        }),
         Some("tta") => tta_meta::read_meta(path).map_or_default(|meta| AudioHead {
             duration: meta.info.duration(),
             info: AudioInfo {

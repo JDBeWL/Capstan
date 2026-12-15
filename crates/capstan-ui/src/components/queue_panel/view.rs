@@ -203,18 +203,14 @@ impl Render for QueuePanel {
             .into_any_element()
         };
 
+        // 面板宽度与背景由外层卡片容器提供。此处不铺直角底色，也不写死宽度，
+        // 避免遮盖外层圆角卡片的四角或在 1px 边框内侧横向溢出。
         div()
-            .flex_none()
-            .w(px(theme::RIGHT_PANEL_W))
-            // 只写 `w()` 压不住内容。flex 默认 `min-width: auto`，长标题会把面板撑宽，
-            // 需要 `min_w` 与 `max_w` 共同约束。
-            .min_w(px(theme::RIGHT_PANEL_W))
-            .max_w(px(theme::RIGHT_PANEL_W))
+            .size_full()
+            .min_w_0()
             .overflow_hidden()
-            .h_full()
             .flex()
             .flex_col()
-            .bg(theme::panel())
             .child(header)
             .child(summary)
             .child(
