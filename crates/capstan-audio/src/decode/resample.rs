@@ -18,7 +18,7 @@ use crate::error::{AudioError, Result};
 use crate::stream::{ChannelCount, PcmStream, SampleRate};
 
 /// 滤波器长度，256 是 rubato 建议的起点。
-const SINC_LEN: usize = 256;
+pub(super) const SINC_LEN: usize = 256;
 /// 保留到奈奎斯特的 92.5%，给抗镜像留一点过渡带。
 const CUTOFF: f32 = 0.925;
 /// 插值中间点数量，128 是常用档。
@@ -93,7 +93,8 @@ pub struct RubatoResampleSource<S> {
     /// 释放时会被取走归还缓存，因此用 `Option` 包一层。
     resampler: Option<Async<f32>>,
     feed: Feed,
-    ratio: f64,
+    /// 尚未丢弃的滤波器起始延迟，按输出帧计，不计入 `out_frames`。
+    trim_left: usize,
     input: Vec<f32>,
     output: Vec<f32>,
     position: usize,
@@ -102,6 +103,7 @@ pub struct RubatoResampleSource<S> {
     fed_frames: usize,
     /// 源读完后按比例算出的目标总帧数；达到即截止，补齐的静音不计入时长。
     total_frames: Option<usize>,
+    first_frame: usize,
     out_frames: usize,
     /// 源读完后仍需供给的静音块数，由重采样器的延迟算出。
     flush_chunks: usize,
@@ -139,6 +141,9 @@ impl<S: PcmStream> RubatoResampleSource<S> {
         };
 
         let output_frames = resampler.output_frames_max();
+        // rubato 5 的固定输入 sinc 在计算第一个点之前先推进一次相位。
+        // 用最近的输出帧对齐滤波核中心，避免整数倍降采样时切掉第一帧。
+        let trim_left = ((SINC_LEN as f64 * 0.5 * ratio).round() as usize).saturating_sub(1);
         let flush_chunks = {
             let latency_frames = (resampler.output_delay() as f64 / ratio).ceil() as usize;
             latency_frames.div_ceil(frames_per_chunk) + 1
@@ -152,24 +157,33 @@ impl<S: PcmStream> RubatoResampleSource<S> {
             key,
             resampler: Some(resampler),
             feed: Feed::Data,
-            ratio,
+            trim_left,
             input: vec![0.0; frames_per_chunk * channels],
             output: vec![0.0; output_frames * channels],
             position: 0,
             produced: 0,
             fed_frames: 0,
             total_frames: None,
+            first_frame: 0,
             out_frames: 0,
             flush_chunks,
         })
+    }
+
+    pub(crate) fn with_window(mut self, window: Option<std::ops::Range<usize>>) -> Self {
+        if let Some(frames) = window {
+            self.first_frame = frames.start;
+            self.total_frames = Some(frames.end);
+        }
+        self
     }
 
     fn samples_per_chunk(&self) -> usize {
         self.frames_per_chunk * self.channels
     }
 
-    /// 写入一块，返回本轮产出的样本数；`None` 表示源与滤波器均已耗尽。
-    fn pump(&mut self) -> Option<usize> {
+    /// 写入一块。position..produced 只包含去掉首延迟和尾填充后的有效样本。
+    fn pump(&mut self) -> Option<()> {
         let want = self.samples_per_chunk();
         self.input.resize(want, 0.0);
 
@@ -190,7 +204,11 @@ impl<S: PcmStream> RubatoResampleSource<S> {
                 self.fed_frames += filled / self.channels;
 
                 if short {
-                    self.total_frames = Some((self.fed_frames as f64 * self.ratio).ceil() as usize);
+                    let total = (self.fed_frames as u128 * u128::from(self.key.target_rate))
+                        .div_ceil(u128::from(self.key.source_rate));
+                    let total = usize::try_from(total).unwrap_or(usize::MAX);
+                    self.total_frames =
+                        Some(self.total_frames.map_or(total, |limit| limit.min(total)));
                     self.input[filled..want].fill(0.0);
                     self.feed = Feed::Drain(self.flush_chunks);
                 }
@@ -216,19 +234,23 @@ impl<S: PcmStream> RubatoResampleSource<S> {
             .process_into_buffer(&input, &mut output, None)
             .ok()?;
 
-        let produced = match self.total_frames {
-            Some(total) => {
-                let left = total.saturating_sub(self.out_frames).min(written);
-                if left == 0 {
-                    self.feed = Feed::Done;
-                    return None;
-                }
-                left
-            }
-            None => written,
-        };
+        let skip = self.trim_left.min(written);
+        self.trim_left -= skip;
+        let available = written - skip;
+        let produced = self.total_frames.map_or(available, |total| {
+            total.saturating_sub(self.out_frames).min(available)
+        });
+        let lead = self
+            .first_frame
+            .saturating_sub(self.out_frames)
+            .min(produced);
         self.out_frames += produced;
-        Some(produced * self.channels)
+        self.position = (skip + lead) * self.channels;
+        self.produced = (skip + produced) * self.channels;
+        if self.total_frames == Some(self.out_frames) {
+            self.feed = Feed::Done;
+        }
+        Some(())
     }
 }
 
@@ -252,8 +274,7 @@ impl<S: PcmStream> Iterator for RubatoResampleSource<S> {
                 return Some(sample);
             }
 
-            self.produced = self.pump()?;
-            self.position = 0;
+            self.pump()?;
         }
     }
 }
@@ -282,11 +303,9 @@ impl<S: PcmStream> PcmStream for RubatoResampleSource<S> {
                 written += take;
                 continue;
             }
-            let Some(produced) = self.pump() else {
+            if self.pump().is_none() {
                 break;
-            };
-            self.produced = produced;
-            self.position = 0;
+            }
         }
         written
     }
@@ -346,6 +365,41 @@ mod tests {
         fn total_duration(&self) -> Option<Duration> {
             None
         }
+    }
+
+    #[test]
+    fn resampling_preserves_both_ends_and_the_exact_frame_count() {
+        use crate::MemPcmStream;
+        for (from, to) in [(44_100, 48_000), (48_000, 44_100), (96_000, 48_000)] {
+            for len in [64, 1024, from as usize] {
+                let mut pcm = vec![0.0; len * 2];
+                pcm[16 * 2] = 1.0;
+                pcm[(len - 16) * 2 + 1] = 1.0;
+                let source = MemPcmStream::new(channel_count(2), sample_rate(from), pcm);
+                let mut stream = RubatoResampleSource::new(source, sample_rate(to)).unwrap();
+                let mut out = vec![0.0; len * 4];
+                let n = stream.read_interleaved(&mut out);
+                assert_eq!(n, 2 * (len * to as usize).div_ceil(from as usize));
+                assert_eq!(stream.next(), None);
+                for (channel, pos) in [16, len - 16].into_iter().enumerate() {
+                    let at = pos * to as usize / from as usize;
+                    assert!(
+                        (at - 1..=at + 1).any(|i| out[i * 2 + channel].abs() > 0.25),
+                        "{from} -> {to}, {len} frames, impulse {pos}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integer_downsampling_keeps_the_first_impulse() {
+        let mut pcm = vec![0.0; 4096];
+        pcm[0] = 1.0;
+        let input = crate::MemPcmStream::new(channel_count(1), sample_rate(96_000), pcm);
+        let mut stream = RubatoResampleSource::new(input, sample_rate(48_000)).unwrap();
+        assert!(stream.next().unwrap() > 0.4);
+        assert_eq!(stream.count(), 2047);
     }
 
     #[test]

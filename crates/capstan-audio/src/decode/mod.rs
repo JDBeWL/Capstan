@@ -13,6 +13,7 @@ mod fade;
 mod gapless;
 mod legacy;
 mod matroska;
+mod musepack;
 mod opus;
 mod resample;
 mod slice;

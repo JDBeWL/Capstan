@@ -120,6 +120,23 @@ impl Iterator for Dsd {
 }
 
 impl ExternalAudioSource for Dsd {
+    fn read_interleaved(&mut self, out: &mut [f32]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        if let Err(err) = self.fill() {
+            self.done = true;
+            log::warn!("{err}");
+            return 0;
+        }
+        let count = out.len().min(self.pcm.len() - self.pos);
+        for (sample, &value) in out[..count].iter_mut().zip(&self.pcm[self.pos..]) {
+            *sample = value as f32;
+        }
+        self.pos += count;
+        count
+    }
+
     fn dsd_rate(&self) -> Option<u32> {
         Some(self.filter.dsd_rate())
     }
@@ -320,6 +337,7 @@ mod tests {
             assert_eq!(d.total_duration(), Some(Duration::from_secs(1)));
             d.prefill().expect("预填");
             let pcm: Vec<_> = d.by_ref().collect();
+            crate::decode::track::assert_block_decode(&path, &pcm);
             assert_eq!(pcm.len(), 176400);
             assert!(pcm.iter().all(|x| x.is_finite()));
             assert!(pcm.iter().any(|x| x.abs() > 0.001));

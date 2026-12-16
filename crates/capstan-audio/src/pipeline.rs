@@ -344,6 +344,13 @@ impl MixPipeline {
             decoder.seek(start)?;
         }
         let source_rate = decoder.sample_rate();
+        let layout = decoder.layout();
+        let window = match &mut decoder {
+            TrackDecoder::Sliced(slice) if source_rate != format.sample_rate => {
+                slice.resample_window(format.sample_rate)
+            }
+            _ => None,
+        };
 
         let source = if prefilled {
             LockFreeSource::from_prefilled(decoder, WhenEmpty::Wait)?
@@ -354,16 +361,17 @@ impl MixPipeline {
         let resampled: Box<dyn PcmStream> = if source_rate == format.sample_rate {
             Box::new(source)
         } else {
-            Box::new(RubatoResampleSource::new(
-                source,
-                sample_rate(format.sample_rate),
-            )?)
+            Box::new(
+                RubatoResampleSource::new(source, sample_rate(format.sample_rate))?
+                    .with_window(window),
+            )
         };
 
-        let converted = ChannelConvertSource::new(
+        let converted = ChannelConvertSource::with_layout(
             resampled,
             channel_count(format.channels),
             LfeConfig::default(),
+            layout,
         );
         Ok((Box::new(converted), duration))
     }

@@ -258,6 +258,104 @@ fn seek_before_first_decode_is_deferred_not_an_error() {
 }
 
 #[test]
+fn failed_deferred_seek_is_not_a_successful_restart() {
+    let (_dir, path) = temp_wav("short.wav");
+    write_wav(&path, 44_100, 2, 44_100, |_, _| 0.5);
+    let mut decoder = SymphoniaDecoder::new(&path).unwrap();
+    decoder.seek(Duration::from_secs(2)).unwrap();
+    assert!(matches!(decoder.prefill(), Err(AudioError::Seek(_))));
+    assert_eq!(decoder.next(), None);
+    decoder.seek(Duration::from_millis(500)).unwrap();
+    decoder.prefill().unwrap();
+    assert_eq!(decoder.count(), 44_100);
+}
+
+#[test]
+fn adjacent_cue_slices_reproduce_the_entire_pcm() {
+    use capstan_audio::TrackRange;
+    use capstan_core::cd_frame_duration;
+
+    let (_dir, path) = temp_wav("disc.wav");
+    for rate in [44_100, 48_000] {
+        write_wav(&path, rate, 2, 3 * rate as usize, |i, _| {
+            (i % 251) as f32 / 251.0
+        });
+        let reference: Vec<_> = TrackDecoder::open(&path).unwrap().collect();
+        let mut joined = Vec::new();
+        for (a, b) in [(0, 76), (76, 152), (152, 225)] {
+            let range = TrackRange::new(cd_frame_duration(a), Some(cd_frame_duration(b)));
+            let mut part = TrackDecoder::open_slice(&path, range).unwrap();
+            part.prefill().unwrap();
+            joined.extend(part.by_ref());
+            assert_eq!(joined.len() as u64, b * u64::from(rate) * 2 / 75);
+            part.seek(cd_frame_duration(1)).unwrap();
+            let first = (a + 1) as usize * rate as usize * 2 / 75;
+            assert!(part.eq(reference[first..joined.len()].iter().copied()));
+        }
+        assert_eq!(joined, reference);
+    }
+}
+
+#[test]
+fn resampled_cue_rounding_is_shared_by_adjacent_slices() {
+    use capstan_audio::{MixPipeline, OutputFormat, TrackRange};
+    use capstan_core::cd_frame_duration;
+    let (_dir, path) = temp_wav("rounding.wav");
+    write_wav(&path, 44_100, 2, 88_200, |_, _| 0.25);
+    let frames: usize = [(0, 76), (76, 150)]
+        .into_iter()
+        .map(|(a, b)| {
+            let range = TrackRange::new(cd_frame_duration(a), Some(cd_frame_duration(b)));
+            let decoder = TrackDecoder::open_slice(&path, range).unwrap();
+            let (src, _) = MixPipeline::build_segment(
+                OutputFormat::new(32_000, 2),
+                decoder,
+                Duration::ZERO,
+                false,
+            )
+            .unwrap();
+            src.count() / 2
+        })
+        .sum();
+    assert_eq!(frames, 64_000);
+}
+
+#[test]
+fn resampled_cue_slices_preserve_the_waveform_across_the_cut() {
+    use capstan_audio::{MixPipeline, OutputFormat, TrackRange};
+    use capstan_core::cd_frame_duration;
+    let (_dir, path) = temp_wav("live.wav");
+    for (from, to) in [(44_100, 48_000), (48_000, 44_100)] {
+        write_wav(&path, from, 2, 2 * from as usize, |i, ch| {
+            (i as f32 * 0.27 + ch as f32).cos() * 0.6
+        });
+        let render = |a, b| {
+            let range = TrackRange::new(cd_frame_duration(a), Some(cd_frame_duration(b)));
+            let mut decoder = TrackDecoder::open_slice(&path, range).unwrap();
+            decoder.prefill().unwrap();
+            let (mut src, _) =
+                MixPipeline::build_segment(OutputFormat::new(to, 2), decoder, Duration::ZERO, true)
+                    .unwrap();
+            let mut out = vec![0.0; 4 * to as usize + 4];
+            let n = src.read_interleaved(&mut out);
+            out.truncate(n);
+            out
+        };
+        let reference = render(0, 150);
+        let mut split = render(0, 76);
+        split.extend(render(76, 150));
+        assert_eq!(split.len(), 4 * to as usize);
+        assert_eq!(reference.len(), split.len());
+        let error = split
+            .iter()
+            .zip(reference)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(error < 1e-5, "{from} -> {to}, max deviation {error}");
+    }
+}
+
+#[test]
 fn seeking_past_the_end_does_not_panic() {
     let (_dir, path) = temp_wav("ramp.wav");
     write_wav(&path, 8_000, 2, 800, |_, _| 0.1);

@@ -1,4 +1,5 @@
-//! 将交错 f32 采样转换为小端 PCM。整数格式饱和并就近取偶。
+//! 解码后的 PCM 归一化、交错、软削波及独占输出的小端 PCM 转换。
+pub mod decode;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

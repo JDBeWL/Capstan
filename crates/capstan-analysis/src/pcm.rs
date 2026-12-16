@@ -46,20 +46,49 @@ pub fn stream_file(
     decoder.prefill()?;
     let sample_rate = decoder.sample_rate();
     let channels = decoder.channels().max(1);
-    stream_interleaved(sample_rate, channels, decoder, cancel, on_mono_22k)
+    stream_blocks(
+        sample_rate,
+        channels,
+        |out| decoder.read_interleaved(out),
+        cancel,
+        on_mono_22k,
+    )
 }
 
 /// 从任意交错 f32 迭代器流式产出 22.05 kHz 单声道块并计算响度。
 pub fn stream_interleaved<I>(
     sample_rate: u32,
     channels: u16,
-    mut samples: I,
+    samples: I,
     cancel: &Cancel,
-    mut on_mono_22k: impl FnMut(&[f32]),
+    on_mono_22k: impl FnMut(&[f32]),
 ) -> Result<StreamSummary>
 where
     I: Iterator<Item = f32>,
 {
+    let mut samples = samples.fuse();
+    stream_blocks(
+        sample_rate,
+        channels,
+        |out| {
+            for (i, sample) in out.iter_mut().enumerate() {
+                let Some(v) = samples.next() else { return i };
+                *sample = v;
+            }
+            out.len()
+        },
+        cancel,
+        on_mono_22k,
+    )
+}
+
+fn stream_blocks(
+    sample_rate: u32,
+    channels: u16,
+    mut read: impl FnMut(&mut [f32]) -> usize,
+    cancel: &Cancel,
+    mut on_mono_22k: impl FnMut(&[f32]),
+) -> Result<StreamSummary> {
     let ch = usize::from(channels.max(1));
     let inv_ch = 1.0 / ch as f32;
     let mut loudness = LoudnessMeter::new(sample_rate, channels);
@@ -70,7 +99,8 @@ where
         Some(MonoResampler::new(sample_rate, ANALYSIS_RATE)?)
     };
 
-    let mut frame_buf = vec![0.0_f32; ch];
+    let frames = DECODE_CHUNK_FRAMES.min((16_384 / ch).max(1));
+    let mut block = vec![0.0_f32; frames * ch];
     let mut mono_buf = Vec::with_capacity(DECODE_CHUNK_FRAMES);
     let mut total_frames: u64 = 0;
 
@@ -86,31 +116,26 @@ where
         }
         mono_buf.clear();
 
-        let mut eof = false;
-        for _ in 0..DECODE_CHUNK_FRAMES {
-            let mut sum = 0.0_f32;
-            let mut read = 0usize;
-            for slot in &mut frame_buf {
-                if let Some(sample) = samples.next() {
-                    // 32-bit float 解码可能产出 NaN 与 Inf；直接参与响度计与前缀和会把整段分析
-                    // 污染成非有限值。按静音处理，保证后续 clamp 与评分不会 panic。
-                    if sample.is_finite() {
-                        *slot = sample;
-                        sum += sample;
-                    } else {
-                        *slot = 0.0;
-                    }
-                    read += 1;
-                } else {
-                    eof = true;
-                    break;
-                }
-            }
-            if read < ch {
-                eof = true;
+        // 每个解码包可能在半帧处短读，先拼满一块，只有真正到 EOF 才丢弃残帧。
+        let mut filled = 0;
+        while filled < block.len() {
+            let n = read(&mut block[filled..]);
+            if n == 0 {
                 break;
             }
-            loudness.push_frame(&frame_buf);
+            filled += n;
+        }
+        for frame_buf in block[..filled].chunks_exact_mut(ch) {
+            let mut sum = 0.0_f32;
+            for slot in frame_buf.iter_mut() {
+                // 避免浮点音频中的 NaN 和 Inf 污染响度计与前缀和。
+                if slot.is_finite() {
+                    sum += *slot;
+                } else {
+                    *slot = 0.0;
+                }
+            }
+            loudness.push_frame(frame_buf);
             if ch >= 2 {
                 let mid = 0.5 * f64::from(frame_buf[0] + frame_buf[1]);
                 let side = 0.5 * f64::from(frame_buf[0] - frame_buf[1]);
@@ -135,7 +160,7 @@ where
             }
         }
 
-        if eof {
+        if filled < block.len() {
             break;
         }
     }
@@ -270,5 +295,45 @@ impl MonoResampler {
             .process_into_buffer(&input, &mut output, None)
             .map_err(|err| AnalysisError::Resampler(err.to_string()))?;
         Ok(written)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_boundaries_do_not_change_analysis() {
+        let cancel = Cancel::new();
+        let mut samples: Vec<_> = (0..48_001).map(|i| ((i as f32) * 0.05).sin()).collect();
+        samples[3] = f32::NAN;
+        samples[4097] = f32::INFINITY;
+        let mut reference = Vec::new();
+        let expected = stream_interleaved(48_000, 2, samples.iter().copied(), &cancel, |buf| {
+            reference.extend_from_slice(buf);
+        })
+        .unwrap();
+        for chunk in [1, 257, 4096, 8000] {
+            let mut src = samples.as_slice();
+            let mut mono = Vec::new();
+            let result = stream_blocks(
+                48_000,
+                2,
+                |out| {
+                    let n = src.len().min(chunk).min(out.len());
+                    out[..n].copy_from_slice(&src[..n]);
+                    src = &src[n..];
+                    n
+                },
+                &cancel,
+                |buf| mono.extend_from_slice(buf),
+            )
+            .unwrap();
+            assert_eq!(result.duration, 0.5);
+            assert_eq!(result.loudness_lufs, expected.loudness_lufs);
+            assert_eq!(result.center_ratio_100ms, expected.center_ratio_100ms);
+            assert_eq!(mono, reference);
+            assert!(mono.iter().all(|x| x.is_finite()));
+        }
     }
 }

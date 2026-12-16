@@ -35,7 +35,7 @@
 | `capstan-net-guard` | 出站 URL 门控、公网 DNS 复核、系统代理识别与总截止读取器 |
 | `capstan-audio` | 解码链、播放线程、共享输出、命令 / 事件通道、进度快照、无缝与混音推流 |
 | `capstan-wma` | Windows 本地 ASF 音频读取，隔离 COM 和 Media Foundation 调用 |
-| `capstan-audio-simd` | 采样转 PCM 的 AVX2 / SSE2 内核，标量兜底 |
+| `capstan-audio-simd` | PCM 归一化、声道交错、软削波和独占输出的格式转换，按平台使用 AVX2、SSE2、NEON 或标量实现 |
 | `capstan-audio-exclusive` | WASAPI 独占输出、格式协商、渲染线程与失联重建；非 Windows 平台提供显式不可用空实现 |
 | `capstan-analysis` | 离线 BPM / 节拍 / 乐句 / 能量 / 响度 / 调性分析、智能混排与自动混音规划 |
 | `capstan-lyrics` | 多源歌词搜索、匹配、罗马音与侧文件事务写入 |
@@ -105,6 +105,8 @@ Capstan 是单实例程序：同一数据目录只允许一个主进程。再次
 
 ```bash
 cargo doc --workspace --no-deps                    # 本地检查 Rustdoc
+cargo bench -p capstan-audio-simd --bench pcm -- decode  # 测量解码侧 PCM 转换与软削波
+cargo run --release -p capstan-audio --example decode_baseline -- "<音频文件>" 48000  # 至少 30 秒，无需声卡
 CAPSTAN_DEBUG_IMPORT="<path-to-file>" cargo run -p capstan-app   # 指定另一批测试素材
 CAPSTAN_LOG=debug cargo run -p capstan-app         # 调整日志级别（off/error/warn/info/debug/trace）
 ```

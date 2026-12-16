@@ -511,7 +511,7 @@ impl WavPackSource {
     /// 扫描块头链建索引，因此顺序播放从不付这份开销。
     #[allow(clippy::unnecessary_wraps)] // 签名对齐其它解码器，由 TrackDecoder 统一派发
     pub fn seek(&mut self, time: Duration) -> Result<()> {
-        let offset = (time.as_secs_f64() * f64::from(self.rate)) as u64;
+        let offset = super::samples_in(time, self.rate);
         let target = self
             .first_frame
             .saturating_add(offset.min(self.total_frames));
@@ -530,6 +530,26 @@ impl WavPackSource {
     }
 
     /// 解下一个块组。`false` 表示整首已经解完。
+    pub(super) fn read_chunk(&mut self, out: &mut [f32]) -> Result<usize> {
+        if !self.pump()? {
+            return Ok(0);
+        }
+        let n = out.len().min(self.frame.len() - self.pos);
+        let input = &self.frame[self.pos..self.pos + n];
+        match self.sample_format {
+            SampleFormat::Float => {
+                for (dst, &sample) in out[..n].iter_mut().zip(input) {
+                    *dst = f32::from_bits(sample.cast_unsigned());
+                }
+            }
+            SampleFormat::Int { scale } => {
+                capstan_audio_simd::decode::normalize_i32(input, &mut out[..n], scale.recip());
+            }
+        }
+        self.pos += n;
+        Ok(n)
+    }
+
     fn pump(&mut self) -> Result<bool> {
         if self.pos < self.frame.len() {
             return Ok(true);
@@ -760,6 +780,7 @@ mod tests {
         let bytes = std::fs::read(&path).expect("读回测试文件");
         let expected = oxideav_wavpack::decode_stream(&bytes).expect("整轨解码");
         let got: Vec<f32> = WavPackSource::new(&path).expect("打开").collect();
+        crate::decode::track::assert_block_decode(&path, &got);
         assert_eq!(got.len(), expected.len(), "样本数必须一致");
         for (index, (&got, &want)) in got.iter().zip(expected.iter()).enumerate() {
             let want = want as f32 / 32_768.0;

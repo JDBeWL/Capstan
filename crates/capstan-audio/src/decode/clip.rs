@@ -40,9 +40,7 @@ impl<S: PcmStream> PcmStream for SoftClip<S> {
 
     fn read_interleaved(&mut self, out: &mut [f32]) -> usize {
         let got = self.inner.read_interleaved(out);
-        for sample in &mut out[..got] {
-            *sample = dsp::soft_clip(*sample);
-        }
+        capstan_audio_simd::decode::soft_clip_in_place(&mut out[..got]);
         got
     }
 }

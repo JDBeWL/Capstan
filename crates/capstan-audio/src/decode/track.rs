@@ -35,6 +35,16 @@ pub enum TrackDecoder {
 }
 
 impl TrackDecoder {
+    pub(crate) fn layout(&self) -> super::dsp::ChannelLayout {
+        use super::dsp::ChannelLayout;
+        match self {
+            Self::Symphonia(d) => d.layout(),
+            Self::Sliced(d) => d.layout(),
+            Self::Opus(d) if d.channels() == 3 => ChannelLayout::Surround30,
+            _ => ChannelLayout::from_count(usize::from(self.channels())),
+        }
+    }
+
     pub fn dsd_rate(&self) -> Option<u32> {
         match self {
             Self::External(source) => source.dsd_rate(),
@@ -58,7 +68,7 @@ impl TrackDecoder {
             Some(Signature::Tta) => Ok(Self::Tta(TtaSource::new(path)?)),
             Some(Signature::Dsd) => Ok(Self::External(Box::new(super::dsd::Dsd::open(path)?))),
             Some(Signature::Musepack) => Ok(Self::External(Box::new(
-                super::legacy::Musepack::open(path)?,
+                super::musepack::Musepack::open(path)?,
             ))),
             #[cfg(windows)]
             Some(Signature::Wma) => Ok(Self::External(Box::new(super::legacy::Wma::open(path)?))),
@@ -257,6 +267,26 @@ impl TrackDecoder {
             Self::Sliced(d) => d.prefill(),
         }
     }
+
+    /// 读取一批交错采样。包边界可以短读，非空请求返回 0 表示结束。
+    pub fn read_interleaved(&mut self, out: &mut [f32]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        let result = match self {
+            Self::Symphonia(d) => return d.read_interleaved(out),
+            Self::Sliced(d) => return d.read_interleaved(out),
+            Self::Ape(d) => d.read_chunk(out),
+            Self::Opus(d) => d.read_chunk(out),
+            Self::WavPack(d) => d.read_chunk(out),
+            Self::Tta(d) => d.read_chunk(out),
+            Self::External(d) => return d.read_interleaved(out),
+        };
+        result.unwrap_or_else(|err| {
+            log::warn!("{} 解码中断：{err}", self.kind());
+            0
+        })
+    }
 }
 
 impl Iterator for TrackDecoder {
@@ -286,4 +316,23 @@ fn probe_head(path: &Path) -> Result<Vec<u8>> {
         .map_err(|err| AudioError::ReadPacket(err.to_string()))?;
     head.truncate(read);
     Ok(head)
+}
+
+#[cfg(test)]
+pub(super) fn assert_block_decode(path: &Path, reference: &[f32]) {
+    let mut decoder = TrackDecoder::open(path).unwrap();
+    decoder.prefill().unwrap();
+    assert_eq!(decoder.read_interleaved(&mut []), 0);
+    let mut offset = 0;
+    let mut block = [0.0; 257];
+    loop {
+        let n = decoder.read_interleaved(&mut block);
+        if n == 0 {
+            break;
+        }
+        assert_eq!(&block[..n], &reference[offset..offset + n]);
+        offset += n;
+    }
+    assert_eq!(offset, reference.len());
+    assert_eq!(decoder.next(), None);
 }

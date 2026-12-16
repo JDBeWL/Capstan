@@ -89,31 +89,42 @@ impl PluginExternalSource {
             }
         }
     }
+
+    fn ready(&mut self) -> bool {
+        if self.pos < self.buf.len() {
+            return true;
+        }
+        self.pull_chunk().unwrap_or_else(|error| {
+            log::warn!("插件解码器({}) 解码中断：{error}", self.kind);
+            false
+        })
+    }
 }
 
 impl Iterator for PluginExternalSource {
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if self.pos < self.buf.len() {
-                let sample = self.buf[self.pos];
-                self.pos += 1;
-                return Some(sample);
-            }
-            match self.pull_chunk() {
-                Ok(true) => {}
-                Ok(false) => return None,
-                Err(error) => {
-                    log::warn!("插件解码器({}) 解码中断：{error}", self.kind);
-                    return None;
-                }
-            }
+        if !self.ready() {
+            return None;
         }
+        let sample = self.buf[self.pos];
+        self.pos += 1;
+        Some(sample)
     }
 }
 
 impl ExternalAudioSource for PluginExternalSource {
+    fn read_interleaved(&mut self, out: &mut [f32]) -> usize {
+        if out.is_empty() || !self.ready() {
+            return 0;
+        }
+        let n = out.len().min(self.buf.len() - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        n
+    }
+
     fn kind(&self) -> &'static str {
         self.kind
     }
@@ -162,5 +173,51 @@ impl ExternalAudioSource for PluginExternalSource {
             return Err(AudioError::NoAudioData);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capstan_plugin_host::{CallError, PluginAudioStreamInfo, PluginDecodedChunk};
+
+    struct LastChunk(PluginAudioStreamInfo);
+
+    impl PluginAudioDecoder for LastChunk {
+        fn info(&self) -> &PluginAudioStreamInfo {
+            &self.0
+        }
+        fn decode(&mut self, _: u32) -> std::result::Result<PluginDecodedChunk, CallError> {
+            Ok(PluginDecodedChunk {
+                frames: 2,
+                interleaved_f32: vec![0.25, -0.25, 0.5, -0.5],
+                is_eof: true,
+            })
+        }
+        fn seek(&mut self, frame: u64) -> std::result::Result<u64, CallError> {
+            Ok(frame)
+        }
+        fn close(&mut self) {}
+    }
+
+    #[test]
+    fn final_pcm_block_is_drained_before_eof_and_reset_on_seek() {
+        let mut source = PluginExternalSource::new(Box::new(LastChunk(PluginAudioStreamInfo {
+            format: "tak".into(),
+            sample_rate: 44100,
+            channels: 2,
+            bit_depth: Some(16),
+            total_frames: Some(2),
+        })));
+        let mut block = [0.0; 4];
+        source.prefill().unwrap();
+        assert_eq!(source.next(), Some(0.25));
+        assert_eq!(source.read_interleaved(&mut block), 3);
+        assert_eq!(block, [-0.25, 0.5, -0.5, 0.0]);
+        assert_eq!(source.read_interleaved(&mut block), 0);
+        source.seek(Duration::ZERO).unwrap();
+        assert_eq!(source.read_interleaved(&mut block), 4);
+        assert_eq!(block, [0.25, -0.25, 0.5, -0.5]);
+        assert_eq!(source.next(), None);
     }
 }

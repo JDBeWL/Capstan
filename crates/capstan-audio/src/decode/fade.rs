@@ -117,8 +117,14 @@ impl<S: PcmStream> PcmStream for GainRamp<S> {
     fn read_interleaved(&mut self, out: &mut [f32]) -> usize {
         let got = self.inner.read_interleaved(out);
         let target = self.control.target();
-        // 已稳定在满增益时零开销直通，省去逐样本乘法与分支。
-        if self.gain == 1.0 && target == 1.0 && self.channel_index == 0 {
+        // 固定增益整块处理。即使满增益直通，也要记住末尾半帧的位置。
+        if self.gain == target {
+            if target != 1.0 {
+                for sample in &mut out[..got] {
+                    *sample *= target;
+                }
+            }
+            self.channel_index = (self.channel_index + got) % self.channels;
             return got;
         }
         for sample in &mut out[..got] {
@@ -182,6 +188,22 @@ mod tests {
         let control = Arc::new(GainControl::new());
         let source = GainRamp::new(Ramp(len), ramp, 1000, channels, Arc::clone(&control));
         (source, control)
+    }
+
+    #[test]
+    fn constant_gain_blocks_keep_partial_frame_phase_across_target_changes() {
+        let (mut source, control) = ramp(16, Duration::ZERO, 2);
+        let mut block = [0.0; 3];
+        assert_eq!(source.read_interleaved(&mut block), 3);
+        assert_eq!(block, [1.0; 3]);
+        control.set_target(0.5);
+        assert_eq!(source.read_interleaved(&mut block), 3);
+        assert_eq!(block, [1.0, 0.5, 0.5]);
+        assert_eq!(source.read_interleaved(&mut block), 3);
+        assert_eq!(block, [0.5; 3]);
+        control.set_target(0.0);
+        assert_eq!(source.next(), Some(0.5));
+        assert_eq!(source.next(), Some(0.0));
     }
 
     #[test]

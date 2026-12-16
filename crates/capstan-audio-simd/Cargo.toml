@@ -1,10 +1,10 @@
 [package]
 name = "capstan-audio-simd"
-version = "0.2.2"
+version = "0.3.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "PCM byte conversion for Capstan's exclusive output path, with AVX2, SSE2 and NEON kernels."
+description = "PCM conversion and processing for Capstan's decode and output paths."
 
 # 故意不写 `[lints] workspace = true`：workspace 里 `unsafe_code = "forbid"` 优先级最高，
 # 内层 `allow` 覆盖不掉它。需要 unsafe 的只有这个 crate，自带的 [lints] 就是隔离边界；

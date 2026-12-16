@@ -36,6 +36,15 @@ pub trait ExternalAudioSource: Iterator<Item = f32> + Send {
 
     /// 解出首批样本，让「文件根本打不开」在建链阶段暴露。
     fn prefill(&mut self) -> Result<()>;
+
+    /// 可由具备内部 PCM 缓冲的解码器覆盖。
+    fn read_interleaved(&mut self, out: &mut [f32]) -> usize {
+        for (i, sample) in out.iter_mut().enumerate() {
+            let Some(value) = self.next() else { return i };
+            *sample = value;
+        }
+        out.len()
+    }
 }
 
 /// 插件解码器工厂。返回 `None` 表示没有匹配该格式的插件；

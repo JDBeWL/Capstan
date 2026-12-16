@@ -10,6 +10,7 @@ pub(crate) enum Role {
     Lfe,
     Bl,
     Br,
+    Bc,
     Sl,
     Sr,
     Unknown,
@@ -30,13 +31,17 @@ const SURROUND_71: [Role; 8] = [
     Role::Sr,
 ];
 
-/// 交错声道数对应的布局。3 声道一律按 2.1 理解（FL FR LFE），不假设中置。
+/// 交错声道布局。没有位置信息的三声道沿用原有的 2.1 约定。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ChannelLayout {
     Mono,
     Stereo,
     Surround21,
+    Surround30,
+    Quad,
+    Surround50,
     Surround51,
+    Surround61,
     Surround71,
     Other(usize),
 }
@@ -47,7 +52,10 @@ impl ChannelLayout {
             0 | 1 => Self::Mono,
             2 => Self::Stereo,
             3 => Self::Surround21,
+            4 => Self::Quad,
+            5 => Self::Surround50,
             6 => Self::Surround51,
+            7 => Self::Surround61,
             8 => Self::Surround71,
             other => Self::Other(other),
         }
@@ -56,10 +64,10 @@ impl ChannelLayout {
     /// 是否存在独立的低频通道。LFE 低通仅对它成立。
     pub(crate) const fn has_lfe(self) -> bool {
         match self {
-            Self::Surround21 | Self::Surround51 | Self::Surround71 => true,
+            Self::Surround21 | Self::Surround51 | Self::Surround61 | Self::Surround71 => true,
             // 未知布局只有前四路能按 2.1 之后的常见次序读出来。
             Self::Other(channels) => channels > 3,
-            Self::Mono | Self::Stereo => false,
+            Self::Mono | Self::Stereo | Self::Surround30 | Self::Quad | Self::Surround50 => false,
         }
     }
 
@@ -68,7 +76,19 @@ impl ChannelLayout {
             Self::Mono => &MONO,
             Self::Stereo => &STEREO,
             Self::Surround21 => &SURROUND_21,
+            Self::Surround30 => &[Role::Fl, Role::Fr, Role::Fc],
+            Self::Quad => &[Role::Fl, Role::Fr, Role::Sl, Role::Sr],
+            Self::Surround50 => &[Role::Fl, Role::Fr, Role::Fc, Role::Sl, Role::Sr],
             Self::Surround51 => &SURROUND_51,
+            Self::Surround61 => &[
+                Role::Fl,
+                Role::Fr,
+                Role::Fc,
+                Role::Lfe,
+                Role::Bc,
+                Role::Sl,
+                Role::Sr,
+            ],
             Self::Surround71 => &SURROUND_71,
             Self::Other(_) => &[Role::Fl, Role::Fr, Role::Fc, Role::Lfe],
         };
@@ -126,8 +146,14 @@ impl LfeLowPass {
 }
 
 /// 把一帧交错采样从源布局转到目标声道数。目标声道数就是输出设备的声道数。
-pub(crate) fn convert_frame(
+#[cfg(test)]
+fn convert_frame(src: &[f32], dst: &mut [f32], lfe: Option<&mut LfeLowPass>, config: LfeConfig) {
+    convert_with_layout(src, ChannelLayout::from_count(src.len()), dst, lfe, config);
+}
+
+pub(crate) fn convert_with_layout(
     src: &[f32],
+    source: ChannelLayout,
     dst: &mut [f32],
     lfe: Option<&mut LfeLowPass>,
     config: LfeConfig,
@@ -146,7 +172,7 @@ pub(crate) fn convert_frame(
     }
 
     if dst.len() <= 2 {
-        let (left, right) = downmix_to_stereo(src, lfe, config);
+        let (left, right) = downmix_to_stereo(src, source, lfe, config);
         dst[0] = if dst.len() == 1 {
             f32::midpoint(left, right)
         } else {
@@ -160,7 +186,10 @@ pub(crate) fn convert_frame(
 
     // 目标也是多声道。按角色对位，源里缺的角色留静音。
     // 不可按序数直接对应。序数 2 在 2.1 为 LFE、在 5.1 为 FC，直接对应会把低频写入中置声道。
-    let source = ChannelLayout::from_count(src.len());
+    if src.len() == dst.len() {
+        dst.copy_from_slice(src);
+        return;
+    }
     let target = ChannelLayout::from_count(dst.len());
     for (index, sample) in dst.iter_mut().enumerate() {
         let role = target.role(index);
@@ -173,9 +202,81 @@ pub(crate) fn convert_frame(
     }
 }
 
+const CENTER: f32 = 0.707;
+const SURROUND: f32 = 0.707;
+const BACK: f32 = 0.5;
+const NORMALIZE_51: f32 = 0.707;
+const NORMALIZE_71: f32 = 0.667;
+
+/// 每块只判断一次布局。固定宽度循环便于向量化，运算顺序保持与单帧转换相同。
+pub(crate) fn convert_block(
+    src: &[f32],
+    input_width: usize,
+    layout: ChannelLayout,
+    dst: &mut [f32],
+    output_width: usize,
+    mut lfe: Option<&mut LfeLowPass>,
+    config: LfeConfig,
+) {
+    debug_assert_eq!(src.len() / input_width, dst.len() / output_width);
+    match (layout, output_width) {
+        (ChannelLayout::Mono, 2) => {
+            for (&v, pair) in src.iter().zip(dst.as_chunks_mut::<2>().0) {
+                *pair = [v, v];
+            }
+        }
+        (ChannelLayout::Stereo, 1) => {
+            for (&[l, r], d) in src.as_chunks::<2>().0.iter().zip(dst) {
+                *d = l.midpoint(r);
+            }
+        }
+        (ChannelLayout::Surround51, 2) if !config.include_lfe => {
+            for (&[l, r, c, _, sl, sr], pair) in src
+                .as_chunks::<6>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<2>().0)
+            {
+                let center = c * CENTER;
+                *pair = [
+                    (l + center + sl * SURROUND) * NORMALIZE_51,
+                    (r + center + sr * SURROUND) * NORMALIZE_51,
+                ];
+            }
+        }
+        (ChannelLayout::Surround71, 2) if !config.include_lfe => {
+            for (&[l, r, c, _, bl, br, sl, sr], pair) in src
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<2>().0)
+            {
+                let center = c * CENTER;
+                *pair = [
+                    (l + center + (sl * SURROUND + bl * BACK)) * NORMALIZE_71,
+                    (r + center + (sr * SURROUND + br * BACK)) * NORMALIZE_71,
+                ];
+            }
+        }
+        _ => {
+            for (frame, out) in src
+                .chunks_exact(input_width)
+                .zip(dst.chunks_exact_mut(output_width))
+            {
+                convert_with_layout(frame, layout, out, lfe.as_deref_mut(), config);
+            }
+        }
+    }
+}
+
 /// 多声道 → 立体声。
-fn downmix_to_stereo(src: &[f32], lfe: Option<&mut LfeLowPass>, config: LfeConfig) -> (f32, f32) {
-    match ChannelLayout::from_count(src.len()) {
+fn downmix_to_stereo(
+    src: &[f32],
+    layout: ChannelLayout,
+    lfe: Option<&mut LfeLowPass>,
+    config: LfeConfig,
+) -> (f32, f32) {
+    match layout {
         ChannelLayout::Stereo => (src[0], src[1]),
         // 2.1 的 LFE 没有别的去处，必折。
         ChannelLayout::Surround21 => {
@@ -193,10 +294,6 @@ fn surround_to_stereo(
     lfe: Option<&mut LfeLowPass>,
     config: LfeConfig,
 ) -> (f32, f32) {
-    const CENTER: f32 = 0.707;
-    const SURROUND: f32 = 0.707;
-    const BACK: f32 = 0.5;
-
     let at = |role: Role| -> f32 {
         (0..src.len())
             .find(|index| layout.role(*index) == role)
@@ -208,9 +305,13 @@ fn surround_to_stereo(
     right += at(Role::Fc) * CENTER;
 
     match layout {
-        ChannelLayout::Surround51 => {
+        ChannelLayout::Quad | ChannelLayout::Surround50 | ChannelLayout::Surround51 => {
             left += at(Role::Sl) * SURROUND;
             right += at(Role::Sr) * SURROUND;
+        }
+        ChannelLayout::Surround61 => {
+            left += at(Role::Sl) * SURROUND + at(Role::Bc) * BACK;
+            right += at(Role::Sr) * SURROUND + at(Role::Bc) * BACK;
         }
         ChannelLayout::Surround71 => {
             left += at(Role::Sl) * SURROUND + at(Role::Bl) * BACK;
@@ -221,8 +322,9 @@ fn surround_to_stereo(
 
     // 声道越多叠加后越容易过载，按布局给一个归一化系数。
     let normalize = match layout {
-        ChannelLayout::Surround51 => 0.707,
-        ChannelLayout::Surround71 => 0.667,
+        ChannelLayout::Surround30 => 1.0 / (1.0 + CENTER),
+        ChannelLayout::Quad | ChannelLayout::Surround50 | ChannelLayout::Surround51 => NORMALIZE_51,
+        ChannelLayout::Surround61 | ChannelLayout::Surround71 => NORMALIZE_71,
         _ => 0.8,
     };
 
@@ -245,18 +347,7 @@ fn fold_lfe(sample: f32, lfe: Option<&mut LfeLowPass>, config: LfeConfig) -> f32
     filtered * config.gain
 }
 
-/// 软削波。|x| ≤ 0.95 位精确直通（绝大多数采样走这条），超出的按 tanh 压进 ±1。
-/// 放在链路末级，因为下混、音量、淡出叠加之后才是真正的输出电平。
-#[inline]
-pub(crate) fn soft_clip(x: f32) -> f32 {
-    const THRESHOLD: f32 = 0.95;
-    let magnitude = x.abs();
-    if magnitude <= THRESHOLD {
-        return x;
-    }
-    let over = (magnitude - THRESHOLD) / (1.0 - THRESHOLD);
-    (THRESHOLD + (1.0 - THRESHOLD) * (over * 0.5).tanh()).copysign(x)
-}
+pub(crate) use capstan_audio_simd::decode::soft_clip;
 
 #[cfg(test)]
 mod tests {
@@ -334,6 +425,20 @@ mod tests {
         let sub = 0.9;
         let expected_l = (0.5 + 0.2 * 0.707 + 0.1 * 0.707 + sub) * 0.707;
         assert!(approx_eq(dst[0], expected_l), "L = {}", dst[0]);
+    }
+
+    #[test]
+    fn front_center_is_not_treated_as_a_subwoofer() {
+        let mut out = [0.0; 2];
+        convert_with_layout(
+            &[0.0, 0.0, 1.0],
+            ChannelLayout::Surround30,
+            &mut out,
+            None,
+            LfeConfig::default(),
+        );
+        assert_eq!(out[0], out[1]);
+        assert!((0.41..0.42).contains(&out[0]));
     }
 
     #[test]

@@ -72,7 +72,7 @@ impl ApeSource {
         if self.rate == 0 {
             return Ok(());
         }
-        let target = (time.as_secs_f64() * f64::from(self.rate)) as u64;
+        let target = super::samples_in(time, self.rate);
         let landed = self
             .inner
             .seek(target)
@@ -110,6 +110,16 @@ impl ApeSource {
             return Err(AudioError::NoAudioData);
         }
         Ok(())
+    }
+
+    pub(super) fn read_chunk(&mut self, out: &mut [f32]) -> Result<usize> {
+        if !self.pump()? {
+            return Ok(0);
+        }
+        let n = out.len().min(self.frame.len() - self.pos);
+        out[..n].copy_from_slice(&self.frame[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
     }
 
     /// 拉下一帧。`false` 表示整首已经解完。
@@ -359,6 +369,7 @@ mod tests {
         let samples: Vec<f32> = source.collect();
         assert_eq!(samples.len(), 21);
         assert!(samples.iter().all(|&s| s == 0.0));
+        crate::decode::track::assert_block_decode(&path, &samples);
     }
 
     #[test]

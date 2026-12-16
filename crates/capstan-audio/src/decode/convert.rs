@@ -11,21 +11,31 @@ use super::dsp::{self, LfeConfig, LfeLowPass};
 pub struct ChannelConvertSource<S> {
     inner: S,
     source_channels: usize,
+    layout: dsp::ChannelLayout,
     target_channels: usize,
     config: LfeConfig,
     /// 只在「源有独立 LFE，且要下混到不超过两声道」时才需要。
     lfe: Option<LfeLowPass>,
-    /// 复用的输入帧与输出帧，逐帧处理，避免重复分配。
-    frame: Vec<f32>,
+    /// 整块读取，输出缓冲只能放下半帧时把余下的样本存在 out。
+    input: Vec<f32>,
     out: Vec<f32>,
     out_pos: usize,
 }
 
 impl<S: PcmStream> ChannelConvertSource<S> {
     pub fn new(inner: S, target_channels: ChannelCount, config: LfeConfig) -> Self {
+        let layout = dsp::ChannelLayout::from_count(usize::from(inner.channels().get()));
+        Self::with_layout(inner, target_channels, config, layout)
+    }
+
+    pub(crate) fn with_layout(
+        inner: S,
+        target_channels: ChannelCount,
+        config: LfeConfig,
+        layout: dsp::ChannelLayout,
+    ) -> Self {
         let source_channels = inner.channels().get() as usize;
         let target_channels = target_channels.get() as usize;
-        let layout = dsp::ChannelLayout::from_count(source_channels);
 
         let lfe = if layout.has_lfe() && target_channels <= 2 {
             Some(LfeLowPass::new(config.cutoff_hz, inner.sample_rate().get()))
@@ -33,18 +43,53 @@ impl<S: PcmStream> ChannelConvertSource<S> {
             None
         };
 
+        // 限制临时空间，异常声道数也只分配至少一帧。
+        let frames = if source_channels == target_channels {
+            1
+        } else {
+            (4096 / source_channels).clamp(1, 512)
+        };
         Self {
             inner,
             source_channels,
+            layout,
             target_channels,
             config,
             lfe,
-            frame: Vec::with_capacity(source_channels),
-            // 空着起手。`out_pos < out.len()` 因此为假，第一次 `next` 会去填一帧。
-            out: Vec::new(),
-            out_pos: 0,
+            input: vec![0.0; frames * source_channels],
+            out: vec![0.0; target_channels],
+            out_pos: target_channels,
         }
     }
+
+    fn read_frame(&mut self) -> bool {
+        let frame = &mut self.input[..self.source_channels];
+        if read_up_to(&mut self.inner, frame) != self.source_channels {
+            return false;
+        }
+        dsp::convert_with_layout(
+            frame,
+            self.layout,
+            &mut self.out,
+            self.lfe.as_mut(),
+            self.config,
+        );
+        self.out_pos = 0;
+        true
+    }
+}
+
+// 解码器允许在包边界短读，只有 0 才是 EOF。丢弃末尾不完整的帧由调用方负责。
+fn read_up_to(src: &mut impl PcmStream, out: &mut [f32]) -> usize {
+    let mut got = 0;
+    while got < out.len() {
+        let n = src.read_interleaved(&mut out[got..]);
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    got
 }
 
 impl<S: PcmStream> Iterator for ChannelConvertSource<S> {
@@ -52,22 +97,12 @@ impl<S: PcmStream> Iterator for ChannelConvertSource<S> {
 
     #[inline]
     fn next(&mut self) -> Option<f32> {
-        if self.out_pos < self.out.len() {
-            let sample = self.out[self.out_pos];
-            self.out_pos += 1;
-            return Some(sample);
+        if self.out_pos == self.out.len() && !self.read_frame() {
+            return None;
         }
-
-        // 源在一帧中途结束即丢弃该半帧。宁可少一帧，也不使后续声道错位。
-        self.frame.clear();
-        for _ in 0..self.source_channels {
-            self.frame.push(self.inner.next()?);
-        }
-
-        self.out.resize(self.target_channels, 0.0);
-        dsp::convert_frame(&self.frame, &mut self.out, self.lfe.as_mut(), self.config);
-        self.out_pos = 1;
-        self.out.first().copied()
+        let sample = self.out[self.out_pos];
+        self.out_pos += 1;
+        Some(sample)
     }
 }
 
@@ -85,32 +120,47 @@ impl<S: PcmStream> PcmStream for ChannelConvertSource<S> {
     }
 
     fn read_interleaved(&mut self, out: &mut [f32]) -> usize {
-        // 声道数一致且无残余单帧缓冲时直接透传，走零拷贝块读取。
-        // 缓冲区小于一整帧时退回逐样本路径，这里返回 0 会被上层理解成流已耗尽，
-        // 而实际只是调用方给的块不够一个声道帧。
-        if self.source_channels == self.target_channels
-            && self.out_pos >= self.out.len()
-            && out.len() >= self.source_channels
-        {
-            let aligned = out.len() - (out.len() % self.source_channels);
-            let mut got = 0;
-            while got < aligned {
-                let n = self.inner.read_interleaved(&mut out[got..aligned]);
-                if n == 0 {
+        let width = self.target_channels;
+        let mut written = 0;
+        while written < out.len() {
+            let space = out.len() - written;
+            if self.out_pos < width {
+                let n = (width - self.out_pos).min(space);
+                out[written..written + n]
+                    .copy_from_slice(&self.out[self.out_pos..self.out_pos + n]);
+                self.out_pos += n;
+                written += n;
+            } else if space < width {
+                if !self.read_frame() {
                     break;
                 }
-                got += n;
+            } else if self.source_channels == width {
+                let aligned = space - space % width;
+                let got = read_up_to(&mut self.inner, &mut out[written..written + aligned]);
+                written += got - got % width;
+                if got < aligned {
+                    break;
+                }
+            } else {
+                let capacity = self.input.len() / self.source_channels;
+                let want = capacity.min(space / width) * self.source_channels;
+                let got = read_up_to(&mut self.inner, &mut self.input[..want]);
+                let frames = got / self.source_channels;
+                let n = frames * width;
+                dsp::convert_block(
+                    &self.input[..frames * self.source_channels],
+                    self.source_channels,
+                    self.layout,
+                    &mut out[written..written + n],
+                    width,
+                    self.lfe.as_mut(),
+                    self.config,
+                );
+                written += n;
+                if got < want {
+                    break;
+                }
             }
-            return got - (got % self.source_channels);
-        }
-
-        let mut written = 0;
-        for slot in out.iter_mut() {
-            let Some(sample) = self.next() else {
-                break;
-            };
-            *slot = sample;
-            written += 1;
         }
         written
     }
@@ -158,6 +208,82 @@ mod tests {
 
     fn channels(count: u16) -> ChannelCount {
         channel_count(count)
+    }
+
+    #[test]
+    fn block_conversion_matches_frame_path_with_short_reads_and_mixed_calls() {
+        use crate::MemPcmStream;
+        struct Short(MemPcmStream);
+        impl Iterator for Short {
+            type Item = f32;
+            fn next(&mut self) -> Option<f32> {
+                panic!("不能逐样本向上游拉取")
+            }
+        }
+        impl PcmStream for Short {
+            fn channels(&self) -> ChannelCount {
+                self.0.channels()
+            }
+            fn sample_rate(&self) -> SampleRate {
+                self.0.sample_rate()
+            }
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+            fn read_interleaved(&mut self, out: &mut [f32]) -> usize {
+                let n = out.len().min(37);
+                self.0.read_interleaved(&mut out[..n])
+            }
+        }
+        for (src, dst) in [
+            (1, 2),
+            (2, 1),
+            (2, 2),
+            (2, 6),
+            (3, 2),
+            (4, 2),
+            (5, 2),
+            (6, 2),
+            (7, 2),
+            (8, 2),
+        ] {
+            for include_lfe in [true, false] {
+                let n = usize::from(src) * 1541 + usize::from(src) - 1;
+                let samples = (0..n).map(|i| (i as f32 * 0.017).cos()).collect::<Vec<_>>();
+                let make = || {
+                    ChannelConvertSource::new(
+                        Short(MemPcmStream::new(
+                            channels(src),
+                            sample_rate(48000),
+                            samples.clone(),
+                        )),
+                        channels(dst),
+                        LfeConfig {
+                            include_lfe,
+                            ..LfeConfig::default()
+                        },
+                    )
+                };
+                let expected: Vec<_> = make().collect();
+                let mut source = make();
+                let mut actual = Vec::new();
+                for size in [1, 17, 4095, 0, 257].into_iter().cycle() {
+                    let mut block = vec![0.0; size];
+                    let got = source.read_interleaved(&mut block);
+                    actual.extend_from_slice(&block[..got]);
+                    let Some(one) = source.next() else { break };
+                    actual.push(one);
+                }
+                assert_eq!(actual.len(), 1541 * usize::from(dst));
+                assert!(
+                    actual
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .eq(expected.iter().map(|v| v.to_bits())),
+                    "{src} -> {dst}, include_lfe={include_lfe}"
+                );
+            }
+        }
     }
 
     #[test]

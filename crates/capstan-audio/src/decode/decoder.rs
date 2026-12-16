@@ -1,11 +1,11 @@
-//! Symphonia 解码器。逐样本输出交错 f32，不依赖 GPUI，也不依赖输出设备。
+//! Symphonia 解码器。按块或逐样本输出交错 f32，不依赖 GPUI 和输出设备。
 
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
 
 use opus_pure::{MAX_PACKET_SAMPLES, OpusMSDecoder};
-use symphonia::core::audio::{Channels, GenericAudioBufferRef};
+use symphonia::core::audio::{Audio, Channels, GenericAudioBufferRef};
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
@@ -50,7 +50,9 @@ const fn buffer_samples(sample_rate: u32, channels: u16, duration_ms: u32) -> us
 
 struct AudioBuffer {
     samples: Vec<f32>,
+    // 仅 position..end 可交付。其余空间已经初始化，供下一个包直接写入。
     position: usize,
+    end: usize,
     capacity: usize,
     sample_rate: u32,
     channels: u16,
@@ -62,6 +64,7 @@ impl AudioBuffer {
         Self {
             samples: Vec::with_capacity(capacity),
             position: 0,
+            end: 0,
             capacity,
             sample_rate,
             channels,
@@ -71,20 +74,19 @@ impl AudioBuffer {
 
     #[inline]
     fn is_empty(&self) -> bool {
-        self.position >= self.samples.len()
+        self.position >= self.end
     }
 
     #[inline]
     fn remaining(&self) -> usize {
-        self.samples.len() - self.position
+        self.end - self.position
     }
 
     #[inline]
     fn next(&mut self) -> Option<f32> {
-        if self.position < self.samples.len() {
+        if self.position < self.end {
             let sample = self.samples[self.position];
             self.position += 1;
-            self.compact_if_needed();
             Some(sample)
         } else {
             None
@@ -92,12 +94,47 @@ impl AudioBuffer {
     }
 
     fn clear(&mut self) {
-        self.samples.clear();
+        self.end = 0;
         self.position = 0;
     }
 
-    fn append(&mut self, incoming: &[f32]) {
-        self.samples.extend_from_slice(incoming);
+    /// 只有包通过解码和裁剪后，调用方才推进 end。失败或短包不会暴露旧数据。
+    fn writable(&mut self, len: usize) -> &mut [f32] {
+        let next = self.end + len;
+        if next > self.samples.len() {
+            self.samples.resize(next, 0.0);
+        }
+        &mut self.samples[self.end..next]
+    }
+
+    /// 正常包直接写入交付区。布局改变时借用缓冲尾部做转换，避免再次分配。
+    fn write_frames(
+        &mut self,
+        frames: usize,
+        actual: usize,
+        decode: impl FnOnce(&mut [f32]),
+    ) -> usize {
+        if actual == 0 {
+            return 0;
+        }
+        let channels = usize::from(self.channels);
+        let n = frames * channels;
+        if actual == channels {
+            decode(self.writable(n));
+        } else {
+            let (dst, src) = self.writable(n + frames * actual).split_at_mut(n);
+            decode(src);
+            dsp::convert_block(
+                src,
+                actual,
+                dsp::ChannelLayout::from_count(actual),
+                dst,
+                channels,
+                None,
+                LfeConfig::default(),
+            );
+        }
+        n
     }
 
     fn needs_refill(&self) -> bool {
@@ -107,13 +144,11 @@ impl AudioBuffer {
                 * u64::from(self.refill_threshold_ms))
     }
 
-    /// 及时回收已经消费掉的样本，否则一首长曲下来前端数组会缓慢涨到全曲长度。
-    #[inline]
-    fn compact_if_needed(&mut self) {
-        if self.position >= 4096 && self.position * 2 >= self.samples.len() {
-            let remaining = self.samples.len() - self.position;
-            self.samples.copy_within(self.position.., 0);
-            self.samples.truncate(remaining);
+    /// 每次补充数据前最多搬移一次，避免在每次取样时反复压缩。
+    fn compact(&mut self) {
+        if self.position != 0 {
+            self.samples.copy_within(self.position..self.end, 0);
+            self.end -= self.position;
             self.position = 0;
         }
     }
@@ -209,26 +244,53 @@ impl PacketDecoder {
     fn decode(
         &mut self,
         packet: &symphonia::core::packet::Packet,
-        out: &mut Vec<f32>,
-        channels: u16,
-    ) -> std::result::Result<(), Error> {
-        out.clear();
+        buffer: &mut AudioBuffer,
+    ) -> std::result::Result<usize, Error> {
+        let channels = usize::from(buffer.channels);
         match self {
             Self::Native(decoder) => {
                 let audio = decoder.decode(packet)?;
-                SymphoniaDecoder::convert(&audio, out, channels);
+                let actual = audio.spec().channels().count();
+                Ok(buffer.write_frames(audio.frames(), actual, |dst| {
+                    copy_interleaved(&audio, dst, actual);
+                }))
             }
             Self::Opus(opus) => {
-                let channels = usize::from(channels);
-                out.resize(MAX_PACKET_SAMPLES * channels, 0.0);
+                let dst = buffer.writable(MAX_PACKET_SAMPLES * channels);
                 let frames = opus
-                    .decode(&packet.data, MAX_PACKET_SAMPLES, out)
+                    .decode(&packet.data, MAX_PACKET_SAMPLES, dst)
                     .map_err(|_| Error::DecodeError("invalid Opus packet"))?;
-                out.truncate(frames * channels);
+                let n = frames * channels;
+                super::opus::reorder_to_wav_order(&mut dst[..n], channels);
+                Ok(n)
             }
         }
-        Ok(())
     }
+}
+
+fn copy_interleaved(audio: &GenericAudioBufferRef<'_>, dst: &mut [f32], channels: usize) {
+    use capstan_audio_simd::decode::{stereo_f32, stereo_i16, stereo_i32};
+    if channels == 2 {
+        match audio {
+            GenericAudioBufferRef::S32(a) => {
+                if let (Some(l), Some(r)) = (a.plane(0), a.plane(1)) {
+                    return stereo_i32(l, r, dst);
+                }
+            }
+            GenericAudioBufferRef::S16(a) => {
+                if let (Some(l), Some(r)) = (a.plane(0), a.plane(1)) {
+                    return stereo_i16(l, r, dst);
+                }
+            }
+            GenericAudioBufferRef::F32(a) => {
+                if let (Some(l), Some(r)) = (a.plane(0), a.plane(1)) {
+                    return stereo_f32(l, r, dst);
+                }
+            }
+            _ => {}
+        }
+    }
+    audio.copy_to_slice_interleaved(dst);
 }
 
 /// 一个音轨的 symphonia 解码器。实现 [`Iterator`]，逐样本输出交错 f32，声道数与声源一致。
@@ -239,7 +301,6 @@ pub struct SymphoniaDecoder {
     seekable: bool,
     state: DecoderState,
     buffer: AudioBuffer,
-    scratch: Vec<f32>,
     codec_params: Option<AudioCodecParameters>,
     decoder: Option<PacketDecoder>,
     format: Option<Box<dyn FormatReader>>,
@@ -250,7 +311,7 @@ pub struct SymphoniaDecoder {
     reopen_at_eof: Option<std::path::PathBuf>,
     // CAF 的有效帧数不含开头的预滚和末包填充。
     opus_end: Option<u64>,
-    last_opus_packet: Option<Box<[u8]>>,
+    last_opus_packet: Option<(Box<[u8]>, usize)>,
     /// `SeekMode::Accurate` 落到目标帧所在包头后，需要丢弃的前导样本数（交错后）。
     skip_samples: usize,
     source_channels: u16,
@@ -397,7 +458,6 @@ impl SymphoniaDecoder {
             seekable,
             state: DecoderState::Uninitialized,
             buffer: AudioBuffer::new(capacity, sample_rate, source_channels),
-            scratch: Vec::with_capacity(4096),
             codec_params: Some(params),
             decoder: None,
 
@@ -420,6 +480,22 @@ impl SymphoniaDecoder {
     /// 解码输出的声道数，与声源一致。
     pub const fn channels(&self) -> u16 {
         self.buffer.channels
+    }
+
+    pub(super) fn layout(&self) -> dsp::ChannelLayout {
+        use symphonia::core::audio::Position;
+        if self.channels() == 3
+            && let Some(params) = &self.codec_params
+        {
+            let center = matches!(
+                &params.channels,
+                Some(Channels::Positioned(mask)) if mask.contains(Position::FRONT_CENTER)
+            );
+            if params.codec == CODEC_ID_OPUS || center {
+                return dsp::ChannelLayout::Surround30;
+            }
+        }
+        dsp::ChannelLayout::from_count(usize::from(self.channels()))
     }
 
     pub fn total_duration(&self) -> Option<Duration> {
@@ -543,7 +619,8 @@ impl SymphoniaDecoder {
 
         let mut decoder = PacketDecoder::new(params, self.buffer.channels)?;
 
-        if let Some(target) = self.pending_seek.take()
+        // 失败时保留目标，避免重试 prefill 或 next 时悄悄从头播放。
+        if let Some(target) = self.pending_seek
             && !target.is_zero()
             && self.seekable
         {
@@ -551,18 +628,20 @@ impl SymphoniaDecoder {
                 time: symphonia_time(target),
                 track_id: Some(track_id),
             };
-            if let Ok(seeked) = format.seek(SeekMode::Accurate, seek_to) {
-                self.skip_samples = overshoot_samples(
-                    seeked.required_ts,
-                    seeked.actual_ts,
-                    self.time_base,
-                    self.sample_rate,
-                    self.buffer.channels,
-                );
-                decoder.reset();
-            }
+            let seeked = format
+                .seek(SeekMode::Accurate, seek_to)
+                .map_err(|err| AudioError::Seek(format!("{err:?}")))?;
+            self.skip_samples = overshoot_samples(
+                seeked.required_ts,
+                seeked.actual_ts,
+                self.time_base,
+                self.sample_rate,
+                self.buffer.channels,
+            );
+            decoder.reset();
         }
 
+        self.pending_seek = None;
         self.decoder = Some(decoder);
         self.state = DecoderState::Ready;
         Ok(())
@@ -587,6 +666,7 @@ impl SymphoniaDecoder {
         };
 
         let target_fill = self.buffer.capacity * TARGET_FILL_NUMER / TARGET_FILL_DENOM;
+        self.buffer.compact();
         let mut decoded_packets = 0;
 
         while self.buffer.remaining() < target_fill && decoded_packets < MAX_PACKETS_PER_FILL {
@@ -616,31 +696,31 @@ impl SymphoniaDecoder {
                 continue;
             }
 
-            match decoder.decode(&packet, &mut self.scratch, self.buffer.channels) {
-                Ok(()) => {
+            match decoder.decode(&packet, &mut self.buffer) {
+                Ok(mut n) => {
                     if let Some(end) = self.opus_end {
                         let frames = end.saturating_add_signed(packet.pts.get().saturating_neg());
-                        self.scratch.truncate(
+                        n = n.min(
                             usize::try_from(frames)
                                 .unwrap_or(usize::MAX)
                                 .saturating_mul(usize::from(self.buffer.channels)),
                         );
                     }
+                    self.decoded_samples += n as u64;
+                    let skip = self.skip_samples.min(n);
+                    self.skip_samples -= skip;
+                    // 跳转会清空缓冲，跳过前导样本只需移动读指针。
+                    debug_assert!(skip == 0 || self.buffer.is_empty());
+                    self.buffer.end += n;
+                    self.buffer.position += skip;
+                    if self.buffer.is_empty() {
+                        self.buffer.clear();
+                    }
                     if matches!(decoder, PacketDecoder::Opus(_))
                         && self.opus_end.is_none()
                         && self.reopen_at_eof.is_some()
                     {
-                        self.last_opus_packet = Some(packet.data);
-                    }
-                    self.decoded_samples += self.scratch.len() as u64;
-                    if self.skip_samples > 0 {
-                        let drop = self.skip_samples.min(self.scratch.len());
-                        self.skip_samples -= drop;
-                        if drop < self.scratch.len() {
-                            self.buffer.append(&self.scratch[drop..]);
-                        }
-                    } else {
-                        self.buffer.append(&self.scratch);
+                        self.last_opus_packet = Some((packet.data, n - skip));
                     }
                     decoded_packets += 1;
                 }
@@ -659,60 +739,46 @@ impl SymphoniaDecoder {
         }
 
         if self.state == DecoderState::EndOfStream
-            && let Some(packet) = self.last_opus_packet.take()
+            && let Some((packet, samples)) = self.last_opus_packet.take()
             && let Some(path) = &self.reopen_at_eof
             && let Some(frames) = super::matroska::opus_padding(path, track_id, &packet)
         {
             let trim = (frames * usize::from(self.buffer.channels))
-                .min(self.scratch.len())
+                .min(samples)
                 .min(self.buffer.remaining());
-            self.buffer
-                .samples
-                .truncate(self.buffer.samples.len() - trim);
+            self.buffer.end -= trim;
         }
         Ok(())
     }
 
-    /// 交错成 f32，不做下混，目标声道数由输出设备决定。
-    /// 包的实际声道数与容器声明不一致时（中途换声道配置的流）按实际布局对齐，否则后续声道整体错位。
-    fn convert(audio_buf: &GenericAudioBufferRef<'_>, out: &mut Vec<f32>, expected: u16) {
-        let actual = audio_buf.spec().channels().count();
-        out.reserve(audio_buf.frames() * actual);
-        audio_buf.copy_to_vec_interleaved(out);
-
-        if actual == 0 || actual == expected as usize {
-            return;
+    fn ensure_buffered(&mut self) {
+        // 填充失败但缓冲里还有样本，就先把这一批放完。
+        if (self.buffer.is_empty()
+            || self.buffer.needs_refill()
+            || self
+                .last_opus_packet
+                .as_ref()
+                .is_some_and(|(_, n)| self.buffer.remaining() <= *n))
+            && let Err(err) = self.fill()
+            && self.buffer.is_empty()
+        {
+            log_error_once(&err.to_string());
         }
-        Self::align_channels(out, actual, expected as usize);
     }
 
-    /// 把已经交错好的采样从 `actual` 声道就地重排成 `expected` 声道。
-    fn align_channels(samples: &mut Vec<f32>, actual: usize, expected: usize) {
-        let frames = samples.len() / actual;
-        // 目标声道数可能比实际多（声明 6 声道、包里只有 2 声道），先留足位置再就地重写。
-        samples.resize(frames * expected.max(actual), 0.0);
-
-        let mut aligned = vec![0.0f32; expected];
-        let mut convert = |samples: &mut Vec<f32>, frame: usize| {
-            {
-                let source = &samples[frame * actual..(frame + 1) * actual];
-                dsp::convert_frame(source, &mut aligned, None, LfeConfig::default());
-            }
-            let write = frame * expected;
-            samples[write..write + expected].copy_from_slice(&aligned);
-        };
-        // 方向取决于升声道或降声道。升声道目标区间更长，正序会覆盖尚未读取的下一帧，
-        // 必须倒序；降声道倒序时后一帧的写入落进前一帧的源区域，必须正序。
-        if expected > actual {
-            for frame in (0..frames).rev() {
-                convert(samples, frame);
-            }
+    pub(super) fn read_interleaved(&mut self, out: &mut [f32]) -> usize {
+        self.ensure_buffered();
+        let buf = &mut self.buffer;
+        // Matroska 只有读到 EOF 才能确定末包填充，块读取不能提前送出末包。
+        let keep = if self.state == DecoderState::Ready {
+            self.last_opus_packet.as_ref().map_or(0, |(_, n)| *n)
         } else {
-            for frame in 0..frames {
-                convert(samples, frame);
-            }
-        }
-        samples.truncate(frames * expected);
+            0
+        };
+        let count = buf.remaining().saturating_sub(keep).min(out.len());
+        out[..count].copy_from_slice(&buf.samples[buf.position..buf.position + count]);
+        buf.position += count;
+        count
     }
 }
 
@@ -720,15 +786,7 @@ impl Iterator for SymphoniaDecoder {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
-        // 填充失败但缓冲里还有样本，就先把这一批放完。
-        if (self.buffer.is_empty() || self.buffer.needs_refill())
-            && let Err(err) = self.fill()
-            && self.buffer.is_empty()
-        {
-            log_error_once(&err.to_string());
-            return None;
-        }
-
+        self.ensure_buffered();
         self.buffer.next()
     }
 }
@@ -805,6 +863,38 @@ mod tests {
     };
 
     #[test]
+    fn packet_opus_maps_the_center_to_the_same_slot_as_ogg() {
+        use opus_pure::{Application, MAX_PACKET_SAMPLES, OpusMSDecoder, OpusMSEncoder};
+        use symphonia::core::packet::Packet;
+        let mut encoder = OpusMSEncoder::new(48_000, 6, 1, Application::Audio).unwrap();
+        let mut decoder =
+            super::PacketDecoder::Opus(Box::new(OpusMSDecoder::new(48_000, 6, 1).unwrap()));
+        let mut pcm = vec![0.0; 960 * 6];
+        for (i, frame) in pcm.as_chunks_mut::<6>().0.iter_mut().enumerate() {
+            frame[1] = (i as f32 * 0.1).sin() * 0.4;
+        }
+        let mut data = vec![0; MAX_PACKET_SAMPLES];
+        let len = encoder.encode(&pcm, 960, &mut data).unwrap();
+        data.truncate(len);
+        let packet = Packet::new(1, Timestamp::new(0), SymphoniaDuration::new(960), data);
+        let mut buffer = super::AudioBuffer::new(0, 48_000, 6);
+        let n = decoder.decode(&packet, &mut buffer).unwrap();
+        let pcm = &buffer.samples[..n];
+        assert!(
+            pcm.as_chunks::<6>()
+                .0
+                .iter()
+                .any(|frame| frame[2].abs() > 0.1)
+        );
+        assert!(
+            pcm.as_chunks::<6>()
+                .0
+                .iter()
+                .all(|frame| frame[1].abs() < 0.01)
+        );
+    }
+
+    #[test]
     fn caf_opus_trims_priming_and_padding_and_seeks_after_eof() {
         use opus_pure::{CafOpusWriter, OpusHead};
         let dir = tempfile::tempdir().unwrap();
@@ -836,12 +926,14 @@ mod tests {
         assert_eq!(buffer_samples(1, 1, 1), 4096, "再小也要留得下一格样本");
     }
 
-    /// 声明 6 声道、包里只有 2 声道。目标比实际多，就地重写必须先扩容，
-    /// 否则直接越界 panic（跑在解码线程上，会带走整个进程）。
+    /// 声明 6 声道，两个实际立体声帧都应完整地保留在前置通道。
     #[test]
     fn aligning_fewer_channels_than_declared_does_not_run_off_the_end() {
-        let mut samples = vec![0.5, -0.5, 0.25, -0.25];
-        SymphoniaDecoder::align_channels(&mut samples, 2, 6);
+        let mut buffer = super::AudioBuffer::new(0, 48_000, 6);
+        let n = buffer.write_frames(2, 2, |src| {
+            src.copy_from_slice(&[0.5, -0.5, 0.25, -0.25]);
+        });
+        let samples = &buffer.samples[..n];
 
         assert_eq!(samples.len(), 12, "两帧六声道");
         assert_eq!(&samples[..2], &[0.5, -0.5], "前置两路留在原位");
@@ -853,11 +945,13 @@ mod tests {
     /// 反向。声明 2 声道、包里是 6 声道，按 ITU 系数下混。
     #[test]
     fn aligning_more_channels_than_declared_downmixes() {
-        let mut samples = Vec::new();
-        for _ in 0..2 {
-            samples.extend_from_slice(&[0.5, -0.4, 0.2, 0.9, 0.1, 0.2]);
-        }
-        SymphoniaDecoder::align_channels(&mut samples, 6, 2);
+        let mut buffer = super::AudioBuffer::new(0, 48_000, 2);
+        let n = buffer.write_frames(2, 6, |src| {
+            src.as_chunks_mut::<6>()
+                .0
+                .fill([0.5, -0.4, 0.2, 0.9, 0.1, 0.2]);
+        });
+        let samples = &buffer.samples[..n];
 
         let expected_left = (0.5 + 0.2 * 0.707 + 0.1 * 0.707) * 0.707;
         let expected_right = (-0.4 + 0.2 * 0.707 + 0.2 * 0.707) * 0.707;

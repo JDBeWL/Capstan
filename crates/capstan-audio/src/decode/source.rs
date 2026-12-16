@@ -27,8 +27,8 @@ const CHANNEL_CAPACITY_CHUNKS: usize = 30;
 /// 回收通道容量，由音频通道里的块、生产端持有的一块与消费端持有的一块组成。
 const RECYCLE_CAPACITY_CHUNKS: usize = CHANNEL_CAPACITY_CHUNKS + 2;
 
-/// 解码线程检查停止标志的间隔，按样本数计。
-const STOP_CHECK_INTERVAL: usize = 256;
+/// 每读完一个解码块检查停止标志。内置解码器一次最多交付一个包或当前缓存。
+const DECODE_BLOCK: usize = 4096;
 
 /// [`WhenEmpty::Wait`] 的单次等待上限，同时是换手时结束延迟的上限：
 /// 推送线程阻塞于等待中时收不到取消标志，只能等本轮超时；解码停滞亦由静音后备放行，不可无限等待。
@@ -186,30 +186,30 @@ impl DecoderPool {
 }
 
 fn run_decode_job(mut job: DecodeJob) {
+    // 让通道欠载时补出的静音落在帧边界，尤其是 6 声道。
+    let channels = usize::from(job.decoder.channels().max(1));
+    let chunk = (CHUNK / channels).max(1) * channels;
     loop {
         if job.stop.load(Ordering::Relaxed) {
             break;
         }
-        let mut batch = match job.recycle_rx.try_recv() {
-            Ok(mut recycled) => {
-                recycled.clear();
-                recycled
-            }
-            Err(_) => Vec::with_capacity(CHUNK),
-        };
-        for i in 0..CHUNK {
-            if i % STOP_CHECK_INTERVAL == 0 && job.stop.load(Ordering::Relaxed) {
+        let mut batch = job.recycle_rx.try_recv().unwrap_or_default();
+        batch.resize(chunk, 0.0);
+        let mut written = 0;
+        while written < chunk && !job.stop.load(Ordering::Relaxed) {
+            let end = (written + DECODE_BLOCK).min(chunk);
+            let n = job.decoder.read_interleaved(&mut batch[written..end]);
+            if n == 0 {
                 break;
             }
-            match job.decoder.next() {
-                Some(sample) => batch.push(sample),
-                None => break,
-            }
+            written += n;
         }
-        if batch.is_empty() {
+        batch.truncate(written);
+        if written == 0 || job.sender.send(batch).is_err() {
             break;
         }
-        if job.sender.send(batch).is_err() {
+        // 只有 EOF、解码错误或取消才会提前结束这一块。
+        if written < chunk {
             break;
         }
     }

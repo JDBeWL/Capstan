@@ -139,7 +139,7 @@ impl TtaSource {
     }
 
     pub fn seek(&mut self, time: Duration) -> Result<()> {
-        let offset = (time.as_secs_f64() * f64::from(self.rate)) as u64;
+        let offset = super::samples_in(time, self.rate);
         let offset = offset.min(self.total);
         self.buffer.clear();
         self.buf_pos = 0;
@@ -164,6 +164,20 @@ impl TtaSource {
             .saturating_sub(frame_start)
             .min(u64::from(self.frames[index].sample_count));
         Ok(())
+    }
+
+    pub(super) fn read_chunk(&mut self, out: &mut [f32]) -> Result<usize> {
+        if !self.pump()? {
+            return Ok(0);
+        }
+        let n = out.len().min(self.buffer.len() - self.buf_pos);
+        capstan_audio_simd::decode::normalize_i32(
+            &self.buffer[self.buf_pos..self.buf_pos + n],
+            &mut out[..n],
+            self.scale.recip(),
+        );
+        self.buf_pos += n;
+        Ok(n)
     }
 
     /// 解下一帧。`false` 表示整轨已解完。
@@ -403,6 +417,7 @@ mod tests {
         let bytes = std::fs::read(&path).expect("读回测试文件");
         let (_, expected) = oxideav_tta::decode(&bytes).expect("整轨解码");
         let got: Vec<f32> = TtaSource::new(&path).expect("打开").collect();
+        crate::decode::track::assert_block_decode(&path, &got);
         assert_eq!(got.len(), expected.len(), "样本数必须一致");
         for (index, (&got, &want)) in got.iter().zip(expected.iter()).enumerate() {
             let want = want as f32 / 32_768.0;

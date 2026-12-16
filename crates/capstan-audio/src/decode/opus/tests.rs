@@ -83,6 +83,29 @@ fn seeking_to_zero_starts_at_the_first_output_frame() {
     assert_similar(&actual, &expected);
 }
 
+#[test]
+fn interleaved_reads_preserve_odd_boundaries_and_end_trim() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chunks.opus");
+    fixture(&path, 2);
+    let mut stream = OpusSource::new(&path).unwrap();
+    stream.seek(Duration::from_millis(530)).unwrap();
+    let mut expected = OpusSource::new(&path).unwrap();
+    expected.seek(Duration::from_millis(530)).unwrap();
+    let mut block = [0.0; 257];
+    let mut count = 0;
+    loop {
+        let n = stream.read_chunk(&mut block).unwrap();
+        if n == 0 {
+            break;
+        }
+        assert!(expected.by_ref().take(n).eq(block[..n].iter().copied()));
+        count += n;
+    }
+    assert!(count > 48_000);
+    assert_eq!(expected.next(), None);
+}
+
 /// 后段 seek 必须落回与顺序解码相同的音频，而且只解预滚附近的少量包。
 #[test]
 fn indexed_seek_matches_a_sequential_decode() {
@@ -232,7 +255,21 @@ fn six_channels_move_lfe_to_the_fourth_slot() {
 fn eight_channels_move_lfe_to_the_fourth_slot() {
     let mut pcm: Vec<f32> = (1..=8).map(|v| v as f32).collect();
     reorder_to_wav_order(&mut pcm, 8);
-    assert_eq!(pcm, vec![1.0, 3.0, 2.0, 8.0, 4.0, 5.0, 6.0, 7.0]);
+    assert_eq!(pcm, vec![1.0, 3.0, 2.0, 8.0, 6.0, 7.0, 4.0, 5.0]);
+}
+
+#[test]
+fn other_surround_layouts_follow_wave_order() {
+    for expected in [
+        &[1, 3, 2][..],
+        &[1, 2, 3, 4],
+        &[1, 3, 2, 4, 5],
+        &[1, 3, 2, 7, 6, 4, 5],
+    ] {
+        let mut pcm: Vec<_> = (1..=expected.len()).map(|i| i as f32).collect();
+        reorder_to_wav_order(&mut pcm, expected.len());
+        assert!(pcm.into_iter().eq(expected.iter().map(|&v| v as f32)));
+    }
 }
 
 /// 换序必须逐帧发生，不能把整段当作一条处理。

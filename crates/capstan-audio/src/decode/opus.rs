@@ -23,18 +23,18 @@ const PREROLL_FRAMES: u64 = 3_840;
 /// Ogg 页头固定长度，`OggS` + 版本 + 头类型 + granule + serial + seq + crc + 段数。
 const PAGE_HEADER: usize = 27;
 
-/// Vorbis 声道顺序 → 引擎假定的 WAV 顺序，`table[dst] = src`，两边只有 1 与 2 声道一致。
-/// 多声道差在 LFE，Vorbis 排末路、WAV 排第四路；3、4、5、7 声道两边对不上，原样返回。
-const WAV_ORDER: [(usize, &[usize]); 2] = [
-    // 5.1 时 Vorbis 的 FL FC FR RL RR LFE 映射到 WAV 的 FL FR FC LFE BL BR。
+/// RFC 7845 §5.1.1.2 的 family 1 顺序 → WAV 顺序，table[dst] = src。
+/// 单声道、立体声、四声道的顺序已经一致。
+const WAV_ORDER: [(usize, &[usize]); 5] = [
+    (3, &[0, 2, 1]),
+    (5, &[0, 2, 1, 3, 4]),
     (6, &[0, 2, 1, 5, 3, 4]),
-    // 7.1 声道时，Vorbis 的 FL FC FR RL RR SL SR LFE 映射为
-    // WAV 的 FL FR FC LFE BL BR SL SR。
-    (8, &[0, 2, 1, 7, 3, 4, 5, 6]),
+    (7, &[0, 2, 1, 6, 5, 3, 4]),    // FL FR FC LFE BC SL SR
+    (8, &[0, 2, 1, 7, 5, 6, 3, 4]), // FL FR FC LFE BL BR SL SR
 ];
 
 /// 就地换序。规模不在表里就原样返回。
-fn reorder_to_wav_order(pcm: &mut [f32], channels: usize) {
+pub(super) fn reorder_to_wav_order(pcm: &mut [f32], channels: usize) {
     let Some((_, table)) = WAV_ORDER.iter().find(|(count, _)| *count == channels) else {
         return;
     };
@@ -54,7 +54,7 @@ pub struct OpusSource {
     channels: usize,
     /// 当前包解出的交错 f32。
     packet: Vec<f32>,
-    pos: usize,
+    valid: std::ops::Range<usize>,
     /// 还要丢掉的交错样本数，用来消化 `pre_skip`。
     to_skip: usize,
     /// 头里的 `pre_skip`，按每声道计；跳转时用来把 granule 换算成交付帧。
@@ -208,8 +208,8 @@ impl OpusSource {
             path: path.to_path_buf(),
             decoder,
             channels,
-            packet: Vec::new(),
-            pos: 0,
+            packet: vec![0.0; MAX_PACKET_SAMPLES * channels],
+            valid: 0..0,
             to_skip: usize::try_from(skip).unwrap_or(usize::MAX) * channels,
             pre_skip: skip,
             limit,
@@ -251,7 +251,7 @@ impl OpusSource {
 
     /// 先解出第一个包，让「容器可解析、内容无法解码」在建链阶段暴露。
     pub fn prefill(&mut self) -> Result<()> {
-        while self.pos >= self.packet.len() {
+        while self.valid.is_empty() {
             if !self.pump()? {
                 return Err(AudioError::NoAudioData);
             }
@@ -265,15 +265,14 @@ impl OpusSource {
         self.decoder
             .reset_state()
             .map_err(|err| AudioError::Seek(format!("{err:?}")))?;
-        self.packet.clear();
-        self.pos = 0;
+        self.valid = 0..0;
         self.to_skip = 0;
         #[cfg(test)]
         {
             self.seek_packets = 0;
         }
 
-        let target = (time.as_secs_f64() * f64::from(RATE)) as u64;
+        let target = super::samples_in(time, RATE);
 
         if let Some((audio_start, page)) = self.seek_page(target)
             && let Ok(reader) = self.reader_at(audio_start, page.offset)
@@ -341,19 +340,18 @@ impl OpusSource {
         let channels = self.channels;
         let mut reached = 0u64;
         while reached < target {
-            let Some(decoded) = self.decode_next()? else {
+            let Some(_) = self.decode_next()? else {
                 break;
             };
-            let frames = (decoded.pcm.len() / channels) as u64;
+            let frames = (self.valid.len() / channels) as u64;
             if reached + frames > target {
-                self.packet = decoded.pcm;
-                self.pos = ((target - reached) as usize) * channels;
+                self.valid.start += ((target - reached) as usize) * channels;
                 // 交付计数要跟上跳进的位置，否则末包的截断上限会算错。
                 self.handed_out = target;
                 return Ok(());
             }
             reached += frames;
-            self.packet.clear();
+            self.valid = 0..0;
         }
         self.handed_out = reached;
         Ok(())
@@ -366,17 +364,17 @@ impl OpusSource {
         let mut mapped = false;
         let mut after = 0u64;
 
-        while let Some(decoded) = self.decode_next()? {
+        while let Some(granule) = self.decode_next()? {
             #[cfg(test)]
             {
                 self.seek_packets += 1;
             }
-            let frames = (decoded.pcm.len() / channels) as u64;
+            let frames = (self.valid.len() / channels) as u64;
             if frames == 0 {
                 continue;
             }
             if !mapped {
-                if decoded.page_granule == page_granule {
+                if granule == page_granule {
                     // 这一包完成在索引页上，整页都在目标之前。
                     continue;
                 }
@@ -389,8 +387,7 @@ impl OpusSource {
                 continue;
             }
             let offset = usize::try_from(target.saturating_sub(start)).unwrap_or(0);
-            self.packet = decoded.pcm;
-            self.pos = offset * channels;
+            self.valid.start += offset * channels;
             self.handed_out = target;
             return Ok(());
         }
@@ -399,56 +396,49 @@ impl OpusSource {
         Ok(())
     }
 
-    /// 解下一个包，返回交错 f32 与包所在页的 granule，其中样本已扣掉 `pre_skip`。`None` 表示流结束。
-    fn decode_next(&mut self) -> Result<Option<DecodedPacket>> {
-        loop {
-            let packet = self
-                .reader
-                .read_packet()
-                .map_err(|err| AudioError::Decode(format!("{err:?}")))?;
-            let Some(packet) = packet else {
-                return Ok(None);
-            };
-            let page_granule = packet.page_granule;
-
-            let mut pcm = vec![0.0f32; MAX_PACKET_SAMPLES * self.channels];
+    /// 复用整块 PCM 空间，valid 标记扣除 `pre_skip` 之后可读取的部分。
+    fn decode_next(&mut self) -> Result<Option<i64>> {
+        self.valid = 0..0;
+        while let Some(packet) = self
+            .reader
+            .read_packet()
+            .map_err(|err| AudioError::Decode(format!("{err:?}")))?
+        {
             let frames = self
                 .decoder
-                .decode(&packet.data, MAX_PACKET_SAMPLES, &mut pcm)
+                .decode(&packet.data, MAX_PACKET_SAMPLES, &mut self.packet)
                 .map_err(|err| AudioError::Decode(format!("{err:?}")))?;
-            pcm.truncate(frames * self.channels);
-
-            if self.to_skip > 0 {
-                let drop = self.to_skip.min(pcm.len());
-                pcm.drain(..drop);
-                self.to_skip -= drop;
-                if pcm.is_empty() {
-                    continue;
-                }
+            let len = frames * self.channels;
+            let skip = self.to_skip.min(len);
+            self.to_skip -= skip;
+            if skip < len {
+                self.valid = skip..len;
+                reorder_to_wav_order(&mut self.packet[self.valid.clone()], self.channels);
+                return Ok(Some(packet.page_granule));
             }
-            reorder_to_wav_order(&mut pcm, self.channels);
-            return Ok(Some(DecodedPacket { pcm, page_granule }));
         }
+        Ok(None)
     }
 
     fn pump(&mut self) -> Result<bool> {
-        if self.pos < self.packet.len() {
-            return Ok(true);
-        }
-        if let Some(decoded) = self.decode_next()? {
-            self.packet = decoded.pcm;
-            self.pos = 0;
-            Ok(true)
-        } else {
-            self.packet.clear();
-            Ok(false)
-        }
+        Ok(!self.valid.is_empty() || self.decode_next()?.is_some())
     }
-}
 
-struct DecodedPacket {
-    pcm: Vec<f32>,
-    page_granule: i64,
+    pub(super) fn read_chunk(&mut self, out: &mut [f32]) -> Result<usize> {
+        if self.limit.is_some_and(|end| self.handed_out >= end) || !self.pump()? {
+            return Ok(0);
+        }
+        let mut n = self.valid.len().min(out.len());
+        let partial = self.valid.start % self.channels;
+        if let Some(limit) = self.limit {
+            let remaining = (limit - self.handed_out).saturating_mul(self.channels as u64);
+            n = n.min(usize::try_from(remaining).unwrap_or(usize::MAX) - partial);
+        }
+        out[..n].copy_from_slice(&self.packet[self.valid.start..self.valid.start + n]);
+        self.valid.start += n;
+        self.handed_out += ((partial + n) / self.channels) as u64;
+        Ok(n)
+    }
 }
 
 impl PageIndex {
@@ -524,10 +514,9 @@ impl Iterator for OpusSource {
         }
         match self.pump() {
             Ok(true) => {
-                let sample = self.packet[self.pos];
-                self.pos += 1;
+                let sample = self.packet[self.valid.next()?];
                 // 交错布局里每满一帧即 `channels` 个样本才计一帧。
-                if self.pos.is_multiple_of(self.channels) {
+                if self.valid.start.is_multiple_of(self.channels) {
                     self.handed_out += 1;
                 }
                 Some(sample)

@@ -925,6 +925,7 @@ dependencies = [
  "ape-decoder",
  "async-channel",
  "audioadapter-buffers",
+ "capstan-audio-simd",
  "capstan-core",
  "capstan-net-guard",
  "capstan-wma",
